@@ -20,7 +20,7 @@
   - Files: `crates/fmcp-auth/src/lib.rs`, `password.rs`, `session.rs`, `throttle.rs`
   - Acceptance: locks after max attempts per (ip,email) only; window expiry unlocks; login failure indistinguishable for unknown email vs wrong password (always runs argon2 verify)
   - Verify: `cargo test -p fmcp-auth`
-- [ ] T5 Plan-01 HTTP server — router, middleware, admin endpoints
+- [x] T5 Plan-01 HTTP server — router, middleware, admin endpoints
   - Depends on: T4
   - Files: `crates/fmcp-server/src/lib.rs`, `api_error.rs`, `state.rs`, `handlers/admin.rs`, `handlers/health.rs`, `middleware.rs`
   - Acceptance: login sets cookie; `/api/me` reads it; unknown/wrong login → 401 identical; throttle → 429; logout invalidates; no session → 401
