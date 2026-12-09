@@ -50,7 +50,7 @@
   - Files: `crates/fmcp-mcp/src/auth.rs`, `crates/fmcp-store/src/oauth_credentials.rs`, `migrations/0004_oauth_credentials.sql`
   - Acceptance: code flow persists credentials (S256 challenge present); mock `/token` refresh returns new token without re-auth; client credentials persists; missing `public_base_url` → `UpstreamError::Config`
   - Verify: `cargo test -p fmcp-mcp --test auth` (mock OAuth server router)
-- [ ] T11 Plan-02 Supervisor — status, health, reconnect, tool cache
+- [x] T11 Plan-02 Supervisor — status, health, reconnect, tool cache
   - Depends on: T9, T10
   - Files: `crates/fmcp-mcp/src/manager.rs`, `manager/backoff.rs`
   - Acceptance: connect → Reconnecting → Connected cycle keeps exactly one discovery connection; tools served from cache while down (`stale=true`); `tools/list_changed` refreshes ≤1 s; layer-2 `session()` per call reuses HTTP pool; backoff exponential with jitter

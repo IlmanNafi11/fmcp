@@ -45,8 +45,11 @@ pub(crate) fn map_init_error(
         E::Cancelled => UpstreamError::Unavailable("connect cancelled".into()),
         E::ConnectionClosed(d) => UpstreamError::Unavailable(d.clone()),
         E::TransportError { error, .. } => {
-            if status_hint == Some(401) || status_hint == Some(403) {
-                return UpstreamError::AuthRequired(format!("http {status_hint:?}"));
+            if let Some(status) = status_hint {
+                return classify_http_status(status, format!("{error}"));
+            }
+            if let Some(status) = downcast_http_error(&*error.error) {
+                return classify_http_status(status, format!("{error}"));
             }
             let msg = format!("{error}");
             if msg.contains("401") || msg.contains("Unauthorized") {
@@ -57,6 +60,41 @@ pub(crate) fn map_init_error(
         }
         other => UpstreamError::Protocol(format!("{other}")),
     }
+}
+
+// Classify an HTTP status from the transport error source chain. The
+// `status_hint` path is legacy; the typed path downcasts the boxed source
+// through `DynamicTransportError` to the concrete transport error
+// (streamable/SSE) and then to `reqwest::Error`.
+pub(crate) fn classify_http_status(status: u16, msg: String) -> UpstreamError {
+    if status == 401 || status == 403 {
+        UpstreamError::AuthRequired(format!("http {status}"))
+    } else {
+        UpstreamError::Unavailable(msg)
+    }
+}
+
+fn downcast_http_error(boxed: &(dyn std::error::Error + Send + Sync + 'static)) -> Option<u16> {
+    use rmcp::transport::{
+        sse_client::SseTransportError, streamable_http_client::StreamableHttpError,
+    };
+    if let Some(she) = boxed.downcast_ref::<StreamableHttpError<reqwest::Error>>() {
+        match she {
+            StreamableHttpError::Client(req) => return req.status().map(|s| s.as_u16()),
+            StreamableHttpError::AuthRequired(_) => return Some(401),
+            _ => return None,
+        }
+    }
+    if let Some(sse) = boxed.downcast_ref::<SseTransportError<reqwest::Error>>() {
+        match sse {
+            SseTransportError::Client(req) => return req.status().map(|s| s.as_u16()),
+            _ => return None,
+        }
+    }
+    if let Some(req) = boxed.downcast_ref::<reqwest::Error>() {
+        return req.status().map(|s| s.as_u16());
+    }
+    None
 }
 
 /// Decrypted secrets for a connector (plan 02 task 3). Populated by the
@@ -118,6 +156,9 @@ pub struct RelayClient {
 #[derive(Default)]
 struct RelayInner {
     relay: std::sync::Mutex<Option<RelayDelegate>>,
+    /// Invoked when the upstream sends `notifications/tools/list_changed`
+    /// (layer-1 supervisor refreshes its tool cache).
+    tool_changed: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl RelayClient {
@@ -128,6 +169,15 @@ impl RelayClient {
     /// Install the delegate invoked for server-initiated requests.
     pub fn set_delegate(&self, delegate: RelayDelegate) {
         *self.inner.relay.lock().expect("relay lock poisoned") = Some(delegate);
+    }
+
+    /// Install the callback fired on upstream `tools/list_changed`.
+    pub fn set_tool_changed(&self, f: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .inner
+            .tool_changed
+            .lock()
+            .expect("tool hook lock poisoned") = Some(f);
     }
 
     async fn forward(&self, req: RelayRequest) -> Result<serde_json::Value, McpError> {
@@ -212,6 +262,15 @@ impl ClientHandler for RelayClient {
 
     async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
         tracing::debug!("upstream tool list changed");
+        let hook = self
+            .inner
+            .tool_changed
+            .lock()
+            .expect("tool hook lock")
+            .clone();
+        if let Some(f) = hook {
+            f();
+        }
     }
 
     fn get_info(&self) -> ClientInfo {
@@ -409,9 +468,38 @@ impl UpstreamConnection {
         self.ct.cancel();
     }
 
+    /// Health probe: `ping` request to the upstream (supervisor layer 1).
+    pub async fn ping(&self) -> Result<(), UpstreamError> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            self.service
+                .send_request(rmcp::model::ClientRequest::PingRequest(
+                    rmcp::model::PingRequest {
+                        method: rmcp::model::PingRequestMethod,
+                        extensions: Default::default(),
+                    },
+                )),
+        )
+        .await
+        .map_err(|_| UpstreamError::Unavailable("ping timed out".into()))?
+        .map(|_| ())
+        .map_err(|e| service_error_to_upstream(&e))
+    }
+
+    /// True once the underlying transport has died (supervisor watch poll).
+    pub fn is_transport_closed(&self) -> bool {
+        self.service.is_transport_closed()
+    }
+
     pub async fn close(self) {
         self.ct.cancel();
         let _ = self.service.cancel().await;
+    }
+
+    /// Per-session cancellation token (supervisor invalidation on
+    /// `Updated`/`Removed`): cancelling it tears this session down.
+    pub fn session_ct(&self) -> CancellationToken {
+        self.ct.clone()
     }
 }
 
@@ -438,10 +526,17 @@ pub(crate) fn call_outcome_from_rmcp(result: rmcp::model::CallToolResult) -> Cal
 }
 
 pub(crate) fn service_error_to_upstream(e: &ServiceError) -> UpstreamError {
+    use rmcp::service::ServiceError as SE;
     match e {
-        ServiceError::McpError(m) => UpstreamError::Protocol(format!("{m}")),
-        ServiceError::TransportClosed => UpstreamError::Unavailable("transport closed".into()),
-        ServiceError::UnexpectedResponse => UpstreamError::Protocol("unexpected response".into()),
+        SE::McpError(m) => UpstreamError::Protocol(format!("{m}")),
+        SE::TransportClosed => UpstreamError::Unavailable("transport closed".into()),
+        SE::UnexpectedResponse => UpstreamError::Protocol("unexpected response".into()),
+        SE::TransportSend(dyn_err) => {
+            if let Some(status) = downcast_http_error(&*dyn_err.error) {
+                return classify_http_status(status, format!("{dyn_err}"));
+            }
+            UpstreamError::Unavailable(format!("{dyn_err}"))
+        }
         _ => UpstreamError::Unavailable(format!("{e}")),
     }
 }
@@ -507,10 +602,27 @@ impl Connector {
         secrets: &AuthSecrets,
         ct: CancellationToken,
     ) -> Result<UpstreamConnection, UpstreamError> {
+        Self::connect_with(rec, secrets, ct, RelayClient::new(), None).await
+    }
+
+    /// Connect with a caller-provided relay (so the supervisor's
+    /// `tools/list_changed` hook is the live one) and an optional shared
+    /// `reqwest` client (connection pooling across layer-2 sessions).
+    pub async fn connect_with(
+        rec: &McpServerRecord,
+        secrets: &AuthSecrets,
+        ct: CancellationToken,
+        relay: RelayClient,
+        shared_client: Option<reqwest::Client>,
+    ) -> Result<UpstreamConnection, UpstreamError> {
         match rec.transport {
-            crate::types::Transport::StreamableHttp => streamable::connect(rec, secrets, ct).await,
-            crate::types::Transport::Sse => sse::connect(rec, secrets, ct).await,
-            crate::types::Transport::Stdio => stdio::connect(rec, secrets, ct).await,
+            crate::types::Transport::StreamableHttp => {
+                streamable::connect_wrapped(rec, secrets, ct, relay, shared_client).await
+            }
+            crate::types::Transport::Sse => {
+                sse::connect_wrapped(rec, secrets, ct, relay, shared_client).await
+            }
+            crate::types::Transport::Stdio => stdio::connect_wrapped(rec, ct, relay).await,
         }
     }
 }

@@ -13,6 +13,16 @@ pub async fn connect(
     _secrets: &AuthSecrets,
     ct: CancellationToken,
 ) -> Result<UpstreamConnection, UpstreamError> {
+    connect_wrapped(rec, ct, RelayClient::new()).await
+}
+
+// Caller-supplied relay (layer-1 wiring): the caller installs the
+// `tools/list_changed` hook on this relay.
+pub async fn connect_wrapped(
+    rec: &McpServerRecord,
+    ct: CancellationToken,
+    relay: RelayClient,
+) -> Result<UpstreamConnection, UpstreamError> {
     let command = rec
         .command
         .as_deref()
@@ -26,7 +36,6 @@ pub async fn connect(
     let transport = TokioChildProcess::new(cmd)
         .map_err(|e| UpstreamError::Unavailable(format!("spawn {command}: {e}")))?;
 
-    let relay = RelayClient::new();
     match tokio::time::timeout(
         std::time::Duration::from_secs(10),
         relay.clone().serve_with_ct(transport, ct.clone()),

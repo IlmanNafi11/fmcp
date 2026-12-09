@@ -18,16 +18,28 @@ pub async fn connect(
     secrets: &AuthSecrets,
     ct: CancellationToken,
 ) -> Result<UpstreamConnection, UpstreamError> {
+    connect_wrapped(rec, secrets, ct, RelayClient::new(), None).await
+}
+
+pub async fn connect_wrapped(
+    rec: &McpServerRecord,
+    secrets: &AuthSecrets,
+    ct: CancellationToken,
+    relay: RelayClient,
+    shared_client: Option<reqwest::Client>,
+) -> Result<UpstreamConnection, UpstreamError> {
     let url = rec
         .url
         .as_deref()
         .filter(|u| !u.trim().is_empty())
         .ok_or_else(|| UpstreamError::Config("streamable http requires url".into()))?;
     let url = apply_query_api_key(rec, secrets, url);
-    let client = build_reqwest_client(rec, secrets)?;
+    let client = match shared_client {
+        Some(c) => c,
+        None => build_reqwest_client(rec, secrets)?,
+    };
     let config = StreamableHttpClientTransportConfig::with_uri(url);
     let transport = StreamableHttpClientTransport::with_client(client, config);
-    let relay = RelayClient::new();
     match tokio::time::timeout(
         std::time::Duration::from_secs(10),
         relay.clone().serve_with_ct(transport, ct.clone()),
