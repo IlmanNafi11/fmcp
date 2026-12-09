@@ -231,7 +231,7 @@
 - Modify: `README.md` (angka hasil + tanggal pengukuran)
 
 **Interfaces:**
-- Benchmark memakai upstream in-process (echo) dan `UpstreamManager::call` langsung (tanpa HTTP inbound, tanpa auth) untuk mengukur **overhead proxy**: waktu `call` ke echo upstream dikurangi waktu echo upstream murni, dengan `criterion` (sample 100, warmup 1s, `--measurement-time 10s`).
+- Benchmark memakai upstream in-process (echo) dan jalur penuh lapisan 2 (buwat `session()` + `call_tool`, tanpa HTTP inbound dan tanpa auth key) untuk mengukur **overhead proxy**: waktu `call_tool` lewat FMCP dikurangi waktu echo upstream murni, dengan `criterion` (sample 100, warmup 1s, `--measurement-time 10s`).
 - Target spec: overhead < 5 ms p99. `criterion` tidak memberi p99 langsung; catat `median` dan `mean`, serta jalankan `--profile-time 10` bila perlu. Angka diterima bila `mean < 2 ms` (margin di bawah target p99).
 
 - [ ] **Step 1: Tulis benchmark.**
