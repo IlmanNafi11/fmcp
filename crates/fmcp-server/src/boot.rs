@@ -1,0 +1,59 @@
+//! `fmcp-server::boot`: startup maintenance shared by `serve` and tests.
+//!
+//! Boot is best-effort for seeding — a failed seed logs a warning and the
+//! server continues, so one bad env pair never takes down a healthy process.
+//! Expired-session cleanup is a plain maintenance pass.
+
+use tracing::warn;
+
+use crate::state::AppState;
+use fmcp_core::error::FmcpError;
+
+/// Runtime boot sequence: delete expired sessions, then seed the first admin
+/// from `FMCP_ADMIN_EMAIL` + `FMCP_ADMIN_PASSWORD` when the store has none.
+pub async fn run_boot(state: &AppState) -> Result<(), FmcpError> {
+    let now = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|e| FmcpError::Internal(format!("timestamp formatting failed: {e}")))?;
+    state.store.delete_expired_sessions(&now).await?;
+    seed_first_admin(state).await;
+    Ok(())
+}
+
+/// Seed the first admin when the store has zero admins and both env vars are
+/// set. Partial env is treated as unset (no half-configured seeding).
+///
+/// Failure here is a warning, never a boot error (dev fallback decision).
+async fn seed_first_admin(state: &AppState) {
+    let Some((email, password)) = admin_seed_env() else {
+        return;
+    };
+    // A failed count must not seed on top of existing admins: treat it as
+    // "admins exist" and let the operator see the warning instead.
+    match state.auth.admin_count().await {
+        Ok(0) => {}
+        Ok(_) => {
+            tracing::debug!("admins already exist; skipping env seeding");
+            return;
+        }
+        Err(err) => {
+            warn!(error = %err, "admin count failed; skipping env seeding");
+            return;
+        }
+    }
+    if let Err(err) = state.auth.create_admin(&email, &password).await {
+        warn!(error = %err, "env admin seeding failed; continuing without a seeded admin");
+    }
+}
+
+/// Read the seed pair; `Some` only when both `FMCP_ADMIN_EMAIL` and
+/// `FMCP_ADMIN_PASSWORD` are non-empty.
+fn admin_seed_env() -> Option<(String, String)> {
+    let email = std::env::var("FMCP_ADMIN_EMAIL")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let password = std::env::var("FMCP_ADMIN_PASSWORD")
+        .ok()
+        .filter(|v| !v.is_empty());
+    Some((email?, password?))
+}

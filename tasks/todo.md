@@ -25,7 +25,7 @@
   - Files: `crates/fmcp-server/src/lib.rs`, `api_error.rs`, `state.rs`, `handlers/admin.rs`, `handlers/health.rs`, `middleware.rs`
   - Acceptance: login sets cookie; `/api/me` reads it; unknown/wrong login → 401 identical; throttle → 429; logout invalidates; no session → 401
   - Verify: `cargo test -p fmcp-server`
-- [ ] T6 Plan-01 Binary `fmcp` — serve, admin create, boot seeding
+- [x] T6 Plan-01 Binary `fmcp` — serve, admin create, boot seeding
   - Depends on: T5
   - Files: `crates/fmcp/src/main.rs`, `cli.rs`, `crates/fmcp-server/src/boot.rs`
   - Acceptance: `admin create` with `--password-stdin` succeeds; `serve` binds, prints listening line, `/health` 200; boot seeding with `FMCP_ADMIN_EMAIL/PASSWORD` only when zero admins
