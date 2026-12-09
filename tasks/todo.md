@@ -15,7 +15,7 @@
   - Files: `crates/fmcp-store/src/lib.rs`, `crates/fmcp-store/migrations/0001_init.sql`, `0002_session_indexes.sql`
   - Acceptance: reopen idempotent; admin email lowercased+unique; expired sessions counted and deleted
   - Verify: `cargo test -p fmcp-store`
-- [ ] T4 Plan-01 Auth service — login, sessions, login throttle
+- [x] T4 Plan-01 Auth service — login, sessions, login throttle
   - Depends on: T3
   - Files: `crates/fmcp-auth/src/lib.rs`, `password.rs`, `session.rs`, `throttle.rs`
   - Acceptance: locks after max attempts per (ip,email) only; window expiry unlocks; login failure indistinguishable for unknown email vs wrong password (always runs argon2 verify)
