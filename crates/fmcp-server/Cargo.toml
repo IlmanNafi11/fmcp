@@ -1,0 +1,20 @@
+[package]
+name = "fmcp-server"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+embed-ui = []
+
+[dependencies]
+axum = { workspace = true }
+fmcp-core = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+sqlx = { workspace = true }
+tempfile = { workspace = true }

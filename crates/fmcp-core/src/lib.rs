@@ -1,0 +1,4 @@
+//! `fmcp-core`: config, error taxonomy, crypto, and the pure grant matcher.
+
+pub mod config;
+pub mod error;
