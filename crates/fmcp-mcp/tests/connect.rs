@@ -1,0 +1,346 @@
+//! Connectors (plan 02 task 3): three transports each list and call tools
+//! against in-process upstreams; STDIO child death maps to
+//! `UpstreamError::Unavailable` within 2 s; `RelayHandle` exposes the
+//! server-initiated methods relay needs.
+//!
+//! JSON-own types: `rmcp` types never leave `fmcp-mcp`.
+
+use std::time::Duration;
+
+use rmcp::{
+    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    tool, tool_router,
+    transport::sse_server::{SseServer, SseServerConfig},
+    transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+    },
+};
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+
+use fmcp_mcp::connect::{AuthSecrets, Connector};
+use fmcp_mcp::types::{AuthConfig, AuthMode, McpServerRecord, Transport};
+
+/// Echo upstream used for streamable HTTP and SSE tests.
+#[derive(Clone)]
+pub struct Echo {
+    tool_router: ToolRouter<Self>,
+}
+
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct EchoArgs {
+    /// text echoed back
+    pub text: String,
+}
+
+#[tool_router]
+impl Echo {
+    pub fn new() -> Self {
+        Self {
+            tool_router: Self::tool_router(),
+        }
+    }
+
+    #[tool(description = "echoes the text argument back")]
+    fn echo(&self, Parameters(args): Parameters<EchoArgs>) -> String {
+        args.text
+    }
+}
+
+impl Default for Echo {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[rmcp::tool_handler(router = self.tool_router)]
+impl rmcp::ServerHandler for Echo {
+    fn get_info(&self) -> rmcp::model::ServerInfo {
+        rmcp::model::ServerInfo {
+            capabilities: rmcp::model::ServerCapabilities::builder()
+                .enable_tools()
+                .enable_tool_list_changed()
+                .build(),
+            ..Default::default()
+        }
+    }
+}
+
+fn record(transport: Transport, url: String) -> McpServerRecord {
+    McpServerRecord {
+        id: "srv-1".into(),
+        slug: "echo".into(),
+        name: "Echo".into(),
+        transport,
+        url: Some(url),
+        command: None,
+        args: vec![],
+        env: Default::default(),
+        auth_mode: AuthMode::None,
+        auth_config: AuthConfig::default(),
+        enabled: true,
+        created_at: String::new(),
+        updated_at: String::new(),
+        verified_at: None,
+    }
+}
+
+/// Bind an in-process Streamable HTTP echo upstream on an ephemeral port.
+async fn spawn_streamable_upstream(ct: CancellationToken) -> String {
+    let service: StreamableHttpService<Echo, LocalSessionManager> = StreamableHttpService::new(
+        || Ok(Echo::new()),
+        Default::default(),
+        StreamableHttpServerConfig {
+            stateful_mode: true,
+            sse_keep_alive: Some(Duration::from_secs(15)),
+        },
+    );
+    let router = axum::Router::new().nest_service("/mcp", service);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move { ct.cancelled_owned().await })
+            .await;
+    });
+    format!("http://{addr}/mcp")
+}
+
+/// Bind an in-process SSE echo upstream on an ephemeral port.
+async fn spawn_sse_upstream(ct: CancellationToken) -> String {
+    let (sse, router) = SseServer::new(SseServerConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        sse_path: "/sse".into(),
+        post_path: "/message".into(),
+        ct: ct.clone(),
+        sse_keep_alive: Some(Duration::from_secs(15)),
+    });
+    let listener = tokio::net::TcpListener::bind(sse.config.bind)
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move { ct.cancelled_owned().await })
+            .await;
+    });
+    let _ct = sse.with_service(Echo::new);
+    format!("http://{addr}/sse")
+}
+
+#[tokio::test]
+async fn streamable_http_lists_and_calls() {
+    let ct = CancellationToken::new();
+    let url = spawn_streamable_upstream(ct.clone()).await;
+
+    let rec = record(Transport::StreamableHttp, url);
+    let conn = Connector::connect(&rec, &AuthSecrets::default(), CancellationToken::new())
+        .await
+        .expect("connect streamable http");
+
+    let tools = conn.list_tools().await.expect("list tools");
+    assert!(tools.iter().any(|t| t.name == "echo"), "tools: {tools:?}");
+
+    let mut args = serde_json::Map::new();
+    args.insert("text".into(), serde_json::Value::String("hi".into()));
+    let out = conn.call_tool("echo", Some(args)).await.expect("call tool");
+    assert!(!out.is_error);
+    let text = out
+        .content
+        .iter()
+        .find_map(|c| c.get("text").and_then(|v| v.as_str()))
+        .expect("text content block");
+    assert_eq!(text, "hi");
+
+    conn.close().await;
+    ct.cancel();
+}
+
+#[tokio::test]
+async fn sse_lists_and_calls() {
+    let ct = CancellationToken::new();
+    let url = spawn_sse_upstream(ct.clone()).await;
+
+    let rec = record(Transport::Sse, url);
+    let conn = Connector::connect(&rec, &AuthSecrets::default(), CancellationToken::new())
+        .await
+        .expect("connect sse");
+
+    let tools = conn.list_tools().await.expect("list tools");
+    assert!(tools.iter().any(|t| t.name == "echo"), "tools: {tools:?}");
+
+    let mut args = serde_json::Map::new();
+    args.insert("text".into(), serde_json::Value::String("hi".into()));
+    let out = conn.call_tool("echo", Some(args)).await.expect("call tool");
+    assert!(!out.is_error);
+    let text = out
+        .content
+        .iter()
+        .find_map(|c| c.get("text").and_then(|v| v.as_str()))
+        .expect("text content block");
+    assert_eq!(text, "hi");
+
+    conn.close().await;
+    ct.cancel();
+}
+
+/// STDIO child death must not hang requests: call answers
+/// `UpstreamError::Unavailable` within 2 s.
+#[tokio::test]
+async fn stdio_child_death_is_unavailable() {
+    let rec = McpServerRecord {
+        transport: Transport::Stdio,
+        url: None,
+        command: Some(env!("CARGO_BIN_EXE_fmcp-test-echo-mcp").into()),
+        ..record(Transport::Stdio, String::new())
+    };
+    let conn = Connector::connect(&rec, &AuthSecrets::default(), CancellationToken::new())
+        .await
+        .expect("connect stdio");
+
+    let mut args = serde_json::Map::new();
+    args.insert("text".into(), serde_json::Value::String("hi".into()));
+    let out = conn.call_tool("echo", Some(args)).await.expect("call tool");
+    assert_eq!(
+        out.content
+            .iter()
+            .find_map(|c| c.get("text").and_then(|v| v.as_str())),
+        Some("hi")
+    );
+
+    // Kill the child: the next call must fail fast, not hang.
+    conn.kill_child().await;
+
+    let mut args = serde_json::Map::new();
+    args.insert("text".into(), serde_json::Value::String("again".into()));
+    let started = std::time::Instant::now();
+    let err = conn
+        .call_tool("echo", Some(args))
+        .await
+        .expect_err("call must fail after child death");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(err, fmcp_mcp::error::UpstreamError::Unavailable(_)),
+        "got: {err:?}"
+    );
+
+    conn.close().await;
+}
+
+/// `RelayHandle` exposes the server-initiated surface (plan 03): sampling,
+/// elicitation, roots, notifications. With no inbound peer installed the
+/// calls fail cleanly (`client does not support sampling`) — never a hang.
+#[tokio::test]
+async fn relay_handle_surface_exists() {
+    let ct = CancellationToken::new();
+    let url = spawn_streamable_upstream(ct.clone()).await;
+
+    let rec = record(Transport::StreamableHttp, url);
+    let conn = Connector::connect(&rec, &AuthSecrets::default(), CancellationToken::new())
+        .await
+        .expect("connect");
+
+    let relay = conn.relay();
+
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        let err = relay
+            .create_message(serde_json::json!({
+                "messages": [{"role": "user", "content": {"type": "text", "text": "hi"}}],
+                "maxTokens": 10,
+            }))
+            .await
+            .expect_err("no inbound peer installed");
+        assert_eq!(err.code.0, -32603, "got: {err:?}");
+        assert_eq!(err.message.as_ref(), "client does not support sampling");
+        let roots_err = relay.list_roots().await.expect_err("no inbound peer");
+        assert_eq!(roots_err.code.0, -32603);
+    })
+    .await;
+    assert!(result.is_ok(), "relay methods must not hang");
+
+    conn.close().await;
+    ct.cancel();
+}
+
+/// API-key auth lands on the wire: upstream without the key answers 401,
+/// connector maps that to `UpstreamError::AuthRequired`.
+#[tokio::test]
+async fn api_key_auth_maps_401_to_auth_required() {
+    let ct = CancellationToken::new();
+
+    async fn guard(
+        req: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        let ok = req
+            .headers()
+            .get("x-echo-key")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v == "sekret");
+        if !ok {
+            return axum::http::StatusCode::UNAUTHORIZED.into_response();
+        }
+        next.run(req).await
+    }
+
+    let service: StreamableHttpService<Echo, LocalSessionManager> = StreamableHttpService::new(
+        || Ok(Echo::new()),
+        Default::default(),
+        StreamableHttpServerConfig::default(),
+    );
+    let router = axum::Router::new()
+        .nest_service("/mcp", service)
+        .layer(axum::middleware::from_fn(guard));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serve_ct = ct.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move { serve_ct.cancelled_owned().await })
+            .await;
+    });
+
+    let rec = McpServerRecord {
+        auth_mode: AuthMode::ApiKey,
+        auth_config: AuthConfig {
+            api_key: Some(fmcp_mcp::types::ApiKeyAuth {
+                location: fmcp_mcp::types::ApiKeyLocation::Header,
+                name: "x-echo-key".into(),
+                value: "sekret".into(),
+            }),
+            ..Default::default()
+        },
+        ..record(Transport::StreamableHttp, format!("http://{addr}/mcp"))
+    };
+
+    // Right key: connects.
+    let secrets = AuthSecrets {
+        api_key: Some("sekret".into()),
+        ..Default::default()
+    };
+    let conn = Connector::connect(&rec, &secrets, CancellationToken::new())
+        .await
+        .expect("connect with api key");
+    conn.close().await;
+
+    // Wrong key: 401 → AuthRequired.
+    let wrong = AuthSecrets {
+        api_key: Some("nope".into()),
+        ..Default::default()
+    };
+    let err = Connector::connect(&rec, &wrong, CancellationToken::new())
+        .await
+        .expect_err("must fail with wrong key");
+    assert!(
+        matches!(err, fmcp_mcp::error::UpstreamError::AuthRequired(_)),
+        "got: {err:?}"
+    );
+
+    ct.cancel();
+}
+
+use axum::response::IntoResponse;

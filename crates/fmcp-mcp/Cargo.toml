@@ -4,9 +4,31 @@ version.workspace = true
 license.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+# Reserved for fixture-only test assets; the echo binary is always built.
+test-fixtures = []
+
+# Test fixture: in-process STDIO echo upstream used by connector tests.
+[[bin]]
+name = "fmcp-test-echo-mcp"
+path = "src/bin/fmcp-test-echo-mcp.rs"
+
 [dependencies]
 fmcp-core = { workspace = true }
+rmcp = { workspace = true }
+reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
 tracing = { workspace = true }
+thiserror = { workspace = true }
+# Used by the echo fixture binary (rmcp #[tool] schema derive) and its anyhow usage.
+schemars = "=1.2.3"
+anyhow = "=1.0.104"
+
+[dev-dependencies]
+# In-process upstreams for the connector integration tests.
+axum = { workspace = true }
+tokio-util = { workspace = true }

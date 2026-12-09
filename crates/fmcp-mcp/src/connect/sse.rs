@@ -1,0 +1,75 @@
+//! Legacy SSE connector: `SseClientTransport::start_with_client` with a
+//! reqwest client carrying default headers.
+
+use rmcp::transport::sse_client::{SseClientConfig, SseClientTransport};
+use tokio_util::sync::CancellationToken;
+
+use super::{
+    AuthSecrets, RelayClient, UpstreamConnection, apply_query_api_key, build_reqwest_client,
+    map_init_error,
+};
+use crate::error::UpstreamError;
+use crate::types::McpServerRecord;
+
+pub async fn connect(
+    rec: &McpServerRecord,
+    secrets: &AuthSecrets,
+    ct: CancellationToken,
+) -> Result<UpstreamConnection, UpstreamError> {
+    let url = rec
+        .url
+        .as_deref()
+        .filter(|u| !u.trim().is_empty())
+        .ok_or_else(|| UpstreamError::Config("sse requires url".into()))?;
+    let url = apply_query_api_key(rec, secrets, url);
+    let client = build_reqwest_client(rec, secrets)?;
+    let config = SseClientConfig {
+        sse_endpoint: url.into(),
+        ..Default::default()
+    };
+    let transport = match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        SseClientTransport::start_with_client(client, config),
+    )
+    .await
+    {
+        Ok(Ok(t)) => t,
+        Ok(Err(e)) => return Err(map_sse_error(&e)),
+        Err(_) => return Err(UpstreamError::Unavailable("connect timed out".into())),
+    };
+    let relay = RelayClient::new();
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        relay.clone().serve_with_ct(transport, ct.clone()),
+    )
+    .await
+    {
+        Ok(Ok(service)) => Ok(UpstreamConnection::new(service, rec.id.clone(), ct)),
+        Ok(Err(e)) => Err(map_init_error(&e, None)),
+        Err(_) => Err(UpstreamError::Unavailable("connect timed out".into())),
+    }
+}
+
+fn map_sse_error(
+    e: &rmcp::transport::sse_client::SseTransportError<reqwest::Error>,
+) -> UpstreamError {
+    use rmcp::transport::sse_client::SseTransportError as E;
+    match e {
+        E::Client(err) => {
+            if let Some(status) = err.status()
+                && (status.as_u16() == 401 || status.as_u16() == 403)
+            {
+                return UpstreamError::AuthRequired(format!("http {status}"));
+            }
+            UpstreamError::Unavailable(format!("{err}"))
+        }
+        E::UnexpectedEndOfStream => UpstreamError::Unavailable("sse stream ended".into()),
+        E::Sse(_) | E::Io(_) => UpstreamError::Unavailable("sse transport error".into()),
+        E::UnexpectedContentType(_) | E::InvalidUri(_) | E::InvalidUriParts(_) => {
+            UpstreamError::Protocol("bad sse endpoint".into())
+        }
+        _ => UpstreamError::AuthRequired("sse auth failed".into()),
+    }
+}
+
+use rmcp::ServiceExt;
