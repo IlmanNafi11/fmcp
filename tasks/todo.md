@@ -40,9 +40,9 @@
   - Files: `crates/fmcp-store/migrations/0003_mcp_servers.sql`, `crates/fmcp-store/src/mcp_servers.rs`
   - Acceptance: full roundtrip; `redacted()` never carries secret values; slug duplicate → Conflict; unknown id → NotFound; DB column `auth_config_enc` contains ciphertext, not plaintext
   - Verify: `cargo test -p fmcp-store`
-- [ ] T9 Plan-02 Connectors — streamable HTTP, SSE, STDIO
+- [x] T9 Plan-02 Connectors — streamable HTTP, SSE, STDIO
   - Depends on: T8
-  - Files: `crates/fmcp-mcp/src/connect.rs`, `connect/{streamable,sse,stdio}.rs`, `crates/fmcp-mcp/tests/fixtures/echo_server.rs`
+  - Files: `crates/fmcp-mcp/src/connect.rs`, `connect/{streamable,sse,stdio}.rs`, `crates/fmcp-mcp/src/bin/fmcp-test-echo-mcp.rs`, `crates/fmcp-mcp/tests/connect.rs`
   - Acceptance: three transports each list and call tools against in-process upstreams; STDIO child death → `UpstreamError::Unavailable` within 2 s; `RelayHandle` exposes sampling/elicitation/roots/notifications; all with JSON-own types
   - Verify: `cargo test -p fmcp-mcp --test connect`
 - [ ] T10 Plan-02 OAuth2 — client credentials + code/PKCE, encrypted credential store
