@@ -402,6 +402,14 @@ version = "0.1.0"
 [[package]]
 name = "fmcp-auth"
 version = "0.1.0"
+dependencies = [
+ "fmcp-core",
+ "fmcp-store",
+ "tempfile",
+ "time",
+ "tokio",
+ "uuid",
+]
 
 [[package]]
 name = "fmcp-core"

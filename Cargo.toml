@@ -9,6 +9,7 @@ version = "0.1.0"
 
 [workspace.dependencies]
 fmcp-core = { path = "crates/fmcp-core" }
+fmcp-store = { path = "crates/fmcp-store" }
 # Foundations (plan 01)
 tokio = { version = "=1.54.1", features = ["full"] }
 axum = "=0.8.9"
