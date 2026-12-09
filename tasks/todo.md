@@ -1,0 +1,152 @@
+# FMCP V1 — Task List (ordered; per `planning-and-task-breakdown`)
+
+- [ ] T1 Plan-01 Workspace skeleton, CI check, config/error types
+  - Depends on: —
+  - Files: root `Cargo.toml`, `mise.toml`, `.gitignore`, `LICENSE`, `README.md`, `.github/workflows/ci.yml`, `crates/fmcp*/Cargo.toml`, `crates/*/src/lib.rs`, `crates/fmcp/src/main.rs`
+  - Acceptance: workspace builds; CI workflow exists; `Config::load` from `fmcp.toml` + `FMCP_*` env; `FmcpError` + `ApiError` taxonomy compiles
+  - Verify: `cargo build --workspace`; `cargo test -p fmcp-core config`; `npm run check:fast`
+- [ ] T2 Plan-01 Crypto — secret key, AES-256-GCM, argon2 password
+  - Depends on: T1
+  - Files: `crates/fmcp-core/src/crypto.rs`
+  - Acceptance: encrypt/decrypt roundtrip with unique nonce; bad base64 32-byte secret rejected; missing secret file created 0600; password hash/verify correct and `verify_password` never panics
+  - Verify: `cargo test -p fmcp-core crypto`
+- [ ] T3 Plan-01 Store — migrations, app_meta, admin_users, sessions
+  - Depends on: T1, T2
+  - Files: `crates/fmcp-store/src/lib.rs`, `crates/fmcp-store/migrations/0001_init.sql`, `0002_session_indexes.sql`
+  - Acceptance: reopen idempotent; admin email lowercased+unique; expired sessions counted and deleted
+  - Verify: `cargo test -p fmcp-store`
+- [ ] T4 Plan-01 Auth service — login, sessions, login throttle
+  - Depends on: T3
+  - Files: `crates/fmcp-auth/src/lib.rs`, `password.rs`, `session.rs`, `throttle.rs`
+  - Acceptance: locks after max attempts per (ip,email) only; window expiry unlocks; login failure indistinguishable for unknown email vs wrong password (always runs argon2 verify)
+  - Verify: `cargo test -p fmcp-auth`
+- [ ] T5 Plan-01 HTTP server — router, middleware, admin endpoints
+  - Depends on: T4
+  - Files: `crates/fmcp-server/src/lib.rs`, `api_error.rs`, `state.rs`, `handlers/admin.rs`, `handlers/health.rs`, `middleware.rs`
+  - Acceptance: login sets cookie; `/api/me` reads it; unknown/wrong login → 401 identical; throttle → 429; logout invalidates; no session → 401
+  - Verify: `cargo test -p fmcp-server`
+- [ ] T6 Plan-01 Binary `fmcp` — serve, admin create, boot seeding
+  - Depends on: T5
+  - Files: `crates/fmcp/src/main.rs`, `cli.rs`, `crates/fmcp-server/src/boot.rs`
+  - Acceptance: `admin create` with `--password-stdin` succeeds; `serve` binds, prints listening line, `/health` 200; boot seeding with `FMCP_ADMIN_EMAIL/PASSWORD` only when zero admins
+  - Verify: `cargo test -p fmcp` (assert_cmd + predicates)
+- [ ] T7 Plan-02 `fmcp-mcp` crate — domain types, traits, error mapping
+  - Depends on: T1
+  - Files: `crates/fmcp-mcp/Cargo.toml`, `src/lib.rs`, `error.rs`, `types.rs`, `crates/fmcp-server/tests/no_rmcp_outside_mcp_crate.rs`
+  - Acceptance: transport/auth-mode serde roundtrip; slug validation; `UpstreamError::Protocol("secret detail")` → `FmcpError` whose `to_string()` omits the secret; `rmcp::` forbidden outside `fmcp-mcp` (source scan test)
+  - Verify: `cargo test -p fmcp-mcp` and `-p fmcp-server --test no_rmcp_outside_mcp_crate`
+- [ ] T8 Plan-02 Store registry — mcp_servers CRUD, secrets encrypted
+  - Depends on: T7 (types), T3 (store patterns)
+  - Files: `crates/fmcp-store/migrations/0003_mcp_servers.sql`, `crates/fmcp-store/src/mcp_servers.rs`
+  - Acceptance: full roundtrip; `redacted()` never carries secret values; slug duplicate → Conflict; unknown id → NotFound; DB column `auth_config_enc` contains ciphertext, not plaintext
+  - Verify: `cargo test -p fmcp-store`
+- [ ] T9 Plan-02 Connectors — streamable HTTP, SSE, STDIO
+  - Depends on: T8
+  - Files: `crates/fmcp-mcp/src/connect.rs`, `connect/{streamable,sse,stdio}.rs`, `crates/fmcp-mcp/tests/fixtures/echo_server.rs`
+  - Acceptance: three transports each list and call tools against in-process upstreams; STDIO child death → `UpstreamError::Unavailable` within 2 s; `RelayHandle` exposes sampling/elicitation/roots/notifications; all with JSON-own types
+  - Verify: `cargo test -p fmcp-mcp --test connect`
+- [ ] T10 Plan-02 OAuth2 — client credentials + code/PKCE, encrypted credential store
+  - Depends on: T9, T8
+  - Files: `crates/fmcp-mcp/src/auth.rs`, `crates/fmcp-store/src/oauth_credentials.rs`, `migrations/0004_oauth_credentials.sql`
+  - Acceptance: code flow persists credentials (S256 challenge present); mock `/token` refresh returns new token without re-auth; client credentials persists; missing `public_base_url` → `UpstreamError::Config`
+  - Verify: `cargo test -p fmcp-mcp --test auth` (mock OAuth server router)
+- [ ] T11 Plan-02 Supervisor — status, health, reconnect, tool cache
+  - Depends on: T9, T10
+  - Files: `crates/fmcp-mcp/src/manager.rs`, `manager/backoff.rs`
+  - Acceptance: connect → Reconnecting → Connected cycle keeps exactly one discovery connection; tools served from cache while down (`stale=true`); `tools/list_changed` refreshes ≤1 s; layer-2 `session()` per call reuses HTTP pool; backoff exponential with jitter
+  - Verify: `cargo test -p fmcp-mcp --test manager`
+- [ ] T12 Plan-02 REST mcp-servers — CRUD, test, status, oauth routes
+  - Depends on: T11
+  - Files: `crates/fmcp-server/src/handlers/mcp_servers.rs`, `state.rs`, `lib.rs`
+  - Acceptance: create/list/update/delete roundtrip (secrets never returned); update without secret keeps previous key; stdio without command → 400; `POST /:id/test` reports tool count; disable reflects in status; write succeeds then `apply_change` failure → 500 `saved_not_applied`
+  - Verify: `cargo test -p fmcp-server --test mcp_servers_routes`
+- [ ] T13 Plan-02 Built-in catalog — 6 entries seeded
+  - Depends on: T12
+  - Files: `crates/fmcp-store/src/catalog.rs`, `migrations/0005_catalog.sql`, `crates/fmcp-server/src/handlers/catalog.rs`
+  - Acceptance: seeding idempotent (6 rows, not 12); existing rows untouched; all entries carry `verified_at`; `GET /api/catalog` lists entries + `configured` flag
+  - Verify: `cargo test -p fmcp-store catalog` + `-p fmcp-server --test catalog_routes`
+- [ ] T14 Plan-03 Store — virtual MCP + virtual keys + grants tables
+  - Depends on: T3
+  - Files: `crates/fmcp-store/migrations/0006_virtual_mcp.sql`, `0007_virtual_keys.sql`, `crates/fmcp-store/src/virtual.rs`
+  - Acceptance: FK cascade on VMCP/server delete; key create returns 47-char `fmk_` token once and DB stores hash only; `get_key_by_token_hash` finds; revoke keeps record with `revoked_at`; grants unique per (key,target,pattern,mode)
+  - Verify: `cargo test -p fmcp-store virtual`
+- [ ] T15 Plan-03 Pure matcher + tool view resolution
+  - Depends on: T14 (types), T1
+  - Files: `crates/fmcp-core/src/grants.rs`, `crates/fmcp-core/Cargo.toml` (add `glob`)
+  - Acceptance: table-driven cases for grants/VMCP rules; `exclude_never_hidden_by_key_grant`; `direct_grant_is_union`; `include_beats_exclude`; `escaped_names_roundtrip` (`__x` → `_u_x` → parse back)
+  - Verify: `cargo test -p fmcp-core grants`
+- [ ] T16 Plan-03 Virtual key auth + admin routes
+  - Depends on: T14, T15
+  - Files: `crates/fmcp-auth/src/virtual_key.rs`, `crates/fmcp-server/src/handlers/virtual_keys.rs`, `handlers/virtual_mcp.rs`, `lib.rs`
+  - Acceptance: token appears only in create response; revoked/expired/malformed → 401 `invalid_api_key` identical; two conflicting headers → 401; grants persisted and read back; `preview-tools` uses the same `visible_tools` as MCP path
+  - Verify: `cargo test -p fmcp-server --test virtual_keys_routes`
+- [ ] T17 Plan-03 Inbound MCP — Streamable HTTP + legacy SSE (union + per-slug)
+  - Depends on: T16, T11
+  - Files: `crates/fmcp-mcp/src/inbound/{mod,handler,sse}.rs`, `crates/fmcp-server/src/lib.rs`
+  - Acceptance: `union_lists_only_granted_tools`; `per_slug_lists_vmcp_tools`; `call_unlisted_tool_is_method_not_found` (−32601); `sse_endpoint_event_then_message_works` (event `endpoint` then `message`, POST `?sessionId=`); `sse_disconnect_closes_session` (`sessions_active` → 0 ≤2 s); stateful mode, keep-alive 15 s
+  - Verify: `cargo test -p fmcp-mcp --test inbound_http`
+- [ ] T18 Plan-03 Client error abstraction (keyed-token filter)
+  - Depends on: T17
+  - Files: `crates/fmcp-server/src/handlers/mcp_errormap.rs`, `crates/fmcp-server/tests/mcp_error_abstraction.rs`
+  - Acceptance: 4 categories map to fixed JSON-RPC messages, no `data`, no internal detail; source scan fails if any other module constructs `McpError` on the client path or formats `{e}` into a client message
+  - Verify: `cargo test -p fmcp-server --test mcp_error_abstraction`
+- [ ] T19 Plan-03 Relay server-initiated (sampling/elicitation/roots/notifications)
+  - Depends on: T17
+  - Files: `crates/fmcp-mcp/src/inbound/handler.rs` (modify), `inbound/relay.rs`, `crates/fmcp-mcp/tests/relay.rs`
+  - Acceptance: one upstream sampling reaches client; two upstreams sampling same session both answered with remap; client without capability gets clean error (no hang); `tools/list_changed` forwarded; progress token not remapped
+  - Verify: `cargo test -p fmcp-mcp --test relay`
+- [ ] T20 Plan-03 STDIO bridge subcommand
+  - Depends on: T17
+  - Files: `crates/fmcp-mcp/src/stdio_bridge.rs`, `crates/fmcp/src/cli.rs`, `main.rs`, `crates/fmcp/tests/stdio_bridge.rs`
+  - Acceptance: `bridge_lists_and_calls`; `bridge_relays_sampling_request`; `Mcp-Session-Id` stored from initialize and reused; EOF stdin → DELETE session → exit 0
+  - Verify: `cargo test -p fmcp --test stdio_bridge`
+- [ ] T21 Plan-03 End-to-end acceptance (success criteria 1–2)
+  - Depends on: T20
+  - Files: `crates/fmcp/tests/acceptance_v1.rs`, `docs/manual/acceptance-v1.md`
+  - Acceptance: 2 upstream echo mocks; keyed grant to one; union `tools/list` only granted; granted call succeeds, non-granted call → −32601; per-slug include-subset honored
+  - Verify: `cargo test --workspace` full green; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo fmt --all -- --check`
+- [ ] T22 Plan-03 Benchmark — proxy overhead
+  - Depends on: T11, T17
+  - Files: `crates/fmcp-mcp/benches/proxy_overhead.rs`, `Cargo.toml` (bench target), `README.md`
+  - Acceptance: mean < 2 ms over layer-2 `session()+call_tool` path with in-process echo; README records date/commit/median/mean
+  - Verify: `cargo bench -p fmcp-mcp --bench proxy_overhead`
+- [ ] T23 Plan-04 UI scaffold + auth flow
+  - Depends on: T6, T16 (API consumed)
+  - Files: `ui/*` scaffold, `crates/fmcp-server/src/lib.rs` (embed feature flag)
+  - Acceptance: login page posts `/api/login`; `/api/me` guards routes; `/workspace` serves SPA shell; build passes with `npm ci` exact-pinned deps
+  - Verify: `cd ui && npm ci && npm run build`; `cargo build -p fmcp --features embed-ui`
+- [ ] T24 Plan-04 Servers page
+  - Depends on: T23, T12
+  - Files: `ui/src/pages/Servers.tsx`, `views/ServerForm.tsx`, `views/ServerStatusBadge.tsx`, `ui/src/api/servers.ts`
+  - Acceptance: table with status badge (connected/reconnecting/needs_reauth/failed/disabled); Add-from-catalog modal; Test connection shows tool count; OAuth Authorize opens flow
+  - Verify: `npm run build`; manual against in-process upstream
+- [ ] T25 Plan-04 Virtual MCP + Virtual Keys pages
+  - Depends on: T23, T16
+  - Files: `ui/src/pages/VirtualMcp.tsx`, `views/VmcpForm.tsx`, `ui/src/pages/VirtualKeys.tsx`, `views/KeyCreatedDialog.tsx`, `views/GrantsEditor.tsx`, `ui/src/api/virtual.ts`
+  - Acceptance: token shown once with copy + warning; revoke shows badge; grants editor (target + mode + pattern); VMCP exclude reflected in preview
+  - Verify: `npm run build`; manual
+- [ ] T26 Plan-04 Logs + Health page
+  - Depends on: T23, T11
+  - Files: `crates/fmcp-store/migrations/0008_event_log.sql`, `crates/fmcp-store/src/events.rs`, `crates/fmcp-server/src/handlers/events.rs`, `ui/src/pages/Logs.tsx`, `crates/fmcp-mcp/src/manager.rs` (append events)
+  - Acceptance: append/list/filter/retention (>10 000 rows pruned); UI table with server+level filter and 10 s auto-refresh
+  - Verify: `cargo test -p fmcp-store events`
+- [ ] T27 Plan-04 Embed + SPA fallback + Makefile
+  - Depends on: T23
+  - Files: `crates/fmcp-server/src/lib.rs`, `crates/fmcp-server/tests/embed_ui.rs`, `Makefile`
+  - Acceptance: unknown `/api/*` → JSON 404 not index; `/workspace/*` → 200 HTML; `/assets/*` correct content-type + cache headers; Makefile targets work
+  - Verify: `cargo test -p fmcp-server --test embed_ui`
+- [ ] T28 Plan-04 Docker image
+  - Depends on: T27
+  - Files: `Dockerfile`, `.dockerignore`, `docker/entrypoint.sh`, `Makefile`
+  - Acceptance: multi-stage musl build; first `docker run` creates DB + secret in `/data` volume; `/health` 200 ≤10 s
+  - Verify: `make docker-build`; `docker run` + curl
+- [ ] T29 Plan-04 Release pipeline (beta/stable)
+  - Depends on: T28
+  - Files: `.github/workflows/release.yml`, `docker.yml`, `docs/release.md`
+  - Acceptance: push staging → beta binaries + docker; push main / tag `v*` → stable + GHCR + GitHub Release with changelog; checksums attached
+  - Verify: actionlint or manual review; dry-run docker build from T28
+- [ ] T30 Plan-04 Final V1 acceptance checklist
+  - Depends on: T24, T25, T26, T29
+  - Files: `docs/manual/acceptance-final.md`
+  - Acceptance: manual checklist per spec success criteria 1–3 (GitHub/Notion/Context7 onboarding, key scope, docker run, channel pull) — owner-credential steps flagged
+  - Verify: run locally-runnable steps; full green `npm run check:full`

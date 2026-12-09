@@ -1,0 +1,12 @@
+# deny.toml — dependency security and license policy
+# Architecture rule (rmcp only inside fmcp-mcp) is enforced by scripts/check-arch.sh
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+allow = ["MIT"]
+
+[bans]
+multiple-versions = "warn"
