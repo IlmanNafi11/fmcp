@@ -30,7 +30,7 @@
   - Files: `crates/fmcp/src/main.rs`, `cli.rs`, `crates/fmcp-server/src/boot.rs`
   - Acceptance: `admin create` with `--password-stdin` succeeds; `serve` binds, prints listening line, `/health` 200; boot seeding with `FMCP_ADMIN_EMAIL/PASSWORD` only when zero admins
   - Verify: `cargo test -p fmcp` (assert_cmd + predicates)
-- [ ] T7 Plan-02 `fmcp-mcp` crate — domain types, traits, error mapping
+- [x] T7 Plan-02 `fmcp-mcp` crate — domain types, traits, error mapping
   - Depends on: T1
   - Files: `crates/fmcp-mcp/Cargo.toml`, `src/lib.rs`, `error.rs`, `types.rs`, `crates/fmcp-server/tests/no_rmcp_outside_mcp_crate.rs`
   - Acceptance: transport/auth-mode serde roundtrip; slug validation; `UpstreamError::Protocol("secret detail")` → `FmcpError` whose `to_string()` omits the secret; `rmcp::` forbidden outside `fmcp-mcp` (source scan test)

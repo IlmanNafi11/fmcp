@@ -1,0 +1,8 @@
+//! `fmcp-mcp`: upstream MCP domain types and error mapping.
+//!
+//! This is the only crate allowed to depend on the pinned `rmcp` SDK
+//! (connectors land in T9). Types here are JSON-own so `rmcp` types never
+//! leak to `fmcp-server`/`fmcp-store`/clients.
+
+pub mod error;
+pub mod types;

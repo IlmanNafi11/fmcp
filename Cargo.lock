@@ -578,6 +578,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fmcp-mcp"
+version = "0.1.0"
+dependencies = [
+ "fmcp-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "fmcp-server"
 version = "0.1.0"
 dependencies = [

@@ -10,6 +10,7 @@ version = "0.1.0"
 [workspace.dependencies]
 fmcp-core = { path = "crates/fmcp-core" }
 fmcp-store = { path = "crates/fmcp-store" }
+fmcp-mcp = { path = "crates/fmcp-mcp" }
 # Foundations (plan 01)
 tokio = { version = "=1.54.1", features = ["full"] }
 axum = "=0.8.9"
@@ -29,6 +30,10 @@ serde_json = "=1.0.148"
 time = { version = "=0.3.44", features = ["formatting", "parsing", "serde-well-known"] }
 uuid = { version = "=1.19.0", features = ["v4"] }
 rpassword = "=7.4.0"
+# Upstream MCP (plan 02)
+rmcp = { version = "=0.9.1", features = ["client", "macros", "server", "transport-io", "transport-child-process", "transport-streamable-http-client-reqwest", "transport-sse-client-reqwest", "transport-sse-server", "transport-streamable-http-server", "auth", "elicitation", "schemars"] }
+reqwest = "=0.12.28"
+tokio-util = "=0.7.17"
 # Dev-only
 tempfile = "=3.24.0"
 tower = { version = "=0.5.2", features = ["util"] }
