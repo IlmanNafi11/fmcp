@@ -10,11 +10,17 @@ embed-ui = []
 
 [dependencies]
 axum = { workspace = true }
+fmcp-auth = { path = "../fmcp-auth" }
 fmcp-core = { workspace = true }
+fmcp-store = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+http-body-util = "=0.1.3"
 sqlx = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true }
+tower = { workspace = true }

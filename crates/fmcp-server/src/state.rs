@@ -1,0 +1,157 @@
+//! Shared application state and its builder.
+//!
+//! Handlers receive `AppState` through axum's `State` extractor. New fields are
+//! added through `AppStateBuilder` (plan 02 adds upstream fields there), never by
+//! widening `AppState` ad hoc.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use fmcp_auth::{AuthService, LoginThrottle};
+use fmcp_core::config::Config;
+use fmcp_core::crypto::Crypto;
+use fmcp_core::error::FmcpError;
+use fmcp_store::Store;
+
+/// Session cookie name (spec: normative decision 1).
+pub const SESSION_COOKIE: &str = "fmcp_session";
+/// Default admin session lifetime (cookie `Max-Age` and stored expiry).
+pub const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Failed logins allowed per `(ip, email)` before the key is locked.
+pub const DEFAULT_MAX_ATTEMPTS: u32 = 4;
+/// Sliding window over which failed logins are counted.
+pub const DEFAULT_THROTTLE_WINDOW: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Clone)]
+pub struct AppState {
+    pub store: Store,
+    pub auth: Arc<AuthService>,
+    pub crypto: Arc<Crypto>,
+    pub cfg: Arc<Config>,
+    pub throttle: Arc<LoginThrottle>,
+    /// Lifetime of sessions created by this instance; also the cookie `Max-Age`.
+    pub session_ttl: Duration,
+}
+
+/// Assembles `AppState`; required fields are validated in `build`.
+#[derive(Default)]
+pub struct AppStateBuilder {
+    store: Option<Store>,
+    auth: Option<Arc<AuthService>>,
+    crypto: Option<Arc<Crypto>>,
+    cfg: Option<Arc<Config>>,
+    throttle: Option<Arc<LoginThrottle>>,
+    session_ttl: Option<Duration>,
+}
+
+impl AppStateBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn store(mut self, store: Store) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    pub fn auth(mut self, auth: Arc<AuthService>) -> Self {
+        self.auth = Some(auth);
+        self
+    }
+
+    pub fn crypto(mut self, crypto: Arc<Crypto>) -> Self {
+        self.crypto = Some(crypto);
+        self
+    }
+
+    pub fn config(mut self, cfg: Arc<Config>) -> Self {
+        self.cfg = Some(cfg);
+        self
+    }
+
+    pub fn throttle(mut self, throttle: Arc<LoginThrottle>) -> Self {
+        self.throttle = Some(throttle);
+        self
+    }
+
+    pub fn session_ttl(mut self, ttl: Duration) -> Self {
+        self.session_ttl = Some(ttl);
+        self
+    }
+
+    /// Build the state; `store`, `crypto`, and `config` are required.
+    ///
+    /// `auth` and `throttle` default from the store, so tests and the binary
+    /// never assemble them twice. A caller-supplied `auth` owns its own TTL;
+    /// pass `session_ttl` explicitly to keep the cookie `Max-Age` in sync.
+    pub fn build(self) -> Result<AppState, FmcpError> {
+        let store = self
+            .store
+            .ok_or_else(|| FmcpError::Config("AppStateBuilder: missing store".into()))?;
+        let crypto = self
+            .crypto
+            .ok_or_else(|| FmcpError::Config("AppStateBuilder: missing crypto".into()))?;
+        let cfg = self
+            .cfg
+            .ok_or_else(|| FmcpError::Config("AppStateBuilder: missing config".into()))?;
+        let session_ttl = self.session_ttl.unwrap_or(DEFAULT_SESSION_TTL);
+        let auth = self
+            .auth
+            .unwrap_or_else(|| Arc::new(AuthService::new(store.clone(), session_ttl)));
+        let throttle = self.throttle.unwrap_or_else(|| {
+            Arc::new(LoginThrottle::new(
+                DEFAULT_MAX_ATTEMPTS,
+                DEFAULT_THROTTLE_WINDOW,
+            ))
+        });
+        Ok(AppState {
+            store,
+            auth,
+            crypto,
+            cfg,
+            throttle,
+            session_ttl,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn store(dir: &tempfile::TempDir) -> Store {
+        Store::open(&dir.path().join("fmcp.sqlite")).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn build_requires_store_crypto_config() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            AppStateBuilder::new().build(),
+            Err(FmcpError::Config(_))
+        ));
+        let store = store(&dir).await;
+        let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());
+        let cfg = Arc::new(Config::from_parts(None, &[]).unwrap());
+        let state = AppStateBuilder::new()
+            .store(store)
+            .crypto(crypto)
+            .config(cfg)
+            .build()
+            .unwrap();
+        assert_eq!(state.session_ttl, DEFAULT_SESSION_TTL);
+    }
+
+    #[tokio::test]
+    async fn explicit_session_ttl_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppStateBuilder::new()
+            .store(store(&dir).await)
+            .crypto(Arc::new(Crypto::resolve(None, dir.path()).unwrap()))
+            .config(Arc::new(Config::from_parts(None, &[]).unwrap()))
+            .session_ttl(Duration::from_secs(60))
+            .build()
+            .unwrap();
+        assert_eq!(state.session_ttl, Duration::from_secs(60));
+    }
+}
