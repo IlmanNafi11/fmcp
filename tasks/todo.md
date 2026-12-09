@@ -45,7 +45,7 @@
   - Files: `crates/fmcp-mcp/src/connect.rs`, `connect/{streamable,sse,stdio}.rs`, `crates/fmcp-mcp/src/bin/fmcp-test-echo-mcp.rs`, `crates/fmcp-mcp/tests/connect.rs`
   - Acceptance: three transports each list and call tools against in-process upstreams; STDIO child death → `UpstreamError::Unavailable` within 2 s; `RelayHandle` exposes sampling/elicitation/roots/notifications; all with JSON-own types
   - Verify: `cargo test -p fmcp-mcp --test connect`
-- [ ] T10 Plan-02 OAuth2 — client credentials + code/PKCE, encrypted credential store
+- [x] T10 Plan-02 OAuth2 — client credentials + code/PKCE, encrypted credential store
   - Depends on: T9, T8
   - Files: `crates/fmcp-mcp/src/auth.rs`, `crates/fmcp-store/src/oauth_credentials.rs`, `migrations/0004_oauth_credentials.sql`
   - Acceptance: code flow persists credentials (S256 challenge present); mock `/token` refresh returns new token without re-auth; client credentials persists; missing `public_base_url` → `UpstreamError::Config`
