@@ -4,6 +4,7 @@
 //! (connectors land in T9). Types here are JSON-own so `rmcp` types never
 //! leak to `fmcp-server`/`fmcp-store`/clients.
 
+pub mod auth;
 pub mod connect;
 pub mod error;
 pub mod types;

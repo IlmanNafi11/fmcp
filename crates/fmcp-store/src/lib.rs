@@ -10,7 +10,9 @@ use fmcp_core::error::FmcpError;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 
 pub mod mcp_servers;
+pub mod oauth_credentials;
 pub use mcp_servers::{AuthSummary, McpServerSummary, McpServersRepo};
+pub use oauth_credentials::{OAuthCredentialRepo, StoredCredentials};
 
 /// Row of `admin_users`.
 #[derive(Debug, Clone, sqlx::FromRow)]

@@ -105,6 +105,32 @@ pub struct ToolSnapshot {
     pub stale: bool,
 }
 
+/// OAuth tokens for one upstream server (encrypted at rest by `fmcp-store`).
+/// Carries secrets — never serialize to clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredCredentials {
+    pub client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    pub access_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    /// RFC3339 instant after which the access token must be refreshed.
+    pub expires_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_type: Option<String>,
+}
+
+impl StoredCredentials {
+    /// True when `expires_at` is at or before `now_rfc3339` (both normalized
+    /// UTC RFC3339, so lexicographic order is chronological).
+    pub fn is_expired(&self, now_rfc3339: &str) -> bool {
+        self.expires_at.as_str() <= now_rfc3339
+    }
+}
+
 /// `[a-z0-9-]{1,40}` — no leading/trailing/double hyphen.
 pub fn is_valid_slug(slug: &str) -> bool {
     (1..=40).contains(&slug.len())

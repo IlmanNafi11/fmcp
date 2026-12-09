@@ -24,11 +24,17 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
+async-trait = { workspace = true }
+oauth2 = { workspace = true }
+time = { workspace = true }
 # Used by the echo fixture binary (rmcp #[tool] schema derive) and its anyhow usage.
 schemars = "=1.2.3"
 anyhow = "=1.0.104"
 
 [dev-dependencies]
+fmcp-store = { workspace = true }
+sqlx = { workspace = true }
+tempfile = { workspace = true }
 # In-process upstreams for the connector integration tests.
 axum = { workspace = true }
 tokio-util = { workspace = true }

@@ -731,14 +731,20 @@ name = "fmcp-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "fmcp-core",
+ "fmcp-store",
+ "oauth2",
  "reqwest",
  "rmcp",
  "schemars",
  "serde",
  "serde_json",
+ "sqlx",
+ "tempfile",
  "thiserror 2.0.17",
+ "time",
  "tokio",
  "tokio-util",
  "tracing",
@@ -768,6 +774,7 @@ dependencies = [
 name = "fmcp-store"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "fmcp-core",
  "fmcp-mcp",
  "serde",
