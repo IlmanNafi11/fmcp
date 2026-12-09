@@ -5,7 +5,7 @@
   - Files: root `Cargo.toml`, `mise.toml`, `.gitignore`, `LICENSE`, `README.md`, `.github/workflows/ci.yml`, `crates/fmcp*/Cargo.toml`, `crates/*/src/lib.rs`, `crates/fmcp/src/main.rs`
   - Acceptance: workspace builds; CI workflow exists; `Config::load` from `fmcp.toml` + `FMCP_*` env; `FmcpError` + `ApiError` taxonomy compiles
   - Verify: `cargo build --workspace`; `cargo test -p fmcp-core config`; `npm run check:fast`
-- [ ] T2 Plan-01 Crypto — secret key, AES-256-GCM, argon2 password
+- [x] T2 Plan-01 Crypto — secret key, AES-256-GCM, argon2 password
   - Depends on: T1
   - Files: `crates/fmcp-core/src/crypto.rs`
   - Acceptance: encrypt/decrypt roundtrip with unique nonce; bad base64 32-byte secret rejected; missing secret file created 0600; password hash/verify correct and `verify_password` never panics
