@@ -10,7 +10,7 @@
   - Files: `crates/fmcp-core/src/crypto.rs`
   - Acceptance: encrypt/decrypt roundtrip with unique nonce; bad base64 32-byte secret rejected; missing secret file created 0600; password hash/verify correct and `verify_password` never panics
   - Verify: `cargo test -p fmcp-core crypto`
-- [ ] T3 Plan-01 Store — migrations, app_meta, admin_users, sessions
+- [x] T3 Plan-01 Store — migrations, app_meta, admin_users, sessions
   - Depends on: T1, T2
   - Files: `crates/fmcp-store/src/lib.rs`, `crates/fmcp-store/migrations/0001_init.sql`, `0002_session_indexes.sql`
   - Acceptance: reopen idempotent; admin email lowercased+unique; expired sessions counted and deleted

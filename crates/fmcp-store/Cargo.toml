@@ -5,3 +5,11 @@ license.workspace = true
 edition.workspace = true
 
 [dependencies]
+fmcp-core = { workspace = true }
+sqlx = { workspace = true, features = ["derive"] }
+uuid = { workspace = true }
+time = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true }
