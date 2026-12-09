@@ -154,23 +154,27 @@
 
 **Interfaces:**
 - Produces:
-  - `fmcp_mcp::manager::UpstreamManager` — `new(repo: Arc<McpServersRepo>, crypto: Arc<Crypto>, oauth: Arc<OAuthFlow>)`.
-    - `pub async fn start_all(&self, ct: CancellationToken)` — muat semua server `enabled`, spawn satu supervisor per server.
-    - `pub async fn apply_change(&self, server_id: &str, action: Change) -> Result<(), FmcpError>`; `Change { Added, Updated, Removed, Enabled, Disabled }` — idempoten, membaca DB sendiri (tidak menerima record dari handler; handler menulis dulu).
-    - `pub fn status(&self, server_id: &str) -> Option<ServerStatus>` / `pub fn statuses(&self) -> Vec<(String, ServerStatus)>`.
-    - `pub fn tools(&self, server_id: &str) -> Option<ToolSnapshot>` (cache; `stale=true` saat status bukan Connected).
-    - `pub async fn call(&self, server_id: &str, tool: &str, args: Option<JsonObject>) -> Result<CallToolOutcome, UpstreamError>`.
-    - `pub async fn reconnect_now(&self, server_id: &str) -> Result<(), UpstreamError>` (dipakai tombol "Test connection").
-    - `pub fn relay_handle(&self, server_id: &str) -> Option<RelayHandle>` (nama sama dengan `UpstreamConnection::relay()`; plan 03 memakai ini).
+  - **Dua lapis koneksi** (mengikuti keputusan desain 3: sesi upstream per inbound session, channel HTTP di-pool):
+    - **Lapisan 1 — probe & discovery (milik supervisor):** `UpstreamManager` memelihara satu koneksi discovery per server untuk `list_all_tools` dan health-check berkala. Koneksi ini yang statusnya dilaporkan ke UI.
+    - **Lapisan 2 — sesi per inbound session (milik request):** `UpstreamManager::session(server_id, auth_ctx) -> Result<UpstreamConnection, UpstreamError>` membuat sesi upstream baru lazily untuk satu inbound session (initialize dengan `RelayClient` yang diarahkan ke peer client itu); dibuang saat session inbound berakhir. Channel HTTP (reqwest pool) di-reuse antar sesi — yang murah adalah sesi, bukan koneksi TCP.
+  - `fmcp_mcp::manager::UpstreamManager` — `new(repo, crypto, oauth)`:
+    - `pub async fn start_all(&self, ct: CancellationToken)` — muat semua server `enabled`, spawn satu supervisor per server (lapisan 1).
+    - `pub async fn apply_change(&self, server_id: &str, action: Change) -> Result<(), FmcpError>`; `Change { Added, Updated, Removed, Enabled, Disabled }` — idempoten, membaca DB sendiri (handler menulis dulu); `Updated`/`Removed` menutup semua sesi lapisan 2 yang terbuka untuk server itu.
+    - `pub fn status(&self, server_id: &str) -> Option<ServerStatus>` / `statuses()`.
+    - `pub fn tools(&self, server_id: &str) -> Option<ToolSnapshot>` (cache lapisan 1; `stale=true` saat status bukan Connected).
+    - `pub async fn session(&self, server_id: &str, relay: RelayClient) -> Result<UpstreamConnection, UpstreamError>` — dipakai plan 03 per inbound session.
+    - `pub async fn call_probe(&self, server_id: &str, tool: &str, args: Option<JsonObject>) -> Result<CallToolOutcome, UpstreamError>` — hanya untuk tombol Test connection dari UI (memakai lapisan 1); jalur request client memakai `session()`.
+    - `pub async fn reconnect_now(&self, server_id: &str) -> Result<(), UpstreamError>`.
   - `Backoff { base: Duration, max: Duration }` — `next(attempt) -> Duration` eksponensial + jitter (`rand`), `base=1s`, `max=60s`.
-  - Supervisor loop: connect → discover (`list_all_tools`) → publish snapshot → tunggu (a) `closed()` dari service, (b) interval health `ping` 30s, (c) perintah reconnect; pada error → status `Reconnecting`, backoff, ulangi; `needs_reauth` bila `AuthRequired` → berhenti mencoba sampai `apply_change`/`reconnect_now`.
-  - `tools/list` selalu dari cache; refresh dipicu notifikasi `tools/list_changed` dari upstream (lewat `ClientHandler::on_tool_list_changed`).
+  - Supervisor loop (lapisan 1): connect → discover (`list_all_tools`) → publish snapshot → tunggu (a) `closed()`, (b) health `ping` 30s, (c) perintah reconnect; error → `Reconnecting` + backoff; `AuthRequired` → `needs_reauth`, berhenti sampai `apply_change`/`reconnect_now`.
+  - `tools/list` inbound selalu dari cache; refresh dipicu `tools/list_changed` dari upstream (lewat `ClientHandler::on_tool_list_changed` pada lapisan 1).
 
 - [ ] **Step 1: Tulis test** — upstream in-process yang bisa dimatikan/dihidupkan (listener yang bisa di-`abort`):
   - `status_transitions_connect_and_reconnect`: start → `Connected`; matikan listener → dalam ≤ backoff base+ε status `Reconnecting`; hidupkan kembali listener di port sama → `Connected` lagi; `attempt` kembali 0.
-  - `only_one_supervisor_per_server`: field test `spawn_count` (AtomicUsize) — setelah 3 siklus putus/sambung nilainya tidak bertambah (koneksi dipakai ulang oleh loop yang sama).
-  - `tools_served_from_cache_while_down`: setelah mati, `tools()` masih mengembalikan snapshot dengan `stale=true` dan `call` → `Unavailable` dalam < 500ms.
+  - `only_one_discovery_connection_per_server`: field test `spawn_count` (AtomicUsize) — setelah 3 siklus putus/sambung nilainya tidak bertambah (lapisan 1 dipakai ulang oleh loop yang sama).
+  - `tools_served_from_cache_while_down`: setelah mati, `tools()` masih mengembalikan snapshot dengan `stale=true` dan `call_probe` → `Unavailable` dalam < 500ms.
   - `stale_tools_refresh_on_notification`: upstream mengirim `notify_tool_list_changed` setelah menambah tool; dalam ≤ 1s `tools()` memuat tool baru.
+  - `session_is_per_call_and_reused_channel`: dua panggilan `session()` berturut-turut membuat dua `UpstreamConnection` (diuji: session id upstream berbeda), tetapi jumlah koneksi TCP reqwest pool untuk host itu tidak bertambah (verifikasi via counter di handler test).
 
 - [ ] **Step 2: Run, fail.**
 

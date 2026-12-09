@@ -120,9 +120,10 @@
 
 **Interfaces:**
 - `InboundHandler` — `Clone`, menyimpan `Arc<UpstreamManager>`, `Arc<VirtualRepo>`, `SessionScope { Union, Slug(String) }`, dan `SessionRelay` (map id → peer client).
+  - **Satu `InboundHandler` per session inbound** (dibuat oleh service factory), memegang `HashMap<server_id, UpstreamConnection>` = sesi lapisan 2 yang dibuka lazily lewat `UpstreamManager::session(..)`; `Drop`/penutupan session menutup semuanya. Tool definitions dibaca dari `UpstreamManager::tools(..)` (cache lapisan 1), bukan dari sesi lapisan 2 — supaya `tools/list` murah dan tidak memaksa sesi upstream dibuka.
   - `get_info()` → `ServerInfo { protocol_version: default, capabilities: ServerCapabilities { tools: Some(default), .. }, server_info: Implementation { name: "fmcp", version: env!("CARGO_PKG_VERSION"), .. } }`.
   - `list_tools()` → rakit `visible_tools` (Task 2) lalu petakan ke `rmcp::model::Tool` (`input_schema: Arc<JsonObject>` dari `ToolDef.input_schema`).
-  - `call_tool(req)` → parse `exposed_name` → bila tak terlihat oleh scope key → `McpError::method_not_found`; bila terlihat → `UpstreamManager::call(...)`; petakan `CallToolOutcome` → `CallToolResult`; error → `McpError::new(ErrorCode(-32603), "upstream error", None)` (pesan generik).
+  - `call_tool(req)` → parse `exposed_name` → bila tak terlihat oleh scope key → `McpError::method_not_found`; bila terlihat → ambil/buat sesi lapisan 2 (`UpstreamManager::session(server_id, relay untuk session ini)`) lalu `UpstreamConnection::call_tool(...)`; petakan `CallToolOutcome` → `CallToolResult`; error → `client_rpc_error` (Task 5).
   - `on_progress`, `on_cancelled` diteruskan ke upstream yang sedang melayani request itu (map `request_id → server_id` di `SessionRelay`).
 - Mount:
   - `/mcp` → `StreamableHttpService::new(factory, LocalSessionManager::default().into(), StreamableHttpServerConfig { stateful_mode: true, sse_keep_alive: Some(15s) })`; factory membaca `SessionScope::Union` + key dari `Extension` request (dari layer auth).
