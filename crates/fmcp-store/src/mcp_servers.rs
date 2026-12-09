@@ -1,0 +1,537 @@
+//! Store for the upstream MCP registry (`mcp_servers`).
+//!
+//! Plain wiring fields (slug, transport, url, command) are stored readable;
+//! anything secret-bearing (`env`, `auth_config`) is serialized to JSON and
+//! sealed with AES-256-GCM via [`Crypto`] — the DB only sees ciphertext. This
+//! module is the sole place touching `encrypt`/`decrypt` for the registry.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use fmcp_core::crypto::Crypto;
+use fmcp_core::error::FmcpError;
+use fmcp_mcp::types::{ApiKeyLocation, AuthConfig, AuthMode, McpServerRecord, is_valid_slug};
+use serde::{Deserialize, Serialize};
+use sqlx::SqlitePool;
+
+/// A record stripped of every secret value. `env` collapses to key *names* and
+/// `auth_config` to an [`AuthSummary`]. Safe to serialize to clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerSummary {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    pub transport: fmcp_mcp::types::Transport,
+    pub url: Option<String>,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub env_keys: Vec<String>,
+    pub auth_mode: AuthMode,
+    pub auth: AuthSummary,
+    pub enabled: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    pub verified_at: Option<String>,
+}
+
+/// Secret-free view of `AuthConfig`: booleans and names only, never values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthSummary {
+    pub auth_mode: AuthMode,
+    pub has_api_key: bool,
+    pub api_key_location: Option<ApiKeyLocation>,
+    pub api_key_header: Option<String>,
+    pub has_oauth_client_secret: bool,
+    pub oauth_client_id: Option<String>,
+    pub header_names: Vec<String>,
+}
+
+/// Payload sealed into `auth_config_enc` (auth config JSON, encrypted).
+
+#[derive(Clone)]
+pub struct McpServersRepo {
+    pool: SqlitePool,
+    crypto: Arc<Crypto>,
+}
+
+const COLUMNS: &str = "id, slug, name, transport, url, command, args_json, env_enc, auth_mode, \
+     auth_config_enc, enabled, created_at, updated_at, verified_at";
+
+/// Raw decrypted-capable row; sealed columns still hold ciphertext.
+struct Row {
+    id: String,
+    slug: String,
+    name: String,
+    transport: String,
+    url: Option<String>,
+    command: Option<String>,
+    args_json: String,
+    env_enc: String,
+    auth_mode: String,
+    auth_config_enc: String,
+    enabled: i64,
+    created_at: String,
+    updated_at: String,
+    verified_at: Option<String>,
+}
+
+impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for Row {
+    fn from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Self, sqlx::Error> {
+        use sqlx::Row as _;
+        Ok(Row {
+            id: row.try_get("id")?,
+            slug: row.try_get("slug")?,
+            name: row.try_get("name")?,
+            transport: row.try_get("transport")?,
+            url: row.try_get("url")?,
+            command: row.try_get("command")?,
+            args_json: row.try_get("args_json")?,
+            env_enc: row.try_get("env_enc")?,
+            auth_mode: row.try_get("auth_mode")?,
+            auth_config_enc: row.try_get("auth_config_enc")?,
+            enabled: row.try_get("enabled")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
+            verified_at: row.try_get("verified_at")?,
+        })
+    }
+}
+
+fn wire_to_transport(wire: &str) -> Result<fmcp_mcp::types::Transport, FmcpError> {
+    serde_json::from_value(serde_json::Value::String(wire.to_string()))
+        .map_err(|_| FmcpError::Storage(format!("unknown transport in DB: {wire}")))
+}
+
+fn wire_to_auth_mode(wire: &str) -> Result<AuthMode, FmcpError> {
+    serde_json::from_value(serde_json::Value::String(wire.to_string()))
+        .map_err(|_| FmcpError::Storage(format!("unknown auth mode in DB: {wire}")))
+}
+
+fn transport_to_wire(t: fmcp_mcp::types::Transport) -> Result<String, FmcpError> {
+    serde_json::to_value(t)
+        .ok()
+        .and_then(|v| {
+            if let serde_json::Value::String(s) = v {
+                Some(s)
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| FmcpError::Internal("transport serialization failed".into()))
+}
+
+fn auth_mode_to_wire(a: AuthMode) -> Result<String, FmcpError> {
+    serde_json::to_value(a)
+        .ok()
+        .and_then(|v| {
+            if let serde_json::Value::String(s) = v {
+                Some(s)
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| FmcpError::Internal("auth mode serialization failed".into()))
+}
+
+fn map_db_error(e: sqlx::Error) -> FmcpError {
+    if let sqlx::Error::Database(db) = &e
+        && db.is_unique_violation()
+    {
+        return FmcpError::Conflict(db.to_string());
+    }
+    FmcpError::Database(e)
+}
+
+impl McpServersRepo {
+    pub fn new(pool: SqlitePool, crypto: Arc<Crypto>) -> Self {
+        Self { pool, crypto }
+    }
+
+    /// Shared pool accessor (sibling repos and tests).
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    /// Seal a JSON value with AES-256-GCM. The only encryption touchpoint.
+    fn seal_json<T: Serialize>(&self, value: &T) -> Result<String, FmcpError> {
+        let json = serde_json::to_string(value)
+            .map_err(|e| FmcpError::Internal(format!("secret serialization failed: {e}")))?;
+        self.crypto.encrypt(&json)
+    }
+
+    fn unseal_json<T: for<'de> Deserialize<'de>>(&self, token: &str) -> Result<T, FmcpError> {
+        let json = self.crypto.decrypt(token)?;
+        serde_json::from_str(&json)
+            .map_err(|e| FmcpError::Storage(format!("stored secret payload malformed: {e}")))
+    }
+
+    fn row_to_record(&self, row: &Row) -> Result<McpServerRecord, FmcpError> {
+        let auth_config: AuthConfig = self.unseal_json(&row.auth_config_enc)?;
+        let env: BTreeMap<String, String> = self.unseal_json(&row.env_enc)?;
+        let args: Vec<String> = serde_json::from_str(&row.args_json)
+            .map_err(|e| FmcpError::Storage(format!("stored args malformed: {e}")))?;
+        Ok(McpServerRecord {
+            id: row.id.clone(),
+            slug: row.slug.clone(),
+            name: row.name.clone(),
+            transport: wire_to_transport(&row.transport)?,
+            url: row.url.clone(),
+            command: row.command.clone(),
+            args,
+            env,
+            auth_mode: wire_to_auth_mode(&row.auth_mode)?,
+            auth_config,
+            enabled: row.enabled != 0,
+            created_at: row.created_at.clone(),
+            updated_at: row.updated_at.clone(),
+            verified_at: row.verified_at.clone(),
+        })
+    }
+
+    /// Insert a new record. Slug syntax is validated up front; slug uniqueness
+    /// comes from the DB unique index and maps to [`FmcpError::Conflict`].
+    pub async fn insert(&self, rec: &McpServerRecord) -> Result<(), FmcpError> {
+        if !is_valid_slug(&rec.slug) {
+            return Err(FmcpError::Storage(format!("invalid slug: {}", rec.slug)));
+        }
+        let auth_enc = self.seal_json(&rec.auth_config)?;
+        let env_enc = self.seal_json(&rec.env)?;
+        let args_json = serde_json::to_string(&rec.args)
+            .map_err(|e| FmcpError::Internal(format!("args serialization failed: {e}")))?;
+        sqlx::query(
+            "INSERT INTO mcp_servers (id, slug, name, transport, url, command, args_json, \
+             env_enc, auth_mode, auth_config_enc, enabled, created_at, updated_at, verified_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&rec.id)
+        .bind(&rec.slug)
+        .bind(&rec.name)
+        .bind(transport_to_wire(rec.transport)?)
+        .bind(&rec.url)
+        .bind(&rec.command)
+        .bind(&args_json)
+        .bind(&env_enc)
+        .bind(auth_mode_to_wire(rec.auth_mode)?)
+        .bind(&auth_enc)
+        .bind(i64::from(rec.enabled))
+        .bind(&rec.created_at)
+        .bind(&rec.updated_at)
+        .bind(&rec.verified_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_db_error)?;
+        Ok(())
+    }
+
+    /// Overwrite an existing record by `id`; unknown id → [`FmcpError::NotFound`].
+    /// A slug change that collides surfaces as [`FmcpError::Conflict`].
+    pub async fn update(&self, rec: &McpServerRecord) -> Result<(), FmcpError> {
+        if !is_valid_slug(&rec.slug) {
+            return Err(FmcpError::Storage(format!("invalid slug: {}", rec.slug)));
+        }
+        let auth_enc = self.seal_json(&rec.auth_config)?;
+        let env_enc = self.seal_json(&rec.env)?;
+        let args_json = serde_json::to_string(&rec.args)
+            .map_err(|e| FmcpError::Internal(format!("args serialization failed: {e}")))?;
+        let result = sqlx::query(
+            "UPDATE mcp_servers SET slug = ?, name = ?, transport = ?, url = ?, command = ?, \
+             args_json = ?, env_enc = ?, auth_mode = ?, auth_config_enc = ?, enabled = ?, \
+             updated_at = ?, verified_at = ? WHERE id = ?",
+        )
+        .bind(&rec.slug)
+        .bind(&rec.name)
+        .bind(transport_to_wire(rec.transport)?)
+        .bind(&rec.url)
+        .bind(&rec.command)
+        .bind(&args_json)
+        .bind(&env_enc)
+        .bind(auth_mode_to_wire(rec.auth_mode)?)
+        .bind(&auth_enc)
+        .bind(i64::from(rec.enabled))
+        .bind(&rec.updated_at)
+        .bind(&rec.verified_at)
+        .bind(&rec.id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_db_error)?;
+        if result.rows_affected() == 0 {
+            return Err(FmcpError::NotFound(format!("mcp server {}", rec.id)));
+        }
+        Ok(())
+    }
+
+    pub async fn delete(&self, id: &str) -> Result<(), FmcpError> {
+        sqlx::query("DELETE FROM mcp_servers WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(FmcpError::Database)?;
+        Ok(())
+    }
+
+    pub async fn get(&self, id: &str) -> Result<Option<McpServerRecord>, FmcpError> {
+        let sql = format!("SELECT {COLUMNS} FROM mcp_servers WHERE id = ?");
+        let row: Option<Row> = sqlx::query_as(&sql)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(FmcpError::Database)?;
+        row.map(|r| self.row_to_record(&r)).transpose()
+    }
+
+    pub async fn get_by_slug(&self, slug: &str) -> Result<Option<McpServerRecord>, FmcpError> {
+        let sql = format!("SELECT {COLUMNS} FROM mcp_servers WHERE slug = ?");
+        let row: Option<Row> = sqlx::query_as(&sql)
+            .bind(slug)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(FmcpError::Database)?;
+        row.map(|r| self.row_to_record(&r)).transpose()
+    }
+
+    pub async fn list(&self) -> Result<Vec<McpServerRecord>, FmcpError> {
+        let sql = format!("SELECT {COLUMNS} FROM mcp_servers ORDER BY created_at, slug");
+        let rows: Vec<Row> = sqlx::query_as(&sql)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(FmcpError::Database)?;
+        rows.iter().map(|r| self.row_to_record(r)).collect()
+    }
+
+    /// Secret-free view of one record.
+    pub fn redacted(rec: &McpServerRecord) -> McpServerSummary {
+        let (has_api_key, api_key_location, api_key_header) = match &rec.auth_config.api_key {
+            Some(k) => (true, Some(k.location), Some(k.name.clone())),
+            None => (false, None, None),
+        };
+        let oauth = &rec.auth_config.oauth2;
+        let mut header_names: Vec<String> = rec.auth_config.headers.keys().cloned().collect();
+        header_names.sort();
+        let mut env_keys: Vec<String> = rec.env.keys().cloned().collect();
+        env_keys.sort();
+        McpServerSummary {
+            id: rec.id.clone(),
+            slug: rec.slug.clone(),
+            name: rec.name.clone(),
+            transport: rec.transport,
+            url: rec.url.clone(),
+            command: rec.command.clone(),
+            args: rec.args.clone(),
+            env_keys,
+            auth_mode: rec.auth_mode,
+            auth: AuthSummary {
+                auth_mode: rec.auth_mode,
+                has_api_key,
+                api_key_location,
+                api_key_header,
+                has_oauth_client_secret: oauth
+                    .as_ref()
+                    .and_then(|o| o.client_secret.as_deref())
+                    .is_some_and(|s| !s.is_empty()),
+                oauth_client_id: oauth.as_ref().map(|o| o.client_id.clone()),
+                header_names,
+            },
+            enabled: rec.enabled,
+            created_at: rec.created_at.clone(),
+            updated_at: rec.updated_at.clone(),
+            verified_at: rec.verified_at.clone(),
+        }
+    }
+
+    /// Secret-free view of many records.
+    pub fn redacted_all(recs: &[McpServerRecord]) -> Vec<McpServerSummary> {
+        recs.iter().map(Self::redacted).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fmcp_mcp::types::{ApiKeyAuth, OAuth2Auth, Transport};
+
+    fn test_crypto() -> Arc<Crypto> {
+        Arc::new(Crypto::from_raw_key([7u8; 32]))
+    }
+
+    async fn open_repo() -> (tempfile::TempDir, McpServersRepo) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::open(&dir.path().join("test.db"))
+            .await
+            .unwrap();
+        let repo = McpServersRepo::new(store.pool.clone(), test_crypto());
+        (dir, repo)
+    }
+
+    fn sample_record(id: &str, slug: &str) -> McpServerRecord {
+        let mut env = BTreeMap::new();
+        env.insert("TOKEN".into(), "env-secret-value-xyz".into());
+        env.insert("PLAIN".into(), "visible".into());
+        let mut headers = BTreeMap::new();
+        headers.insert("X-Api-Key".into(), "header-secret-777".into());
+        McpServerRecord {
+            id: id.into(),
+            slug: slug.into(),
+            name: "Echo".into(),
+            transport: Transport::StreamableHttp,
+            url: Some("https://example.invalid/mcp".into()),
+            command: None,
+            args: vec!["--flag".into()],
+            env,
+            auth_mode: AuthMode::ApiKey,
+            auth_config: AuthConfig {
+                api_key: Some(ApiKeyAuth {
+                    location: ApiKeyLocation::Header,
+                    name: "Authorization".into(),
+                    value: "sk-super-secret-123".into(),
+                }),
+                oauth2: Some(OAuth2Auth {
+                    client_id: "client-1".into(),
+                    client_secret: Some("oauth-client-secret-9".into()),
+                    scopes: vec!["read".into()],
+                    authorize_url: Some("https://example.invalid/authorize".into()),
+                    token_url: Some("https://example.invalid/token".into()),
+                }),
+                headers,
+            },
+            enabled: true,
+            created_at: "2026-12-09T00:00:00Z".into(),
+            updated_at: "2026-12-09T00:00:00Z".into(),
+            verified_at: Some("2026-12-09T00:00:00Z".into()),
+        }
+    }
+
+    const SECRETS: [&str; 4] = [
+        "sk-super-secret-123",
+        "oauth-client-secret-9",
+        "header-secret-777",
+        "env-secret-value-xyz",
+    ];
+
+    #[tokio::test]
+    async fn full_roundtrip_preserves_all_fields() {
+        let (_d, repo) = open_repo().await;
+        let rec = sample_record("id-1", "echo");
+        repo.insert(&rec).await.unwrap();
+
+        assert_eq!(repo.get("id-1").await.unwrap().as_ref(), Some(&rec));
+        assert_eq!(repo.get_by_slug("echo").await.unwrap().as_ref(), Some(&rec));
+        assert_eq!(repo.list().await.unwrap(), vec![rec.clone()]);
+
+        let mut updated = rec.clone();
+        updated.name = "Echo Renamed".into();
+        updated.enabled = false;
+        updated.updated_at = "2026-12-10T00:00:00Z".into();
+        repo.update(&updated).await.unwrap();
+        assert_eq!(repo.get("id-1").await.unwrap().as_ref(), Some(&updated));
+
+        repo.delete("id-1").await.unwrap();
+        assert!(repo.get("id-1").await.unwrap().is_none());
+        assert!(repo.get_by_slug("echo").await.unwrap().is_none());
+        assert!(repo.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn redacted_never_carries_secret_values() {
+        let (_d, repo) = open_repo().await;
+        let rec = sample_record("id-1", "echo");
+        repo.insert(&rec).await.unwrap();
+        let summary = McpServersRepo::redacted(&repo.get("id-1").await.unwrap().unwrap());
+
+        let dbg = format!("{summary:?}");
+        for secret in SECRETS {
+            assert!(!dbg.contains(secret), "debug leaked {secret}");
+        }
+        let json = serde_json::to_string(&summary).unwrap();
+        for secret in SECRETS {
+            assert!(!json.contains(secret), "json leaked {secret}");
+        }
+
+        assert!(summary.auth.has_api_key);
+        assert_eq!(
+            summary.auth.api_key_header.as_deref(),
+            Some("Authorization")
+        );
+        assert_eq!(summary.auth.api_key_location, Some(ApiKeyLocation::Header));
+        assert!(summary.auth.has_oauth_client_secret);
+        assert_eq!(summary.auth.oauth_client_id.as_deref(), Some("client-1"));
+        assert_eq!(summary.auth.header_names, vec!["X-Api-Key".to_string()]);
+        assert_eq!(
+            summary.env_keys,
+            vec!["PLAIN".to_string(), "TOKEN".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_slug_is_conflict() {
+        let (_d, repo) = open_repo().await;
+        repo.insert(&sample_record("id-1", "echo")).await.unwrap();
+        let err = repo
+            .insert(&sample_record("id-2", "echo"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FmcpError::Conflict(_)), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn update_unknown_id_is_not_found() {
+        let (_d, repo) = open_repo().await;
+        let err = repo
+            .update(&sample_record("nope", "echo"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FmcpError::NotFound(_)), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn db_column_holds_ciphertext_not_plaintext() {
+        let (_d, repo) = open_repo().await;
+        repo.insert(&sample_record("id-1", "echo")).await.unwrap();
+        let (auth_enc, env_enc): (String, String) =
+            sqlx::query_as("SELECT auth_config_enc, env_enc FROM mcp_servers WHERE id = ?")
+                .bind("id-1")
+                .fetch_one(repo.pool())
+                .await
+                .unwrap();
+        for secret in SECRETS {
+            assert!(
+                !auth_enc.contains(secret),
+                "auth_config_enc leaked {secret}"
+            );
+            assert!(!env_enc.contains(secret), "env_enc leaked {secret}");
+        }
+        assert!(
+            auth_enc.starts_with("v1:"),
+            "expected v1 token, got {auth_enc}"
+        );
+        assert!(
+            env_enc.starts_with("v1:"),
+            "expected v1 token, got {env_enc}"
+        );
+    }
+
+    #[tokio::test]
+    async fn roundtrip_without_secrets_and_stdio_shape() {
+        let (_d, repo) = open_repo().await;
+        let mut rec = sample_record("id-9", "local-tool");
+        rec.transport = Transport::Stdio;
+        rec.url = None;
+        rec.command = Some("npx".into());
+        rec.args = vec!["-y".into(), "some-mcp".into()];
+        rec.auth_mode = AuthMode::None;
+        rec.auth_config = AuthConfig::default();
+        rec.env.clear();
+        repo.insert(&rec).await.unwrap();
+        assert_eq!(repo.get("id-9").await.unwrap().as_ref(), Some(&rec));
+        let summary = McpServersRepo::redacted(&repo.get("id-9").await.unwrap().unwrap());
+        assert!(!summary.auth.has_api_key);
+        assert!(!summary.auth.has_oauth_client_secret);
+        assert!(summary.env_keys.is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_missing_returns_none() {
+        let (_d, repo) = open_repo().await;
+        assert!(repo.get("missing").await.unwrap().is_none());
+        assert!(repo.get_by_slug("missing").await.unwrap().is_none());
+    }
+}

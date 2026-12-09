@@ -6,6 +6,9 @@ edition.workspace = true
 
 [dependencies]
 fmcp-core = { workspace = true }
+fmcp-mcp = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 sqlx = { workspace = true, features = ["derive"] }
 uuid = { workspace = true }
 time = { workspace = true }

@@ -9,6 +9,9 @@ use std::path::Path;
 use fmcp_core::error::FmcpError;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 
+pub mod mcp_servers;
+pub use mcp_servers::{AuthSummary, McpServerSummary, McpServersRepo};
+
 /// Row of `admin_users`.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct AdminUser {
@@ -47,6 +50,11 @@ fn now_rfc3339() -> Result<String, FmcpError> {
 }
 
 impl Store {
+    /// Shared pool for sibling repos (registry, oauth credentials, catalog).
+    pub fn pool(&self) -> &sqlx::SqlitePool {
+        &self.pool
+    }
+
     /// Open (creating if needed) the database at `db_path` and run migrations.
     pub async fn open(db_path: &Path) -> Result<Self, FmcpError> {
         let options = SqliteConnectOptions::new()

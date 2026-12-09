@@ -35,7 +35,7 @@
   - Files: `crates/fmcp-mcp/Cargo.toml`, `src/lib.rs`, `error.rs`, `types.rs`, `crates/fmcp-server/tests/no_rmcp_outside_mcp_crate.rs`
   - Acceptance: transport/auth-mode serde roundtrip; slug validation; `UpstreamError::Protocol("secret detail")` → `FmcpError` whose `to_string()` omits the secret; `rmcp::` forbidden outside `fmcp-mcp` (source scan test)
   - Verify: `cargo test -p fmcp-mcp` and `-p fmcp-server --test no_rmcp_outside_mcp_crate`
-- [ ] T8 Plan-02 Store registry — mcp_servers CRUD, secrets encrypted
+- [x] T8 Plan-02 Store registry — mcp_servers CRUD, secrets encrypted
   - Depends on: T7 (types), T3 (store patterns)
   - Files: `crates/fmcp-store/migrations/0003_mcp_servers.sql`, `crates/fmcp-store/src/mcp_servers.rs`
   - Acceptance: full roundtrip; `redacted()` never carries secret values; slug duplicate → Conflict; unknown id → NotFound; DB column `auth_config_enc` contains ciphertext, not plaintext
