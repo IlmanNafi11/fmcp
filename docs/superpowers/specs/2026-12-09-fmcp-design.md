@@ -1,6 +1,6 @@
 # FMCP — Design Doc (V1)
 
-Tanggal: 2026-12-09 · Status: draft untuk approval
+Tanggal: 2026-12-09 · Status: **disetujui** (2026-12-09)
 Repo: https://github.com/IlmanNafi11/fmcp.git
 
 ## Intent & Why
@@ -61,18 +61,21 @@ Dibangun open source dengan performa tinggi dan memory efisien (Rust), single bi
 
 ## Constraints
 
-- Rust stable; stack: `tokio` + `axum` + `rmcp` (SDK resmi MCP), `sqlx` (SQLite), `argon2` (password), UI React+Vite+TS embedded.
+- Rust stable (toolchain 1.100+, MSRV mengikuti `rmcp` 1.88); stack: `tokio` + `axum` + `rmcp` (SDK resmi MCP), `sqlx` (SQLite), `argon2` (password), UI React+Vite+TS embedded.
+- **Versi SDK: `rmcp` 0.9.1, di-pin.** Alasan (diverifikasi di crates.io & repo SDK): (a) rmcp 3.x **menghapus** transport HTTP+SSE lama (2024-11-05) secara sengaja — hanya `client-side-sse` yang tersisa, sehingga kebutuhan inbound/outbound SSE tidak bisa dipenuhi; 0.9.1 masih menyediakan `transport-sse-server` dan `transport-sse-client`. (b) rmcp 1.8+ **men-deprecate** sampling dan roots (SEP-2577), sedangkan desain ini memilih relay penuh; 0.9.1 belum berisi deprecation itu. Upgrade ke 3.x = pekerjaan V2 (lihat Risks).
+- **SSE inbound ditulis sendiri di atas `rmcp` 0.9.1 + `sse-stream`/axum**, mengikuti wire format `2024-11-05` (event `endpoint` lalu event `message`, `POST /messages?sessionId=`), karena `SseServer::new` di 0.9.1 mengunci router-nya sendiri. Ini memberi kontrol penuh atas auth virtual key dan mount di `/mcp/sse`.
 - Branch model: `main` → release stable, `staging` → beta, `dev` → pengembangan. SemVer; release GitHub + GHCR.
-- Lisensi: MIT OR Apache-2.0 (dual, ramah kontributor). *(keputusan saya, bisa dikoreksi)*
+- Lisensi: **MIT** (keputusan owner).
 
 ## Approaches
 
 | | Alternatif | Keputusan |
 |---|---|---|
 | A | Port konsep Bifrost penuh (config store, per-user sessions, code mode, dsb.) | Ditolak — terlalu luas untuk V1; sebagian fitur bukan kebutuhan |
-| B | **Inti lean di atas SDK resmi (`rmcp`)** — fokus daftar Must | **Dipilih** |
+| B | **Inti lean di atas SDK resmi (`rmcp` 0.9.1)** — fokus daftar Must | **Dipilih** |
 | C | Fork/adopsi proxy MCP Rust yang sudah ada | Ditolak — belum ada yang menyatukan virtual key + grants + UI + 3 transport; biaya integrasi > membangun |
 | D | Bahasa lain (Go/Node) | Ditolak — memory efficiency & single binary paling kuat di Rust (keputusan bahasa milik owner) |
+| E | `rmcp` 3.x (terbaru) | Ditolak untuk V1 — SSE lama dihapus & sampling/roots deprecated; lihat Constraints |
 
 ## Arsitektur (sketsa)
 
@@ -112,3 +115,11 @@ Dibangun open source dengan performa tinggi dan memory efisien (Rust), single bi
 1. Onboard GitHub + Notion + Context7 dari katalog, buat virtual key dengan scope, connect Claude Code → tools terlihat dan callable sesuai scope.
 2. Virtual key yang tidak diberi akses ke sebuah server tidak melihat tool-nya sama sekali (tidak hanya ditolak saat call).
 3. `fmcp` jalan sebagai single binary dan `docker run`; beta (staging) & stable (main) terbit via CI.
+
+## Risks & mitigasi
+
+1. **`rmcp` 0.9.1 sudah tertinggal (3.x aktif).** Sampling/roots masih tersedia (dibutuhkan relay penuh), SSE masih ada (dibutuhkan inbound/outbound SSE), tapi tidak ada patch upstream. Mitigasi: isolasi seluruh pemakaian SDK di crate `fmcp-mcp` di balik trait internal (`UpstreamConnector`, `InboundServer`) supaya upgrade V2 → 3.x tidak merambat. Jejak upgrade dicatat di `docs/rmcp-upgrade.md` (V2).
+2. **SSE inbound 2024-11-05 ditulis sendiri.** Wire format dan lifecycle punya detail (event `endpoint` dulu, `sessionId` di query POST, pembersihan saat stream ditutup). Mitigasi: test integrasi yang memutar ulang urutan event persis seperti contoh resmi; rujukan ke `rmcp` 0.8.5 `sse_server.rs` sebagai acuan perilaku.
+3. **Relay server-initiated lintas upstream.** Beberapa upstream meminta sampling/elicitation pada satu session inbound; remap id dan kegagalan client tidak boleh menggantung. Mitigasi: skema id deterministik + test dengan dua upstream mock yang sama-sama meminta sampling.
+4. **Katalog bawaan berubah kapan saja.** Endpoint diverifikasi saat implementasi (probe 2026-12-09: notion/canva/github 401, exa 406, context7 400 — semuanya hidup); kanva/notion/github butuh OAuth sehingga tidak bisa diuji tanpa akun. Mitigasi: entri katalog menyimpan `verified_at` dan uji koneksi manual dari UI.
+5. **OAuth per server, bukan per user.** Konsekuensi desain: semua key memakai identitas upstream yang sama. Jika nanti dibutuhkan per-user upstream identity, itu perubahan model data (V2).
