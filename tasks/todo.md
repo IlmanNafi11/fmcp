@@ -1,6 +1,6 @@
 # FMCP V1 — Task List (ordered; per `planning-and-task-breakdown`)
 
-- [ ] T1 Plan-01 Workspace skeleton, CI check, config/error types
+- [x] T1 Plan-01 Workspace skeleton, CI check, config/error types
   - Depends on: —
   - Files: root `Cargo.toml`, `mise.toml`, `.gitignore`, `LICENSE`, `README.md`, `.github/workflows/ci.yml`, `crates/fmcp*/Cargo.toml`, `crates/*/src/lib.rs`, `crates/fmcp/src/main.rs`
   - Acceptance: workspace builds; CI workflow exists; `Config::load` from `fmcp.toml` + `FMCP_*` env; `FmcpError` + `ApiError` taxonomy compiles
