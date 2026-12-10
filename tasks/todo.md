@@ -80,7 +80,7 @@
   - Files: `crates/fmcp-auth/src/virtual_key.rs`, `crates/fmcp-server/src/handlers/virtual_keys.rs`, `handlers/virtual_mcp.rs`, `lib.rs`
   - Acceptance: token appears only in create response; revoked/expired/malformed → 401 `invalid_api_key` identical; two conflicting headers → 401; grants persisted and read back; `preview-tools` uses the same `visible_tools` as MCP path
   - Verify: `cargo test -p fmcp-server --test virtual_keys_routes`
-- [ ] T17 Plan-03 Inbound MCP — Streamable HTTP + legacy SSE (union + per-slug)
+- [x] T17 Plan-03 Inbound MCP — Streamable HTTP + legacy SSE (union + per-slug)
   - Depends on: T16, T11
   - Files: `crates/fmcp-mcp/src/inbound/{mod,handler,sse}.rs`, `crates/fmcp-server/src/lib.rs`
   - Acceptance: `union_lists_only_granted_tools`; `per_slug_lists_vmcp_tools`; `call_unlisted_tool_is_method_not_found` (−32601); `sse_endpoint_event_then_message_works` (event `endpoint` then `message`, POST `?sessionId=`); `sse_disconnect_closes_session` (`sessions_active` → 0 ≤2 s); stateful mode, keep-alive 15 s
