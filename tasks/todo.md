@@ -125,7 +125,7 @@
   - Files: `ui/src/pages/VirtualMcp.tsx`, `views/VmcpForm.tsx`, `ui/src/pages/VirtualKeys.tsx`, `views/KeyCreatedDialog.tsx`, `views/GrantsEditor.tsx`, `ui/src/api/virtual.ts`
   - Acceptance: token shown once with copy + warning; revoke shows badge; grants editor (target + mode + pattern); VMCP exclude reflected in preview
   - Verify: `npm run build`; manual
-- [ ] T26 Plan-04 Logs + Health page
+- [x] T26 Plan-04 Logs + Health page
   - Depends on: T23, T11
   - Files: `crates/fmcp-store/migrations/0008_event_log.sql`, `crates/fmcp-store/src/events.rs`, `crates/fmcp-server/src/handlers/events.rs`, `ui/src/pages/Logs.tsx`, `crates/fmcp-mcp/src/manager.rs` (append events)
   - Acceptance: append/list/filter/retention (>10 000 rows pruned); UI table with server+level filter and 10 s auto-refresh
