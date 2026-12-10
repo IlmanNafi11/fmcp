@@ -65,7 +65,7 @@
   - Files: `crates/fmcp-store/src/catalog.rs`, `migrations/0005_catalog.sql`, `crates/fmcp-server/src/handlers/catalog.rs`
   - Acceptance: seeding idempotent (6 rows, not 12); existing rows untouched; all entries carry `verified_at`; `GET /api/catalog` lists entries + `configured` flag
   - Verify: `cargo test -p fmcp-store catalog` + `-p fmcp-server --test catalog_routes`
-- [ ] T14 Plan-03 Store — virtual MCP + virtual keys + grants tables
+- [x] T14 Plan-03 Store — virtual MCP + virtual keys + grants tables
   - Depends on: T3
   - Files: `crates/fmcp-store/migrations/0006_virtual_mcp.sql`, `0007_virtual_keys.sql`, `crates/fmcp-store/src/virtual.rs`
   - Acceptance: FK cascade on VMCP/server delete; key create returns 47-char `fmk_` token once and DB stores hash only; `get_key_by_token_hash` finds; revoke keeps record with `revoked_at`; grants unique per (key,target,pattern,mode)
