@@ -13,6 +13,7 @@
 
 pub mod errormap;
 pub mod handler;
+pub mod relay;
 pub mod sse;
 
 use std::sync::Arc;

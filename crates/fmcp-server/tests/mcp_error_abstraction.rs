@@ -11,7 +11,9 @@
 //!
 //! `fmcp-mcp/src/connect.rs` is deliberately out of scan scope: its
 //! `RelayClient` answers upstream-initiated requests, so its errors go to
-//! the upstream peer, not to the FMCP client (relay semantics are T19).
+//! the upstream peer, not to the FMCP client. `inbound/relay.rs` (T19) is
+//! the same: its decline errors answer the upstream peer. Both are
+//! exempted by basename below; every other inbound module stays scanned.
 
 use fmcp_mcp::error::UpstreamError;
 use fmcp_server::handlers::mcp_errormap::client_rpc_error;
@@ -116,8 +118,13 @@ fn client_error_construction_is_confined_to_errormap_module() {
 
     let errormap = root.join("crates/fmcp-mcp/src/inbound/errormap.rs");
     let handler = root.join("crates/fmcp-mcp/src/inbound/handler.rs");
+    // T19 relay errors answer the upstream peer (like connect.rs), never
+    // the FMCP client; exempted by exact path so new inbound modules stay
+    // scanned by default.
+    let relay_exempt = root.join("crates/fmcp-mcp/src/inbound/relay.rs");
     assert!(errormap.exists(), "errormap module must exist");
     assert!(handler.exists(), "inbound handler must exist");
+    assert!(relay_exempt.exists(), "relay module must exist");
 
     // T18 single exit point: ErrorData::new / internal_error(...) only in errormap.rs.
     let constructed = [
@@ -132,10 +139,11 @@ fn client_error_construction_is_confined_to_errormap_module() {
     for file in &files {
         let is_errormap = file == &errormap;
         let is_handler = file == &handler;
+        let is_relay = file == &relay_exempt;
         let src = std::fs::read_to_string(file).expect("read source");
         for (lineno, line) in code_lines(&src) {
             for needle in constructed {
-                if line.contains(needle) && !is_errormap {
+                if line.contains(needle) && !is_errormap && !is_relay {
                     violations.push(format!(
                         "{}:{}: client error constructed outside errormap: {line}",
                         file.display(),
@@ -144,7 +152,7 @@ fn client_error_construction_is_confined_to_errormap_module() {
                 }
             }
             for needle in allowed_sentinel {
-                let bad = line.contains(needle) && !(is_errormap || is_handler);
+                let bad = line.contains(needle) && !(is_errormap || is_handler || is_relay);
                 if bad {
                     violations.push(format!(
                         "{}:{}: method_not_found sentinel outside handler/errormap: {line}",

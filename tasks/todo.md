@@ -90,7 +90,7 @@
   - Files: `crates/fmcp-server/src/handlers/mcp_errormap.rs`, `crates/fmcp-server/tests/mcp_error_abstraction.rs`
   - Acceptance: 4 categories map to fixed JSON-RPC messages, no `data`, no internal detail; source scan fails if any other module constructs `McpError` on the client path or formats `{e}` into a client message
   - Verify: `cargo test -p fmcp-server --test mcp_error_abstraction`
-- [ ] T19 Plan-03 Relay server-initiated (sampling/elicitation/roots/notifications)
+- [x] T19 Plan-03 Relay server-initiated (sampling/elicitation/roots/notifications)
   - Depends on: T17
   - Files: `crates/fmcp-mcp/src/inbound/handler.rs` (modify), `inbound/relay.rs`, `crates/fmcp-mcp/tests/relay.rs`
   - Acceptance: one upstream sampling reaches client; two upstreams sampling same session both answered with remap; client without capability gets clean error (no hang); `tools/list_changed` forwarded; progress token not remapped

@@ -21,8 +21,9 @@ use rmcp::{Peer, RoleServer, ServerHandler};
 use tokio::sync::Mutex;
 
 use super::errormap::client_rpc_error;
+use super::relay::client_relay_delegate;
 use super::{InboundDeps, ResolvedScope};
-use crate::connect::{RelayClient, UpstreamConnection};
+use crate::connect::{RelayClient, RelaySink, UpstreamConnection};
 use crate::error::UpstreamError;
 use crate::manager::ServerRepo;
 
@@ -46,6 +47,10 @@ struct SessionRelayInner {
     sessions_active: Option<Arc<std::sync::atomic::AtomicUsize>>,
     /// Ensures the active mark is taken once per relay.
     marked: std::sync::atomic::AtomicBool,
+    /// Client progress tokens (serialized) registered per inbound request.
+    /// Forwarded progress from upstreams must carry one of these tokens:
+    /// never remapped, dropped when unknown (T19).
+    progress_tokens: Mutex<HashMap<String, serde_json::Value>>,
 }
 
 impl SessionRelay {
@@ -58,6 +63,7 @@ impl SessionRelay {
                 scope: Mutex::new(None),
                 sessions_active,
                 marked: std::sync::atomic::AtomicBool::new(false),
+                progress_tokens: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -125,6 +131,23 @@ impl SessionRelay {
             .await
             .get(request_id)
             .cloned()
+    }
+
+    async fn note_progress_token(&self, request_id: &str, token: serde_json::Value) {
+        self.inner
+            .progress_tokens
+            .lock()
+            .await
+            .insert(request_id.to_owned(), token);
+    }
+
+    async fn forget_progress_token(&self, request_id: &str) {
+        self.inner.progress_tokens.lock().await.remove(request_id);
+    }
+
+    /// Live layer-2 session for `server_id`, if one is open.
+    async fn session_for(&self, server_id: &str) -> Option<Arc<UpstreamConnection>> {
+        self.inner.peers.lock().await.get(server_id).cloned()
     }
 
     /// Close and forget every layer-2 session (session end).
@@ -257,16 +280,15 @@ where
             }
         }
         let relay_client = RelayClient::new();
-        // T19 installs the client-peer delegate here; T17 declines
-        // server-initiated requests cleanly via RelayClient default.
+        if let Some(peer) = self.relay.client_peer().await {
+            relay_client.set_delegate(client_relay_delegate(peer.clone()));
+            relay_client.set_inbound_sink(RelaySink::new(peer));
+        }
         let conn = self
             .deps
             .upstreams
             .session(&self.session_id(), server_id, relay_client)
             .await?;
-        if let Some(peer) = self.relay.client_peer().await {
-            conn.relay().set_inbound_peer(peer);
-        }
         let conn = Arc::new(conn);
         let mut peers = self.relay.inner.peers.lock().await;
         match peers.entry(server_id.to_owned()) {
@@ -388,14 +410,43 @@ where
         };
         let request_id = context.id.to_string();
         self.relay.note_request(&request_id, &server_id).await;
+        // Preserve the client's progress token verbatim (T19): register it
+        // for filtering and pass it upstream unchanged.
+        let client_token = context.meta.get_progress_token();
+        let client_token_value = client_token
+            .as_ref()
+            .and_then(|t| serde_json::to_value(t).ok());
+        if let Some(value) = &client_token_value {
+            self.relay
+                .note_progress_token(&request_id, value.clone())
+                .await;
+        }
 
         let result = async {
             let conn = self.layer2(&server_id).await?;
-            conn.call_tool(&raw, request.arguments).await
+            if let Some(value) = &client_token_value
+                && let Some(sink) = conn.relay().relay_client().inbound_sink()
+            {
+                sink.register_progress_token(value.clone());
+            }
+            match &client_token {
+                Some(token) => {
+                    conn.call_tool_with_progress(&raw, request.arguments, token.clone())
+                        .await
+                }
+                None => conn.call_tool(&raw, request.arguments).await,
+            }
         }
         .await;
 
         self.relay.forget_request(&request_id).await;
+        self.relay.forget_progress_token(&request_id).await;
+        if let Some(value) = &client_token_value
+            && let Some(conn) = self.relay.session_for(&server_id).await
+            && let Some(sink) = conn.relay().relay_client().inbound_sink()
+        {
+            sink.forget_progress_token(value);
+        }
         let outcome = result.map_err(|e| client_rpc_error(&e))?;
         let content: Vec<Content> = outcome
             .content
@@ -439,10 +490,17 @@ where
 
     async fn on_progress(
         &self,
-        _notification: rmcp::model::ProgressNotificationParam,
+        notification: rmcp::model::ProgressNotificationParam,
         _context: rmcp::service::NotificationContext<RoleServer>,
     ) {
-        // Client→server progress is informational here; upstream
-        // progress forwarding is T19.
+        // Client-originated progress reaches us here. Upstream→client
+        // progress is forwarded by the connector sink (`RelaySink`),
+        // which only forwards tokens registered in `call_tool`; tokens
+        // arriving here are logged and dropped.
+        tracing::debug!(
+            token = ?notification.progress_token,
+            progress = notification.progress,
+            "client progress notification"
+        );
     }
 }

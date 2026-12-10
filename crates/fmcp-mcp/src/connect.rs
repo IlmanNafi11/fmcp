@@ -143,6 +143,87 @@ impl RelayDelegate {
         }
     }
 }
+/// Forwards upstream notifications to the inbound client peer (plan 03
+/// T19). Installed on the layer-2 session's `RelayClient` so progress,
+/// logging and list-changed notifications flow without a traits round-trip.
+#[derive(Clone)]
+pub struct RelaySink {
+    peer: Peer<rmcp::RoleServer>,
+    /// Serialized client progress tokens registered for this inbound
+    /// session. Upstream progress is forwarded only when its token is in
+    /// this set; the token itself is never rewritten (T19). Empty set =
+    /// no client request asked for progress, so all upstream progress is
+    /// dropped rather than leaked with a foreign token.
+    progress_tokens: Arc<std::sync::Mutex<std::collections::HashSet<serde_json::Value>>>,
+}
+
+impl RelaySink {
+    pub fn new(peer: Peer<rmcp::RoleServer>) -> Self {
+        Self {
+            peer,
+            progress_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        }
+    }
+
+    /// Register a client progress token (serialized form) as active.
+    pub fn register_progress_token(&self, token: serde_json::Value) {
+        self.progress_tokens
+            .lock()
+            .expect("progress token lock")
+            .insert(token);
+    }
+
+    /// Forget a client progress token (request completed).
+    pub fn forget_progress_token(&self, token: &serde_json::Value) {
+        self.progress_tokens
+            .lock()
+            .expect("progress token lock")
+            .remove(token);
+    }
+
+    fn spawn_progress(&self, params: ProgressNotificationParam) {
+        let token = match serde_json::to_value(&params.progress_token) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let active = self
+            .progress_tokens
+            .lock()
+            .expect("progress token lock")
+            .contains(&token);
+        if !active {
+            tracing::debug!(
+                token = %token,
+                "upstream progress dropped (token not registered by client)"
+            );
+            return;
+        }
+        let peer = self.peer.clone();
+        tokio::spawn(async move {
+            if let Err(e) = peer.notify_progress(params).await {
+                tracing::debug!(error = %e, "relay progress to client failed");
+            }
+        });
+    }
+
+    fn spawn_logging(&self, params: LoggingMessageNotificationParam) {
+        let peer = self.peer.clone();
+        tokio::spawn(async move {
+            if let Err(e) = peer.notify_logging_message(params).await {
+                tracing::debug!(error = %e, "relay logging to client failed");
+            }
+        });
+    }
+
+    fn spawn_tool_list_changed(&self) {
+        let peer = self.peer.clone();
+        tokio::spawn(async move {
+            if let Err(e) = peer.notify_tool_list_changed().await {
+                tracing::debug!(error = %e, "relay tool list changed to client failed");
+            }
+        });
+    }
+}
 
 /// Handler injected into every connector session: relays the
 /// server-initiated surface (sampling, elicitation, roots) to whatever
@@ -153,12 +234,20 @@ pub struct RelayClient {
     inner: Arc<RelayInner>,
 }
 
+type ProgressHook = Arc<dyn Fn(ProgressNotificationParam) + Send + Sync>;
+type LoggingHook = Arc<dyn Fn(LoggingMessageNotificationParam) + Send + Sync>;
+
 #[derive(Default)]
 struct RelayInner {
     relay: std::sync::Mutex<Option<RelayDelegate>>,
     /// Invoked when the upstream sends `notifications/tools/list_changed`
     /// (layer-1 supervisor refreshes its tool cache).
     tool_changed: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Forwarded to the inbound client peer (plan 03 T19); layer-1 sessions
+    /// have no inbound peer and drop these notifications.
+    inbound: std::sync::Mutex<Option<RelaySink>>,
+    upstream_progress: std::sync::Mutex<Option<ProgressHook>>,
+    upstream_logging: std::sync::Mutex<Option<LoggingHook>>,
 }
 
 impl RelayClient {
@@ -178,6 +267,35 @@ impl RelayClient {
             .tool_changed
             .lock()
             .expect("tool hook lock poisoned") = Some(f);
+    }
+
+    /// Install the notification sink forwarding upstream progress,
+    /// logging and `tools/list_changed` to the inbound client (T19).
+    pub fn set_inbound_sink(&self, sink: RelaySink) {
+        *self.inner.inbound.lock().expect("relay lock poisoned") = Some(sink);
+    }
+
+    pub fn inbound_sink(&self) -> Option<RelaySink> {
+        self.inner
+            .inbound
+            .lock()
+            .expect("relay lock poisoned")
+            .clone()
+    }
+
+    /// Install hooks fired for layer-1 sessions (supervisor cache refresh);
+    /// distinct from the inbound sink, which layer 2 uses.
+    pub fn set_upstream_hooks(&self, on_progress: ProgressHook, on_logging: LoggingHook) {
+        *self
+            .inner
+            .upstream_progress
+            .lock()
+            .expect("relay lock poisoned") = Some(on_progress);
+        *self
+            .inner
+            .upstream_logging
+            .lock()
+            .expect("relay lock poisoned") = Some(on_logging);
     }
 
     async fn forward(&self, req: RelayRequest) -> Result<serde_json::Value, McpError> {
@@ -248,20 +366,58 @@ impl ClientHandler for RelayClient {
             .map_err(|e| McpError::internal_error(format!("deserialize: {e}"), None))
     }
 
+    async fn on_progress(
+        &self,
+        params: ProgressNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        if let Some(sink) = self.inbound_sink() {
+            sink.spawn_progress(params);
+            return;
+        }
+        let hook = self
+            .inner
+            .upstream_progress
+            .lock()
+            .expect("relay lock poisoned")
+            .clone();
+        if let Some(f) = hook {
+            f(params);
+        } else {
+            tracing::debug!("upstream progress dropped (no inbound session)");
+        }
+    }
+
     async fn on_logging_message(
         &self,
         params: LoggingMessageNotificationParam,
         _context: NotificationContext<RoleClient>,
     ) {
-        tracing::debug!(
-            severity = ?params.level,
-            logger = ?params.logger,
-            "upstream logging message"
-        );
+        if let Some(sink) = self.inbound_sink() {
+            sink.spawn_logging(params.clone());
+        }
+        let hook = self
+            .inner
+            .upstream_logging
+            .lock()
+            .expect("relay lock poisoned")
+            .clone();
+        if let Some(f) = hook {
+            f(params);
+        } else if self.inbound_sink().is_none() {
+            tracing::debug!(
+                severity = ?params.level,
+                logger = ?params.logger,
+                "upstream logging message"
+            );
+        }
     }
 
     async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
         tracing::debug!("upstream tool list changed");
+        if let Some(sink) = self.inbound_sink() {
+            sink.spawn_tool_list_changed();
+        }
         let hook = self
             .inner
             .tool_changed
@@ -295,15 +451,22 @@ pub struct RelayHandle {
     upstream: Peer<RoleClient>,
     inbound: Arc<std::sync::Mutex<Option<Peer<rmcp::RoleServer>>>>,
     ct: CancellationToken,
+    relay_client: RelayClient,
 }
 
 impl RelayHandle {
-    fn new(upstream: Peer<RoleClient>, ct: CancellationToken) -> Self {
+    fn new(upstream: Peer<RoleClient>, ct: CancellationToken, relay_client: RelayClient) -> Self {
         Self {
             upstream,
             inbound: Arc::new(std::sync::Mutex::new(None)),
             ct,
+            relay_client,
         }
+    }
+
+    /// The `RelayClient` driving this session (delegate/sink installs).
+    pub fn relay_client(&self) -> &RelayClient {
+        &self.relay_client
     }
 
     /// Install the inbound client peer for this session (plan 03).
@@ -457,8 +620,49 @@ impl UpstreamConnection {
         Ok(call_outcome_from_rmcp(result))
     }
 
+    /// Like [`Self::call_tool`] but carries the inbound client's progress
+    /// token verbatim in `_meta.progressToken` (T19: never remapped).
+    /// rmcp stamps its own token first; `PeerRequestOptions::meta`
+    /// extends after, so the client token wins on the wire.
+    pub async fn call_tool_with_progress(
+        &self,
+        name: &str,
+        args: Option<serde_json::Map<String, serde_json::Value>>,
+        token: rmcp::model::ProgressToken,
+    ) -> Result<CallToolOutcome, UpstreamError> {
+        let mut meta = rmcp::model::Meta::new();
+        meta.set_progress_token(token);
+        let options = rmcp::service::PeerRequestOptions {
+            timeout: Some(std::time::Duration::from_secs(120)),
+            meta: Some(meta),
+        };
+        let request = rmcp::model::ClientRequest::CallToolRequest(rmcp::model::Request::new(
+            CallToolRequestParam {
+                name: name.to_owned().into(),
+                arguments: args,
+            },
+        ));
+        let handle = self
+            .service
+            .send_cancellable_request(request, options)
+            .await
+            .map_err(|e| service_error_to_upstream(&e))?;
+        let result = handle
+            .await_response()
+            .await
+            .map_err(|e| service_error_to_upstream(&e))?;
+        let rmcp::model::ServerResult::CallToolResult(result) = result else {
+            return Err(UpstreamError::Protocol("unexpected response".into()));
+        };
+        Ok(call_outcome_from_rmcp(result))
+    }
+
     pub fn relay(&self) -> RelayHandle {
-        RelayHandle::new(self.service.peer().clone(), self.ct.clone())
+        RelayHandle::new(
+            self.service.peer().clone(),
+            self.ct.clone(),
+            self.service.service().clone(),
+        )
     }
 
     /// Test hook: tear the session down (for STDIO this kills the child)
