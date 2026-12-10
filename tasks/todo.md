@@ -110,7 +110,7 @@
   - Files: `crates/fmcp-mcp/benches/proxy_overhead.rs`, `Cargo.toml` (criterion dev-dep), `README.md`
   - Acceptance: mean < 2 ms over layer-2 `session()+call_tool` path with in-process echo; README records date/commit/median/mean
   - Verify: `cargo bench -p fmcp-mcp --bench proxy_overhead`
-- [ ] T23 Plan-04 UI scaffold + auth flow
+- [x] T23 Plan-04 UI scaffold + auth flow
   - Depends on: T6, T16 (API consumed)
   - Files: `ui/*` scaffold, `crates/fmcp-server/src/lib.rs` (embed feature flag)
   - Acceptance: login page posts `/api/login`; `/api/me` guards routes; `/workspace` serves SPA shell; build passes with `npm ci` exact-pinned deps

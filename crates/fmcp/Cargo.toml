@@ -4,6 +4,9 @@ version.workspace = true
 license.workspace = true
 edition.workspace = true
 
+[features]
+embed-ui = ["fmcp-server/embed-ui"]
+
 [dependencies]
 axum = { workspace = true }
 clap = { workspace = true }

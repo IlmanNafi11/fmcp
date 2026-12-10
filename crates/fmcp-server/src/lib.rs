@@ -2,6 +2,8 @@
 
 pub mod api_error;
 pub mod boot;
+#[cfg(feature = "embed-ui")]
+pub mod embed;
 pub mod handlers;
 pub mod middleware;
 pub mod state;
@@ -12,7 +14,7 @@ pub use state::{AppState, AppStateBuilder};
 
 /// Full admin router; plan 02+ extends this with upstream/virtual routes.
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/health", axum::routing::get(handlers::health::health))
         .route("/api/login", axum::routing::post(handlers::admin::login))
         .route(
@@ -80,5 +82,13 @@ pub fn router(state: AppState) -> Router {
             "/mcp",
             handlers::mount::inbound_router(state.clone(), handlers::mount::new_sessions_active()),
         )
-        .with_state(state)
+        .fallback(crate::api_error::api_not_found_fallback);
+    // Embedded admin UI (plan 04): `/` → `/workspace`, SPA fallback.
+    // Compiled out without the feature so dev builds stay UI-free.
+    #[cfg(feature = "embed-ui")]
+    let router = router
+        .route("/", axum::routing::get(embed::root))
+        .route("/workspace", axum::routing::get(embed::workspace))
+        .route("/workspace/{*path}", axum::routing::get(embed::workspace));
+    router.with_state(state)
 }

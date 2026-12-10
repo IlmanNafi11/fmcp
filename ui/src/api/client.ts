@@ -1,0 +1,69 @@
+/**
+ * Fetch wrapper for the admin REST API.
+ *
+ * Wire errors are `{"error":{"code","message"}}` (see `api_error.rs`).
+ * A 401 means the session cookie is missing/expired: the wrapper sends
+ * the user to the login page instead of surfacing a raw error — except
+ * for the login request itself, where 401 *is* the credentials error
+ * and must render inline.
+ */
+
+export class ApiClientError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = "ApiClientError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+const LOGIN_PATH = "/api/login";
+
+/** Parse `{"error":{"code","message"}}` with `in` narrowing; fall back to status-based text. */
+function toClientError(status: number, body: unknown): ApiClientError {
+  if (body !== null && typeof body === "object" && "error" in body) {
+    const err = body.error;
+    if (err !== null && typeof err === "object" && "code" in err && "message" in err) {
+      const code = err.code;
+      const message = err.message;
+      if (typeof code === "string" && typeof message === "string") {
+        return new ApiClientError(status, code, message);
+      }
+    }
+  }
+  return new ApiClientError(status, "unknown_error", `Request failed (${status}).`);
+}
+
+export async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+    ...init,
+  });
+
+  if (res.status === 401 && path !== LOGIN_PATH) {
+    // Session gone (expired/logged out elsewhere): go to login, keeping
+    // the attempted path so the user lands back after signing in.
+    const here = window.location.pathname + window.location.search;
+    window.location.assign(`/workspace/login?next=${encodeURIComponent(here)}`);
+    throw new ApiClientError(401, "unauthenticated", "Session expired.");
+  }
+
+  const text = await res.text();
+  let body: unknown = null;
+  if (text.length > 0) {
+    try {
+      body = JSON.parse(text);
+    } catch {
+      body = null;
+    }
+  }
+
+  if (!res.ok) {
+    throw toClientError(res.status, body);
+  }
+  return body as T;
+}

@@ -99,6 +99,13 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// Router fallback: unknown paths (e.g. `/api/tidak-ada`) get the stable
+/// JSON `not_found` instead of axum's empty 404 — the SPA fallback must
+/// never swallow API routes (plan 04 review focus 4).
+pub async fn api_not_found_fallback() -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, "not_found", "Not found.")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
