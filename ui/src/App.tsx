@@ -1,6 +1,7 @@
 import { Navigate, Route, Routes, useLocation } from "react-router";
 import { Login } from "./pages/Login";
 import { Layout } from "./pages/Layout";
+import { Servers } from "./pages/Servers";
 import { useMe } from "./lib/session";
 
 /** Landing content for the authed shell (T23: placeholder home). */
@@ -54,7 +55,7 @@ export function App() {
     <Layout email={me.email}>
       <Routes>
         <Route path="/" element={<Home />} />
-        <Route path="/servers" element={<ComingSoon title="Servers" />} />
+        <Route path="/servers" element={<Servers />} />
         <Route path="/virtual-mcp" element={<ComingSoon title="Virtual MCP" />} />
         <Route path="/virtual-keys" element={<ComingSoon title="Virtual Keys" />} />
         <Route path="/logs" element={<ComingSoon title="Logs" />} />

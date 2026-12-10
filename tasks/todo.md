@@ -115,7 +115,7 @@
   - Files: `ui/*` scaffold, `crates/fmcp-server/src/lib.rs` (embed feature flag)
   - Acceptance: login page posts `/api/login`; `/api/me` guards routes; `/workspace` serves SPA shell; build passes with `npm ci` exact-pinned deps
   - Verify: `cd ui && npm ci && npm run build`; `cargo build -p fmcp --features embed-ui`
-- [ ] T24 Plan-04 Servers page
+- [x] T24 Plan-04 Servers page
   - Depends on: T23, T12
   - Files: `ui/src/pages/Servers.tsx`, `views/ServerForm.tsx`, `views/ServerStatusBadge.tsx`, `ui/src/api/servers.ts`
   - Acceptance: table with status badge (connected/reconnecting/needs_reauth/failed/disabled); Add-from-catalog modal; Test connection shows tool count; OAuth Authorize opens flow

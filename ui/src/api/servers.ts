@@ -1,0 +1,427 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { api } from "./client.ts";
+/**
+ * Typed client for `/api/mcp-servers` + `/api/catalog` (plan 04 Task 2).
+ *
+ * Wire shapes mirror Rust exactly:
+ * - `ServerView` = `McpServerSummary` (flattened, secret-free) + `status`.
+ * - `ServerStatus` is internally tagged on `status` (`connected` carries
+ *   `tools`/`since`, `reconnecting` carries `attempt`/`last_error`, ...).
+ * - `transport`: `streamable_http | sse | stdio`; `auth_mode`:
+ *   `none | api_key | oauth2_client_credentials | oauth2_code`.
+ *
+ * SECRET RULE (edit path): the API never returns secret values, and a PUT
+ * with a present `auth`/`env` *replaces* the stored ones wholesale
+ * (`handlers/mcp_servers.rs` update). So on edit, blank secret fields
+ * must OMIT the whole `auth` object (and blank rows omit `env`/`headers`)
+ * — sending empty strings would wipe the stored credentials. Only a
+ * freshly typed value is sent. See `toServerInput` + `EditServerForms`.
+ */
+
+export type Transport = "streamable_http" | "sse" | "stdio";
+
+export type AuthMode = "none" | "api_key" | "oauth2_client_credentials" | "oauth2_code";
+
+export type ApiKeyLocation = "header" | "query";
+
+/** Internally-tagged supervisor status (`#[serde(tag = "status")]`). */
+export type ServerStatus =
+  | { status: "disabled" }
+  | { status: "connecting" }
+  | { status: "connected"; tools: number; since: string }
+  | { status: "reconnecting"; attempt: number; last_error: string }
+  | { status: "needs_reauth" }
+  | { status: "failed"; last_error: string };
+
+/** Secret-free auth summary returned in place of `auth_config`. */
+export interface AuthSummary {
+  auth_mode: AuthMode;
+  has_api_key: boolean;
+  api_key_location: ApiKeyLocation | null;
+  api_key_header: string | null;
+  has_oauth_client_secret: boolean;
+  oauth_client_id: string | null;
+  header_names: string[];
+}
+
+/** `GET /api/mcp-servers` element: redacted summary + live status. */
+export interface ServerView {
+  id: string;
+  slug: string;
+  name: string;
+  transport: Transport;
+  url: string | null;
+  command: string | null;
+  args: string[];
+  env_keys: string[];
+  auth_mode: AuthMode;
+  auth: AuthSummary;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+  verified_at: string | null;
+  status: ServerStatus;
+}
+
+/** `GET /api/catalog` element. */
+export interface CatalogEntry {
+  slug: string;
+  name: string;
+  description: string;
+  transport: Transport;
+  url: string | null;
+  command: string | null;
+  args: string[];
+  auth_mode: AuthMode;
+  doc_url: string;
+  verified_at: string;
+  configured: boolean;
+}
+
+/** `POST /api/mcp-servers/:id/test` response. */
+export interface TestResult {
+  status: ServerStatus;
+  tools: number;
+}
+
+/** `POST /api/mcp-servers/:id/oauth/authorize` response. */
+export interface AuthorizeResult {
+  authorize_url: string;
+}
+
+export interface ApiKeyAuthInput {
+  location: ApiKeyLocation;
+  name: string;
+  value: string;
+}
+
+export interface OAuth2AuthInput {
+  client_id: string;
+  client_secret: string | null;
+  scopes: string[];
+  authorize_url: string | null;
+  token_url: string | null;
+}
+
+export interface AuthConfigInput {
+  api_key: ApiKeyAuthInput | null;
+  oauth2: OAuth2AuthInput | null;
+  headers: Record<string, string>;
+}
+
+/**
+ * POST/PUT body. Optional fields are OMITTED (never `undefined`-filled by
+ * the caller) so the server's partial-update merge keeps stored values —
+ * see the SECRET RULE above. `url`/`command` are present only for the
+ * matching transport (the server rejects cross-transport wiring).
+ */
+export interface ServerInput {
+  slug: string;
+  name: string;
+  transport: Transport;
+  url?: string;
+  command?: string;
+  args: string[];
+  env?: Record<string, string>;
+  auth_mode: AuthMode;
+  auth?: AuthConfigInput;
+  enabled: boolean;
+}
+
+/** One key/value row in the form editors (env vars, custom headers). */
+export interface KvRow {
+  key: string;
+  value: string;
+}
+
+/**
+ * Form state shared by create, edit, and catalog prefill. KV editors keep
+ * rows (so blank trailing rows render); whitespace splitting happens in
+ * `toServerInput`.
+ */
+export interface FormState {
+  slug: string;
+  name: string;
+  transport: Transport;
+  url: string;
+  command: string;
+  /** Whitespace-separated args line, e.g. `"-y shadcn@latest mcp"`. */
+  args: string;
+  env: KvRow[];
+  authMode: AuthMode;
+  apiKeyLocation: ApiKeyLocation;
+  apiKeyName: string;
+  /** Blank on edit = keep stored key (omitted from payload). */
+  apiKeyValue: string;
+  oauthClientId: string;
+  /** Blank on edit = keep stored secret (omitted from payload). */
+  oauthClientSecret: string;
+  /** Whitespace-separated scope list. */
+  oauthScopes: string;
+  oauthAuthorizeUrl: string;
+  oauthTokenUrl: string;
+  headers: KvRow[];
+  enabled: boolean;
+}
+
+/**
+ * What the edit form knows about the stored record's secrets (from
+ * `AuthSummary` + `env_keys`): only *presence* — never values. Used to
+ * render "leave blank to keep" hints and to decide omission.
+ */
+export interface EditServerForms {
+  hasApiKey: boolean;
+  hasOauthSecret: boolean;
+  envKeys: string[];
+  headerNames: string[];
+}
+
+/** Badge colour family for a status (plan 04 role colours). */
+export type BadgeVariant = "green" | "yellow" | "red" | "gray";
+
+/** Map a supervisor status to its badge colour. */
+export function badgeVariant(status: ServerStatus): BadgeVariant {
+  switch (status.status) {
+    case "connected":
+      return "green";
+    case "reconnecting":
+    case "connecting":
+      return "yellow";
+    case "needs_reauth":
+    case "failed":
+      return "red";
+    case "disabled":
+      return "gray";
+  }
+}
+
+/** Human label for a status, carrying the diagnostic detail that matters. */
+export function statusLabel(status: ServerStatus): string {
+  switch (status.status) {
+    case "connected":
+      return `Connected (${status.tools} tools)`;
+    case "reconnecting":
+      return `Reconnecting (attempt ${status.attempt})`;
+    case "needs_reauth":
+      return "Needs re-auth";
+    case "failed":
+      return `Failed: ${status.last_error}`;
+    case "connecting":
+      return "Connecting";
+    case "disabled":
+      return "Disabled";
+  }
+}
+
+/**
+ * Prefill a create form from a catalog entry. Secret fields start blank
+ * (the catalog template carries names/locations, never values); the
+ * admin types the key / OAuth client after picking the entry.
+ */
+export function catalogPrefill(entry: CatalogEntry): FormState {
+  return {
+    slug: entry.slug,
+    name: entry.name,
+    transport: entry.transport,
+    url: entry.url ?? "",
+    command: entry.command ?? "",
+    args: entry.args.join(" "),
+    env: [],
+    authMode: entry.auth_mode,
+    apiKeyLocation: "header",
+    apiKeyName: "",
+    apiKeyValue: "",
+    oauthClientId: "",
+    oauthClientSecret: "",
+    oauthScopes: "",
+    oauthAuthorizeUrl: "",
+    oauthTokenUrl: "",
+    headers: [],
+    enabled: true,
+  };
+}
+
+/** Split a whitespace-separated line into tokens, dropping empties. */
+function splitWords(line: string): string[] {
+  return line.split(/\s+/).filter((w) => w.length > 0);
+}
+
+/** KV rows → record, dropping rows with a blank key. */
+function rowsToRecord(rows: KvRow[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const row of rows) {
+    const key = row.key.trim();
+    if (key.length > 0) out[key] = row.value;
+  }
+  return out;
+}
+
+/**
+ * Build the POST/PUT payload from form state.
+ *
+ * - HTTP-family transports send `url` only; stdio sends `command` only
+ *   (cross-transport wiring is rejected server-side).
+ * - `args` splits on whitespace (no quoting support — matches the
+ *   catalog's simple token lists).
+ * - Create: `auth` always present for the chosen mode (server validates);
+ *   `env` present only for stdio.
+ * - Edit: a blank secret value omits the WHOLE `auth` object so the
+ *   server merges over the stored credentials instead of replacing them
+ *   with empty strings (see module SECRET RULE). Likewise blank KV rows
+ *   omit `env`/`headers` entirely rather than sending `{}` wipes.
+ */
+export function toServerInput(
+  form: FormState,
+  ctx: { mode: "create" } | { mode: "edit"; existing: EditServerForms },
+): ServerInput {
+  const isStdio = form.transport === "stdio";
+  const input: ServerInput = {
+    slug: form.slug.trim(),
+    name: form.name.trim(),
+    transport: form.transport,
+    args: splitWords(form.args),
+    auth_mode: form.authMode,
+    enabled: form.enabled,
+  };
+  if (isStdio) {
+    input.command = form.command.trim();
+  } else {
+    input.url = form.url.trim();
+  }
+
+  const env = rowsToRecord(form.env);
+  if (isStdio && (ctx.mode === "create" || Object.keys(env).length > 0)) {
+    input.env = env;
+  }
+
+  const headers = rowsToRecord(form.headers);
+  const blank = (s: string) => s.trim().length === 0;
+
+  if (form.authMode === "none") {
+    // No secret-bearing block; on edit there is nothing to replace.
+    if (ctx.mode === "create") {
+      input.auth = { api_key: null, oauth2: null, headers };
+    }
+    return input;
+  }
+
+  if (form.authMode === "api_key") {
+    if (ctx.mode === "edit" && blank(form.apiKeyValue)) return input; // keep stored key
+    input.auth = {
+      api_key: {
+        location: form.apiKeyLocation,
+        name: form.apiKeyName.trim(),
+        value: form.apiKeyValue,
+      },
+      oauth2: null,
+      headers,
+    };
+    return input;
+  }
+
+  // oauth2_client_credentials | oauth2_code
+  if (ctx.mode === "edit" && blank(form.oauthClientSecret)) return input; // keep stored secret
+  input.auth = {
+    api_key: null,
+    oauth2: {
+      client_id: form.oauthClientId.trim(),
+      client_secret: form.oauthClientSecret.trim() || null,
+      scopes: splitWords(form.oauthScopes),
+      authorize_url: form.oauthAuthorizeUrl.trim() || null,
+      token_url: form.oauthTokenUrl.trim() || null,
+    },
+    headers,
+  };
+  return input;
+}
+
+export const SERVERS_QUERY_KEY = ["mcp-servers"] as const;
+export const CATALOG_QUERY_KEY = ["catalog"] as const;
+
+/**
+ * Server list, polled every 5 s so supervisor status changes (connect,
+ * reconnect, needs_reauth) show up without a manual refresh (plan 04).
+ */
+export function useServers() {
+  return useQuery<ServerView[]>({
+    queryKey: SERVERS_QUERY_KEY,
+    queryFn: () => api<ServerView[]>("/api/mcp-servers"),
+    refetchInterval: 5_000,
+  });
+}
+
+/** Built-in catalog entries with the `configured` flag. */
+export function useCatalog() {
+  return useQuery<CatalogEntry[]>({
+    queryKey: CATALOG_QUERY_KEY,
+    queryFn: () => api<CatalogEntry[]>("/api/catalog"),
+  });
+}
+
+export function useCreateServer() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: ServerInput) =>
+      api<ServerView>("/api/mcp-servers", { method: "POST", body: JSON.stringify(input) }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: SERVERS_QUERY_KEY });
+      void queryClient.invalidateQueries({ queryKey: CATALOG_QUERY_KEY });
+    },
+  });
+}
+
+export function useUpdateServer(id: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: ServerInput) =>
+      api<ServerView>(`/api/mcp-servers/${encodeURIComponent(id)}`, {
+        method: "PUT",
+        body: JSON.stringify(input),
+      }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: SERVERS_QUERY_KEY });
+    },
+  });
+}
+
+export function useDeleteServer() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) =>
+      api<unknown>(`/api/mcp-servers/${encodeURIComponent(id)}`, { method: "DELETE" }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: SERVERS_QUERY_KEY });
+      void queryClient.invalidateQueries({ queryKey: CATALOG_QUERY_KEY });
+    },
+  });
+}
+
+/** Force a fresh connect and report status + tool count. */
+export function useTestServer() {
+  return useMutation({
+    mutationFn: (id: string) =>
+      api<TestResult>(`/api/mcp-servers/${encodeURIComponent(id)}/test`, { method: "POST" }),
+  });
+}
+
+/** Layer-1 tool cache snapshot (Tools action). */
+export function useServerTools(id: string | null) {
+  return useQuery({
+    queryKey: ["mcp-server-tools", id] as const,
+    queryFn: () =>
+      api<{ server_id: string; tools: { name: string }[]; fetched_at: string; stale: boolean }>(
+        `/api/mcp-servers/${encodeURIComponent(id ?? "")}/tools`,
+      ),
+    enabled: id !== null,
+  });
+}
+
+/** Begin the OAuth2 code flow; caller redirects to `authorize_url`. */
+export function useAuthorizeServer() {
+  return useMutation({
+    mutationFn: (id: string) =>
+      api<AuthorizeResult>(`/api/mcp-servers/${encodeURIComponent(id)}/oauth/authorize`, {
+        method: "POST",
+      }),
+  });
+}

@@ -1,0 +1,214 @@
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+import {
+  badgeVariant,
+  catalogPrefill,
+  statusLabel,
+  toServerInput,
+  type CatalogEntry,
+  type EditServerForms,
+  type FormState,
+} from "./servers.ts";
+
+/** Shared fixtures: one catalog entry per auth family + a form state factory. */
+
+const catalogApiKey: CatalogEntry = {
+  slug: "context7",
+  name: "Context7",
+  description: "docs",
+  transport: "streamable_http",
+  url: "https://mcp.context7.com/mcp",
+  command: null,
+  args: [],
+  auth_mode: "api_key",
+  doc_url: "https://example.com/context7",
+  verified_at: "2026-12-09T00:00:00Z",
+  configured: false,
+};
+
+const catalogStdio: CatalogEntry = {
+  slug: "shadcn",
+  name: "Shadcn-UI",
+  description: "components",
+  transport: "stdio",
+  url: null,
+  command: "npx",
+  args: ["-y", "shadcn@latest", "mcp"],
+  auth_mode: "none",
+  doc_url: "https://example.com/shadcn",
+  verified_at: "2026-12-09T00:00:00Z",
+  configured: true,
+};
+
+function form(overrides: Partial<FormState> = {}): FormState {
+  return {
+    slug: "context7",
+    name: "Context7",
+    transport: "streamable_http",
+    url: "https://mcp.context7.com/mcp",
+    command: "",
+    args: "",
+    env: [],
+    authMode: "api_key",
+    apiKeyLocation: "header",
+    apiKeyName: "CONTEXT7_API_KEY",
+    apiKeyValue: "sekret",
+    oauthClientId: "",
+    oauthClientSecret: "",
+    oauthScopes: "",
+    oauthAuthorizeUrl: "",
+    oauthTokenUrl: "",
+    headers: [],
+    enabled: true,
+    ...overrides,
+  };
+}
+
+describe("badgeVariant", () => {
+  test("maps every scaffolded status to its plan-04 colour", () => {
+    assert.equal(badgeVariant({ status: "connected", tools: 3, since: "t" }), "green");
+    assert.equal(badgeVariant({ status: "reconnecting", attempt: 2, last_error: "e" }), "yellow");
+    assert.equal(badgeVariant({ status: "needs_reauth" }), "red");
+    assert.equal(badgeVariant({ status: "failed", last_error: "e" }), "red");
+    assert.equal(badgeVariant({ status: "disabled" }), "gray");
+    assert.equal(badgeVariant({ status: "connecting" }), "yellow");
+  });
+});
+
+describe("statusLabel", () => {
+  test("connected shows tool count; reconnecting shows attempt", () => {
+    assert.equal(statusLabel({ status: "connected", tools: 3, since: "t" }), "Connected (3 tools)");
+    assert.equal(statusLabel({ status: "reconnecting", attempt: 2, last_error: "e" }), "Reconnecting (attempt 2)");
+    assert.equal(statusLabel({ status: "needs_reauth" }), "Needs re-auth");
+    assert.equal(statusLabel({ status: "disabled" }), "Disabled");
+  });
+
+  test("failed shows last_error so admins see the cause", () => {
+    const label = statusLabel({ status: "failed", last_error: "401 unauthorized" });
+    assert.match(label, /Failed/);
+    assert.match(label, /401 unauthorized/);
+  });
+});
+
+describe("catalogPrefill", () => {
+  test("streamable-http api_key entry fills url; api-key fields start blank", () => {
+    const f = catalogPrefill(catalogApiKey);
+    assert.equal(f.slug, "context7");
+    assert.equal(f.name, "Context7");
+    assert.equal(f.transport, "streamable_http");
+    assert.equal(f.url, "https://mcp.context7.com/mcp");
+    assert.equal(f.command, "");
+    assert.equal(f.authMode, "api_key");
+    assert.equal(f.apiKeyValue, "");
+    assert.equal(f.enabled, true);
+  });
+
+  test("stdio entry fills command + args line; url blank", () => {
+    const f = catalogPrefill(catalogStdio);
+    assert.equal(f.transport, "stdio");
+    assert.equal(f.command, "npx");
+    assert.equal(f.args, "-y shadcn@latest mcp");
+    assert.equal(f.url, "");
+    assert.equal(f.authMode, "none");
+  });
+});
+
+describe("toServerInput (create)", () => {
+  test("api_key streamable: sends header config, ignores stale stdio fields", () => {
+    const input = toServerInput(form({ command: "leftover", env: [{ key: "X", value: "y" }] }), { mode: "create" });
+    assert.equal(input.transport, "streamable_http");
+    assert.equal(input.url, "https://mcp.context7.com/mcp");
+    assert.equal("command" in input, false);
+    assert.equal("env" in input, false);
+    assert.deepEqual(input.auth, {
+      api_key: { location: "header", name: "CONTEXT7_API_KEY", value: "sekret" },
+      oauth2: null,
+      headers: {},
+    });
+  });
+
+  test("stdio: splits args on whitespace, drops blank env/headers pairs", () => {
+    const input = toServerInput(
+      form({
+        transport: "stdio",
+        url: "",
+        command: "npx",
+        args: "  -y   shadcn@latest  mcp ",
+        authMode: "none",
+        env: [{ key: "A", value: "1" }, { key: "", value: "ignored" }],
+        headers: [{ key: " ", value: "x" }],
+      }),
+      { mode: "create" },
+    );
+    assert.equal(input.command, "npx");
+    assert.equal("url" in input, false);
+    assert.deepEqual(input.args, ["-y", "shadcn@latest", "mcp"]);
+    assert.deepEqual(input.env, { A: "1" });
+    assert.deepEqual(input.auth?.headers, {});
+  });
+
+  test("oauth2_code: sends oauth2 block with scope list split on whitespace", () => {
+    const input = toServerInput(
+      form({
+        authMode: "oauth2_code",
+        oauthClientId: "cid",
+        oauthClientSecret: "csecret",
+        oauthScopes: "read  write",
+        oauthAuthorizeUrl: "https://example.com/authorize",
+        oauthTokenUrl: "https://example.com/token",
+        headers: [{ key: "X-Trace", value: "1" }],
+      }),
+      { mode: "create" },
+    );
+    assert.deepEqual(input.auth?.oauth2, {
+      client_id: "cid",
+      client_secret: "csecret",
+      scopes: ["read", "write"],
+      authorize_url: "https://example.com/authorize",
+      token_url: "https://example.com/token",
+    });
+    assert.deepEqual(input.auth?.api_key, null);
+    assert.deepEqual(input.auth?.headers, { "X-Trace": "1" });
+  });
+});
+
+describe("toServerInput (edit, existing secrets)", () => {
+  const existing: EditServerForms = {
+    hasApiKey: true,
+    hasOauthSecret: true,
+    envKeys: ["OLD_KEY"],
+    headerNames: ["X-Old"],
+  };
+
+  test("blank api-key value omits auth entirely so the stored key survives", () => {
+    const input = toServerInput(form({ apiKeyValue: "   " }), { mode: "edit", existing });
+    assert.equal("auth" in input, false);
+  });
+
+  test("blank oauth secret omits auth so stored client_secret survives", () => {
+    const input = toServerInput(
+      form({ authMode: "oauth2_client_credentials", oauthClientSecret: "" }),
+      { mode: "edit", existing },
+    );
+    assert.equal("auth" in input, false);
+  });
+
+  test("blank env/header rows omitted on edit (stored values kept server-side)", () => {
+    const input = toServerInput(
+      form({ apiKeyValue: "", env: [{ key: "", value: "" }], headers: [{ key: "", value: "" }] }),
+      { mode: "edit", existing },
+    );
+    assert.equal("env" in input, false);
+    assert.equal("auth" in input, false);
+  });
+
+  test("typed replacement secret is sent", () => {
+    const input = toServerInput(form({ apiKeyValue: "new-key" }), { mode: "edit", existing });
+    assert.equal(input.auth?.api_key?.value, "new-key");
+  });
+
+  test("none auth mode on edit omits auth (no-op server-side, nothing to replace)", () => {
+    const input = toServerInput(form({ authMode: "none", apiKeyValue: "" }), { mode: "edit", existing });
+    assert.equal("auth" in input, false);
+  });
+});
