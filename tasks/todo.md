@@ -60,7 +60,7 @@
   - Files: `crates/fmcp-server/src/handlers/mcp_servers.rs`, `state.rs`, `lib.rs`
   - Acceptance: create/list/update/delete roundtrip (secrets never returned); update without secret keeps previous key; stdio without command → 400; `POST /:id/test` reports tool count; disable reflects in status; write succeeds then `apply_change` failure → 500 `saved_not_applied`
   - Verify: `cargo test -p fmcp-server --test mcp_servers_routes`
-- [ ] T13 Plan-02 Built-in catalog — 6 entries seeded
+- [x] T13 Plan-02 Built-in catalog — 6 entries seeded
   - Depends on: T12
   - Files: `crates/fmcp-store/src/catalog.rs`, `migrations/0005_catalog.sql`, `crates/fmcp-server/src/handlers/catalog.rs`
   - Acceptance: seeding idempotent (6 rows, not 12); existing rows untouched; all entries carry `verified_at`; `GET /api/catalog` lists entries + `configured` flag

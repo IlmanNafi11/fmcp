@@ -16,8 +16,19 @@ pub async fn run_boot(state: &AppState) -> Result<(), FmcpError> {
         .format(&time::format_description::well_known::Rfc3339)
         .map_err(|e| FmcpError::Internal(format!("timestamp formatting failed: {e}")))?;
     state.store.delete_expired_sessions(&now).await?;
+    seed_catalog(state).await;
     seed_first_admin(state).await;
     Ok(())
+}
+
+/// Best-effort built-in catalog seed: insert absent `CATALOG` entries as
+/// disabled records. Never fails boot; warns on error.
+async fn seed_catalog(state: &AppState) {
+    let seeder =
+        fmcp_store::catalog::CatalogSeeder::new(state.store.pool().clone(), state.crypto.clone());
+    if let Err(err) = seeder.seed_catalog().await {
+        warn!(error = %err, "built-in catalog seeding failed; continuing");
+    }
 }
 
 /// Seed the first admin when the store has zero admins and both env vars are

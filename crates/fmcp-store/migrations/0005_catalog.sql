@@ -1,0 +1,11 @@
+-- Plan 02 task 7: marker migration for the built-in catalog.
+--
+-- The six catalog entries (canva, notion, context7, exa, shadcn, github) are
+-- NOT inserted here: seeding runs in Rust at boot
+-- (`fmcp_server::boot::seed_catalog` via `fmcp_store::catalog::CatalogSeeder`)
+-- so `verified_at` stays a plain data field and inserted records reuse the
+-- registry repo's validation and encryption. This file only holds the 0005
+-- slot so later migrations keep sequential numbering.
+--
+-- No schema changes.
+SELECT 1;

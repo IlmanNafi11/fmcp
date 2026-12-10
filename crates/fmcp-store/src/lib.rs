@@ -4,6 +4,8 @@
 //! and applied on every boot (idempotent). WAL + foreign keys are enabled at
 //! connection time.
 
+pub mod catalog;
+
 use std::path::Path;
 
 use fmcp_core::error::FmcpError;

@@ -408,6 +408,22 @@ pub async fn update(
     }))
 }
 
+/// `PUT /api/mcp-servers/by-slug/{slug}` — catalog-facing update that
+/// resolves the record by slug (the catalog's stable key) and applies the
+/// same partial-update semantics as `update`.
+pub async fn update_by_slug(
+    State(state): State<AppState>,
+    admin: AuthedAdmin,
+    Path(slug): Path<String>,
+    input: Json<ServerInput>,
+) -> Result<Json<ServerView>, ApiError> {
+    let existing = repo(&state)
+        .get_by_slug(&slug)
+        .await?
+        .ok_or_else(|| ApiError::from(FmcpError::NotFound(format!("mcp server {slug}"))))?;
+    update(State(state), admin, Path(existing.id), input).await
+}
+
 pub async fn delete(
     State(state): State<AppState>,
     _admin: AuthedAdmin,
