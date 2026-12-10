@@ -144,7 +144,18 @@ async fn assets_served_with_immutable_cache() {
         .unwrap()
         .to_str()
         .unwrap();
-    assert!(!ct.is_empty(), "asset content-type present");
+    // Acceptance: correct content-type per asset extension (plan 04 task 5).
+    let expected_ct = if asset.ends_with(".js") {
+        "javascript"
+    } else if asset.ends_with(".css") {
+        "text/css"
+    } else {
+        "octet-stream"
+    };
+    assert!(
+        ct.contains(expected_ct),
+        "{asset} content-type {ct:?} contains {expected_ct:?}"
+    );
     let cache = headers
         .get(axum::http::header::CACHE_CONTROL)
         .unwrap()

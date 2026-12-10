@@ -130,7 +130,7 @@
   - Files: `crates/fmcp-store/migrations/0008_event_log.sql`, `crates/fmcp-store/src/events.rs`, `crates/fmcp-server/src/handlers/events.rs`, `ui/src/pages/Logs.tsx`, `crates/fmcp-mcp/src/manager.rs` (append events)
   - Acceptance: append/list/filter/retention (>10 000 rows pruned); UI table with server+level filter and 10 s auto-refresh
   - Verify: `cargo test -p fmcp-store events`
-- [ ] T27 Plan-04 Embed + SPA fallback + Makefile
+- [x] T27 Plan-04 Embed + SPA fallback + Makefile
   - Depends on: T23
   - Files: `crates/fmcp-server/src/lib.rs`, `crates/fmcp-server/tests/embed_ui.rs`, `Makefile`
   - Acceptance: unknown `/api/*` → JSON 404 not index; `/workspace/*` → 200 HTML; `/assets/*` correct content-type + cache headers; Makefile targets work
