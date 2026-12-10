@@ -120,7 +120,7 @@
   - Files: `ui/src/pages/Servers.tsx`, `views/ServerForm.tsx`, `views/ServerStatusBadge.tsx`, `ui/src/api/servers.ts`
   - Acceptance: table with status badge (connected/reconnecting/needs_reauth/failed/disabled); Add-from-catalog modal; Test connection shows tool count; OAuth Authorize opens flow
   - Verify: `npm run build`; manual against in-process upstream
-- [ ] T25 Plan-04 Virtual MCP + Virtual Keys pages
+- [x] T25 Plan-04 Virtual MCP + Virtual Keys pages
   - Depends on: T23, T16
   - Files: `ui/src/pages/VirtualMcp.tsx`, `views/VmcpForm.tsx`, `ui/src/pages/VirtualKeys.tsx`, `views/KeyCreatedDialog.tsx`, `views/GrantsEditor.tsx`, `ui/src/api/virtual.ts`
   - Acceptance: token shown once with copy + warning; revoke shows badge; grants editor (target + mode + pattern); VMCP exclude reflected in preview
