@@ -135,7 +135,7 @@
   - Files: `crates/fmcp-server/src/lib.rs`, `crates/fmcp-server/tests/embed_ui.rs`, `Makefile`
   - Acceptance: unknown `/api/*` → JSON 404 not index; `/workspace/*` → 200 HTML; `/assets/*` correct content-type + cache headers; Makefile targets work
   - Verify: `cargo test -p fmcp-server --test embed_ui`
-- [ ] T28 Plan-04 Docker image
+- [x] T28 Plan-04 Docker image
   - Depends on: T27
   - Files: `Dockerfile`, `.dockerignore`, `docker/entrypoint.sh`, `Makefile`
   - Acceptance: multi-stage musl build; first `docker run` creates DB + secret in `/data` volume; `/health` 200 ≤10 s

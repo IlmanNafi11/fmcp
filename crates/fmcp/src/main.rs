@@ -3,6 +3,7 @@
 mod cli;
 
 use std::io::BufRead;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +21,7 @@ use crate::cli::{AdminCommand, Cli, Command};
 const SESSION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[tokio::main]
-async fn main() {
+async fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "fmcp=info".into()))
         .with_writer(std::io::stderr)
@@ -31,11 +32,13 @@ async fn main() {
         Command::Serve { config } => serve(config.as_deref()).await,
         Command::Admin { command } => admin(command).await,
         Command::Stdio { url, key, slug } => stdio_bridge(url, key, slug).await,
+        Command::Health { url } => return health(&url).await,
     };
     if let Err(err) = result {
         eprintln!("error: {err}");
-        std::process::exit(1);
+        return ExitCode::from(1);
     }
+    ExitCode::SUCCESS
 }
 
 /// `fmcp stdio`: local STDIO ↔ FMCP HTTP bridge for STDIO-only clients.
@@ -140,6 +143,29 @@ async fn admin(command: AdminCommand) -> Result<(), FmcpError> {
     let admin = state.auth.create_admin(&email, &password).await?;
     println!("created admin {}", admin.email);
     Ok(())
+}
+
+/// `fmcp health --url <base>`: GET `<base>/health` (appended when the URL
+/// does not already end with it); success only on a 2xx response. The 5 s
+/// timeout keeps Docker HEALTHCHECK probes prompt; CLI errors (clap) exit
+/// nonzero on their own, so only 0/1 reach the caller.
+async fn health(url: &str) -> ExitCode {
+    let endpoint = if url.ends_with("/health") {
+        url.to_owned()
+    } else {
+        format!("{}/health", url.trim_end_matches('/'))
+    };
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+    {
+        Ok(client) => client,
+        Err(_) => return ExitCode::from(1),
+    };
+    match client.get(&endpoint).send().await {
+        Ok(resp) if resp.status().is_success() => ExitCode::SUCCESS,
+        _ => ExitCode::from(1),
+    }
 }
 
 /// One line from stdin with `--password-stdin`, otherwise prompt twice.

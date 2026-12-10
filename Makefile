@@ -39,12 +39,14 @@ fmt:
 run:
 	$(CARGO) run -p fmcp -- serve
 
-# Docker targets land in T28 (Dockerfile); alias kept so `make docker*`
-# from SPEC.md resolves once the image exists.
+# Docker image (plan 04, task 6): multi-stage build, embedded UI.
+# First run creates the DB + secret in the /data volume and serves
+# /health within seconds; override the tag with IMAGE=... .
+IMAGE ?= fmcp
 docker: docker-build
 
 docker-build:
-	docker build -t fmcp .
+	docker build -t $(IMAGE) .
 
 # Release prep lands in T29 (release pipeline); print the gate instead
 # of inventing a release flow here.

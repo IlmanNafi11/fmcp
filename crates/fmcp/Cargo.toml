@@ -16,6 +16,7 @@ fmcp-server = { path = "../fmcp-server" }
 fmcp-mcp = { workspace = true }
 fmcp-store = { workspace = true }
 rpassword = { workspace = true }
+reqwest = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

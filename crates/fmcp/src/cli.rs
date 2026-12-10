@@ -1,5 +1,5 @@
-//! CLI definition: `fmcp serve`, `fmcp admin create`, and `fmcp stdio`
-//! (bridge to a running gateway over HTTP).
+//! CLI definition: `fmcp serve`, `fmcp admin create`, `fmcp health`, and
+//! `fmcp stdio` (bridge to a running gateway over HTTP).
 
 use std::path::PathBuf;
 
@@ -37,6 +37,13 @@ pub enum Command {
         /// Virtual MCP slug; omit for the union endpoint.
         #[arg(long)]
         slug: Option<String>,
+    },
+    /// Probe `<url>/health` (appended when absent); exit 0 when healthy,
+    /// 1 otherwise. Used by the Docker HEALTHCHECK.
+    Health {
+        /// Base URL, e.g. `http://127.0.0.1:8080`.
+        #[arg(long)]
+        url: String,
     },
 }
 

@@ -1,0 +1,11 @@
+target
+ui/node_modules
+ui/dist
+.git
+*.db
+*.db-shm
+*.db-wal
+data
+tasks
+docs
+target/coverage.lcov
