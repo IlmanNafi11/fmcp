@@ -1,0 +1,188 @@
+//! REST handlers for virtual keys (`/api/virtual-keys`).
+//!
+//! The plaintext token is returned exactly once, in the create response;
+//! every other response serializes [`VirtualKeyView`], which has no token field.
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+use fmcp_core::error::FmcpError;
+use fmcp_core::grants::Pattern;
+use fmcp_store::VirtualRepo;
+use fmcp_store::r#virtual::{Grant, GrantMode, GrantTarget, NewKey, VirtualKey};
+
+use crate::api_error::ApiError;
+use crate::middleware::AuthedAdmin;
+use crate::state::AppState;
+
+fn repo(state: &AppState) -> VirtualRepo {
+    VirtualRepo::new(state.store.pool().clone())
+}
+
+fn validation(field: &str, reason: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "validation_error",
+        format!("validation error: {field}: {reason}"),
+    )
+}
+
+fn not_found(what: &str) -> ApiError {
+    ApiError::from(FmcpError::NotFound(format!("{what} not found")))
+}
+
+/// Key fields safe to serialize; never carries the plaintext token.
+#[derive(Debug, Clone, Serialize)]
+pub struct VirtualKeyView {
+    pub id: String,
+    pub name: String,
+    pub token_prefix: String,
+    pub created_at: String,
+    pub expires_at: Option<String>,
+    pub revoked_at: Option<String>,
+    pub last_used_at: Option<String>,
+}
+
+impl From<&VirtualKey> for VirtualKeyView {
+    fn from(key: &VirtualKey) -> Self {
+        Self {
+            id: key.id.clone(),
+            name: key.name.clone(),
+            token_prefix: key.token_prefix.clone(),
+            created_at: key.created_at.clone(),
+            expires_at: key.expires_at.clone(),
+            revoked_at: key.revoked_at.clone(),
+            last_used_at: key.last_used_at.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateKeyInput {
+    pub name: String,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+}
+
+/// `POST /api/virtual-keys` — the only response that ever carries `token`.
+#[derive(Debug, Serialize)]
+pub struct CreatedKey {
+    #[serde(flatten)]
+    pub view: VirtualKeyView,
+    pub token: String,
+}
+
+pub async fn list(
+    State(state): State<AppState>,
+    _admin: AuthedAdmin,
+) -> Result<Json<Vec<VirtualKeyView>>, ApiError> {
+    let keys = repo(&state).list_keys().await?;
+    Ok(Json(keys.iter().map(VirtualKeyView::from).collect()))
+}
+
+pub async fn create(
+    State(state): State<AppState>,
+    _admin: AuthedAdmin,
+    Json(input): Json<CreateKeyInput>,
+) -> Result<Response, ApiError> {
+    let name = input.name.trim();
+    if name.is_empty() {
+        return Err(validation("name", "required"));
+    }
+    if let Some(expires_at) = &input.expires_at {
+        OffsetDateTime::parse(expires_at, &Rfc3339)
+            .map_err(|_| validation("expires_at", "must be an RFC3339 timestamp"))?;
+    }
+    let (key, token) = repo(&state)
+        .create_key(&NewKey {
+            name: name.to_owned(),
+            expires_at: input.expires_at.clone(),
+        })
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(CreatedKey {
+            view: VirtualKeyView::from(&key),
+            token,
+        }),
+    )
+        .into_response())
+}
+
+/// `DELETE /api/virtual-keys/:id` — revoke in place (record kept for audit).
+pub async fn revoke(
+    State(state): State<AppState>,
+    _admin: AuthedAdmin,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    repo(&state).revoke_key(&id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GrantInput {
+    pub target_kind: String,
+    pub target_id: String,
+    #[serde(default)]
+    pub tool_pattern: Option<String>,
+    pub mode: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GrantsInput {
+    #[serde(default)]
+    pub grants: Vec<GrantInput>,
+}
+
+/// `PUT /api/virtual-keys/:id/grants` — replace the key's grant set.
+pub async fn set_grants(
+    State(state): State<AppState>,
+    _admin: AuthedAdmin,
+    Path(id): Path<String>,
+    Json(input): Json<GrantsInput>,
+) -> Result<Json<Vec<Grant>>, ApiError> {
+    let vrepo = repo(&state);
+    if vrepo.get_key(&id).await?.is_none() {
+        return Err(not_found("virtual key"));
+    }
+    let mut grants = Vec::with_capacity(input.grants.len());
+    for g in &input.grants {
+        let target = match (g.target_kind.as_str(), g.target_id.as_str()) {
+            ("server", target_id) => {
+                if state.mcp_servers_repo().get(target_id).await?.is_none() {
+                    return Err(validation("target_id", "unknown server"));
+                }
+                GrantTarget::Server(target_id.to_owned())
+            }
+            ("vmcp", target_id) => {
+                if vrepo.get_vmcp(target_id).await?.is_none() {
+                    return Err(validation("target_id", "unknown virtual mcp"));
+                }
+                GrantTarget::Vmcp(target_id.to_owned())
+            }
+            _ => return Err(validation("target_kind", "must be server or vmcp")),
+        };
+        let mode = match g.mode.as_str() {
+            "all" => GrantMode::All,
+            "include" => GrantMode::Include,
+            "exclude" => GrantMode::Exclude,
+            _ => return Err(validation("mode", "must be all, include, or exclude")),
+        };
+        if let Some(pattern) = &g.tool_pattern {
+            Pattern::parse(pattern)
+                .map_err(|_| validation("tool_pattern", "invalid glob pattern"))?;
+        }
+        grants.push(Grant {
+            target,
+            tool_pattern: g.tool_pattern.clone(),
+            mode,
+        });
+    }
+    vrepo.set_grants(&id, &grants).await?;
+    Ok(Json(grants))
+}

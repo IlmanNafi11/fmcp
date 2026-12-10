@@ -75,7 +75,7 @@
   - Files: `crates/fmcp-core/src/grants.rs`, `crates/fmcp-core/Cargo.toml` (add `glob`)
   - Acceptance: table-driven cases for grants/VMCP rules; `exclude_never_hidden_by_key_grant`; `direct_grant_is_union`; `include_beats_exclude`; `escaped_names_roundtrip` (`__x` → `_u_x` → parse back)
   - Verify: `cargo test -p fmcp-core grants`
-- [ ] T16 Plan-03 Virtual key auth + admin routes
+- [x] T16 Plan-03 Virtual key auth + admin routes
   - Depends on: T14, T15
   - Files: `crates/fmcp-auth/src/virtual_key.rs`, `crates/fmcp-server/src/handlers/virtual_keys.rs`, `handlers/virtual_mcp.rs`, `lib.rs`
   - Acceptance: token appears only in create response; revoked/expired/malformed → 401 `invalid_api_key` identical; two conflicting headers → 401; grants persisted and read back; `preview-tools` uses the same `visible_tools` as MCP path

@@ -36,6 +36,8 @@ pub struct AppState {
     pub oauth_flow: std::sync::Arc<fmcp_mcp::auth::OAuthFlow>,
     /// Lifetime of sessions created by this instance; also the cookie `Max-Age`.
     pub session_ttl: Duration,
+    /// Virtual key authentication (MCP inbound extractor).
+    pub virtual_keys: Arc<fmcp_auth::virtual_key::VirtualKeyAuth>,
 }
 
 impl AppState {
@@ -61,6 +63,7 @@ pub struct AppStateBuilder {
     session_ttl: Option<Duration>,
     upstreams: Option<Arc<UpstreamManager<fmcp_store::McpServersRepo>>>,
     oauth_flow: Option<Arc<fmcp_mcp::auth::OAuthFlow>>,
+    virtual_keys: Option<Arc<fmcp_auth::virtual_key::VirtualKeyAuth>>,
 }
 
 impl AppStateBuilder {
@@ -111,6 +114,11 @@ impl AppStateBuilder {
         self
     }
 
+    pub fn virtual_keys(mut self, auth: Arc<fmcp_auth::virtual_key::VirtualKeyAuth>) -> Self {
+        self.virtual_keys = Some(auth);
+        self
+    }
+
     /// Build the state; `store`, `crypto`, and `config` are required.
     ///
     /// `auth` and `throttle` default from the store, so tests and the binary
@@ -144,6 +152,11 @@ impl AppStateBuilder {
                 cfg.public_base_url.clone(),
             )),
         };
+        let virtual_keys = self.virtual_keys.unwrap_or_else(|| {
+            Arc::new(fmcp_auth::virtual_key::VirtualKeyAuth::new(Arc::new(
+                fmcp_store::VirtualRepo::new(store.pool().clone()),
+            )))
+        });
         let upstreams = match self.upstreams {
             Some(u) => u,
             None => {
@@ -160,6 +173,7 @@ impl AppStateBuilder {
             upstreams,
             oauth_flow: oauth,
             session_ttl,
+            virtual_keys,
         })
     }
 }

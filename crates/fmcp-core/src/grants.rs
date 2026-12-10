@@ -42,7 +42,11 @@ pub struct ToolRef {
 impl ToolRef {
     /// `__<slug>__<tool>` with both parts escaped.
     pub fn exposed_name(&self) -> String {
-        format!("__{}__{}", escape_name(&self.server_slug), escape_name(&self.tool))
+        format!(
+            "__{}__{}",
+            escape_name(&self.server_slug),
+            escape_name(&self.tool)
+        )
     }
 }
 
@@ -106,7 +110,7 @@ pub struct ToolDef {
 }
 
 /// A server's cached tool snapshot, keyed by id and slug.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct UpstreamTools {
     pub server_id: String,
     pub slug: String,
@@ -130,14 +134,16 @@ pub struct ExposedTool {
 
 fn pattern_matches(pattern: &Option<String>, name: &str) -> bool {
     match pattern {
-        Some(p) => Pattern::parse(p).map(|pat| pat.matches(name)).unwrap_or(false),
+        Some(p) => Pattern::parse(p)
+            .map(|pat| pat.matches(name))
+            .unwrap_or(false),
         None => true,
     }
 }
 
 /// Key-level visibility for one target's tool under a grant set:
 /// include beats exclude; `All` never narrows.
-fn key_grant_visible(grants: &[ResolvedGrant], tool: &str) -> bool {
+fn key_grant_visible(grants: &[&ResolvedGrant], tool: &str) -> bool {
     let mut has_include = false;
     for g in grants {
         if g.mode == GrantMode::Include {
@@ -214,11 +220,8 @@ pub fn visible_tools(
             }
             for tool in &upstream.tools {
                 if rules_visible(&rules, &tool.name) && key_grant_visible(&grants, &tool.name) {
-                    let exposed_name = format!(
-                        "__{}__{}",
-                        escape_name(&vmcp_slug),
-                        escape_name(&tool.name)
-                    );
+                    let exposed_name =
+                        format!("__{}__{}", escape_name(&vmcp_slug), escape_name(&tool.name));
                     by_name.entry(exposed_name.clone()).or_insert(ExposedTool {
                         exposed_name,
                         source: ToolSource::Vmcp(
@@ -319,23 +322,27 @@ mod tests {
 
     #[test]
     fn table_direct_grants() {
-        let upstreams = [upstream("s1", "svc", &["get_users", "admin_reset", "list_all"])];
+        let upstreams = [upstream(
+            "s1",
+            "svc",
+            &["get_users", "admin_reset", "list_all"],
+        )];
         let cases: &[(&str, Vec<ResolvedGrant>, &[&str])] = &[
-            ("no_grant_sees_nothing", vec![], vec![]),
+            ("no_grant_sees_nothing", vec![], &[]),
             (
                 "all_grant_exposes_all",
                 vec![grant(Server("s1".to_owned()), None, All)],
-                vec!["__svc__admin_reset", "__svc__get_users", "__svc__list_all"],
+                &["__svc__admin_reset", "__svc__get_users", "__svc__list_all"],
             ),
             (
                 "include_whitelists",
                 vec![grant(Server("s1".to_owned()), Some("get_*"), Include)],
-                vec!["__svc__get_users"],
+                &["__svc__get_users"],
             ),
             (
                 "exclude_blacklists",
                 vec![grant(Server("s1".to_owned()), Some("admin_*"), Exclude)],
-                vec!["__svc__get_users", "__svc__list_all"],
+                &["__svc__get_users", "__svc__list_all"],
             ),
             (
                 "include_beats_exclude",
@@ -343,12 +350,12 @@ mod tests {
                     grant(Server("s1".to_owned()), Some("get_*"), Include),
                     grant(Server("s1".to_owned()), Some("get_users"), Exclude),
                 ],
-                vec!["__svc__get_users"],
+                &["__svc__get_users"],
             ),
             (
                 "grant_for_other_server_ignores",
                 vec![grant(Server("s2".to_owned()), None, All)],
-                vec![],
+                &[],
             ),
         ];
         for (name, grants, expected) in cases {

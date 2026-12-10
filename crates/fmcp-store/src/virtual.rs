@@ -110,6 +110,16 @@ impl RuleMode {
     }
 }
 
+impl RuleMode {
+    fn from_wire(wire: &str) -> Result<Self, FmcpError> {
+        match wire {
+            "include" => Ok(RuleMode::Include),
+            "exclude" => Ok(RuleMode::Exclude),
+            other => Err(FmcpError::Storage(format!("unknown rule mode: {other}"))),
+        }
+    }
+}
+
 impl GrantMode {
     fn to_wire(self) -> &'static str {
         match self {
@@ -297,6 +307,30 @@ impl VirtualRepo {
         }
         tx.commit().await.map_err(FmcpError::Database)?;
         Ok(())
+    }
+
+    /// Rules of one VMCP (`virtual_mcp_tools` rows); unknown vmcp → NotFound.
+    pub async fn tools_for_vmcp(&self, vmcp_id: &str) -> Result<Vec<VmcpToolRule>, FmcpError> {
+        if self.get_vmcp(vmcp_id).await?.is_none() {
+            return Err(FmcpError::NotFound("virtual mcp not found".into()));
+        }
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT server_id, tool_pattern, mode FROM virtual_mcp_tools \
+             WHERE vmcp_id = ? ORDER BY server_id, tool_pattern, mode",
+        )
+        .bind(vmcp_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(FmcpError::Database)?;
+        rows.into_iter()
+            .map(|(server_id, tool_pattern, mode)| {
+                Ok(VmcpToolRule {
+                    server_id,
+                    tool_pattern,
+                    mode: RuleMode::from_wire(&mode)?,
+                })
+            })
+            .collect()
     }
 
     pub async fn delete_vmcp(&self, id: &str) -> Result<(), FmcpError> {

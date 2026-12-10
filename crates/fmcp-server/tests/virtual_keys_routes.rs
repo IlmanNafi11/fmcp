@@ -1,0 +1,608 @@
+//! Integration tests for virtual keys + virtual MCP admin routes (T16).
+//!
+//! The router is driven through `tower::ServiceExt::oneshot` — no socket is
+//! bound. A probe route guarded by the virtual-key extractor stands in for
+//! the MCP inbound endpoint (T17) to prove header handling and the identical
+//! 401 `invalid_api_key` body for every failure cause.
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{Request, StatusCode, header::COOKIE};
+use axum::routing::get;
+use fmcp_auth::virtual_key::VirtualKeyAuth;
+use fmcp_core::config::Config;
+use fmcp_core::crypto::Crypto;
+use fmcp_mcp::types::{AuthConfig, McpServerRecord, Transport};
+use fmcp_server::middleware::AuthedVirtualKey;
+use fmcp_server::{AppState, AppStateBuilder, router};
+use fmcp_store::Store;
+use fmcp_store::r#virtual::{Grant, GrantMode, GrantTarget, VirtualRepo};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+
+const EMAIL: &str = "a@b.c";
+const PASSWORD: &str = "password123";
+
+/// The one wire body every virtual-key authentication failure must produce.
+fn invalid_key_body() -> Value {
+    json!({"error": {"code": "invalid_api_key", "message": "Invalid API key."}})
+}
+
+/// Real state: temp DB, seeded admin. Returns (dir, state, admin router,
+/// probe router) so store-level read-backs and the extractor probe share one
+/// database.
+async fn test_state() -> (tempfile::TempDir, AppState, axum::Router, axum::Router) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config::from_parts(None, &[]).unwrap();
+    let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());
+    let store = Store::open(&dir.path().join("fmcp.sqlite")).await.unwrap();
+    store
+        .insert_admin(EMAIL, &fmcp_core::crypto::hash_password(PASSWORD).unwrap())
+        .await
+        .unwrap();
+    let state = AppStateBuilder::new()
+        .config(Arc::new(cfg))
+        .crypto(crypto)
+        .store(store)
+        .build()
+        .unwrap();
+    let probe = axum::Router::new()
+        .route("/probe-key", get(probe_handler))
+        .with_state(state.clone());
+    let admin = router(state.clone());
+    (dir, state, admin, probe)
+}
+
+async fn probe_handler(State(_state): State<AppState>, key: AuthedVirtualKey) -> Json<Value> {
+    Json(json!({
+        "key_id": key.0.key_id,
+        "grants": key.0.grants.len(),
+    }))
+}
+
+async fn login(router: &axum::Router) -> String {
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "email": EMAIL, "password": PASSWORD }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "login must succeed");
+    let set_cookie = resp
+        .headers()
+        .get("set-cookie")
+        .expect("login sets fmcp_session")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    set_cookie.split(';').next().unwrap().to_owned()
+}
+
+/// Authenticated JSON request helper returning (status, body).
+async fn req_json(
+    router: &axum::Router,
+    cookie: &str,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    builder = builder.header(COOKIE, cookie);
+    let request = match body {
+        Some(v) => builder
+            .header("content-type", "application/json")
+            .body(Body::from(v.to_string()))
+            .unwrap(),
+        None => builder.body(Body::empty()).unwrap(),
+    };
+    let resp = router.clone().oneshot(request).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (status, body)
+}
+
+/// Probe request with raw headers: (name, value) pairs.
+async fn probe_req(router: &axum::Router, headers: &[(&str, &str)]) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method("GET").uri("/probe-key");
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let resp = router
+        .clone()
+        .oneshot(builder.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (status, body)
+}
+
+fn virtual_repo(state: &AppState) -> VirtualRepo {
+    VirtualRepo::new(state.store.pool().clone())
+}
+
+/// Acceptance: the plaintext token appears only in the create response;
+/// list/get never carry it; VirtualKeyAuth accepts it afterwards.
+#[tokio::test]
+async fn create_key_token_only_in_create_response() {
+    let (_dir, state, admin, _probe) = test_state().await;
+    let cookie = login(&admin).await;
+
+    let (status, created) = req_json(
+        &admin,
+        &cookie,
+        "POST",
+        "/api/virtual-keys",
+        Some(json!({ "name": "ci" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let token = created["token"].as_str().expect("token in create response");
+    assert_eq!(token.len(), 47, "token is fmk_ + 43 chars: {token}");
+    assert!(token.starts_with("fmk_"), "token prefix: {token}");
+    let key_id = created["id"]
+        .as_str()
+        .expect("id in create response")
+        .to_owned();
+    assert_eq!(created["name"], "ci");
+    assert!(created["expires_at"].is_null());
+
+    let (status, list) = req_json(&admin, &cookie, "GET", "/api/virtual-keys", None).await;
+    assert_eq!(status, StatusCode::OK, "body: {list}");
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert!(
+        !list.to_string().contains(token),
+        "list must never carry the plaintext token: {list}"
+    );
+    assert!(
+        list[0]["token_prefix"]
+            .as_str()
+            .is_some_and(|p| p.len() == 8)
+    );
+
+    // The same token authenticates through the auth service.
+    let auth = VirtualKeyAuth::new(Arc::new(virtual_repo(&state)));
+    let authed = auth.authenticate(token).await.unwrap();
+    assert_eq!(authed.id, key_id);
+}
+
+/// Acceptance: Bearer and x-api-key are both accepted; conflicting headers,
+/// malformed/unknown/revoked/expired tokens and missing headers all produce
+/// the identical 401 `invalid_api_key` body.
+#[tokio::test]
+async fn header_extraction_and_identical_401s() {
+    let (_dir, _state, admin, probe) = test_state().await;
+    let cookie = login(&admin).await;
+
+    let (status, created) = req_json(
+        &admin,
+        &cookie,
+        "POST",
+        "/api/virtual-keys",
+        Some(json!({ "name": "main" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let token = created["token"].as_str().unwrap().to_owned();
+    let key_id = created["id"].as_str().unwrap().to_owned();
+    let bearer = format!("Bearer {token}");
+
+    // Valid via Bearer, via x-api-key, and via both (identical value).
+    for headers in [
+        vec![("authorization", bearer.as_str())],
+        vec![("x-api-key", token.as_str())],
+        vec![
+            ("authorization", bearer.as_str()),
+            ("x-api-key", token.as_str()),
+        ],
+    ] {
+        let (status, body) = probe_req(&probe, &headers).await;
+        assert_eq!(status, StatusCode::OK, "headers {headers:?} body: {body}");
+        assert_eq!(body["key_id"], key_id);
+    }
+
+    // Every failure cause: identical status and body.
+    let expected = (StatusCode::UNAUTHORIZED, invalid_key_body());
+    let unknown = format!("fmk_{}", "A".repeat(43));
+    let failures: Vec<Vec<(&str, String)>> = vec![
+        vec![], // missing headers
+        vec![("authorization", "garbage".to_owned())],
+        vec![("authorization", "Bearer not-a-real-token".to_owned())],
+        vec![("authorization", format!("Bearer {unknown}"))],
+        vec![
+            ("authorization", bearer.clone()),
+            ("x-api-key", unknown.clone()),
+        ],
+    ];
+    for headers in &failures {
+        let refs: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+        let got = probe_req(&probe, &refs).await;
+        assert_eq!(got, expected, "headers {headers:?}");
+    }
+
+    // touch: a successful probe stamps last_used_at.
+    let (status, list) = req_json(&admin, &cookie, "GET", "/api/virtual-keys", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        list[0]["last_used_at"].is_string(),
+        "last_used_at set after probe: {list}"
+    );
+
+    // Revoked: identical 401 keeps the key record (revoked_at set).
+    let (status, _) = req_json(
+        &admin,
+        &cookie,
+        "DELETE",
+        &format!("/api/virtual-keys/{key_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let got = probe_req(&probe, &[("authorization", &bearer)]).await;
+    assert_eq!(got, expected, "revoked key");
+    let (status, list) = req_json(&admin, &cookie, "GET", "/api/virtual-keys", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(list[0]["revoked_at"].is_string(), "revoked_at set: {list}");
+
+    // Expired: identical 401.
+    let (status, expired) = req_json(
+        &admin,
+        &cookie,
+        "POST",
+        "/api/virtual-keys",
+        Some(json!({ "name": "old", "expires_at": "2000-01-01T00:00:00Z" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {expired}");
+    let expired_token = expired["token"].as_str().unwrap();
+    let got = probe_req(
+        &probe,
+        &[("authorization", &format!("Bearer {expired_token}"))],
+    )
+    .await;
+    assert_eq!(got, expected, "expired key");
+
+    // Bad expiry format is a validation error, not a silent store.
+    let (status, body) = req_json(
+        &admin,
+        &cookie,
+        "POST",
+        "/api/virtual-keys",
+        Some(json!({ "name": "bad", "expires_at": "not-a-date" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(body["error"]["code"], "validation_error");
+}
+
+/// Acceptance: grants persist, read back through the store and the
+/// authenticator; unknown targets/modes are validation errors.
+#[tokio::test]
+async fn grants_persist_and_read_back() {
+    let (_dir, state, admin, probe) = test_state().await;
+    let cookie = login(&admin).await;
+
+    // A real registry row so the grant target validates.
+    state
+        .mcp_servers_repo()
+        .insert(&McpServerRecord {
+            id: "srv-grants-1".into(),
+            slug: "grantsvc".into(),
+            name: "Grant Svc".into(),
+            transport: Transport::StreamableHttp,
+            url: Some("https://example.invalid/mcp".into()),
+            command: None,
+            args: vec![],
+            env: Default::default(),
+            auth_mode: fmcp_mcp::types::AuthMode::None,
+            auth_config: AuthConfig::default(),
+            enabled: false,
+            created_at: "2026-12-09T00:00:00Z".into(),
+            updated_at: "2026-12-09T00:00:00Z".into(),
+            verified_at: None,
+        })
+        .await
+        .unwrap();
+
+    let (status, created) = req_json(
+        &admin,
+        &cookie,
+        "POST",
+        "/api/virtual-keys",
+        Some(json!({ "name": "scoped" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let token = created["token"].as_str().unwrap().to_owned();
+    let key_id = created["id"].as_str().unwrap().to_owned();
+
+    let (status, body) = req_json(
+        &admin,
+        &cookie,
+        "PUT",
+        &format!("/api/virtual-keys/{key_id}/grants"),
+        Some(json!({
+            "grants": [
+                { "target_kind": "server", "target_id": "srv-grants-1", "mode": "all" },
+                { "target_kind": "server", "target_id": "srv-grants-1", "tool_pattern": "get_*", "mode": "include" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+
+    let stored = virtual_repo(&state).grants_for_key(&key_id).await.unwrap();
+    assert_eq!(stored.len(), 2, "grants read back from store: {stored:?}");
+    assert!(stored.contains(&Grant {
+        target: GrantTarget::Server("srv-grants-1".into()),
+        tool_pattern: None,
+        mode: GrantMode::All,
+    }));
+    assert!(stored.contains(&Grant {
+        target: GrantTarget::Server("srv-grants-1".into()),
+        tool_pattern: Some("get_*".into()),
+        mode: GrantMode::Include,
+    }));
+
+    // The authenticator surfaces the same grants for the MCP path.
+    let auth = VirtualKeyAuth::new(Arc::new(virtual_repo(&state)));
+    let authed = auth.authenticate_key(&token).await.unwrap();
+    assert_eq!(authed.key_id, key_id);
+    assert_eq!(authed.grants.len(), 2);
+
+    // Probe sees both grants.
+    let (status, body) = probe_req(&probe, &[("authorization", &format!("Bearer {token}"))]).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["grants"], 2);
+
+    // Unknown target and unknown mode are validation errors.
+    let (status, body) = req_json(
+        &admin,
+        &cookie,
+        "PUT",
+        &format!("/api/virtual-keys/{key_id}/grants"),
+        Some(json!({
+            "grants": [{ "target_kind": "server", "target_id": "nope", "mode": "all" }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+
+    let (status, body) = req_json(
+        &admin,
+        &cookie,
+        "PUT",
+        &format!("/api/virtual-keys/{key_id}/grants"),
+        Some(json!({
+            "grants": [{ "target_kind": "server", "target_id": "srv-grants-1", "mode": "bogus" }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+
+    // Unknown key id -> 404.
+    let (status, _) = req_json(
+        &admin,
+        &cookie,
+        "PUT",
+        "/api/virtual-keys/missing/grants",
+        Some(json!({ "grants": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Bind an in-process echo upstream (no required header); returns its URL.
+async fn spawn_echo() -> String {
+    fmcp_mcp::fixture::spawn_echo_http(CancellationToken::new(), None).await
+}
+
+/// Poll the layer-1 tool cache until the echo tool appears.
+async fn wait_for_echo_tool(admin: &axum::Router, cookie: &str, server_id: &str) {
+    for _ in 0..100 {
+        let (status, body) = req_json(
+            admin,
+            cookie,
+            "GET",
+            &format!("/api/mcp-servers/{server_id}/tools"),
+            None,
+        )
+        .await;
+        if status == StatusCode::OK && body["tools"].as_array().is_some_and(|t| t.len() == 1) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("echo tools never appeared for server {server_id}");
+}
+
+/// Acceptance: VMCP CRUD works and preview-tools resolves through the same
+/// `visible_tools` matcher the MCP path will use (VMCP rules only).
+#[tokio::test]
+async fn vmcp_crud_and_preview_tools() {
+    let (_dir, _state, admin, _probe) = test_state().await;
+    let cookie = login(&admin).await;
+
+    let url = spawn_echo().await;
+    let (status, created) = req_json(
+        &admin,
+        &cookie,
+        "POST",
+        "/api/mcp-servers",
+        Some(json!({
+            "slug": "echo1",
+            "name": "Echo",
+            "transport": "streamable_http",
+            "url": url,
+            "enabled": true,
+            "auth_mode": "none",
+            "auth": {}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let server_id = created["id"].as_str().unwrap().to_owned();
+    wait_for_echo_tool(&admin, &cookie, &server_id).await;
+
+    let (status, vmcp) = req_json(
+        &admin,
+        &cookie,
+        "POST",
+        "/api/virtual-mcp",
+        Some(json!({ "slug": "writing", "name": "Writing stack" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {vmcp}");
+    let vmcp_id = vmcp["id"].as_str().unwrap().to_owned();
+    assert_eq!(vmcp["slug"], "writing");
+
+    // Duplicate slug conflicts.
+    let (status, _) = req_json(
+        &admin,
+        &cookie,
+        "POST",
+        "/api/virtual-mcp",
+        Some(json!({ "slug": "writing", "name": "Other" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Include the echo tool; preview shows exactly the VMCP view.
+    let (status, vmcp) = req_json(
+        &admin,
+        &cookie,
+        "PUT",
+        &format!("/api/virtual-mcp/{vmcp_id}/tools"),
+        Some(json!({
+            "tools": [{ "server_id": server_id, "tool_pattern": "echo", "mode": "include" }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {vmcp}");
+    assert_eq!(vmcp["tools"].as_array().unwrap().len(), 1);
+
+    let (status, preview) = req_json(
+        &admin,
+        &cookie,
+        "GET",
+        &format!("/api/virtual-mcp/{vmcp_id}/preview-tools"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {preview}");
+    let preview = preview.as_array().expect("preview-tools is an array");
+    assert_eq!(preview.len(), 1, "preview: {preview:?}");
+    assert_eq!(preview[0]["exposed_name"], "__writing__echo");
+    assert_eq!(preview[0]["server_slug"], "echo1");
+    assert_eq!(preview[0]["tool"], "echo");
+
+    // Excluding the only tool empties the preview.
+    let (status, _) = req_json(
+        &admin,
+        &cookie,
+        "PUT",
+        &format!("/api/virtual-mcp/{vmcp_id}/tools"),
+        Some(json!({
+            "tools": [{ "server_id": server_id, "tool_pattern": "echo", "mode": "exclude" }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, preview) = req_json(
+        &admin,
+        &cookie,
+        "GET",
+        &format!("/api/virtual-mcp/{vmcp_id}/preview-tools"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(preview.as_array().unwrap().len(), 0, "preview: {preview}");
+
+    // Unknown server in a rule is a validation error.
+    let (status, body) = req_json(
+        &admin,
+        &cookie,
+        "PUT",
+        &format!("/api/virtual-mcp/{vmcp_id}/tools"),
+        Some(json!({
+            "tools": [{ "server_id": "missing", "tool_pattern": "echo", "mode": "include" }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+
+    // Update + delete roundtrip.
+    let (status, vmcp) = req_json(
+        &admin,
+        &cookie,
+        "PUT",
+        &format!("/api/virtual-mcp/{vmcp_id}"),
+        Some(json!({ "name": "Renamed stack" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {vmcp}");
+    assert_eq!(vmcp["name"], "Renamed stack");
+
+    let (status, _) = req_json(
+        &admin,
+        &cookie,
+        "DELETE",
+        &format!("/api/virtual-mcp/{vmcp_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = req_json(
+        &admin,
+        &cookie,
+        "GET",
+        &format!("/api/virtual-mcp/{vmcp_id}/preview-tools"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Admin routes stay behind admin session auth.
+#[tokio::test]
+async fn admin_routes_require_session() {
+    let (_dir, _state, admin, _probe) = test_state().await;
+    for uri in ["/api/virtual-keys", "/api/virtual-mcp"] {
+        let resp = admin
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "uri {uri}");
+    }
+}

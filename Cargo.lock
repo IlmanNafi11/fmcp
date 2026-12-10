@@ -705,6 +705,7 @@ version = "0.1.0"
 dependencies = [
  "fmcp-core",
  "fmcp-store",
+ "subtle",
  "tempfile",
  "time",
  "tokio",
@@ -721,6 +722,7 @@ dependencies = [
  "glob",
  "rand 0.9.2",
  "serde",
+ "serde_json",
  "sha2",
  "sqlx",
  "tempfile",

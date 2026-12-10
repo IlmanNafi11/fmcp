@@ -46,6 +46,34 @@ pub fn router(state: AppState) -> Router {
             axum::routing::put(handlers::mcp_servers::update_by_slug),
         )
         .route("/api/catalog", axum::routing::get(handlers::catalog::list))
+        .route(
+            "/api/virtual-keys",
+            axum::routing::get(handlers::virtual_keys::list).post(handlers::virtual_keys::create),
+        )
+        .route(
+            "/api/virtual-keys/{id}",
+            axum::routing::delete(handlers::virtual_keys::revoke),
+        )
+        .route(
+            "/api/virtual-keys/{id}/grants",
+            axum::routing::put(handlers::virtual_keys::set_grants),
+        )
+        .route(
+            "/api/virtual-mcp",
+            axum::routing::get(handlers::virtual_mcp::list).post(handlers::virtual_mcp::create),
+        )
+        .route(
+            "/api/virtual-mcp/{id}",
+            axum::routing::put(handlers::virtual_mcp::update).delete(handlers::virtual_mcp::delete),
+        )
+        .route(
+            "/api/virtual-mcp/{id}/tools",
+            axum::routing::put(handlers::virtual_mcp::set_tools),
+        )
+        .route(
+            "/api/virtual-mcp/{id}/preview-tools",
+            axum::routing::get(handlers::virtual_mcp::preview_tools),
+        )
         .route("/api/me", axum::routing::get(handlers::admin::me))
         .route("/api/logout", axum::routing::post(handlers::admin::logout))
         .with_state(state)

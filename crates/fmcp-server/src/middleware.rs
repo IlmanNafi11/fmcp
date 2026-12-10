@@ -83,6 +83,56 @@ pub fn invalid_credentials() -> ApiError {
     )
 }
 
+/// The single 401 body for every virtual-key authentication failure.
+pub fn invalid_api_key() -> ApiError {
+    ApiError::new(
+        StatusCode::UNAUTHORIZED,
+        "invalid_api_key",
+        "Invalid API key.",
+    )
+}
+
+/// Virtual key resolved from `Authorization: Bearer <token>` or
+/// `x-api-key: <token>`. Both headers present with different values is a
+/// 401; every failure cause shares the identical `invalid_api_key` body.
+#[derive(Debug, Clone)]
+pub struct AuthedVirtualKey(pub fmcp_auth::virtual_key::AuthenticatedKey);
+
+impl FromRequestParts<AppState> for AuthedVirtualKey {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let bearer = parts
+            .headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let api_key = parts
+            .headers
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let token = match (bearer, api_key) {
+            (Some(b), Some(k)) if b != k => return Err(invalid_api_key()),
+            (Some(b), _) => Some(b.to_owned()),
+            (None, Some(k)) => Some(k.to_owned()),
+            (None, None) => None,
+        }
+        .ok_or_else(invalid_api_key)?;
+        match state.virtual_keys.authenticate_key(&token).await {
+            Ok(key) => Ok(AuthedVirtualKey(key)),
+            Err(FmcpError::Auth(_)) => Err(invalid_api_key()),
+            Err(other) => Err(other.into()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

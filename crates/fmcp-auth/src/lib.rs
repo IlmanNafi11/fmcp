@@ -3,6 +3,7 @@
 pub mod password;
 pub mod session;
 pub mod throttle;
+pub mod virtual_key;
 
 use std::time::Duration;
 
