@@ -85,7 +85,7 @@
   - Files: `crates/fmcp-mcp/src/inbound/{mod,handler,sse}.rs`, `crates/fmcp-server/src/lib.rs`
   - Acceptance: `union_lists_only_granted_tools`; `per_slug_lists_vmcp_tools`; `call_unlisted_tool_is_method_not_found` (−32601); `sse_endpoint_event_then_message_works` (event `endpoint` then `message`, POST `?sessionId=`); `sse_disconnect_closes_session` (`sessions_active` → 0 ≤2 s); stateful mode, keep-alive 15 s
   - Verify: `cargo test -p fmcp-mcp --test inbound_http`
-- [ ] T18 Plan-03 Client error abstraction (keyed-token filter)
+- [x] T18 Plan-03 Client error abstraction (keyed-token filter)
   - Depends on: T17
   - Files: `crates/fmcp-server/src/handlers/mcp_errormap.rs`, `crates/fmcp-server/tests/mcp_error_abstraction.rs`
   - Acceptance: 4 categories map to fixed JSON-RPC messages, no `data`, no internal detail; source scan fails if any other module constructs `McpError` on the client path or formats `{e}` into a client message

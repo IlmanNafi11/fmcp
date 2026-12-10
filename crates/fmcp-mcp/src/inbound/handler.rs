@@ -2,9 +2,9 @@
 //! layer-1 cache + resolved scope, routes calls to lazy layer-2 sessions.
 //!
 //! Errors leaving toward the client never carry upstream detail: unlisted
-//! tools are `-32601`; layer-2 failures are logged with detail and mapped
-//! to a fixed `-32603` message per category (full abstraction lands in
-//! T18 alongside its source-scan guard).
+//! tools are `-32601`; layer-2 failures go through `client_rpc_error`
+//! (`inbound::errormap`, plan 03 T18) — the single client-path
+//! constructor, guarded by a source-scan test.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -13,13 +13,14 @@ use fmcp_core::grants::{
     ExposedTool, ToolDef as CoreToolDef, ToolSource, UpstreamTools, visible_tools,
 };
 use rmcp::model::{
-    CallToolRequestParam, CallToolResult, Content, ErrorCode, ErrorData, Implementation,
-    JsonObject, ListToolsResult, PaginatedRequestParam, ServerInfo, Tool,
+    CallToolRequestParam, CallToolResult, Content, ErrorData, Implementation, JsonObject,
+    ListToolsResult, PaginatedRequestParam, ServerInfo, Tool,
 };
 use rmcp::service::RequestContext;
 use rmcp::{Peer, RoleServer, ServerHandler};
 use tokio::sync::Mutex;
 
+use super::errormap::client_rpc_error;
 use super::{InboundDeps, ResolvedScope};
 use crate::connect::{RelayClient, UpstreamConnection};
 use crate::error::UpstreamError;
@@ -295,23 +296,6 @@ where
     }
 }
 
-/// Map a layer-2 failure to the client wire error (T18 owns the full
-/// abstraction + scan guard; messages here already fixed per category).
-fn client_error(e: &UpstreamError) -> ErrorData {
-    let message = match e {
-        UpstreamError::Unavailable(_) => "upstream unavailable",
-        UpstreamError::AuthRequired(_) => "upstream authorization required",
-        UpstreamError::Protocol(_) => "upstream protocol error",
-        UpstreamError::Config(_) => "upstream configuration error",
-    };
-    tracing::warn!(
-        code = e.client_code(),
-        detail = e.detail(),
-        "inbound tool call failed"
-    );
-    ErrorData::new(ErrorCode::INTERNAL_ERROR, message, None)
-}
-
 impl<R> ServerHandler for InboundHandler<R>
 where
     R: ServerRepo,
@@ -412,7 +396,7 @@ where
         .await;
 
         self.relay.forget_request(&request_id).await;
-        let outcome = result.map_err(|e| client_error(&e))?;
+        let outcome = result.map_err(|e| client_rpc_error(&e))?;
         let content: Vec<Content> = outcome
             .content
             .into_iter()

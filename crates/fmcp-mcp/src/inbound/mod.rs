@@ -11,6 +11,7 @@
 //! and cloned per session by the streamable service factory / the SSE
 //! transport loop.
 
+pub mod errormap;
 pub mod handler;
 pub mod sse;
 
