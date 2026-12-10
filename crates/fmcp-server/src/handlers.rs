@@ -4,5 +4,6 @@ pub mod admin;
 pub mod catalog;
 pub mod health;
 pub mod mcp_servers;
+pub mod mount;
 pub mod virtual_keys;
 pub mod virtual_mcp;

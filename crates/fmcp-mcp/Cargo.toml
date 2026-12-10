@@ -32,6 +32,10 @@ rand = { workspace = true }
 # Used by the echo fixture binary (rmcp #[tool] schema derive) and its anyhow usage.
 schemars = "=1.2.3"
 anyhow = "=1.0.104"
+futures-util = "=0.3.34"
+bytes = "=1.12.2"
+tokio-stream = "=0.1.19"
+uuid = { workspace = true }
 
 [dev-dependencies]
 tracing-subscriber = { workspace = true }
@@ -40,4 +44,7 @@ sqlx = { workspace = true }
 tempfile = { workspace = true }
 # In-process upstream fixture (src/fixture.rs) for integration tests.
 axum = { workspace = true }
+fmcp-auth = { path = "../fmcp-auth" }
+bytes = "=1.12.2"
+futures-util = "=0.3.34"
 tokio-util = { workspace = true }

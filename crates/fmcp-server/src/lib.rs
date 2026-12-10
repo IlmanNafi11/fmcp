@@ -76,5 +76,9 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/me", axum::routing::get(handlers::admin::me))
         .route("/api/logout", axum::routing::post(handlers::admin::logout))
+        .nest_service(
+            "/mcp",
+            handlers::mount::inbound_router(state.clone(), handlers::mount::new_sessions_active()),
+        )
         .with_state(state)
 }

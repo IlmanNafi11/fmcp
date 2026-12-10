@@ -737,8 +737,11 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "bytes",
+ "fmcp-auth",
  "fmcp-core",
  "fmcp-store",
+ "futures-util",
  "oauth2",
  "rand 0.9.2",
  "reqwest",
@@ -751,9 +754,11 @@ dependencies = [
  "thiserror 2.0.17",
  "time",
  "tokio",
+ "tokio-stream",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -761,11 +766,14 @@ name = "fmcp-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "bytes",
  "fmcp-auth",
  "fmcp-core",
  "fmcp-mcp",
  "fmcp-store",
+ "futures-util",
  "http-body-util",
+ "reqwest",
  "serde",
  "serde_json",
  "sqlx",

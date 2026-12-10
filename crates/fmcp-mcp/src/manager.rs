@@ -161,6 +161,12 @@ impl<R: ServerRepo> UpstreamManager<R> {
             .ok_or_else(|| FmcpError::NotFound(format!("mcp server {server_id}")))
     }
 
+    /// Full record for the inbound handler (slug needed for exposed
+    /// names); `None` when the server is unknown.
+    pub async fn record(&self, server_id: &str) -> Option<McpServerRecord> {
+        self.repo.get(server_id).await.ok().flatten()
+    }
+
     async fn spawn_supervisor(
         &self,
         rec: &McpServerRecord,

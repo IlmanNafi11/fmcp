@@ -1,0 +1,229 @@
+//! Legacy SSE inbound (protocol 2024-11-05): `GET <base>/sse` opens a
+//! stream whose first event is `endpoint` with the POST URL; client
+//! messages go to `POST <base>/messages?sessionId=<id>`; server messages
+//! return as `event: message` on the GET stream.
+//!
+//! Implemented directly on [`SinkStreamTransport`] rather than rmcp's
+//! `SseServer`: that transport binds its own listener, while FMCP mounts
+//! inbound routes on the shared axum app (auth middleware included).
+//! Disconnect detection: a watcher on the to-client sender's `closed()`
+//! removes the session row, ending the transport stream, which ends the
+//! service loop and closes the handler's layer-2 sessions.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::routing::{get, post};
+use futures_util::{Sink, StreamExt};
+use rmcp::ServiceExt;
+use rmcp::model::ClientJsonRpcMessage;
+use rmcp::service::TxJsonRpcMessage;
+use rmcp::transport::sink_stream::SinkStreamTransport;
+use serde::Deserialize;
+use tokio::sync::{Mutex, mpsc};
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::PollSender;
+use uuid::Uuid;
+
+use super::handler::InboundHandler;
+use super::{InboundDeps, ResolvedScope};
+use crate::manager::{ServerRepo, UpstreamManager};
+
+type RoleServerRx = ClientJsonRpcMessage;
+type SessionTx = mpsc::Sender<RoleServerRx>;
+
+/// Dependencies for the legacy SSE transport.
+// Clone impl is manual below (derived would require `R: Clone`).
+pub struct SseInboundDeps<R: ServerRepo> {
+    pub upstreams: Arc<UpstreamManager<R>>,
+    pub scope: ResolvedScope,
+    pub sessions_active: Arc<AtomicUsize>,
+}
+
+impl<R: ServerRepo> Clone for SseInboundDeps<R> {
+    fn clone(&self) -> Self {
+        Self {
+            upstreams: self.upstreams.clone(),
+            scope: self.scope.clone(),
+            sessions_active: self.sessions_active.clone(),
+        }
+    }
+}
+
+// Clone impl is manual (derived would require `R: Clone`).
+struct SseState<R: ServerRepo> {
+    deps: SseInboundDeps<R>,
+    /// Mount prefix (`/mcp` union, `/mcp/<slug>` per-slug).
+    base: String,
+    sessions: Arc<Mutex<HashMap<String, SessionTx>>>,
+}
+
+impl<R: ServerRepo> Clone for SseState<R> {
+    fn clone(&self) -> Self {
+        Self {
+            deps: self.deps.clone(),
+            base: self.base.clone(),
+            sessions: self.sessions.clone(),
+        }
+    }
+}
+
+// (SseState Clone above is manual because the derived bound would
+// require `R: Clone`; SseInboundDeps keeps its derived Clone.)
+
+/// same scope; each `GET …/sse` gets a fresh handler.
+pub struct SseInbound<R: ServerRepo> {
+    state: SseState<R>,
+}
+
+impl<R: ServerRepo> SseInbound<R> {
+    pub fn new(deps: SseInboundDeps<R>, base: impl Into<String>) -> Self {
+        Self {
+            state: SseState {
+                deps,
+                base: base.into(),
+                sessions: Arc::new(Mutex::new(HashMap::new())),
+            },
+        }
+    }
+
+    /// Routes: `GET {base}/sse`, `POST {base}/messages?sessionId=…`.
+    pub fn router(&self) -> Router {
+        let inner = Router::new()
+            .route("/sse", get(sse_get::<R>))
+            .route("/messages", post(sse_post::<R>))
+            .with_state(self.state.clone());
+        Router::new().nest(&self.state.base.clone(), inner)
+    }
+
+    /// Routes with absolute paths (`{prefix}/sse`, `{prefix}/messages`)
+    /// for merging into a larger router that owns middleware layering.
+    pub fn routes_at(&self, prefix: &str) -> Router {
+        Router::new()
+            .route(&format!("{prefix}/sse"), get(sse_get::<R>))
+            .route(&format!("{prefix}/messages"), post(sse_post::<R>))
+            .with_state(self.state.clone())
+    }
+
+    fn handler(&self) -> InboundHandler<R> {
+        let deps = InboundDeps {
+            upstreams: self.state.deps.upstreams.clone(),
+            grants: self.state.deps.scope.grants().to_vec(),
+            vmcp_rules: self.state.deps.scope.rules().to_vec(),
+            scope: self.state.deps.scope.clone(),
+            sessions_active: Some(self.state.deps.sessions_active.clone()),
+            slug: None,
+        };
+        InboundHandler::new(deps)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionQuery {
+    #[serde(alias = "sessionId")]
+    session_id: String,
+}
+
+async fn sse_get<R: ServerRepo>(
+    State(state): State<SseState<R>>,
+    parts: axum::http::request::Parts,
+) -> axum::response::Response {
+    let inbound = SseInbound {
+        state: state.clone(),
+    };
+    let handler = inbound.handler();
+    // Middleware-resolved scope (fmcp-server) overrides the static one.
+    if let Some(scope) = parts.extensions.get::<ResolvedScope>().cloned() {
+        handler.relay().set_scope(scope).await;
+    }
+    handler.relay().mark_active();
+
+    let session_id = Uuid::new_v4().to_string();
+    let (client_tx, client_rx) = mpsc::channel::<RoleServerRx>(64);
+    let (server_tx, server_rx) = mpsc::channel::<TxJsonRpcMessage<rmcp::RoleServer>>(64);
+
+    state
+        .sessions
+        .lock()
+        .await
+        .insert(session_id.clone(), client_tx);
+
+    let sessions = state.sessions.clone();
+    let sid_for_cleanup = session_id.clone();
+    let endpoint = format!("{}/messages?sessionId={session_id}", state.base);
+
+    // Disconnect watcher: fires when axum drops the GET body (receiver
+    // gone). Removing the session row drops the client sender, which
+    // ends the transport stream and the service loop.
+    let watch_tx = server_tx.clone();
+    let sessions_watch = sessions.clone();
+    let sid_watch = session_id.clone();
+    tokio::spawn(async move {
+        watch_tx.closed().await;
+        sessions_watch.lock().await.remove(&sid_watch);
+    });
+
+    // Serve the MCP session over the (sink, stream) pair.
+    let handler_for_spawn = handler.clone();
+    tokio::spawn(async move {
+        let sink = PollSender::new(server_tx);
+        let transport = SinkStreamTransport::new(sink, ReceiverStream::new(client_rx));
+        match handler_for_spawn.clone().serve(transport).await {
+            Ok(running) => {
+                let _ = running.waiting().await;
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "sse inbound session ended");
+            }
+        }
+        handler_for_spawn.close().await;
+        sessions.lock().await.remove(&sid_for_cleanup);
+    });
+
+    let stream = futures_util::stream::once(futures_util::future::ok(
+        Event::default().event("endpoint").data(endpoint),
+    ))
+    .chain(ReceiverStream::new(server_rx).map(|msg| {
+        let data = serde_json::to_string(&msg).unwrap_or_default();
+        Ok::<Event, std::io::Error>(Event::default().event("message").data(data))
+    }));
+
+    Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("ping"),
+        )
+        .into_response()
+}
+
+async fn sse_post<R: ServerRepo>(
+    State(state): State<SseState<R>>,
+    Query(q): Query<SessionQuery>,
+    axum::Json(message): axum::Json<ClientJsonRpcMessage>,
+) -> StatusCode {
+    let tx = {
+        let guard = state.sessions.lock().await;
+        guard.get(&q.session_id).cloned()
+    };
+    let Some(tx) = tx else {
+        return StatusCode::NOT_FOUND;
+    };
+    // `ClientJsonRpcMessage` is `RxJsonRpcMessage<RoleServer>` by alias.
+    match tx.send(message).await {
+        Ok(()) => StatusCode::ACCEPTED,
+        Err(_) => StatusCode::GONE,
+    }
+}
+
+// Keep `Sink` in scope for `PollSender`'s trait bounds at the transport
+// construction site.
+#[allow(dead_code)]
+fn _sink_marker<S: Sink<TxJsonRpcMessage<rmcp::RoleServer>>>(_: &S) {}

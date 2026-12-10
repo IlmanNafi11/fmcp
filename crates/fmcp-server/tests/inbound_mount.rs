@@ -1,0 +1,382 @@
+//! Inbound mount E2E (plan 03 T17): full `fmcp-server` router on a real
+//! socket — virtual-key middleware (401 without/with bad token), union
+//! streamable `tools/list` filtered by grants, per-slug 403 without a
+//! VMCP grant, legacy SSE endpoint flow.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use fmcp_core::config::Config;
+use fmcp_core::crypto::Crypto;
+use fmcp_mcp::fixture::spawn_echo_http;
+use fmcp_server::{AppStateBuilder, router};
+use fmcp_store::Store;
+use fmcp_store::r#virtual::{
+    Grant, GrantMode, GrantTarget, NewKey, NewVmcp, RuleMode, VirtualRepo, VmcpToolRule,
+};
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+const PROTO: &str = "2025-03-26";
+const ACCEPT: &str = "application/json, text/event-stream";
+
+#[allow(dead_code)]
+struct Fx {
+    _dir: tempfile::TempDir,
+    base: String,
+    token: String,
+    token_vmcp: String,
+    state: fmcp_server::AppState,
+}
+
+async fn fixture() -> Fx {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config::from_parts(None, &[]).unwrap();
+    let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());
+    let store = Store::open(&dir.path().join("fmcp.sqlite")).await.unwrap();
+    let state = AppStateBuilder::new()
+        .config(Arc::new(cfg))
+        .crypto(crypto.clone())
+        .store(store)
+        .build()
+        .unwrap();
+
+    let url = spawn_echo_http(CancellationToken::new(), None).await;
+    let registry = state.mcp_servers_repo();
+    let rec = fmcp_mcp::types::McpServerRecord {
+        id: "srv-echo1".into(),
+        slug: "echo1".into(),
+        name: "Echo1".into(),
+        transport: fmcp_mcp::types::Transport::StreamableHttp,
+        url: Some(url),
+        command: None,
+        args: vec![],
+        env: Default::default(),
+        auth_mode: fmcp_mcp::types::AuthMode::None,
+        auth_config: Default::default(),
+        enabled: true,
+        created_at: "2026-12-09T00:00:00Z".into(),
+        updated_at: "2026-12-09T00:00:00Z".into(),
+        verified_at: None,
+    };
+    registry.insert(&rec).await.unwrap();
+    let ct = CancellationToken::new();
+    state.upstreams.start_all(ct.clone()).await;
+    // Wait for tool cache.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if state
+            .upstreams
+            .tools(&rec.id)
+            .is_some_and(|s| !s.tools.is_empty())
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "tools never cached");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let vrepo = VirtualRepo::new(state.store.pool().clone());
+    let (key, token) = vrepo
+        .create_key(&NewKey {
+            name: "direct".into(),
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+    vrepo
+        .set_grants(
+            &key.id,
+            &[Grant {
+                target: GrantTarget::Server(rec.id.clone()),
+                tool_pattern: None,
+                mode: GrantMode::All,
+            }],
+        )
+        .await
+        .unwrap();
+
+    let vmcp = vrepo
+        .create_vmcp(&NewVmcp {
+            slug: "writing".into(),
+            name: "Writing".into(),
+            description: None,
+        })
+        .await
+        .unwrap();
+    vrepo
+        .set_vmcp_tools(
+            &vmcp.id,
+            &[VmcpToolRule {
+                server_id: rec.id.clone(),
+                tool_pattern: "echo".into(),
+                mode: RuleMode::Include,
+            }],
+        )
+        .await
+        .unwrap();
+
+    let (key2, token_vmcp) = vrepo
+        .create_key(&NewKey {
+            name: "vmcp".into(),
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+    vrepo
+        .set_grants(
+            &key2.id,
+            &[Grant {
+                target: GrantTarget::Vmcp(vmcp.id.clone()),
+                tool_pattern: None,
+                mode: GrantMode::All,
+            }],
+        )
+        .await
+        .unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(state.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move { ct.cancelled_owned().await })
+            .await;
+    });
+
+    Fx {
+        _dir: dir,
+        base: format!("http://{addr}"),
+        token,
+        token_vmcp,
+        state,
+    }
+}
+
+async fn post_rpc(
+    client: &reqwest::Client,
+    url: &str,
+    token: Option<&str>,
+    body: &Value,
+    session: Option<&str>,
+) -> (u16, Option<String>, Vec<Value>, String) {
+    let mut req = client
+        .post(url)
+        .header("content-type", "application/json")
+        .header("accept", ACCEPT)
+        .body(body.to_string());
+    if let Some(t) = token {
+        req = req.header("authorization", format!("Bearer {t}"));
+    }
+    if let Some(s) = session {
+        req = req.header("mcp-session-id", s);
+    }
+    let resp = req.send().await.unwrap();
+    let status = resp.status().as_u16();
+    let sid = resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let text = resp.text().await.unwrap_or_default();
+    let mut datas = Vec::new();
+    for line in text.lines() {
+        if let Some(d) = line.strip_prefix("data:")
+            && let Ok(v) = serde_json::from_str(d.trim())
+        {
+            datas.push(v);
+        }
+    }
+    (status, sid, datas, text)
+}
+
+fn init_body(id: u64) -> Value {
+    json!({
+        "jsonrpc": "2.0", "id": id, "method": "initialize",
+        "params": {
+            "protocolVersion": PROTO, "capabilities": {},
+            "clientInfo": {"name": "mount-test", "version": "0"}
+        }
+    })
+}
+
+#[tokio::test]
+async fn union_requires_key_and_filters_tools() {
+    let fx = fixture().await;
+    let client = reqwest::Client::new();
+    let url = format!("{}/mcp", fx.base);
+
+    // No token → 401 invalid_api_key.
+    let (status, _, _, text) = post_rpc(&client, &url, None, &init_body(1), None).await;
+    assert_eq!(status, 401, "no token: {text}");
+    assert!(text.contains("invalid_api_key"), "body: {text}");
+
+    // Bad token → 401.
+    let (status, _, _, _) = post_rpc(&client, &url, Some("fmk_bogus"), &init_body(1), None).await;
+    assert_eq!(status, 401);
+
+    // Valid token → initialize + tools/list shows only the granted tool.
+    let (status, sid, datas, _) =
+        post_rpc(&client, &url, Some(&fx.token), &init_body(1), None).await;
+    assert_eq!(status, 200, "init: {datas:?}");
+    let sid = sid.expect("session id");
+    assert!(
+        datas[0]["result"]["serverInfo"]["name"] == "fmcp",
+        "{datas:?}"
+    );
+    let (status, _, _, _) = post_rpc(
+        &client,
+        &url,
+        Some(&fx.token),
+        &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        Some(&sid),
+    )
+    .await;
+    assert_eq!(status, 202);
+    let (_, _, datas, _) = post_rpc(
+        &client,
+        &url,
+        Some(&fx.token),
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+        Some(&sid),
+    )
+    .await;
+    let names: Vec<&str> = datas[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(names, vec!["__echo1__echo"], "union list: {datas:?}");
+
+    // Granted call works through the mount.
+    let (_, _, datas, _) = post_rpc(
+        &client,
+        &url,
+        Some(&fx.token),
+        &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "__echo1__echo", "arguments": {"text": "yo"}}}),
+        Some(&sid),
+    )
+    .await;
+    assert_eq!(datas[0]["result"]["content"][0]["text"], "yo", "{datas:?}");
+}
+
+#[tokio::test]
+async fn per_slug_requires_vmcp_grant() {
+    let fx = fixture().await;
+    let client = reqwest::Client::new();
+    let url = format!("{}/mcp/writing", fx.base);
+
+    // Direct-server key has no VMCP grant → 403.
+    let (status, _, _, _) = post_rpc(&client, &url, Some(&fx.token), &init_body(1), None).await;
+    assert_eq!(status, 403, "ungranted slug must 403");
+
+    // VMCP-granted key → initialize + list shows the VMCP view.
+    let (status, sid, _, _) =
+        post_rpc(&client, &url, Some(&fx.token_vmcp), &init_body(1), None).await;
+    assert_eq!(status, 200);
+    let sid = sid.expect("session id");
+    let _ = post_rpc(
+        &client,
+        &url,
+        Some(&fx.token_vmcp),
+        &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        Some(&sid),
+    )
+    .await;
+    let (_, _, datas, _) = post_rpc(
+        &client,
+        &url,
+        Some(&fx.token_vmcp),
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+        Some(&sid),
+    )
+    .await;
+    let names: Vec<&str> = datas[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(names, vec!["__writing__echo"], "slug list: {datas:?}");
+}
+
+#[tokio::test]
+async fn sse_union_endpoint_flow() {
+    let fx = fixture().await;
+    let client = reqwest::Client::new();
+    let sse_url = format!("{}/mcp/sse", fx.base);
+
+    // Unauthenticated SSE GET → 401.
+    let resp = client
+        .get(&sse_url)
+        .header("accept", "text/event-stream")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 401);
+
+    let resp = client
+        .get(&sse_url)
+        .header("accept", "text/event-stream")
+        .header("authorization", format!("Bearer {}", fx.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let mut stream = Box::pin(resp.bytes_stream());
+    let mut buf = String::new();
+    let endpoint = read_until(&mut stream, &mut buf, "endpoint").await;
+    let endpoint = endpoint.trim().to_owned();
+    assert!(
+        endpoint.starts_with("/mcp/messages"),
+        "endpoint: {endpoint}"
+    );
+
+    let r = client
+        .post(format!("{}{endpoint}", fx.base))
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {}", fx.token))
+        .body(init_body(1).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 202, "init POST");
+    let data = read_until(&mut stream, &mut buf, "protocolVersion").await;
+    let v: Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(v["id"], 1);
+}
+
+async fn read_until(
+    stream: &mut (impl futures_util::StreamExt<Item = reqwest::Result<bytes::Bytes>> + Unpin),
+    buf: &mut String,
+    needle: &str,
+) -> String {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        // Return the first `data:` payload whose event block mentions
+        // `needle` (either the event name or the payload itself).
+        let mut event = String::new();
+        for line in buf.lines() {
+            if let Some(e) = line.strip_prefix("event:") {
+                event = e.trim().to_owned();
+            } else if let Some(d) = line.strip_prefix("data:") {
+                let d = d.trim();
+                if event == needle || d.contains(needle) {
+                    return d.to_owned();
+                }
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "never saw {needle}; buf={buf:?}"
+        );
+        match tokio::time::timeout(Duration::from_millis(500), stream.next()).await {
+            Ok(Some(Ok(chunk))) => buf.push_str(&String::from_utf8_lossy(&chunk)),
+            Ok(Some(Err(e))) => panic!("stream error: {e}"),
+            Ok(None) => panic!("stream ended"),
+            Err(_) => {}
+        }
+    }
+}
