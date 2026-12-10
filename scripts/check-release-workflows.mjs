@@ -1,0 +1,89 @@
+#!/usr/bin/env node
+// T29 (plan 04 Task 7) structure guard: the beta/stable release pipelines
+// and their runbook must keep the properties SPEC success criterion 7 and
+// plan 04 Task 7 require. Pure text checks (no YAML parser dep), scoped
+// to the properties that matter; `actionlint` gates full syntax in CI.
+// Run: node scripts/check-release-workflows.mjs
+import { readFileSync } from "node:fs";
+
+const failures = [];
+const check = (ok, msg) => {
+  if (!ok) failures.push(msg);
+};
+const load = (p) => {
+  try {
+    return readFileSync(p, "utf8");
+  } catch {
+    failures.push(`missing file: ${p}`);
+    return "";
+  }
+};
+const lines = (s) => s.split("\n").map((l) => l.trim());
+
+const release = load(".github/workflows/release.yml");
+const docker = load(".github/workflows/docker.yml");
+const doc = load("docs/release.md");
+const rl = lines(release);
+const dl = lines(docker);
+
+// No unpinned third-party actions in the new workflows (exact tags only).
+// dtolnay/rust-toolchain@stable is branch-pinned by design (see ci.yml).
+const PIN_EXEMPT = new Set(["dtolnay/rust-toolchain@stable"]);
+for (const [name, ls] of [
+  [".github/workflows/release.yml", rl],
+  [".github/workflows/docker.yml", dl],
+]) {
+  for (const l of ls) {
+    const m = l.match(/uses:\s*([^\s#]+)/);
+    if (m && !PIN_EXEMPT.has(m[1]) && !/@v\d+\.\d+\.\d+$/.test(m[1])) {
+      failures.push(`${name}: unpinned action '${m[1]}' (exact @vX.Y.Z required)`);
+    }
+  }
+}
+
+// release.yml — triggers: staging → beta; main / v* tag → stable.
+check(rl.includes("branches: [staging, main]"), "release.yml: must trigger on push to staging (beta) and main (stable)");
+check(rl.includes("tags: ['v*']"), "release.yml: must trigger on tags v* (stable)");
+check(rl.includes("channel: ${{ (github.ref_type == 'tag' || github.ref_name == 'main') && 'stable' || 'beta' }}"),
+  "release.yml: must derive channel stable/beta from ref");
+check(rl.includes("if: needs.vars.outputs.channel == 'stable'"),
+  "release.yml: GitHub Release step must be gated to stable only");
+check(release.includes("gh release create") || release.includes("action-gh-release"),
+  "release.yml: stable must create a GitHub Release");
+check(release.includes("sha256sum"), "release.yml: must publish sha256 checksums");
+check(release.includes("binaries-${{ matrix.target }}") || release.includes("binaries-${{matrix.target}}"),
+  "release.yml: must upload per-target binary artifacts");
+check(release.includes("x86_64-unknown-linux-musl") && release.includes("aarch64-unknown-linux-musl"),
+  "release.yml: beta/stable must build musl x86_64 + aarch64");
+// Gate: builds reuse the check:* gates before packaging.
+for (const gate of ["npm run check:fast", "npm run check:task"]) {
+  check(release.includes(gate), `release.yml: must gate on '${gate}'`);
+}
+check(release.includes("embed-ui"), "release.yml: binaries must embed the UI (--features embed-ui)");
+check(release.includes("setup-node") && release.includes("npm ci"),
+  "release.yml: must build the UI with npm ci before embedding");
+
+// docker.yml — GHCR publish: beta from staging; stable + version from main/tag.
+check(dl.includes("branches: [staging, main]"), "docker.yml: must trigger on push to staging (beta) and main (stable)");
+check(dl.includes("tags: ['v*']"), "docker.yml: must trigger on tags v* (versioned image)");
+check(docker.includes("ghcr.io"), "docker.yml: must publish to GHCR (ghcr.io)");
+check(docker.includes("docker/login-action") || docker.includes("login-action"),
+  "docker.yml: must log in to GHCR before push");
+check(docker.includes("type=raw,value=beta,enable=${{ github.ref_name == 'staging' }}"),
+  "docker.yml: staging push must tag image 'beta'");
+check(docker.includes("type=raw,value=stable,enable=${{ github.ref_type == 'tag' || github.ref_name == 'main' }}"),
+  "docker.yml: main push / v* tag must tag image 'stable'");
+check(docker.includes("type=semver,pattern={{version}}"),
+  "docker.yml: v* tag must also tag the image with the version");
+
+// docs/release.md — the runbook T29 acceptance names.
+for (const needle of ["staging", "beta", "stable", "vX.Y.Z", "GHCR", "breaking"]) {
+  check(doc.toLowerCase().includes(needle.toLowerCase()), `docs/release.md: must document '${needle}'`);
+}
+
+if (failures.length > 0) {
+  console.error(`release workflow check FAILED (${failures.length}):`);
+  for (const f of failures) console.error(`  - ${f}`);
+  process.exit(1);
+}
+console.log("release workflow check ok: release.yml + docker.yml + docs/release.md");

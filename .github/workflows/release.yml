@@ -1,0 +1,149 @@
+name: Release
+
+# Beta/stable binary pipeline (plan 04 Task 7 / T29):
+#   push to staging            -> beta binaries (musl x86_64 + aarch64)
+#   push to main or tag v*     -> stable binaries + GitHub Release + checksums
+# Docker images are published separately by docker.yml (same triggers).
+# One reusable `build` job derives the channel from the ref; matrix builds
+# one musl target per runner. See docs/release.md for the runbook.
+
+on:
+  push:
+    branches: [staging, main]
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  vars:
+    runs-on: ubuntu-latest
+    outputs:
+      channel: ${{ (github.ref_type == 'tag' || github.ref_name == 'main') && 'stable' || 'beta' }}
+    steps:
+      - run: 'true'
+
+  gate:
+    needs: vars
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2.7.8
+      - uses: actions/setup-node@v4.1.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Install tools (mise)
+        run: |
+          curl https://mise.run | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          mise install
+      - name: Fast gate (fmt, clippy, semgrep, gitleaks)
+        run: mise exec -- npm run check:fast
+      - name: UI build (needed by embed tests)
+        working-directory: ui
+        run: npm ci && npm run build
+      - name: Task gate (fast + workspace tests)
+        run: mise exec -- npm run check:task
+
+  build:
+    needs: [vars, gate]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2.7.8
+        with:
+          key: ${{ matrix.target }}
+      - uses: actions/setup-node@v4.1.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Install cross linker (aarch64)
+        if: matrix.target == 'aarch64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: Build UI (embedded into the binary)
+        working-directory: ui
+        run: npm ci && npm run build
+      - name: Build release binary (musl, embedded UI)
+        run: |
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
+            echo 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc' >> "$GITHUB_ENV"
+          fi
+          cargo build --release -p fmcp --features embed-ui --target ${{ matrix.target }}
+      - name: Stage artifact (<100 MB, checksums attached)
+        run: |
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/fmcp dist/fmcp-${{ matrix.target }}
+          chmod +x dist/fmcp-${{ matrix.target }}
+          (cd dist && sha256sum fmcp-${{ matrix.target }} > fmcp-${{ matrix.target }}.sha256)
+          ls -lh dist
+      - uses: actions/upload-artifact@v4.6.0
+        with:
+          name: binaries-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: [vars, build]
+    if: needs.vars.outputs.channel == 'stable'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.2.2
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4.1.8
+        with:
+          pattern: binaries-*
+          merge-multiple: true
+          path: dist
+      - name: Verify checksums
+        working-directory: dist
+        run: sha256sum -c *.sha256
+      - name: Resolve version (tag vX.Y.Z, else workspace version)
+        id: version
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "version=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=$(grep -m1 '^version = ' Cargo.toml | sed 's/.*\"\(.*\)\".*/v\1/')" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Changelog since previous tag (commit subjects)
+        run: |
+          prev=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
+          if [ -n "$prev" ] && [ "$prev" != "${{ github.ref_name }}" ]; then
+            git log --oneline "$prev..HEAD" > changelog.txt
+          else
+            git log --oneline -20 > changelog.txt
+          fi
+          cat changelog.txt
+      - name: Attach binaries to the GitHub Release
+        run: |
+          if git rev-parse "${{ steps.version.outputs.version }}" >/dev/null 2>&1; then
+            gh release upload "${{ steps.version.outputs.version }}" dist/* --clobber
+          else
+            gh release create "${{ steps.version.outputs.version }}" dist/* \
+              --title "${{ steps.version.outputs.version }}" \
+              --notes-file changelog.txt
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

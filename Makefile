@@ -48,8 +48,9 @@ docker: docker-build
 docker-build:
 	docker build -t $(IMAGE) .
 
-# Release prep lands in T29 (release pipeline); print the gate instead
-# of inventing a release flow here.
+# Release prep: beta/stable pipelines live in
+# .github/workflows/release.yml + docker.yml (see docs/release.md);
+# this target is the local pre-tag gate.
 release:
-	@echo "release: see docs release pipeline (T29); gate = check:full + tag"
+	@echo "release: pipelines in .github/workflows/release.yml + docker.yml; see docs/release.md"
 	$(MISE) npm run check:full

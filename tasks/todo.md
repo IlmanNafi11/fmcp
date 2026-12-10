@@ -140,11 +140,12 @@
   - Files: `Dockerfile`, `.dockerignore`, `docker/entrypoint.sh`, `Makefile`
   - Acceptance: multi-stage musl build; first `docker run` creates DB + secret in `/data` volume; `/health` 200 ≤10 s
   - Verify: `make docker-build`; `docker run` + curl
-- [ ] T29 Plan-04 Release pipeline (beta/stable)
+- [x] T29 Plan-04 Release pipeline (beta/stable)
   - Depends on: T28
   - Files: `.github/workflows/release.yml`, `docker.yml`, `docs/release.md`
   - Acceptance: push staging → beta binaries + docker; push main / tag `v*` → stable + GHCR + GitHub Release with changelog; checksums attached
   - Verify: actionlint or manual review; dry-run docker build from T28
+  - Notes: actionlint 1.7.7 clean (0 errors); structure guarded by `scripts/check-release-workflows.mjs` (RED first, 30 failures → GREEN); pinned action tags verified to exist via GitHub API; Docker build itself not re-run locally (no docker binary in this env — covered by T28's verified image and CI's build-push).
 - [ ] T30 Plan-04 Final V1 acceptance checklist
   - Depends on: T24, T25, T26, T29
   - Files: `docs/manual/acceptance-final.md`
