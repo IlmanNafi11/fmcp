@@ -45,6 +45,8 @@ oauth2 = { version = "=5.0.0", default-features = false, features = ["reqwest", 
 # Dev-only
 tempfile = "=3.24.0"
 tower = { version = "=0.5.2", features = ["util"] }
+# Bench-only (plan 03 task 9): proxy-overhead measurement.
+criterion = "=0.8.2"
 assert_cmd = "=2.2.0"
 
 [profile.release]

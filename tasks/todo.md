@@ -105,9 +105,9 @@
   - Files: `crates/fmcp/tests/acceptance_v1.rs`, `docs/manual/acceptance-v1.md`
   - Acceptance: 2 upstream echo mocks; keyed grant to one; union `tools/list` only granted; granted call succeeds, non-granted call → −32601; per-slug include-subset honored
   - Verify: `cargo test --workspace` full green; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo fmt --all -- --check`
-- [ ] T22 Plan-03 Benchmark — proxy overhead
+- [x] T22 Plan-03 Benchmark — proxy overhead
   - Depends on: T11, T17
-  - Files: `crates/fmcp-mcp/benches/proxy_overhead.rs`, `Cargo.toml` (bench target), `README.md`
+  - Files: `crates/fmcp-mcp/benches/proxy_overhead.rs`, `Cargo.toml` (criterion dev-dep), `README.md`
   - Acceptance: mean < 2 ms over layer-2 `session()+call_tool` path with in-process echo; README records date/commit/median/mean
   - Verify: `cargo bench -p fmcp-mcp --bench proxy_overhead`
 - [ ] T23 Plan-04 UI scaffold + auth flow

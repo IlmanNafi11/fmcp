@@ -24,6 +24,26 @@ npm run check:full   # check:task + cargo deny check + osv-scanner
 Architecture rule: `rmcp` usage is confined to the `fmcp-mcp` crate (enforced by
 `scripts/check-arch.sh` and `deny.toml` at review time).
 
+## Proxy overhead benchmark
+
+`crates/fmcp-mcp/benches/proxy_overhead.rs` measures layer-2 forwarding
+(`UpstreamManager::session()` + `call_tool`) against a direct connector
+connection to the same in-process echo upstream, with matched session
+lifecycles. Overhead = mean(layer2) − mean(direct) per pair; criterion
+defaults per plan 03 (sample 100, warmup 1 s, measurement 10 s).
+
+| Date | Commit | Pair | Mean (layer-2 − direct) | Median (layer-2 − direct) |
+|------|--------|------|--------------------------|----------------------------|
+| 2026-12-10 | `129cc87` | reused session, `call_tool` only | −0.06 ms | −0.05 ms |
+| 2026-12-10 | `129cc87` | fresh session + `call_tool` + close | +1.56 ms | +0.23 ms |
+
+Accepted: overhead mean < 2 ms (margin under the < 5 ms p99 spec target).
+Raw means (direct_reused 41.15 ms, layer2_reused 41.09 ms,
+direct_fresh 25.73 ms, layer2_fresh 27.30 ms) include a common-mode
+~40 ms delayed-ACK stall on reused loopback connections (rmcp SSE
+transport, present on both sides); it cancels in the subtraction.
+Reproduce: `mise exec -- cargo bench -p fmcp-mcp --bench proxy_overhead`.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

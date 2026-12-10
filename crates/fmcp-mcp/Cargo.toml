@@ -37,6 +37,10 @@ bytes = "=1.12.2"
 tokio-stream = "=0.1.19"
 uuid = { workspace = true }
 
+[[bench]]
+name = "proxy_overhead"
+harness = false
+
 [dev-dependencies]
 tracing-subscriber = { workspace = true }
 fmcp-store = { workspace = true }
@@ -48,3 +52,4 @@ fmcp-auth = { path = "../fmcp-auth" }
 bytes = "=1.12.2"
 futures-util = "=0.3.34"
 tokio-util = { workspace = true }
+criterion = { workspace = true }
