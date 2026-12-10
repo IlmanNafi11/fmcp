@@ -70,7 +70,7 @@
   - Files: `crates/fmcp-store/migrations/0006_virtual_mcp.sql`, `0007_virtual_keys.sql`, `crates/fmcp-store/src/virtual.rs`
   - Acceptance: FK cascade on VMCP/server delete; key create returns 47-char `fmk_` token once and DB stores hash only; `get_key_by_token_hash` finds; revoke keeps record with `revoked_at`; grants unique per (key,target,pattern,mode)
   - Verify: `cargo test -p fmcp-store virtual`
-- [ ] T15 Plan-03 Pure matcher + tool view resolution
+- [x] T15 Plan-03 Pure matcher + tool view resolution
   - Depends on: T14 (types), T1
   - Files: `crates/fmcp-core/src/grants.rs`, `crates/fmcp-core/Cargo.toml` (add `glob`)
   - Acceptance: table-driven cases for grants/VMCP rules; `exclude_never_hidden_by_key_grant`; `direct_grant_is_union`; `include_beats_exclude`; `escaped_names_roundtrip` (`__x` → `_u_x` → parse back)
