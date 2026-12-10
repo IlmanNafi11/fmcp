@@ -759,6 +759,7 @@ dependencies = [
  "axum",
  "fmcp-auth",
  "fmcp-core",
+ "fmcp-mcp",
  "fmcp-store",
  "http-body-util",
  "serde",
@@ -768,8 +769,10 @@ dependencies = [
  "thiserror 2.0.17",
  "time",
  "tokio",
+ "tokio-util",
  "tower",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

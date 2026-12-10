@@ -11,6 +11,7 @@ use fmcp_auth::{AuthService, LoginThrottle};
 use fmcp_core::config::Config;
 use fmcp_core::crypto::Crypto;
 use fmcp_core::error::FmcpError;
+use fmcp_mcp::manager::UpstreamManager;
 use fmcp_store::Store;
 
 /// Session cookie name (spec: normative decision 1).
@@ -28,9 +29,25 @@ pub struct AppState {
     pub auth: Arc<AuthService>,
     pub crypto: Arc<Crypto>,
     pub cfg: Arc<Config>,
+    /// Upstream supervisor: connection lifecycle, statuses, tool cache.
+    pub upstreams: Arc<UpstreamManager<fmcp_store::McpServersRepo>>,
     pub throttle: Arc<LoginThrottle>,
+    /// OAuth2 flows for upstream servers (authorize/callback handlers).
+    pub oauth_flow: std::sync::Arc<fmcp_mcp::auth::OAuthFlow>,
     /// Lifetime of sessions created by this instance; also the cookie `Max-Age`.
     pub session_ttl: Duration,
+}
+
+impl AppState {
+    /// Cheap registry handle for handler writes (same pool + crypto).
+    pub fn mcp_servers_repo(&self) -> fmcp_store::McpServersRepo {
+        fmcp_store::McpServersRepo::new(self.store.pool().clone(), self.crypto.clone())
+    }
+
+    /// Shared OAuth flow handle (in-flight code flows per upstream).
+    pub fn oauth_flow(&self) -> &std::sync::Arc<fmcp_mcp::auth::OAuthFlow> {
+        &self.oauth_flow
+    }
 }
 
 /// Assembles `AppState`; required fields are validated in `build`.
@@ -42,6 +59,8 @@ pub struct AppStateBuilder {
     cfg: Option<Arc<Config>>,
     throttle: Option<Arc<LoginThrottle>>,
     session_ttl: Option<Duration>,
+    upstreams: Option<Arc<UpstreamManager<fmcp_store::McpServersRepo>>>,
+    oauth_flow: Option<Arc<fmcp_mcp::auth::OAuthFlow>>,
 }
 
 impl AppStateBuilder {
@@ -79,6 +98,19 @@ impl AppStateBuilder {
         self
     }
 
+    pub fn upstreams(
+        mut self,
+        upstreams: Arc<UpstreamManager<fmcp_store::McpServersRepo>>,
+    ) -> Self {
+        self.upstreams = Some(upstreams);
+        self
+    }
+
+    pub fn oauth_flow(mut self, flow: Arc<fmcp_mcp::auth::OAuthFlow>) -> Self {
+        self.oauth_flow = Some(flow);
+        self
+    }
+
     /// Build the state; `store`, `crypto`, and `config` are required.
     ///
     /// `auth` and `throttle` default from the store, so tests and the binary
@@ -104,12 +136,29 @@ impl AppStateBuilder {
                 DEFAULT_THROTTLE_WINDOW,
             ))
         });
+        let oauth = match self.oauth_flow {
+            Some(f) => f,
+            None => Arc::new(fmcp_mcp::auth::OAuthFlow::new(
+                fmcp_mcp::auth::InMemoryBackend::default(),
+                fmcp_mcp::auth::PendingAuthRegistry::new(),
+                cfg.public_base_url.clone(),
+            )),
+        };
+        let upstreams = match self.upstreams {
+            Some(u) => u,
+            None => {
+                let repo = fmcp_store::McpServersRepo::new(store.pool().clone(), crypto.clone());
+                Arc::new(UpstreamManager::new(repo, crypto.clone(), oauth.clone()))
+            }
+        };
         Ok(AppState {
             store,
             auth,
             crypto,
             cfg,
             throttle,
+            upstreams,
+            oauth_flow: oauth,
             session_ttl,
         })
     }

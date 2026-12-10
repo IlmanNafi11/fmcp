@@ -257,6 +257,15 @@ impl PendingAuthRegistry {
         Some((entry.manager, entry.csrf))
     }
 
+    /// Peek the pending `PendingAuth` for a server without consuming it.
+    pub async fn pending_for(&self, server_id: &str) -> Option<PendingAuth> {
+        let map = self.inner.lock().await;
+        map.get(server_id).map(|e| PendingAuth {
+            authorize_url: String::new(),
+            csrf: e.csrf.clone(),
+        })
+    }
+
     async fn prune_expired(&self) {
         let mut map = self.inner.lock().await;
         let now = std::time::Instant::now();
@@ -420,6 +429,11 @@ impl OAuthFlow {
             })
             .map_err(map_auth_error)?;
         Ok((manager, metadata))
+    }
+
+    /// Peek the pending code flow for a server without consuming it.
+    pub async fn pending_for(&self, server_id: &str) -> Option<PendingAuth> {
+        self.pending.pending_for(server_id).await
     }
 
     /// Begin authorization-code + PKCE. Returns the provider authorize URL

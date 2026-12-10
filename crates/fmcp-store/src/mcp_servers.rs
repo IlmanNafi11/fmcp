@@ -342,6 +342,39 @@ impl McpServersRepo {
     pub fn redacted_all(recs: &[McpServerRecord]) -> Vec<McpServerSummary> {
         recs.iter().map(Self::redacted).collect()
     }
+
+    /// Decrypted secrets for a connector (`ServerRepo::secrets`).
+    /// API key value + custom header values; never logged.
+    pub async fn secrets_for(
+        &self,
+        rec: &McpServerRecord,
+    ) -> Result<fmcp_mcp::connect::AuthSecrets, FmcpError> {
+        Ok(fmcp_mcp::connect::AuthSecrets {
+            api_key: rec.auth_config.api_key.as_ref().map(|k| k.value.clone()),
+            headers: rec.auth_config.headers.clone(),
+        })
+    }
+}
+
+impl fmcp_mcp::manager::ServerRepo for McpServersRepo {
+    async fn get(&self, id: &str) -> Result<Option<McpServerRecord>, FmcpError> {
+        McpServersRepo::get(self, id).await
+    }
+
+    async fn enabled(&self) -> Result<Vec<McpServerRecord>, FmcpError> {
+        Ok(McpServersRepo::list(self)
+            .await?
+            .into_iter()
+            .filter(|r| r.enabled)
+            .collect())
+    }
+
+    async fn secrets(
+        &self,
+        rec: &McpServerRecord,
+    ) -> Result<fmcp_mcp::connect::AuthSecrets, FmcpError> {
+        self.secrets_for(rec).await
+    }
 }
 
 #[cfg(test)]

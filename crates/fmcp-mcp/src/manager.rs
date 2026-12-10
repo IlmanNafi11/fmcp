@@ -83,6 +83,10 @@ pub struct UpstreamManager<R: ServerRepo> {
     servers: tokio::sync::Mutex<HashMap<String, ServerHandle>>,
     sessions: tokio::sync::Mutex<HashMap<String, HashMap<String, CancellationToken>>>,
     snapshots: Arc<std::sync::Mutex<HashMap<String, ToolSnapshot>>>,
+    /// Pooled clients carrying a record's static auth headers, keyed by
+    /// `(server_id, updated_at)`. Static secrets only change when the record
+    /// does, so `updated_at` is the cache stamp.
+    clients: std::sync::Mutex<HashMap<String, (String, reqwest::Client)>>,
     root_ct: CancellationToken,
 }
 
@@ -101,8 +105,37 @@ impl<R: ServerRepo> UpstreamManager<R> {
             servers: tokio::sync::Mutex::new(HashMap::new()),
             sessions: tokio::sync::Mutex::new(HashMap::new()),
             snapshots: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            clients: std::sync::Mutex::new(HashMap::new()),
             root_ct: CancellationToken::new(),
         }
+    }
+
+    /// Pooled client carrying this record's static auth headers (api key +
+    /// custom headers). Falls back to the bare pooled client when the record
+    /// has no static secrets. OAuth records are excluded: their bearer token
+    /// rotates, so [`connect_with_oauth`] builds a client per connect.
+    fn client_for_static(
+        &self,
+        rec: &McpServerRecord,
+        secrets: &AuthSecrets,
+    ) -> Result<reqwest::Client, UpstreamError> {
+        use crate::types::AuthMode;
+        if matches!(
+            rec.auth_mode,
+            AuthMode::OAuth2Code | AuthMode::OAuth2ClientCredentials
+        ) || (secrets.api_key.is_none() && secrets.headers.is_empty())
+        {
+            return Ok(self.http.clone());
+        }
+        let mut cache = self.clients.lock().expect("client cache lock");
+        if let Some((stamp, client)) = cache.get(&rec.id)
+            && stamp == &rec.updated_at
+        {
+            return Ok(client.clone());
+        }
+        let client = crate::connect::build_reqwest_client(rec, secrets)?;
+        cache.insert(rec.id.clone(), (rec.updated_at.clone(), client.clone()));
+        Ok(client)
     }
 
     /// Spawn one layer-1 supervisor per enabled server.
@@ -154,11 +187,12 @@ impl<R: ServerRepo> UpstreamManager<R> {
         );
         let snapshots = self.snapshots.clone();
         let secrets = self.repo.secrets(&fresh).await?;
+        let client = self.client_for_static(&fresh, &secrets)?;
         tokio::spawn(supervisor_loop(
             fresh,
             secrets,
             self.oauth.clone(),
-            self.http.clone(),
+            client,
             SupervisorArgs {
                 snapshots,
                 status_tx,
@@ -278,8 +312,10 @@ impl<R: ServerRepo> UpstreamManager<R> {
             .secrets(&rec)
             .await
             .map_err(|e| UpstreamError::Config(e.to_string()))?;
-        let conn =
-            connect_with_oauth(&rec, &secrets, &self.oauth, relay, self.http.clone()).await?;
+        let client = self
+            .client_for_static(&rec, &secrets)
+            .map_err(|e| UpstreamError::Config(e.to_string()))?;
+        let conn = connect_with_oauth(&rec, &secrets, &self.oauth, relay, client).await?;
         self.sessions
             .lock()
             .await
@@ -310,7 +346,8 @@ impl<R: ServerRepo> UpstreamManager<R> {
             &secrets,
             &self.oauth,
             RelayClient::new(),
-            self.http.clone(),
+            self.client_for_static(&rec, &secrets)
+                .map_err(|e| UpstreamError::Config(e.to_string()))?,
         )
         .await?;
         let outcome = tokio::time::timeout(Duration::from_millis(450), conn.call_tool(tool, args))

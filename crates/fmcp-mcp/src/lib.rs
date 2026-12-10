@@ -7,5 +7,6 @@
 pub mod auth;
 pub mod connect;
 pub mod error;
+pub mod fixture;
 pub mod manager;
 pub mod types;

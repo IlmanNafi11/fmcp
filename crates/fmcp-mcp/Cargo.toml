@@ -17,6 +17,7 @@ path = "src/bin/fmcp-test-echo-mcp.rs"
 [dependencies]
 fmcp-core = { workspace = true }
 rmcp = { workspace = true }
+axum = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -37,6 +38,6 @@ tracing-subscriber = { workspace = true }
 fmcp-store = { workspace = true }
 sqlx = { workspace = true }
 tempfile = { workspace = true }
-# In-process upstreams for the connector integration tests.
+# In-process upstream fixture (src/fixture.rs) for integration tests.
 axum = { workspace = true }
 tokio-util = { workspace = true }
