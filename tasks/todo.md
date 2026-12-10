@@ -55,7 +55,7 @@
   - Files: `crates/fmcp-mcp/src/manager.rs`, `manager/backoff.rs`
   - Acceptance: connect → Reconnecting → Connected cycle keeps exactly one discovery connection; tools served from cache while down (`stale=true`); `tools/list_changed` refreshes ≤1 s; layer-2 `session()` per call reuses HTTP pool; backoff exponential with jitter
   - Verify: `cargo test -p fmcp-mcp --test manager`
-- [ ] T12 Plan-02 REST mcp-servers — CRUD, test, status, oauth routes
+- [x] T12 Plan-02 REST mcp-servers — CRUD, test, status, oauth routes
   - Depends on: T11
   - Files: `crates/fmcp-server/src/handlers/mcp_servers.rs`, `state.rs`, `lib.rs`
   - Acceptance: create/list/update/delete roundtrip (secrets never returned); update without secret keeps previous key; stdio without command → 400; `POST /:id/test` reports tool count; disable reflects in status; write succeeds then `apply_change` failure → 500 `saved_not_applied`
