@@ -13,8 +13,10 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 
 pub mod mcp_servers;
 pub mod oauth_credentials;
+pub mod r#virtual;
 pub use mcp_servers::{AuthSummary, McpServerSummary, McpServersRepo};
 pub use oauth_credentials::{OAuthCredentialRepo, StoredCredentials};
+pub use r#virtual::VirtualRepo;
 
 /// Row of `admin_users`.
 #[derive(Debug, Clone, sqlx::FromRow)]

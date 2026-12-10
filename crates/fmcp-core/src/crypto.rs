@@ -9,7 +9,6 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
-/// aes-gcm's re-export of the rand_core 0.6 `OsRng` (salt generation).
 use aes_gcm::aead::OsRng as AeadOsRng;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -17,6 +16,8 @@ use argon2::Argon2;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64_URL;
+use sha2::{Digest, Sha256};
 
 use crate::config::SecretKeyValue;
 use crate::error::FmcpError;
@@ -169,6 +170,26 @@ pub fn verify_password(password: &str, hash: &str) -> Result<bool, FmcpError> {
     Ok(Argon2::default()
         .verify_password(password.as_bytes(), &parsed)
         .is_ok())
+}
+
+/// Hex-encoded SHA-256 digest of `input` (lowercase). Virtual key tokens are
+/// stored as this hash only; the plaintext token is never persisted.
+pub fn sha256_hex(input: &str) -> String {
+    use std::fmt::Write as _;
+    let digest = Sha256::digest(input.as_bytes());
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Generate a fresh virtual key token: `fmk_` + 32 random bytes as unpadded
+/// base64url (43 chars) → 47 chars total. The caller returns it once; the
+/// store persists only [`sha256_hex`] of it.
+pub fn generate_virtual_key() -> String {
+    let bytes: [u8; 32] = rand::random();
+    format!("fmk_{}", B64_URL.encode(bytes))
 }
 
 #[cfg(test)]
