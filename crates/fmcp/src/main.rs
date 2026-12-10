@@ -30,6 +30,7 @@ async fn main() {
     let result = match cli.command {
         Command::Serve { config } => serve(config.as_deref()).await,
         Command::Admin { command } => admin(command).await,
+        Command::Stdio { url, key, slug } => stdio_bridge(url, key, slug).await,
     };
     if let Err(err) = result {
         eprintln!("error: {err}");
@@ -37,6 +38,21 @@ async fn main() {
     }
 }
 
+/// `fmcp stdio`: local STDIO ↔ FMCP HTTP bridge for STDIO-only clients.
+/// stdout is the MCP channel, so this path must never print to it; all
+/// diagnostics go to stderr (tracing writer is stderr in `main`).
+async fn stdio_bridge(url: String, key: String, slug: Option<String>) -> Result<(), FmcpError> {
+    if let Some(s) = &slug
+        && !fmcp_mcp::types::is_valid_slug(s)
+    {
+        return Err(FmcpError::Config(format!(
+            "invalid --slug {s:?}: expected [a-z0-9-]{{1,40}} without leading/trailing/double hyphen"
+        )));
+    }
+    fmcp_mcp::stdio_bridge::StdioBridge::new(&url, &key, slug.as_deref())?
+        .run()
+        .await
+}
 /// Load config, open the store and crypto, run boot, then serve until a
 /// shutdown signal (SIGINT/SIGTERM) arrives.
 async fn serve(config_path: Option<&std::path::Path>) -> Result<(), FmcpError> {

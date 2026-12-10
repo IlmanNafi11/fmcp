@@ -95,7 +95,7 @@
   - Files: `crates/fmcp-mcp/src/inbound/handler.rs` (modify), `inbound/relay.rs`, `crates/fmcp-mcp/tests/relay.rs`
   - Acceptance: one upstream sampling reaches client; two upstreams sampling same session both answered with remap; client without capability gets clean error (no hang); `tools/list_changed` forwarded; progress token not remapped
   - Verify: `cargo test -p fmcp-mcp --test relay`
-- [ ] T20 Plan-03 STDIO bridge subcommand
+- [x] T20 Plan-03 STDIO bridge subcommand
   - Depends on: T17
   - Files: `crates/fmcp-mcp/src/stdio_bridge.rs`, `crates/fmcp/src/cli.rs`, `main.rs`, `crates/fmcp/tests/stdio_bridge.rs`
   - Acceptance: `bridge_lists_and_calls`; `bridge_relays_sampling_request`; `Mcp-Session-Id` stored from initialize and reused; EOF stdin → DELETE session → exit 0

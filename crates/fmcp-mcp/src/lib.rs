@@ -10,4 +10,5 @@ pub mod error;
 pub mod fixture;
 pub mod inbound;
 pub mod manager;
+pub mod stdio_bridge;
 pub mod types;

@@ -143,6 +143,26 @@ pub fn is_valid_slug(slug: &str) -> bool {
 }
 
 #[cfg(test)]
+mod t20_slug_tests {
+    use super::is_valid_slug;
+
+    #[test]
+    fn valid_and_invalid_slugs() {
+        assert!(is_valid_slug("writing"));
+        assert!(is_valid_slug("a"));
+        assert!(is_valid_slug("srv-1"));
+        assert!(!is_valid_slug(""));
+        assert!(!is_valid_slug("-a"));
+        assert!(!is_valid_slug("a-"));
+        assert!(!is_valid_slug("a--b"));
+        assert!(!is_valid_slug("UPPER"));
+        assert!(!is_valid_slug("a_b"));
+        assert!(!is_valid_slug("a/b"));
+        assert!(!is_valid_slug(&"a".repeat(41)));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

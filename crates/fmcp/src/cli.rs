@@ -1,4 +1,5 @@
-//! CLI definition: `fmcp serve` and `fmcp admin create` (clap derive).
+//! CLI definition: `fmcp serve`, `fmcp admin create`, and `fmcp stdio`
+//! (bridge to a running gateway over HTTP).
 
 use std::path::PathBuf;
 
@@ -24,6 +25,18 @@ pub enum Command {
     Admin {
         #[command(subcommand)]
         command: AdminCommand,
+    },
+    /// Bridge STDIO ↔ FMCP HTTP (for STDIO-only MCP clients).
+    Stdio {
+        /// FMCP base URL, e.g. `http://127.0.0.1:8080`.
+        #[arg(long)]
+        url: String,
+        /// Virtual key token (`fmk_…`).
+        #[arg(long)]
+        key: String,
+        /// Virtual MCP slug; omit for the union endpoint.
+        #[arg(long)]
+        slug: Option<String>,
     },
 }
 

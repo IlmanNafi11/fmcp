@@ -11,10 +11,11 @@ use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{Content, CreateMessageRequestParam, ErrorData, Role, SamplingMessage};
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
-use rmcp::{tool, tool_router};
+use rmcp::{Peer, RoleServer, tool, tool_router};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -102,6 +103,93 @@ pub async fn spawn_echo_http(
             require_header,
         ));
     }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move { ct.cancelled_owned().await })
+            .await;
+    });
+    format!("http://{addr}/mcp")
+}
+
+/// Upstream whose `sample_ask` tool asks the client to sample: the tool
+/// result is `<prefix>:<sampled content text>`.
+#[derive(Clone)]
+pub struct RelayUpstream {
+    tool_router: rmcp::handler::server::router::tool::ToolRouter<Self>,
+    prefix: &'static str,
+}
+
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+struct SampleArgs {
+    /// prompt sent to the client
+    text: String,
+}
+
+#[tool_router]
+impl RelayUpstream {
+    pub fn new(prefix: &'static str) -> Self {
+        Self {
+            tool_router: Self::tool_router(),
+            prefix,
+        }
+    }
+
+    #[tool(description = "asks the client to sample")]
+    async fn sample_ask(
+        &self,
+        Parameters(args): Parameters<SampleArgs>,
+        client: Peer<RoleServer>,
+    ) -> Result<String, ErrorData> {
+        let result = client
+            .create_message(CreateMessageRequestParam {
+                messages: vec![SamplingMessage {
+                    role: Role::User,
+                    content: Content::text(args.text.clone()),
+                }],
+                model_preferences: None,
+                system_prompt: None,
+                include_context: None,
+                temperature: None,
+                max_tokens: 64,
+                stop_sequences: None,
+                metadata: None,
+            })
+            .await
+            .map_err(|e| ErrorData::internal_error(format!("sample failed: {e}"), None))?;
+        let text = serde_json::to_value(&result.message.content)
+            .ok()
+            .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_owned))
+            .unwrap_or_default();
+        Ok(format!("{}:{text}", self.prefix))
+    }
+}
+
+#[rmcp::tool_handler(router = self.tool_router)]
+impl rmcp::ServerHandler for RelayUpstream {
+    fn get_info(&self) -> rmcp::model::ServerInfo {
+        rmcp::model::ServerInfo {
+            capabilities: rmcp::model::ServerCapabilities::builder()
+                .enable_tools()
+                .build(),
+            ..Default::default()
+        }
+    }
+}
+
+/// Bind an in-process Streamable HTTP relay upstream on an ephemeral port.
+pub async fn spawn_relay_http(ct: CancellationToken, prefix: &'static str) -> String {
+    let service: StreamableHttpService<RelayUpstream, LocalSessionManager> =
+        StreamableHttpService::new(
+            move || Ok(RelayUpstream::new(prefix)),
+            Default::default(),
+            StreamableHttpServerConfig {
+                stateful_mode: true,
+                sse_keep_alive: Some(Duration::from_secs(15)),
+            },
+        );
+    let router = axum::Router::new().nest_service("/mcp", service);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
