@@ -693,6 +693,7 @@ dependencies = [
  "fmcp-mcp",
  "fmcp-server",
  "fmcp-store",
+ "reqwest",
  "rpassword",
  "serde_json",
  "tempfile",

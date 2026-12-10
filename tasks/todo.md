@@ -100,7 +100,7 @@
   - Files: `crates/fmcp-mcp/src/stdio_bridge.rs`, `crates/fmcp/src/cli.rs`, `main.rs`, `crates/fmcp/tests/stdio_bridge.rs`
   - Acceptance: `bridge_lists_and_calls`; `bridge_relays_sampling_request`; `Mcp-Session-Id` stored from initialize and reused; EOF stdin → DELETE session → exit 0
   - Verify: `cargo test -p fmcp --test stdio_bridge`
-- [ ] T21 Plan-03 End-to-end acceptance (success criteria 1–2)
+- [x] T21 Plan-03 End-to-end acceptance (success criteria 1–2)
   - Depends on: T20
   - Files: `crates/fmcp/tests/acceptance_v1.rs`, `docs/manual/acceptance-v1.md`
   - Acceptance: 2 upstream echo mocks; keyed grant to one; union `tools/list` only granted; granted call succeeds, non-granted call → −32601; per-slug include-subset honored
