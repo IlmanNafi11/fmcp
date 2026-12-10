@@ -48,6 +48,7 @@ pub fn router(state: AppState) -> Router {
             axum::routing::put(handlers::mcp_servers::update_by_slug),
         )
         .route("/api/catalog", axum::routing::get(handlers::catalog::list))
+        .route("/api/events", axum::routing::get(handlers::events::list))
         .route(
             "/api/virtual-keys",
             axum::routing::get(handlers::virtual_keys::list).post(handlers::virtual_keys::create),

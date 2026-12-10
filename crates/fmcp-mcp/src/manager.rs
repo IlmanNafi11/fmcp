@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fmcp_core::error::FmcpError;
+use fmcp_core::events::{EventLevel, EventSink, NewEvent, NoopSink};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -88,6 +89,10 @@ pub struct UpstreamManager<R: ServerRepo> {
     /// does, so `updated_at` is the cache stamp.
     clients: std::sync::Mutex<HashMap<String, (String, reqwest::Client)>>,
     root_ct: CancellationToken,
+    /// Lifecycle event sink (connect/disconnect/reconnect/needs_reauth/
+    /// refresh-tools); defaults to [`NoopSink`] until wired to the store
+    /// repo via [`UpstreamManager::with_event_sink`].
+    event_sink: Arc<dyn EventSink>,
 }
 
 fn now_rfc3339() -> String {
@@ -107,7 +112,15 @@ impl<R: ServerRepo> UpstreamManager<R> {
             snapshots: Arc::new(std::sync::Mutex::new(HashMap::new())),
             clients: std::sync::Mutex::new(HashMap::new()),
             root_ct: CancellationToken::new(),
+            event_sink: Arc::new(NoopSink),
         }
+    }
+
+    /// Wire the lifecycle event sink (production: the store events repo).
+    /// Must be called before `start_all`/`apply_change` spawn supervisors.
+    pub fn with_event_sink(mut self, sink: Arc<dyn EventSink>) -> Self {
+        self.event_sink = sink;
+        self
     }
 
     /// Pooled client carrying this record's static auth headers (api key +
@@ -205,6 +218,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
                 cmd_rx,
                 refresh_tx,
                 refresh_rx,
+                event_sink: self.event_sink.clone(),
             },
             ct.child_token(),
         ));
@@ -432,6 +446,27 @@ async fn connect_with_oauth(
     }
 }
 
+/// Emit one lifecycle event. Sink failures are logged, never propagated:
+/// the event log must not take down supervision. `detail` carries only
+/// stable client codes (see `UpstreamError::client_code`).
+async fn emit(
+    sink: &Arc<dyn EventSink>,
+    level: EventLevel,
+    server_id: &str,
+    message: &str,
+    detail: Option<String>,
+) {
+    let event = NewEvent {
+        level,
+        server_id: Some(server_id.to_owned()),
+        message: message.to_owned(),
+        detail,
+    };
+    if let Err(e) = sink.append(event).await {
+        tracing::warn!(server_id, error = %e, "event sink append failed");
+    }
+}
+
 /// Layer-1 supervisor loop: connect → discover → publish → watch.
 ///
 /// Waits on (a) cancellation, (b) health ping every 30 s, (c)
@@ -444,6 +479,7 @@ struct SupervisorArgs {
     cmd_rx: mpsc::Receiver<Command>,
     refresh_tx: mpsc::Sender<()>,
     refresh_rx: mpsc::Receiver<()>,
+    event_sink: Arc<dyn EventSink>,
 }
 
 async fn supervisor_loop(
@@ -460,9 +496,11 @@ async fn supervisor_loop(
         mut cmd_rx,
         refresh_tx,
         mut refresh_rx,
+        event_sink,
     } = args;
     let backoff = Backoff::default_policy();
     let mut attempt: u32 = 0;
+
     loop {
         if ct.is_cancelled() {
             return;
@@ -480,6 +518,14 @@ async fn supervisor_loop(
             Ok(c) => c,
             Err(UpstreamError::AuthRequired(d)) => {
                 tracing::warn!(server_id = %rec.id, detail = %d, "upstream needs reauth");
+                emit(
+                    &event_sink,
+                    EventLevel::Warn,
+                    &rec.id,
+                    "upstream needs reauth",
+                    None,
+                )
+                .await;
                 status_tx.send_replace(ServerStatus::NeedsReauth);
                 match park(&mut cmd_rx, &ct).await {
                     Park::Cancelled => return,
@@ -491,6 +537,14 @@ async fn supervisor_loop(
                 attempt = attempt.saturating_add(1);
                 tracing::warn!(server_id = %rec.id, delay_ms = delay.as_millis() as u64,
                                code = %e.client_code(), "connect failed, backing off");
+                emit(
+                    &event_sink,
+                    EventLevel::Warn,
+                    &rec.id,
+                    "connect failed, reconnecting",
+                    Some(e.client_code().to_string()),
+                )
+                .await;
                 status_tx.send_replace(ServerStatus::Reconnecting {
                     attempt,
                     last_error: e.client_code().to_string(),
@@ -506,15 +560,32 @@ async fn supervisor_loop(
         match conn.list_tools().await {
             Ok(tools) => {
                 attempt = 0;
+                let tool_count = tools.len();
                 status_tx.send_replace(ServerStatus::Connected {
-                    tools: tools.len(),
+                    tools: tool_count,
                     since: now_rfc3339(),
                 });
                 publish_to(&snapshots, &rec.id, tools);
+                emit(
+                    &event_sink,
+                    EventLevel::Info,
+                    &rec.id,
+                    "connected",
+                    Some(format!("{tool_count} tools")),
+                )
+                .await;
             }
             Err(e) => {
                 conn.close().await;
                 attempt = attempt.saturating_add(1);
+                emit(
+                    &event_sink,
+                    EventLevel::Warn,
+                    &rec.id,
+                    "tool discovery failed, reconnecting",
+                    Some(e.client_code().to_string()),
+                )
+                .await;
                 status_tx.send_replace(ServerStatus::Reconnecting {
                     attempt,
                     last_error: e.client_code().to_string(),
@@ -533,6 +604,14 @@ async fn supervisor_loop(
                 return;
             }
             Watch::Lost => {
+                emit(
+                    &event_sink,
+                    EventLevel::Warn,
+                    &rec.id,
+                    "connection lost, reconnecting",
+                    Some("upstream_unavailable".into()),
+                )
+                .await;
                 status_tx.send_replace(ServerStatus::Reconnecting {
                     attempt: 1,
                     last_error: "upstream_unavailable".into(),
@@ -543,11 +622,28 @@ async fn supervisor_loop(
                 }
             }
             Watch::Reconnect => {
+                emit(
+                    &event_sink,
+                    EventLevel::Info,
+                    &rec.id,
+                    "reconnect requested",
+                    None,
+                )
+                .await;
                 conn.close().await;
             }
             Watch::Refresh => {
                 if let Ok(tools) = conn.list_tools().await {
+                    let tool_count = tools.len();
                     publish_to(&snapshots, &rec.id, tools);
+                    emit(
+                        &event_sink,
+                        EventLevel::Info,
+                        &rec.id,
+                        "tools refreshed",
+                        Some(format!("{tool_count} tools")),
+                    )
+                    .await;
                 }
             }
         }

@@ -38,6 +38,10 @@ pub struct AppState {
     pub session_ttl: Duration,
     /// Virtual key authentication (MCP inbound extractor).
     pub virtual_keys: Arc<fmcp_auth::virtual_key::VirtualKeyAuth>,
+    /// Event log repo: production `EventSink` for the supervisor and the
+    /// read model behind `GET /api/events` (one shared instance so the
+    /// append-prune cadence is process-wide).
+    pub events: Arc<fmcp_store::EventsRepo>,
 }
 
 impl AppState {
@@ -64,6 +68,7 @@ pub struct AppStateBuilder {
     upstreams: Option<Arc<UpstreamManager<fmcp_store::McpServersRepo>>>,
     oauth_flow: Option<Arc<fmcp_mcp::auth::OAuthFlow>>,
     virtual_keys: Option<Arc<fmcp_auth::virtual_key::VirtualKeyAuth>>,
+    events: Option<Arc<fmcp_store::EventsRepo>>,
 }
 
 impl AppStateBuilder {
@@ -119,6 +124,11 @@ impl AppStateBuilder {
         self
     }
 
+    pub fn events(mut self, events: Arc<fmcp_store::EventsRepo>) -> Self {
+        self.events = Some(events);
+        self
+    }
+
     /// Build the state; `store`, `crypto`, and `config` are required.
     ///
     /// `auth` and `throttle` default from the store, so tests and the binary
@@ -157,11 +167,17 @@ impl AppStateBuilder {
                 fmcp_store::VirtualRepo::new(store.pool().clone()),
             )))
         });
+        let events = self
+            .events
+            .unwrap_or_else(|| Arc::new(fmcp_store::EventsRepo::new(store.pool().clone())));
         let upstreams = match self.upstreams {
             Some(u) => u,
             None => {
                 let repo = fmcp_store::McpServersRepo::new(store.pool().clone(), crypto.clone());
-                Arc::new(UpstreamManager::new(repo, crypto.clone(), oauth.clone()))
+                Arc::new(
+                    UpstreamManager::new(repo, crypto.clone(), oauth.clone())
+                        .with_event_sink(events.clone()),
+                )
             }
         };
         Ok(AppState {
@@ -174,6 +190,7 @@ impl AppStateBuilder {
             oauth_flow: oauth,
             session_ttl,
             virtual_keys,
+            events,
         })
     }
 }

@@ -16,9 +16,18 @@ pub async fn run_boot(state: &AppState) -> Result<(), FmcpError> {
         .format(&time::format_description::well_known::Rfc3339)
         .map_err(|e| FmcpError::Internal(format!("timestamp formatting failed: {e}")))?;
     state.store.delete_expired_sessions(&now).await?;
+    prune_events(state).await;
     seed_catalog(state).await;
     seed_first_admin(state).await;
     Ok(())
+}
+
+/// Best-effort event-log retention: drop rows beyond the newest cap so a
+/// long-lived DB cannot grow without bound. Never fails boot.
+async fn prune_events(state: &AppState) {
+    if let Err(err) = state.events.prune_to_cap().await {
+        warn!(error = %err, "event log prune failed; continuing");
+    }
 }
 
 /// Best-effort built-in catalog seed: insert absent `CATALOG` entries as

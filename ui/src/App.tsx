@@ -2,8 +2,9 @@ import { Navigate, Route, Routes, useLocation } from "react-router";
 import { Login } from "./pages/Login";
 import { Layout } from "./pages/Layout";
 import { Servers } from "./pages/Servers";
-import { VirtualMcp } from "./pages/VirtualMcp";
 import { VirtualKeys } from "./pages/VirtualKeys";
+import { VirtualMcp } from "./pages/VirtualMcp";
+import { Logs } from "./pages/Logs";
 import { useMe } from "./lib/session";
 
 /** Landing content for the authed shell (T23: placeholder home). */
@@ -18,15 +19,6 @@ function Home() {
   );
 }
 
-/** Placeholder until T24+ land their pages. */
-function ComingSoon({ title }: { title: string }) {
-  return (
-    <section>
-      <h1 className="text-2xl font-semibold">{title}</h1>
-      <p className="mt-2 text-sm text-muted">Coming in the next plan-04 task.</p>
-    </section>
-  );
-}
 
 /**
  * Route guard: everything except `/login` requires a session.
@@ -60,7 +52,7 @@ export function App() {
         <Route path="/servers" element={<Servers />} />
         <Route path="/virtual-mcp" element={<VirtualMcp />} />
         <Route path="/virtual-keys" element={<VirtualKeys />} />
-        <Route path="/logs" element={<ComingSoon title="Logs" />} />
+        <Route path="/logs" element={<Logs />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
     </Layout>

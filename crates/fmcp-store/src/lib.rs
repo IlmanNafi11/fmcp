@@ -5,6 +5,7 @@
 //! connection time.
 
 pub mod catalog;
+pub mod events;
 
 use std::path::Path;
 
@@ -14,6 +15,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 pub mod mcp_servers;
 pub mod oauth_credentials;
 pub mod r#virtual;
+pub use events::EventsRepo;
 pub use mcp_servers::{AuthSummary, McpServerSummary, McpServersRepo};
 pub use oauth_credentials::{OAuthCredentialRepo, StoredCredentials};
 pub use r#virtual::VirtualRepo;

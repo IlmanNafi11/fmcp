@@ -2,6 +2,7 @@
 
 pub mod admin;
 pub mod catalog;
+pub mod events;
 pub mod health;
 pub mod mcp_errormap;
 pub mod mcp_servers;

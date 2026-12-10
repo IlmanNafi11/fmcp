@@ -3,6 +3,8 @@
 //! upstream is down, `tools/list_changed` refresh, and layer-2 `session()`
 //! calls that reuse the shared HTTP channel pool.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -16,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use fmcp_core::crypto::Crypto;
+use fmcp_core::events::{EventLevel, EventSink, NewEvent};
 use fmcp_mcp::auth::{InMemoryBackend, OAuthFlow, PendingAuthRegistry};
 use fmcp_mcp::connect::RelayClient;
 use fmcp_mcp::manager::{Change, ServerRepo, UpstreamManager};
@@ -587,4 +590,66 @@ async fn backoff_is_exponential_with_jitter() {
     let d = b.next(30);
     assert_eq!(d, Duration::from_secs(60), "capped at max");
     assert_eq!(b.next(30), Duration::from_secs(60), "still capped");
+}
+
+/// Recording [`EventSink`] for the lifecycle-event test (T26).
+#[derive(Clone, Default)]
+struct RecordingSink {
+    events: Arc<std::sync::Mutex<Vec<NewEvent>>>,
+}
+
+impl EventSink for RecordingSink {
+    fn append(
+        &self,
+        event: NewEvent,
+    ) -> Pin<Box<dyn Future<Output = Result<(), fmcp_core::error::FmcpError>> + Send + '_>> {
+        let events = self.events.clone();
+        Box::pin(async move {
+            events.lock().expect("sink lock").push(event);
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn manager_emits_lifecycle_events_to_sink() {
+    let up = ToggleUpstream::start().await;
+    let sink = RecordingSink::default();
+    let mgr = UpstreamManager::new(MemRepo::with(record(up.url.clone())), crypto(), oauth())
+        .with_event_sink(Arc::new(sink.clone()));
+    let ct = CancellationToken::new();
+    mgr.start_all(ct).await;
+
+    let has = |needle: &str| {
+        sink.events
+            .lock()
+            .expect("sink lock")
+            .iter()
+            .any(|e| e.message.contains(needle))
+    };
+    assert!(
+        wait_for(Duration::from_secs(10), || has("connected")).await,
+        "no connected event: {:?}",
+        sink.events.lock().expect("sink lock")
+    );
+
+    up.stop();
+    assert!(
+        wait_for(Duration::from_secs(10), || has("reconnect")).await,
+        "no reconnect event after upstream stop: {:?}",
+        sink.events.lock().expect("sink lock")
+    );
+    let events = sink.events.lock().expect("sink lock").clone();
+    assert!(
+        events
+            .iter()
+            .all(|e| e.server_id.as_deref() == Some("srv-1")),
+        "every supervisor event carries the server id: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.level == EventLevel::Info && e.message.contains("connected")),
+        "connect is an info event: {events:?}"
+    );
 }
