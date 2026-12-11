@@ -202,25 +202,6 @@ impl rmcp::transport::streamable_http_server::session::SessionManager for Reapin
     }
 }
 
-/// Streamable HTTP service for one scope: stateful, 15 s keep-alive.
-/// `factory` must build a fresh [`InboundHandler`] per session.
-pub fn streamable_service<R, F>(
-    factory: F,
-) -> StreamableHttpService<InboundHandler<R>, LocalSessionManager>
-where
-    R: ServerRepo,
-    F: Fn() -> Result<InboundHandler<R>, std::io::Error> + Send + Sync + 'static,
-{
-    StreamableHttpService::new(
-        factory,
-        Arc::new(LocalSessionManager::default()),
-        StreamableHttpServerConfig {
-            stateful_mode: true,
-            sse_keep_alive: Some(Duration::from_secs(15)),
-        },
-    )
-}
-
 /// Streamable HTTP service whose session manager reaps owner bindings
 /// on [`SessionManager::close_session`](rmcp::transport::streamable_http_server::session::SessionManager::close_session):
 /// `on_close` receives the closing session id (spawn cleanup there).

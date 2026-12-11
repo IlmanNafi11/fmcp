@@ -180,10 +180,13 @@ async fn create_key_token_only_in_create_response() {
         !list.to_string().contains(token),
         "list must never carry the plaintext token: {list}"
     );
+    // display_id is a non-secret label (fmk_… + UUID head), never a
+    // slice of the token (/ship low).
+    let display_id = list[0]["display_id"].as_str().expect("display_id present");
+    assert!(display_id.starts_with("fmk_"), "display_id: {display_id}");
     assert!(
-        list[0]["token_prefix"]
-            .as_str()
-            .is_some_and(|p| p.len() == 8)
+        !token.starts_with(display_id),
+        "display_id must not be a token prefix: {display_id}"
     );
 
     // The same token authenticates through the auth service.

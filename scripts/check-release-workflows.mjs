@@ -35,7 +35,9 @@ for (const [name, ls] of [
 ]) {
   for (const l of ls) {
     const m = l.match(/uses:\s*([^\s#]+)/);
-    if (m && !PIN_EXEMPT.has(m[1]) && !/@v\d+\.\d+\.\d+$/.test(m[1])) {
+    // SHA-pinned actions are immutable (stronger than a version tag).
+    const is_sha_pin = m && /@[0-9a-f]{40}$/.test(m[1]);
+    if (m && !PIN_EXEMPT.has(m[1]) && !is_sha_pin && !/@v\d+\.\d+\.\d+$/.test(m[1])) {
       failures.push(`${name}: unpinned action '${m[1]}' (exact @vX.Y.Z required)`);
     }
   }
@@ -81,9 +83,26 @@ for (const needle of ["staging", "beta", "stable", "vX.Y.Z", "GHCR", "breaking"]
   check(doc.toLowerCase().includes(needle.toLowerCase()), `docs/release.md: must document '${needle}'`);
 }
 
+// Dockerfile + entrypoint — runtime contract the published image needs:
+// absolute-path CMD (the binary is copied to /fmcp, not on PATH), non-root
+// USER, HEALTHCHECK against /health, and the entrypoint privilege-drop
+// chown stays symlink-safe (--no-dereference). Regressions here crash-loop
+// the container silently (found in the first /ship fan-out).
+const dockerfile = load("Dockerfile");
+const entrypoint = load("docker/entrypoint.sh");
+const dfl = lines(dockerfile);
+check(dfl.some((l) => l.startsWith('CMD ["/fmcp"')), "Dockerfile: CMD must use the absolute /fmcp path (binary is copied to /fmcp, not PATH)");
+check(dfl.includes("USER fmcp"), "Dockerfile: must run as the unprivileged fmcp user");
+check(dockerfile.includes("HEALTHCHECK"), "Dockerfile: must define a HEALTHCHECK");
+check(dockerfile.includes("/fmcp health --url http://127.0.0.1:8080"), "Dockerfile: HEALTHCHECK must probe the service health command on 8080");
+check(dockerfile.includes("embed-ui"), "Dockerfile: image binary must embed the UI (--features embed-ui)");
+check(entrypoint.includes("chown -R --no-dereference fmcp:fmcp"), "docker/entrypoint.sh: upgrade chown must stay --no-dereference (symlink-safe)");
+check(entrypoint.includes('exec su fmcp'), "docker/entrypoint.sh: root start must drop privileges via su before exec");
+check(entrypoint.includes('exec "$@"'), "docker/entrypoint.sh: non-root start must exec the CMD directly");
+
 if (failures.length > 0) {
   console.error(`release workflow check FAILED (${failures.length}):`);
   for (const f of failures) console.error(`  - ${f}`);
   process.exit(1);
 }
-console.log("release workflow check ok: release.yml + docker.yml + docs/release.md");
+console.log("release workflow check ok: release.yml + docker.yml + docs/release.md + Dockerfile + entrypoint");

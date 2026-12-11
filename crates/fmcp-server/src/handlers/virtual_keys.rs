@@ -41,7 +41,7 @@ fn not_found(what: &str) -> ApiError {
 pub struct VirtualKeyView {
     pub id: String,
     pub name: String,
-    pub token_prefix: String,
+    pub display_id: String,
     pub created_at: String,
     pub expires_at: Option<String>,
     pub revoked_at: Option<String>,
@@ -53,7 +53,7 @@ impl From<&VirtualKey> for VirtualKeyView {
         Self {
             id: key.id.clone(),
             name: key.name.clone(),
-            token_prefix: key.token_prefix.clone(),
+            display_id: key.display_id.clone(),
             created_at: key.created_at.clone(),
             expires_at: key.expires_at.clone(),
             revoked_at: key.revoked_at.clone(),

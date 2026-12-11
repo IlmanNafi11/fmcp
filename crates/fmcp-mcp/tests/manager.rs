@@ -592,9 +592,22 @@ async fn apply_change_adds_enables_disables_and_removes() {
         .await
     );
 
-    // Disabled flips the status immediately and stops the loop.
+    // Disabled is a full teardown (/ship R3): handle, snapshot, and
+    // stamps are all purged, exactly like Removed — the server must
+    // never linger as a stale status or cached view.
     mgr.apply_change("srv-1", Change::Disabled).await.unwrap();
-    assert_eq!(mgr.status("srv-1"), Some(ServerStatus::Disabled));
+    assert_eq!(mgr.status("srv-1"), None, "Disabled purges the handle");
+    assert!(mgr.tools("srv-1").is_none(), "Disabled purges the snapshot");
+    assert_eq!(
+        mgr.tools_stamp("srv-1"),
+        None,
+        "Disabled purges the version"
+    );
+    assert_eq!(
+        mgr.view_stamp("srv-1"),
+        None,
+        "Disabled purges the view stamp"
+    );
 
     // Enabled brings it back.
     mgr.apply_change("srv-1", Change::Enabled).await.unwrap();

@@ -64,7 +64,7 @@ pub fn is_global_ip(ip: IpAddr) -> bool {
                 || v6.is_unspecified()
                 || (s[0] & 0xffc0) == 0xfe80
                 || (s[0] & 0xfe00) == 0xfc00
-                || (s[0] & 0xff0e) == 0xff00
+                || (s[0] & 0xff00) == 0xff00
                 || s[0] == 0x2001 && s[1] == 0x0db8)
         }
     }
@@ -97,6 +97,92 @@ pub fn ip_in_cidrs(ip: IpAddr, cidrs: &[(IpAddr, u8)]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Edge-table for every special-purpose range in is_global_ip
+    // (/ship test gap): boundaries just inside/outside each range.
+    #[test]
+    fn is_global_ip_range_boundaries() {
+        let cases: &[(&str, bool)] = &[
+            ("0.0.0.0", false),       // unspecified-ish /0 block head
+            ("0.255.255.255", false), // 0/8
+            ("1.0.0.0", true),
+            ("9.255.255.255", true),
+            ("10.0.0.0", false), // RFC1918 /8 low edge
+            ("10.255.255.255", false),
+            ("11.0.0.0", true),
+            ("100.63.255.255", true),   // just below CGNAT 100.64/10
+            ("100.64.0.0", false),      // CGNAT low edge
+            ("100.127.255.255", false), // CGNAT high edge
+            ("100.128.0.0", true),
+            ("126.255.255.255", true),
+            ("127.0.0.1", false), // loopback /8
+            ("128.0.0.0", true),
+            ("169.253.255.255", true),
+            ("169.254.0.1", false), // link-local low edge
+            ("169.254.255.255", false),
+            ("169.255.0.0", true),
+            ("172.15.255.255", true), // below RFC1918 172.16/12
+            ("172.16.0.0", false),
+            ("172.31.255.255", false),
+            ("172.32.0.0", true),
+            ("192.0.0.0", false), // 192.0.0/24 (incl. 192.0.0.170 NAT64 well-known)
+            ("192.0.0.255", false),
+            ("192.0.1.0", true),
+            ("192.0.2.55", false),  // TEST-NET-1
+            ("192.88.99.0", false), // 6to4 relay (deprecated)
+            ("192.88.100.0", true),
+            ("192.167.255.255", true),
+            ("192.168.0.0", false),
+            ("192.168.255.255", false),
+            ("192.169.0.0", true),
+            ("198.17.255.255", true),
+            ("198.18.0.0", false), // benchmarking /15 low
+            ("198.19.255.255", false),
+            ("198.20.0.0", true),
+            ("198.51.100.7", false), // TEST-NET-2
+            ("203.0.113.9", false),  // TEST-NET-3
+            ("223.255.255.255", true),
+            ("224.0.0.1", false),       // multicast
+            ("255.255.255.255", false), // broadcast (in >=224)
+            ("::1", false),
+            ("::", false),
+            ("fe80::1", false),
+            ("fe81::1", false),
+            ("febf:ffff::1", false), // link-local /10 high edge
+            ("fec0::1", true),       // site-local deprecated, NOT in fe80/10
+            ("fc00::1", false),      // ULA low
+            ("fdff:ffff::1", false), // ULA high
+            ("fe00::1", true),
+            ("ff02::1", false),     // multicast
+            ("2001:db8::1", false), // documentation
+            ("2001:db9::1", true),
+            ("2606:4700:4700::1111", true),
+            ("::ffff:10.0.0.5", false), // v4-mapped private
+            ("::ffff:93.184.216.34", true),
+        ];
+        for (ip, want) in cases {
+            let parsed: IpAddr = ip.parse().expect("test ip literal");
+            assert_eq!(is_global_ip(parsed), *want, "{ip}");
+        }
+    }
+
+    #[test]
+    fn ip_in_cidrs_prefix_edges() {
+        let v4 = |s: &str| s.parse::<IpAddr>().unwrap();
+        // /0 matches everything in-family
+        assert!(ip_in_cidrs(v4("203.0.113.9"), &[(v4("0.0.0.0"), 0)]));
+        // /32 exact only
+        assert!(ip_in_cidrs(v4("10.0.0.5"), &[(v4("10.0.0.5"), 32)]));
+        assert!(!ip_in_cidrs(v4("10.0.0.6"), &[(v4("10.0.0.5"), 32)]));
+        // over-long prefix clamps to full length
+        assert!(ip_in_cidrs(v4("10.0.0.5"), &[(v4("10.0.0.5"), 250)]));
+        // family mismatch never matches
+        assert!(!ip_in_cidrs(v4("10.0.0.5"), &[(v4("::1"), 128)]));
+        assert!(!ip_in_cidrs(v4("::1"), &[(v4("10.0.0.0"), 8)]));
+        // v6 /128 exact
+        assert!(ip_in_cidrs(v4("fd00::1"), &[(v4("fd00::1"), 128)]));
+        assert!(!ip_in_cidrs(v4("fd00::2"), &[(v4("fd00::1"), 128)]));
+    }
 
     #[test]
     fn bare_host_strips_port_and_lowercases() {

@@ -122,7 +122,7 @@ fn host_allowed(state: &AppState, req: &Request) -> bool {
 fn auth_parts(req: &Request) -> axum::http::request::Parts {
     let mut parts = axum::http::Request::builder()
         .body(axum::body::Body::empty())
-        .unwrap()
+        .expect("static empty request")
         .into_parts()
         .0;
     parts.headers = req.headers().clone();

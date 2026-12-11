@@ -19,7 +19,8 @@ use fmcp_core::grants::{
 use fmcp_mcp::auth::{InMemoryBackend, OAuthFlow, PendingAuthRegistry};
 use fmcp_mcp::fixture::spawn_echo_http;
 use fmcp_mcp::inbound::{
-    InboundDeps, InboundHandler, ResolvedScope, SseInbound, SseInboundDeps, streamable_service,
+    InboundDeps, InboundHandler, ResolvedScope, SseInbound, SseInboundDeps,
+    streamable_service_reaping,
 };
 use fmcp_mcp::manager::{ServerRepo, UpstreamManager};
 use fmcp_mcp::types::{AuthConfig, AuthMode, McpServerRecord, Transport};
@@ -249,7 +250,10 @@ async fn scope_for(fx: &Fixture, slug: Option<&str>) -> ResolvedScope {
 /// Bind the union streamable service on an ephemeral port.
 async fn spawn_streamable(fx: &Fixture, scope: ResolvedScope) -> String {
     let d = Arc::new(deps(fx, scope));
-    let service = streamable_service(move || Ok(InboundHandler::new((*d).clone())));
+    let service = streamable_service_reaping(
+        move || Ok(InboundHandler::new((*d).clone())),
+        Arc::new(|_| {}),
+    );
     let router = axum::Router::new().nest_service("/mcp", service);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -568,6 +572,43 @@ async fn sse_endpoint_event_then_message_works() {
 }
 
 #[tokio::test]
+async fn owner_binding_roundtrip_and_unbind_cleanup() {
+    // /ship test gap: the session-owner map must not leak bindings —
+    // bind → owner visible → unbind → gone, and unbinding an unknown
+    // session is a no-op (idempotent cleanup on session end).
+    let fx = fixture().await;
+    let scope = scope_for(&fx, None).await;
+    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let inbound = SseInbound::new(
+        SseInboundDeps {
+            upstreams: fx.manager.clone(),
+            scope,
+            sessions_active: counter,
+        },
+        "/mcp",
+    );
+
+    assert_eq!(inbound.session_owner("sess-1").await, None);
+    inbound.bind_session_owner("sess-1", "key-a").await;
+    assert_eq!(
+        inbound.session_owner("sess-1").await.as_deref(),
+        Some("key-a")
+    );
+    // Re-bind replaces the owner (session id reuse stays single-owned).
+    inbound.bind_session_owner("sess-1", "key-b").await;
+    assert_eq!(
+        inbound.session_owner("sess-1").await.as_deref(),
+        Some("key-b")
+    );
+    inbound.unbind_session_owner("sess-1").await;
+    assert_eq!(inbound.session_owner("sess-1").await, None);
+    // Idempotent: second unbind and unknown-session unbind are no-ops.
+    inbound.unbind_session_owner("sess-1").await;
+    inbound.unbind_session_owner("never-existed").await;
+    assert_eq!(inbound.session_owner("never-existed").await, None);
+}
+
+#[tokio::test]
 async fn sse_disconnect_closes_session() {
     let fx = fixture().await;
     let scope = scope_for(&fx, None).await;
@@ -668,7 +709,10 @@ async fn tools_list_db_error_fails_closed_not_empty() {
         slug: None,
     };
     let d = Arc::new(deps);
-    let service = streamable_service(move || Ok(InboundHandler::new((*d).clone())));
+    let service = streamable_service_reaping(
+        move || Ok(InboundHandler::new((*d).clone())),
+        Arc::new(|_| {}),
+    );
     let router = axum::Router::new().nest_service("/mcp", service);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

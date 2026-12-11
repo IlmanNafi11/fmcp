@@ -186,4 +186,88 @@ describe("Modal DOM wiring", () => {
     // root already unmounted; create a fresh one for afterEach parity.
     root = createRoot(container);
   });
+
+  test("single focusable (close only) pins Tab and Shift+Tab in place", () => {
+    // Edge: dialog with no focusable children — only the close button.
+    // Browser default would tab OUT of the dialog; the trap must pin.
+    act(() => {
+      root.render(
+        React.createElement(
+          Modal,
+          { title: "T", testId: "m", onClose: () => {} },
+          null,
+        ),
+      );
+    });
+    const close = container.querySelector<HTMLElement>('[data-testid="m-close"]')!;
+    assert.equal(document.activeElement, close, "close takes initial focus");
+    const fwd = keydown(close, "Tab");
+    assert.equal(fwd.defaultPrevented, true, "forward Tab must be trapped");
+    assert.equal(document.activeElement, close, "focus stays pinned");
+    const back = keydown(close, "Tab", true);
+    assert.equal(back.defaultPrevented, true, "Shift+Tab must be trapped");
+    assert.equal(document.activeElement, close, "focus stays pinned");
+  });
+
+  test("Tab from outside the dialog wraps into an end", () => {
+    const opener = document.createElement("button");
+    opener.textContent = "Opener";
+    document.body.appendChild(opener);
+    renderModal(() => {});
+    const close = container.querySelector<HTMLElement>('[data-testid="m-close"]')!;
+    const last = container.querySelector<HTMLElement>('[data-testid="last"]')!;
+    opener.focus();
+    const fwd = keydown(opener, "Tab");
+    assert.equal(fwd.defaultPrevented, true);
+    assert.equal(document.activeElement, close, "forward entry lands first");
+    opener.focus();
+    const back = keydown(opener, "Tab", true);
+    assert.equal(back.defaultPrevented, true);
+    assert.equal(document.activeElement, last, "backward entry lands last");
+    opener.remove();
+  });
+
+  test("re-render does not steal focus and Escape uses the latest onClose", () => {
+    let closes = 0;
+    renderModal(() => {
+      closes += 100;
+    });
+    const inside = container.querySelector<HTMLElement>('[data-testid="inside"]')!;
+    act(() => inside.focus());
+    // Re-render with a fresh onClose (callers pass new arrows per render).
+    renderModal(() => {
+      closes += 1;
+    });
+    assert.equal(
+      document.activeElement,
+      inside,
+      "re-render must not move focus (mount-only effect)",
+    );
+    keydown(inside, "Escape");
+    assert.equal(closes, 1, "Escape fires the latest onClose exactly once");
+  });
+
+  test("disabled controls are excluded from the trap cycle", () => {
+    act(() => {
+      root.render(
+        React.createElement(
+          Modal,
+          { title: "T", testId: "m", onClose: () => {} },
+          null,
+          React.createElement("button", { "data-testid": "inside" }, "Inside"),
+          React.createElement(
+            "button",
+            { "data-testid": "disabled-last", disabled: true },
+            "Nope",
+          ),
+        ),
+      );
+    });
+    const inside = container.querySelector<HTMLElement>('[data-testid="inside"]')!;
+    const close = container.querySelector<HTMLElement>('[data-testid="m-close"]')!;
+    act(() => inside.focus());
+    const fwd = keydown(inside, "Tab");
+    assert.equal(fwd.defaultPrevented, true, "inside is the last enabled");
+    assert.equal(document.activeElement, close, "wraps past disabled to close");
+  });
 });

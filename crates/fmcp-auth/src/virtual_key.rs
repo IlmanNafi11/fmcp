@@ -207,4 +207,75 @@ mod tests {
             "successful authenticate() must stamp last_used_at"
         );
     }
+
+    #[tokio::test]
+    async fn concurrent_claim_touch_has_exactly_one_winner() {
+        // /ship test gap: the throttle claim is mutex-guarded; N racing
+        // claims for one key must yield exactly one DB-touch winner and
+        // leave the map unpoisoned.
+        let dir = tempfile::tempdir().unwrap();
+        let store = fmcp_store::Store::open(&dir.path().join("fmcp.sqlite"))
+            .await
+            .unwrap();
+        let repo = Arc::new(VirtualRepo::new(store.pool().clone()));
+        let (key, _plaintext) = repo
+            .create_key(&fmcp_store::r#virtual::NewKey {
+                name: "k".into(),
+                expires_at: None,
+            })
+            .await
+            .unwrap();
+        let auth = Arc::new(VirtualKeyAuth::new(repo.clone()));
+
+        let mut handles = Vec::new();
+        for _ in 0..32 {
+            let auth = auth.clone();
+            let id = key.id.clone();
+            handles.push(tokio::spawn(async move { auth.claim_touch(&id) }));
+        }
+        let mut winners = 0;
+        for h in handles {
+            if h.await.unwrap() {
+                winners += 1;
+            }
+        }
+        assert_eq!(winners, 1, "exactly one racing claim may win the slot");
+    }
+
+    #[tokio::test]
+    async fn concurrent_authenticate_same_key_all_succeed_and_stamp_once() {
+        // /ship test gap: concurrent authenticate() with one valid key —
+        // every caller succeeds (the touch race must never reject a
+        // valid key) and last_used_at ends up stamped.
+        let dir = tempfile::tempdir().unwrap();
+        let store = fmcp_store::Store::open(&dir.path().join("fmcp.sqlite"))
+            .await
+            .unwrap();
+        let repo = Arc::new(VirtualRepo::new(store.pool().clone()));
+        let (key, plaintext) = repo
+            .create_key(&fmcp_store::r#virtual::NewKey {
+                name: "k".into(),
+                expires_at: None,
+            })
+            .await
+            .unwrap();
+        let auth = Arc::new(VirtualKeyAuth::new(repo.clone()));
+
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let auth = auth.clone();
+            let token = plaintext.clone();
+            handles.push(tokio::spawn(async move { auth.authenticate(&token).await }));
+        }
+        for h in handles {
+            h.await
+                .unwrap()
+                .expect("valid key must authenticate under race");
+        }
+        let stamped = repo.get_key(&key.id).await.unwrap().unwrap();
+        assert!(
+            stamped.last_used_at.is_some(),
+            "racing authentications stamp last_used_at"
+        );
+    }
 }

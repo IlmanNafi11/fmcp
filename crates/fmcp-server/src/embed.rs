@@ -53,13 +53,18 @@ fn serve_file(name: &str) -> Response {
 
 fn file_response(path: &str, file: &rust_embed::EmbeddedFile, immutable: bool) -> Response {
     let mut headers = HeaderMap::new();
-    headers.insert(header::CONTENT_TYPE, content_type(path).parse().unwrap());
+    headers.insert(
+        header::CONTENT_TYPE,
+        content_type(path).parse().expect("static content type"),
+    );
     headers.insert(
         header::CACHE_CONTROL,
         if immutable {
-            "public, max-age=31536000, immutable".parse().unwrap()
+            "public, max-age=31536000, immutable"
+                .parse()
+                .expect("static cache-control")
         } else {
-            "no-cache".parse().unwrap()
+            "no-cache".parse().expect("static cache-control")
         },
     );
     security_headers(&mut headers);
@@ -79,20 +84,25 @@ fn security_headers(headers: &mut HeaderMap) {
         header::HeaderName::from_static("content-security-policy"),
         "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'"
             .parse()
-            .unwrap(),
+            .expect("static CSP"),
     );
     headers.insert(
         header::HeaderName::from_static("x-frame-options"),
-        "DENY".parse().unwrap(),
+        "DENY".parse().expect("static x-frame-options"),
     );
-    headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        "nosniff".parse().expect("static nosniff"),
+    );
     headers.insert(
         header::HeaderName::from_static("strict-transport-security"),
-        "max-age=31536000; includeSubDomains".parse().unwrap(),
+        "max-age=31536000; includeSubDomains"
+            .parse()
+            .expect("static HSTS"),
     );
     headers.insert(
         header::HeaderName::from_static("referrer-policy"),
-        "no-referrer".parse().unwrap(),
+        "no-referrer".parse().expect("static referrer-policy"),
     );
 }
 

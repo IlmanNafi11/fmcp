@@ -90,6 +90,9 @@ pub struct UpstreamManager<R: ServerRepo> {
     servers: std::sync::Mutex<HashMap<String, ServerHandle>>,
     sessions: std::sync::Mutex<HashMap<String, HashMap<String, CancellationToken>>>,
     snapshots: Arc<std::sync::Mutex<HashMap<String, ToolSnapshot>>>,
+    /// Monotonic per-server tools version, bumped on every snapshot
+    /// publish (see `tools_stamp`).
+    tool_versions: Arc<std::sync::Mutex<HashMap<String, u64>>>,
     /// Pooled clients carrying a record's static auth headers, keyed by
     /// `(server_id, updated_at)`. Static secrets only change when the record
     /// does, so `updated_at` is the cache stamp.
@@ -133,6 +136,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
             servers: std::sync::Mutex::new(HashMap::new()),
             sessions: std::sync::Mutex::new(HashMap::new()),
             snapshots: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            tool_versions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             clients: std::sync::Mutex::new(HashMap::new()),
             apply_lock: tokio::sync::Mutex::new(()),
             root_ct: CancellationToken::new(),
@@ -173,6 +177,11 @@ impl<R: ServerRepo> UpstreamManager<R> {
     /// Set the SEC-01 upstream CIDR allowlist used by every client this
     /// manager builds (pooled, per-record, and OAuth). Must be called
     /// before `start_all`/`session` so pooled clients pick it up.
+    /// The SEC-01 CIDR allowlist this manager was wired with.
+    pub fn upstream_allow_cidrs(&self) -> &[(std::net::IpAddr, u8)] {
+        &self.upstream_allow_cidrs
+    }
+
     pub fn with_upstream_allow_cidrs(mut self, allow_cidrs: Vec<(std::net::IpAddr, u8)>) -> Self {
         self.upstream_allow_cidrs = allow_cidrs;
         self.http = crate::connect::guarded_client_builder(&self.upstream_allow_cidrs)
@@ -297,6 +306,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
         let secrets = self.repo.secrets(&fresh).await?;
         let client = self.client_for_static(&fresh, &secrets)?;
         let snapshots = self.snapshots.clone();
+        let tool_versions = self.tool_versions.clone();
         let (status_tx, status_rx) = watch::channel(ServerStatus::Connecting);
         let (cmd_tx, cmd_rx) = mpsc::channel(8);
         let (refresh_tx, refresh_rx) = mpsc::channel::<()>(4);
@@ -316,6 +326,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
             client,
             SupervisorArgs {
                 snapshots,
+                tool_versions,
                 status_tx,
                 cmd_rx,
                 refresh_tx,
@@ -334,21 +345,18 @@ impl<R: ServerRepo> UpstreamManager<R> {
         // Held across remove/teardown/spawn so concurrent changes for
         // this manager serialize and can never double-spawn.
         let _apply_guard = self.apply_lock.lock().await;
+        // Invalidate the view fingerprint FIRST (/ship R1): until the
+        // fresh record is reloaded below, the inbound cache must not
+        // serve a view keyed to the pre-change record. Removed and
+        // Disabled take the same teardown path (status flip + handle
+        // removal + stamp/snapshot/version purge) so a disabled server
+        // can never linger as a stale cached view (/ship R3).
+        lock_recover(&self.view_stamps).remove(server_id);
         match action {
-            Change::Removed => {
+            Change::Removed | Change::Disabled => {
                 self.teardown(server_id).await;
                 lock_recover(&self.snapshots).remove(server_id);
-                return Ok(());
-            }
-            Change::Disabled => {
-                {
-                    let guard = lock_recover(&self.servers);
-                    if let Some(h) = guard.get(server_id) {
-                        let _ = h.status_tx.send(ServerStatus::Disabled);
-                        h.ct.cancel();
-                    }
-                }
-                self.close_sessions(server_id).await;
+                lock_recover(&self.tool_versions).remove(server_id);
                 return Ok(());
             }
             _ => {}
@@ -366,6 +374,8 @@ impl<R: ServerRepo> UpstreamManager<R> {
                 }
             }
             self.teardown(server_id).await;
+            lock_recover(&self.snapshots).remove(server_id);
+            lock_recover(&self.tool_versions).remove(server_id);
             return Ok(());
         }
         let old = lock_recover(&self.servers).remove(server_id);
@@ -630,6 +640,7 @@ async fn emit(
 /// `AuthRequired` parks in `NeedsReauth` until a reconnect command.
 struct SupervisorArgs {
     snapshots: Arc<std::sync::Mutex<HashMap<String, ToolSnapshot>>>,
+    tool_versions: Arc<std::sync::Mutex<HashMap<String, u64>>>,
     status_tx: watch::Sender<ServerStatus>,
     cmd_rx: mpsc::Receiver<Command>,
     refresh_tx: mpsc::Sender<()>,
@@ -649,6 +660,7 @@ async fn supervisor_loop(
 ) {
     let SupervisorArgs {
         snapshots,
+        tool_versions,
         status_tx,
         mut cmd_rx,
         refresh_tx,
@@ -725,7 +737,7 @@ async fn supervisor_loop(
                     tools: tool_count,
                     since: now_rfc3339(),
                 });
-                publish_to(&snapshots, &rec.id, tools);
+                publish_to(&snapshots, &tool_versions, &rec.id, tools);
                 emit(
                     &event_sink,
                     EventLevel::Info,
@@ -766,6 +778,7 @@ async fn supervisor_loop(
                 refresh_rx: &mut refresh_rx,
                 ct: &ct,
                 snapshots: &snapshots,
+                tool_versions: &tool_versions,
                 rec_id: &rec.id,
                 event_sink: &event_sink,
                 status_tx: &status_tx,
@@ -814,11 +827,19 @@ async fn supervisor_loop(
     }
 }
 
+fn bump_version(versions: &Arc<std::sync::Mutex<HashMap<String, u64>>>, server_id: &str) {
+    let mut guard = lock_recover(versions);
+    let v = guard.entry(server_id.to_string()).or_insert(0);
+    *v = v.wrapping_add(1);
+}
+
 fn publish_to(
     snapshots: &Arc<std::sync::Mutex<HashMap<String, ToolSnapshot>>>,
+    versions: &Arc<std::sync::Mutex<HashMap<String, u64>>>,
     server_id: &str,
     tools: Vec<crate::types::ToolDef>,
 ) {
+    bump_version(versions, server_id);
     lock_recover(snapshots).insert(
         server_id.to_string(),
         ToolSnapshot {
@@ -867,6 +888,7 @@ struct WatchArgs<'a> {
     refresh_rx: &'a mut mpsc::Receiver<()>,
     ct: &'a CancellationToken,
     snapshots: &'a Arc<std::sync::Mutex<HashMap<String, ToolSnapshot>>>,
+    tool_versions: &'a Arc<std::sync::Mutex<HashMap<String, u64>>>,
     rec_id: &'a str,
     event_sink: &'a Arc<dyn EventSink>,
     status_tx: &'a watch::Sender<ServerStatus>,
@@ -879,6 +901,7 @@ async fn watch_phase(conn: &UpstreamConnection, args: WatchArgs<'_>) -> Watch {
         refresh_rx,
         ct,
         snapshots,
+        tool_versions,
         rec_id,
         event_sink,
         status_tx,
@@ -901,7 +924,7 @@ async fn watch_phase(conn: &UpstreamConnection, args: WatchArgs<'_>) -> Watch {
                     match conn.list_tools().await {
                         Ok(tools) => {
                             let tool_count = tools.len();
-                            publish_to(snapshots, rec_id, tools);
+                            publish_to(snapshots, tool_versions, rec_id, tools);
                             status_tx.send_replace(ServerStatus::Connected {
                                 tools: tool_count,
                                 since: now_rfc3339(),

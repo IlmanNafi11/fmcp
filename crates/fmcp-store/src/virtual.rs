@@ -51,7 +51,7 @@ pub struct NewKey {
 pub struct VirtualKey {
     pub id: String,
     pub name: String,
-    pub token_prefix: String,
+    pub display_id: String,
     pub created_at: String,
     pub expires_at: Option<String>,
     pub revoked_at: Option<String>,
@@ -97,7 +97,7 @@ pub struct VirtualRepo {
     pub(crate) pool: SqlitePool,
 }
 
-pub(crate) const KEY_COLUMNS: &str = "SELECT id, name, token_prefix, created_at, expires_at, \
+pub(crate) const KEY_COLUMNS: &str = "SELECT id, name, display_id, created_at, expires_at, \
      revoked_at, last_used_at FROM virtual_keys";
 
 impl RuleMode {
@@ -546,15 +546,21 @@ mod tests {
         assert_eq!(plaintext.len(), 47, "fmk_ + 32 bytes base64url = 47 chars");
         assert!(plaintext.starts_with("fmk_"));
 
-        // The plaintext appears nowhere in the DB; only hash + prefix.
+        // The plaintext appears nowhere in the DB; only hash + the
+        // non-secret display label (no key material, /ship low).
         let (hash, prefix): (String, String) =
-            sqlx::query_as("SELECT token_hash, token_prefix FROM virtual_keys WHERE id = ?")
+            sqlx::query_as("SELECT token_hash, display_id FROM virtual_keys WHERE id = ?")
                 .bind(&key.id)
                 .fetch_one(repo.pool())
                 .await
                 .unwrap();
         assert_eq!(hash, sha256_hex(&plaintext));
-        assert_eq!(prefix, &plaintext[..8]);
+        assert_ne!(
+            prefix,
+            &plaintext[..8],
+            "display_id must not embed token material"
+        );
+        assert!(prefix.starts_with("fmk_"), "display label shape: {prefix}");
         assert!(!hash.contains(&plaintext), "hash must not embed the token");
 
         // Lookup by hash finds the key.

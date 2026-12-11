@@ -78,7 +78,7 @@ export interface PreviewTool {
 export interface VirtualKeyView {
   id: string;
   name: string;
-  token_prefix: string;
+  display_id: string;
   created_at: string;
   expires_at: string | null;
   revoked_at: string | null;

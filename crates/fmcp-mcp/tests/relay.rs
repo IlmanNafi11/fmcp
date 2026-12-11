@@ -16,7 +16,7 @@ use fmcp_core::crypto::Crypto;
 use fmcp_core::grants::{GrantMode as CoreMode, GrantTarget as CoreTarget, ResolvedGrant};
 use fmcp_mcp::auth::{InMemoryBackend, OAuthFlow, PendingAuthRegistry};
 use fmcp_mcp::fixture::spawn_echo_http;
-use fmcp_mcp::inbound::{InboundDeps, InboundHandler, ResolvedScope, streamable_service};
+use fmcp_mcp::inbound::{InboundDeps, InboundHandler, ResolvedScope, streamable_service_reaping};
 use fmcp_mcp::manager::{ServerRepo, UpstreamManager};
 use fmcp_mcp::types::{AuthConfig, AuthMode, McpServerRecord, Transport};
 use fmcp_store::Store;
@@ -485,7 +485,10 @@ async fn spawn_inbound(fx: &Fixture) -> String {
         sessions_active: None,
         slug: None,
     });
-    let service = streamable_service(move || Ok(InboundHandler::new((*deps).clone())));
+    let service = streamable_service_reaping(
+        move || Ok(InboundHandler::new((*deps).clone())),
+        Arc::new(|_| {}),
+    );
     let router = axum::Router::new().nest_service("/mcp", service);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

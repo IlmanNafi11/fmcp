@@ -18,14 +18,15 @@ impl VirtualRepo {
     // --- Virtual keys ---
 
     /// Create a key and return it together with the plaintext token. The
-    /// token is returned exactly once — only its SHA-256 hash and 8-char
-    /// prefix are persisted.
+    /// token is returned exactly once — only its SHA-256 hash is persisted;
+    /// `display_id` is a non-secret label derived from the key UUID.
     pub async fn create_key(&self, input: &NewKey) -> Result<(VirtualKey, String), FmcpError> {
         let plaintext = generate_virtual_key();
+        let id = uuid::Uuid::new_v4().to_string();
         let key = VirtualKey {
-            id: uuid::Uuid::new_v4().to_string(),
+            display_id: format!("fmk_…{}", &id[..4.min(id.len())]),
+            id: id.clone(),
             name: input.name.clone(),
-            token_prefix: plaintext[..8].to_owned(),
             created_at: now_rfc3339()?,
             expires_at: input.expires_at.clone(),
             revoked_at: None,
@@ -33,13 +34,13 @@ impl VirtualRepo {
         };
         sqlx::query(
             "INSERT INTO virtual_keys \
-             (id, name, token_hash, token_prefix, created_at, expires_at) \
+             (id, name, token_hash, display_id, created_at, expires_at) \
              VALUES (?, ?, ?, ?, ?, ?)",
         )
         .bind(&key.id)
         .bind(&key.name)
         .bind(sha256_hex(&plaintext))
-        .bind(&key.token_prefix)
+        .bind(&key.display_id)
         .bind(&key.created_at)
         .bind(&key.expires_at)
         .execute(&self.pool)

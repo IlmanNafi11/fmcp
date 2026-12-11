@@ -88,8 +88,14 @@ pub async fn oauth_callback(
             }
         }
     }
-    let code = code.ok_or_else(|| validation("code", "required"))?;
-    let flow_state = flow_state.ok_or_else(|| validation("state", "required"))?;
+    // Empty-after-decode counts as missing: an empty code must never
+    // consume the pending flow in a token exchange (/ship test gap).
+    let code = code
+        .filter(|c| !c.is_empty())
+        .ok_or_else(|| validation("code", "required"))?;
+    let flow_state = flow_state
+        .filter(|c| !c.is_empty())
+        .ok_or_else(|| validation("state", "required"))?;
     if repo(&state).get(&id).await?.is_none() {
         return Err(forbidden());
     }

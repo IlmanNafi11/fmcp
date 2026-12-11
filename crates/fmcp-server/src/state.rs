@@ -225,6 +225,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upstream_allow_cidrs_reach_manager_and_oauth_flow() {
+        // /ship test gap: the SEC-01 allowlist from config must actually
+        // reach BOTH the upstream manager and the OAuth flow client —
+        // a dropped clone here silently disables the SSRF guard.
+        let dir = tempfile::tempdir().unwrap();
+        let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());
+        let store = store(&dir).await;
+        let cfg = Config::from_parts(
+            None,
+            &[("FMCP_UPSTREAM_ALLOW_CIDRS", "10.0.0.0/8,192.168.0.0/16")],
+        )
+        .unwrap();
+        let expected = cfg.upstream_allow_cidrs.clone();
+        assert_eq!(expected.len(), 2, "fixture CIDRs must parse");
+        let state = AppStateBuilder::new()
+            .store(store)
+            .crypto(crypto)
+            .config(Arc::new(cfg))
+            .build()
+            .unwrap();
+        assert_eq!(state.upstreams.upstream_allow_cidrs(), expected.as_slice());
+        assert_eq!(state.oauth_flow().allow_cidrs(), expected.as_slice());
+    }
+
+    #[tokio::test]
     async fn explicit_session_ttl_is_used() {
         let dir = tempfile::tempdir().unwrap();
         let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());

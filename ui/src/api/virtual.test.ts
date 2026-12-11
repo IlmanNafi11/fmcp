@@ -128,7 +128,7 @@ describe("keyStatusLabel / isRevokedKey", () => {
   const base = {
     id: "k1",
     name: "scoped",
-    token_prefix: "fmk_ab12",
+    display_id: "fmk_ab12",
     created_at: "2026-12-09T00:00:00Z",
     expires_at: null,
     revoked_at: null,

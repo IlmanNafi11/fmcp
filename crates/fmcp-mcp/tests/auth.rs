@@ -713,6 +713,7 @@ async fn double_complete_code_flow_second_caller_loses_atomically() {
         .unwrap();
     let state = state_of(&pending.authorize_url);
 
+    let flow = Arc::new(flow);
     let flow_a = flow.clone();
     let state_a = state.clone();
     let a = tokio::spawn(async move {
