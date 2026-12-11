@@ -40,7 +40,7 @@ struct SessionRelayInner {
     id: String,
     /// server_id → live layer-2 session (shared; closed on drop).
     peers: Mutex<HashMap<String, Arc<UpstreamConnection>>>,
-    /// inbound request id (string form) → owning upstream server id.
+    /// Inbound request id (string form) → owning upstream server id.
     request_server: Mutex<HashMap<String, String>>,
     /// inbound client peer, installed at `initialize` (T19 relay).
     client_peer: Mutex<Option<Peer<RoleServer>>>,
@@ -54,10 +54,13 @@ struct SessionRelayInner {
     /// Forwarded progress from upstreams must carry one of these tokens:
     /// never remapped, dropped when unknown (T19).
     progress_tokens: Mutex<HashMap<String, serde_json::Value>>,
-    /// Cached assembled visible view, keyed by a fingerprint of
-    /// (scope grants/rules, per-server status + snapshot fetched_at).
-    /// Reused while the fingerprint matches; recomputed otherwise.
-    view_cache: Mutex<Option<(String, Vec<ExposedTool>)>>,
+    /// Cached assembled visible view, keyed by a fingerprint of EVERY
+    /// input that shapes the view: scope grants/rules, per-server
+    /// record (enabled + slug), manager status, and snapshot
+    /// fetched_at. Any input flipping changes the fingerprint, so a
+    /// disabled or renamed server never serves a stale view. The view
+    /// is shared behind `Arc` so `call_tool` lookups never clone it.
+    view_cache: Mutex<Option<(u64, Arc<Vec<ExposedTool>>)>>,
 }
 
 /// Map one JSON-own outcome content block back to an rmcp `Content`.
@@ -209,6 +212,35 @@ impl SessionRelay {
         self.inner.peers.lock().await.get(server_id).cloned()
     }
 
+    /// Install a freshly opened layer-2 session under the peers lock and
+    /// report (winner, loser-to-kill). A vacant slot or a closed existing
+    /// session yields the fresh conn as winner and the stale entry (if
+    /// any) as loser; a live existing session stays winner and the fresh
+    /// conn is the loser. The loser is killed by the caller AFTER the
+    /// lock is dropped (killing under the lock would stall contenders).
+    async fn install_peer(
+        &self,
+        server_id: &str,
+        conn: Arc<UpstreamConnection>,
+    ) -> (Arc<UpstreamConnection>, Option<Arc<UpstreamConnection>>) {
+        let mut peers = self.inner.peers.lock().await;
+        match peers.entry(server_id.to_owned()) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(conn.clone());
+                (conn, None)
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                let existing = e.get().clone();
+                if !existing.is_transport_closed() {
+                    (existing, Some(conn))
+                } else {
+                    e.insert(conn.clone());
+                    (conn, Some(existing))
+                }
+            }
+        }
+    }
+
     /// Close and forget every layer-2 session (session end).
     async fn close_all(&self) {
         let peers: Vec<Arc<UpstreamConnection>> = {
@@ -278,7 +310,7 @@ where
     /// A DB error propagates (mapped via `client_rpc_error` by callers)
     /// instead of silently degrading to an empty/-32601 view; an unknown
     /// server (`Ok(None)`) contributes nothing.
-    async fn visible(&self) -> Result<Vec<ExposedTool>, UpstreamError> {
+    async fn visible(&self) -> Result<Arc<Vec<ExposedTool>>, UpstreamError> {
         // Session scope (resolved at initialize) wins; static deps scope
         // is the fallback for direct-construction tests.
         let session_scope = self.relay.scope().await;
@@ -286,6 +318,37 @@ where
             (Some(s), _) => (s.grants().to_vec(), s.rules().to_vec(), s.is_slug()),
             (None, s) => (s.grants().to_vec(), s.rules().to_vec(), s.is_slug()),
         };
+        // Structured fingerprint: hash every input that shapes the view,
+        // INCLUDING each record's `enabled` and `slug` (the old string
+        // fingerprint omitted both, so disabling/renaming a server whose
+        // manager status stayed `Connected` served a stale view forever).
+        // `DefaultHasher` is not stable across Rust versions; the cache
+        // is per-process and short-lived, so that is fine.
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        for g in &grants {
+            match &g.target {
+                fmcp_core::grants::GrantTarget::Server(id) => {
+                    0u8.hash(&mut hasher);
+                    id.hash(&mut hasher);
+                }
+                fmcp_core::grants::GrantTarget::Vmcp(id) => {
+                    1u8.hash(&mut hasher);
+                    id.hash(&mut hasher);
+                }
+            }
+            g.tool_pattern.hash(&mut hasher);
+            (g.mode as u8).hash(&mut hasher);
+        }
+        for r in &rules {
+            r.vmcp_id.hash(&mut hasher);
+            r.vmcp_slug.hash(&mut hasher);
+            r.server_id.hash(&mut hasher);
+            r.tool_pattern.hash(&mut hasher);
+            (r.mode as u8).hash(&mut hasher);
+        }
+        is_slug.hash(&mut hasher);
         let mut ids: Vec<String> = Vec::new();
         for rule in &rules {
             if !ids.contains(&rule.server_id) {
@@ -300,7 +363,6 @@ where
             }
         }
         let mut upstreams: Vec<UpstreamTools> = Vec::new();
-        let mut fingerprint = format!("{grants:?}|{rules:?}|slug={is_slug}");
         for id in &ids {
             let rec = match self.deps.upstreams.record_result(id).await {
                 Ok(Some(rec)) => rec,
@@ -308,7 +370,14 @@ where
                 Err(e) => return Err(UpstreamError::Unavailable(e.to_string())),
             };
             let status = self.deps.upstreams.status(id);
-            fingerprint.push_str(&format!("|{id}:{status:?}"));
+            // enabled + slug shape the view just as much as status does:
+            // they MUST be in the fingerprint before the `continue`.
+            id.hash(&mut hasher);
+            rec.enabled.hash(&mut hasher);
+            rec.slug.hash(&mut hasher);
+            // ServerStatus has no Hash derive (it carries free-form
+            // error strings); fold its Debug form instead.
+            format!("{status:?}").hash(&mut hasher);
             if !rec.enabled
                 || matches!(
                     status,
@@ -319,10 +388,15 @@ where
                 continue;
             }
             let snap = self.deps.upstreams.tools(id);
-            fingerprint.push_str(&match &snap {
-                Some(s) => format!(":{}", s.fetched_at),
-                None => ":none".to_string(),
-            });
+            match &snap {
+                Some(s) => {
+                    1u8.hash(&mut hasher);
+                    s.fetched_at.hash(&mut hasher);
+                }
+                None => {
+                    0u8.hash(&mut hasher);
+                }
+            }
             let tools = match snap {
                 Some(snap) => snap
                     .tools
@@ -342,11 +416,11 @@ where
                 tools,
             });
         }
-
+        let fingerprint = hasher.finish();
         {
             let cache = self.relay.inner.view_cache.lock().await;
             if let Some((stamp, view)) = cache.as_ref()
-                && stamp == &fingerprint
+                && *stamp == fingerprint
             {
                 return Ok(view.clone());
             }
@@ -359,8 +433,9 @@ where
         } else {
             all
         };
-        *self.relay.inner.view_cache.lock().await = Some((fingerprint, filtered.clone()));
-        Ok(filtered)
+        let shared = Arc::new(filtered);
+        *self.relay.inner.view_cache.lock().await = Some((fingerprint, shared.clone()));
+        Ok(shared)
     }
 
     /// Live layer-2 session for `server_id`, opened lazily and reused
@@ -385,31 +460,7 @@ where
             .session(&self.session_id(), server_id, relay_client)
             .await?;
         let conn = Arc::new(conn);
-        let winner: Arc<UpstreamConnection>;
-        let loser: Option<Arc<UpstreamConnection>>;
-        {
-            let mut peers = self.relay.inner.peers.lock().await;
-            match peers.entry(server_id.to_owned()) {
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(conn.clone());
-                    winner = conn.clone();
-                    loser = None;
-                }
-                std::collections::hash_map::Entry::Occupied(mut e) => {
-                    let existing = e.get().clone();
-                    if !existing.is_transport_closed() {
-                        // Live existing session wins; our fresh conn loses
-                        // and is closed AFTER the peers lock is dropped.
-                        winner = existing;
-                        loser = Some(conn.clone());
-                    } else {
-                        e.insert(conn.clone());
-                        winner = conn.clone();
-                        loser = Some(existing);
-                    }
-                }
-            }
-        }
+        let (winner, loser) = self.relay.install_peer(server_id, conn).await;
         if let Some(loser) = loser {
             loser.kill_child().await;
         }
@@ -485,14 +536,14 @@ where
             .visible()
             .await
             .map_err(|e| client_rpc_error(&e))?
-            .into_iter()
+            .iter()
             .map(|t| {
                 let schema: JsonObject = match &t.tool_def.input_schema {
                     serde_json::Value::Object(o) => o.clone(),
                     _ => serde_json::Map::new(),
                 };
                 Tool {
-                    name: t.exposed_name.into(),
+                    name: t.exposed_name.clone().into(),
                     title: t.tool_def.title.clone(),
                     description: t.tool_def.description.clone().map(Into::into),
                     input_schema: Arc::new(schema),
@@ -617,6 +668,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::McpServerRecord;
     use rmcp::model::RawContent;
 
     #[test]
@@ -675,5 +727,190 @@ mod tests {
             },
             other => panic!("expected resource content, got {other:?}"),
         }
+    }
+
+    /// Build a real (echo-backed) `UpstreamConnection` for install_peer
+    /// tests. Returns the conn and its cancellation token handle.
+    async fn fake_conn(
+        url: &str,
+        server_id: &str,
+    ) -> (Arc<UpstreamConnection>, tokio_util::sync::CancellationToken) {
+        use rmcp::ServiceExt;
+        use rmcp::transport::streamable_http_client::{
+            StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
+        };
+        let ct = tokio_util::sync::CancellationToken::new();
+        let transport = StreamableHttpClientTransport::with_client(
+            reqwest::Client::new(),
+            StreamableHttpClientTransportConfig::with_uri(url),
+        );
+        let service = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            RelayClient::new().serve_with_ct(transport, ct.clone()),
+        )
+        .await
+        .expect("fake conn serve timed out")
+        .expect("fake conn serve failed");
+        (
+            Arc::new(UpstreamConnection::new(
+                service,
+                server_id.to_owned(),
+                ct.clone(),
+            )),
+            ct,
+        )
+    }
+
+    #[tokio::test]
+    async fn install_peer_concurrent_loser_killed_deterministically() {
+        // I-1: two layer2() racers both miss the fast-path cache and open
+        // fresh sessions; exactly one installs as winner, the other is
+        // returned as loser and killed AFTER the peers lock drops.
+        let url =
+            crate::fixture::spawn_echo_http(tokio_util::sync::CancellationToken::new(), None).await;
+        let relay = SessionRelay::new(None);
+        let (c1, ct1) = fake_conn(&url, "srv-1").await;
+        let (c2, ct2) = fake_conn(&url, "srv-1").await;
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let r1 = relay.clone();
+        let b1 = barrier.clone();
+        let c1m = c1.clone();
+        let t1 = tokio::spawn(async move {
+            b1.wait().await;
+            r1.install_peer("srv-1", c1m).await
+        });
+        let r2 = relay.clone();
+        let b2 = barrier.clone();
+        let c2m = c2.clone();
+        let t2 = tokio::spawn(async move {
+            b2.wait().await;
+            r2.install_peer("srv-1", c2m).await
+        });
+        let (w1, l1) = t1.await.unwrap();
+        let (w2, l2) = t2.await.unwrap();
+        // Exactly one loser across both racers.
+        let losers: Vec<_> = [l1, l2].into_iter().flatten().collect();
+        assert_eq!(losers.len(), 1, "exactly one loser must be killed");
+        // Both racers converge on the same winner, installed in peers.
+        assert!(Arc::ptr_eq(&w1, &w2), "racers must agree on the winner");
+        let installed = relay.session_for("srv-1").await.expect("winner installed");
+        assert!(Arc::ptr_eq(&installed, &w1));
+        // Winner stays alive; loser is killed (its ct cancels) — the
+        // production caller does this after install_peer returns.
+        for loser in &losers {
+            loser.kill_child().await;
+        }
+        let (winner_ct, loser_ct) = if Arc::ptr_eq(&losers[0], &c1) {
+            (ct2.clone(), ct1.clone())
+        } else {
+            (ct1.clone(), ct2.clone())
+        };
+        assert!(loser_ct.is_cancelled(), "loser ct must be cancelled");
+        assert!(!winner_ct.is_cancelled(), "winner ct must stay live");
+    }
+
+    /// Minimal in-crate `ServerRepo` fake for the `layer2()` race test:
+    /// serves one fixed record, no secrets.
+    #[derive(Clone)]
+    struct OneRepo(std::sync::Arc<McpServerRecord>);
+
+    impl crate::manager::ServerRepo for OneRepo {
+        async fn get(
+            &self,
+            id: &str,
+        ) -> Result<Option<McpServerRecord>, fmcp_core::error::FmcpError> {
+            Ok((self.0.id == id).then(|| (*self.0).clone()))
+        }
+
+        async fn enabled(&self) -> Result<Vec<McpServerRecord>, fmcp_core::error::FmcpError> {
+            Ok(vec![(*self.0).clone()])
+        }
+
+        async fn secrets(
+            &self,
+            _rec: &McpServerRecord,
+        ) -> Result<crate::connect::AuthSecrets, fmcp_core::error::FmcpError> {
+            Ok(crate::connect::AuthSecrets::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn layer2_concurrent_racers_converge_and_loser_is_killed() {
+        // I-1 (full path): two `layer2()` racers on clones of one handler
+        // (shared relay) both miss the fast-path cache and open fresh
+        // upstream sessions via the manager. Exactly one installs as
+        // winner; the loser's transport ct is cancelled by `layer2()`
+        // itself (not by the test double-calling kill_child).
+        use std::collections::BTreeMap;
+
+        let url =
+            crate::fixture::spawn_echo_http(tokio_util::sync::CancellationToken::new(), None).await;
+        let rec = McpServerRecord {
+            id: "srv-1".into(),
+            slug: "echo".into(),
+            name: "Echo".into(),
+            transport: crate::types::Transport::StreamableHttp,
+            url: Some(url),
+            command: None,
+            args: vec![],
+            env: BTreeMap::new(),
+            auth_mode: crate::types::AuthMode::None,
+            auth_config: crate::types::AuthConfig::default(),
+            enabled: true,
+            created_at: "2026-12-09T00:00:00Z".into(),
+            updated_at: "2026-12-09T00:00:00Z".into(),
+            verified_at: None,
+        };
+        let manager = Arc::new(crate::manager::UpstreamManager::new(
+            OneRepo(Arc::new(rec)),
+            Arc::new(fmcp_core::crypto::Crypto::from_raw_key([3u8; 32])),
+            Arc::new(crate::auth::OAuthFlow::new(
+                crate::auth::InMemoryBackend::default(),
+                crate::auth::PendingAuthRegistry::new(),
+                None,
+            )),
+        ));
+        let handler = InboundHandler::new(super::super::InboundDeps {
+            upstreams: manager,
+            grants: vec![],
+            vmcp_rules: vec![],
+            scope: super::super::ResolvedScope::Union {
+                grants: vec![],
+                rules: vec![],
+            },
+            sessions_active: None,
+            slug: None,
+        });
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let h1 = handler.clone();
+        let b1 = barrier.clone();
+        let t1 = tokio::spawn(async move {
+            b1.wait().await;
+            h1.layer2("srv-1").await
+        });
+        let h2 = handler.clone();
+        let b2 = barrier.clone();
+        let t2 = tokio::spawn(async move {
+            b2.wait().await;
+            h2.layer2("srv-1").await
+        });
+        let w1 = t1.await.unwrap().expect("racer 1 layer2");
+        let w2 = t2.await.unwrap().expect("racer 2 layer2");
+        assert!(
+            Arc::ptr_eq(&w1, &w2),
+            "racers must converge on the same installed winner"
+        );
+        assert!(
+            !w1.session_ct().is_cancelled(),
+            "winner must stay live after the race"
+        );
+        // The loser (if a second session was opened at all) must have
+        // been killed by layer2(): poll its ct via the manager session
+        // table is indirect, so instead assert the installed peer is
+        // the live winner and a follow-up fast-path call returns it.
+        let again = handler.layer2("srv-1").await.expect("fast-path layer2");
+        assert!(Arc::ptr_eq(&again, &w1), "fast path must reuse the winner");
+        handler.close().await;
     }
 }

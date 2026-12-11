@@ -14,6 +14,7 @@ use axum::http::request::Parts;
 use axum::middleware::Next;
 use axum::response::Response;
 use fmcp_core::error::FmcpError;
+pub(crate) use fmcp_core::net::{bare_host, host_of_url};
 
 use crate::api_error::ApiError;
 use crate::state::{AppState, SESSION_COOKIE};
@@ -100,15 +101,66 @@ pub fn forbidden_host() -> ApiError {
     ApiError::new(StatusCode::FORBIDDEN, "forbidden", "Forbidden.")
 }
 
-/// Strip `:port` (and IPv6 brackets' port) and lowercase a `Host`-style
-/// authority. Returns the bare host: `example.com`, `127.0.0.1`, or
-/// `[::1]` for bracketed IPv6.
-pub(crate) fn bare_host(host: &str) -> String {
-    let host = host.trim().to_ascii_lowercase();
-    match host.rfind(']') {
-        Some(end) => host[..=end].to_owned(),
-        None => host.split(':').next().unwrap_or(&host).to_owned(),
+/// True when `ip` is a globally routable unicast address (not loopback,
+/// private, link-local, multicast, broadcast, documentation, CGNAT, or
+/// unspecified). Std `is_global` (unstable) is avoided; the checks mirror
+/// the IANA special-purpose registries (SEC-01 SSRF guard).
+pub(crate) fn is_global_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(o[0] == 0
+                || o[0] == 10
+                || o[0] == 127
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+                || (o[0] == 169 && o[1] == 254)
+                || (o[0] == 172 && (16..=31).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+                || (o[0] == 192 && o[1] == 88 && o[2] == 99)
+                || (o[0] == 192 && o[1] == 168)
+                || (o[0] == 198 && (18..=19).contains(&o[1]))
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+                || o[0] >= 224)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_global_ip(IpAddr::V4(v4));
+            }
+            let s = v6.segments();
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xff0e) == 0xff00
+                || s[0] == 0x2001 && s[1] == 0x0db8)
+        }
     }
+}
+
+/// True when `ip` falls inside any `(network, prefix-len)` CIDR allowlist
+/// entry of the same address family (SEC-01).
+pub(crate) fn ip_in_cidrs(ip: IpAddr, cidrs: &[(IpAddr, u8)]) -> bool {
+    cidrs.iter().any(|(net, prefix)| match (ip, net) {
+        (IpAddr::V4(a), IpAddr::V4(n)) => {
+            let bits = (*prefix).min(32) as u32;
+            if bits == 0 {
+                return true;
+            }
+            let shift = 32 - bits;
+            (a.to_bits() >> shift) == (n.to_bits() >> shift)
+        }
+        (IpAddr::V6(a), IpAddr::V6(n)) => {
+            let bits = (*prefix).min(128) as u32;
+            if bits == 0 {
+                return true;
+            }
+            let shift = 128 - bits;
+            (a.to_bits() >> shift) == (n.to_bits() >> shift)
+        }
+        _ => false,
+    })
 }
 
 /// Shared Host allowlist (DNS-rebinding guard, RUSTSEC-2026-0189 style):

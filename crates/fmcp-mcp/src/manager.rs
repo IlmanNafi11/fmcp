@@ -196,20 +196,9 @@ impl<R: ServerRepo> UpstreamManager<R> {
     }
 
     /// Full record for the inbound handler (slug needed for exposed
-    /// names); `None` when the server is unknown.
-    pub async fn record(&self, server_id: &str) -> Option<McpServerRecord> {
-        match self.record_result(server_id).await {
-            Ok(rec) => rec,
-            Err(e) => {
-                tracing::warn!(server_id, error = %e, "manager record lookup failed");
-                None
-            }
-        }
-    }
-
-    /// Fallible variant of [`UpstreamManager::record`]: `Ok(None)` is an
-    /// unknown server, `Err(..)` is a DB failure the caller must surface
-    /// (never silently degrade to "unknown").
+    /// names): `Ok(None)` is an unknown server, `Err(..)` is a DB
+    /// failure the caller MUST surface (never silently degrade to
+    /// "unknown").
     pub async fn record_result(
         &self,
         server_id: &str,
@@ -485,20 +474,48 @@ async fn connect_with_oauth(
 ) -> Result<UpstreamConnection, UpstreamError> {
     match rec.auth_mode {
         crate::types::AuthMode::OAuth2ClientCredentials | crate::types::AuthMode::OAuth2Code => {
+            // OAuth records must NOT reuse the shared pooled client: it
+            // carries no per-connect bearer header, so the injected
+            // Authorization secret would silently never reach the wire.
+            // `None` makes the connector build a client from `secrets`.
+            let attempt = |token: String| {
+                let mut secrets = secrets.clone();
+                secrets
+                    .headers
+                    .entry("Authorization".to_string())
+                    .or_insert_with(|| format!("Bearer {token}"));
+                secrets
+            };
             let token = oauth.get_valid_token(rec).await?;
-            let mut secrets = secrets.clone();
-            secrets
-                .headers
-                .entry("Authorization".to_string())
-                .or_insert_with(|| format!("Bearer {token}"));
-            Connector::connect_with(
+            match Connector::connect_with(
                 rec,
-                &secrets,
+                &attempt(token),
                 CancellationToken::new(),
-                relay,
-                Some(shared_client),
+                relay.clone(),
+                None,
             )
             .await
+            {
+                Ok(conn) => Ok(conn),
+                Err(UpstreamError::AuthRequired(_)) => {
+                    // Stale-but-unexpired token: `get_valid_token` only
+                    // refreshes on expiry, so a upstream 401 here means
+                    // the stored token was revoked/rotated elsewhere.
+                    // Refresh exactly once and retry exactly once; a
+                    // failed refresh surfaces as AuthRequired (park in
+                    // NeedsReauth), a failed retry surfaces as-is.
+                    let fresh = oauth.refresh(rec).await?;
+                    Connector::connect_with(
+                        rec,
+                        &attempt(fresh),
+                        CancellationToken::new(),
+                        relay,
+                        None,
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            }
         }
         _ => {
             Connector::connect_with(
@@ -688,7 +705,8 @@ async fn supervisor_loop(
                 return;
             }
             Watch::Lost => {
-                attempt = attempt.saturating_add(1);
+                // `next()` is 0-based: first reconnect waits the base
+                // delay; the counter increments after the sleep below.
                 emit(
                     &event_sink,
                     EventLevel::Warn,
@@ -698,13 +716,14 @@ async fn supervisor_loop(
                 )
                 .await;
                 status_tx.send_replace(ServerStatus::Reconnecting {
-                    attempt,
+                    attempt: attempt.saturating_add(1),
                     last_error: "upstream_unavailable".into(),
                 });
                 conn.close().await;
                 if sleep_or_cancel(backoff.next(attempt), &ct).await {
                     return;
                 }
+                attempt = attempt.saturating_add(1);
             }
             Watch::Reconnect => {
                 emit(

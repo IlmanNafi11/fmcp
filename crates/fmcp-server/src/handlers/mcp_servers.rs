@@ -37,24 +37,11 @@ pub(crate) fn now_rfc3339() -> Result<String, FmcpError> {
     Ok(fmcp_core::datetime::now_rfc3339())
 }
 
-/// Host part of `url` (`scheme://host[:port]/…`), lowercased, port stripped.
-fn url_host(url: &str) -> Option<String> {
-    let authority = url.split_once("://")?.1;
-    let end = authority.find(['/', '?', '#']).unwrap_or(authority.len());
-    let authority = &authority[..end];
-    if authority.is_empty() {
-        return None;
-    }
-    let bare = match authority.rfind(']') {
-        Some(end) => authority[..=end].to_owned(),
-        None => authority.split(':').next().unwrap_or(authority).to_owned(),
-    };
-    Some(bare.trim().to_ascii_lowercase())
-}
+use crate::middleware::{host_of_url, ip_in_cidrs, is_global_ip};
 
 /// True for loopback hosts (`localhost`, `127.0.0.0/8`, `::1`).
 pub(crate) fn is_loopback_host_of(url: &str) -> bool {
-    let Some(host) = url_host(url) else {
+    let Some(host) = host_of_url(url) else {
         return false;
     };
     if host == "localhost" || host == "[::1]" || host == "::1" {
@@ -64,23 +51,73 @@ pub(crate) fn is_loopback_host_of(url: &str) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Secret-bearing URLs (OAuth upstream/token/authorize endpoints and
-/// ApiKey upstreams) must not ride plain `http://` to a non-loopback
-/// host: bearer tokens, client secrets, and API keys would cross the
-/// wire unencrypted. Local development (`http://127.0.0.1:…`,
-/// `http://localhost:…`) stays allowed. Scheme comparison is
-/// case-insensitive (`HTTP://` is still `http`).
-fn validate_secret_url(field: &str, url: Option<&str>) -> Result<(), ApiError> {
+/// Full upstream-URL policy (SEC-01 + SEC-02): scheme must be http(s);
+/// plain http only for loopback hosts; host must be global or allowlisted.
+fn validate_upstream_url(
+    url: &str,
+    allow_cidrs: &[(std::net::IpAddr, u8)],
+) -> Result<(), ApiError> {
+    validate_upstream_url_field("url", url, allow_cidrs)
+}
+
+/// Secret-bearing URLs (OAuth token/authorize endpoints) follow the same
+/// policy as upstream URLs, reported under their own field name: http(s)
+/// scheme, https unless loopback/allowlisted, global host unless allowlisted.
+fn validate_secret_url(
+    field: &str,
+    url: Option<&str>,
+    allow_cidrs: &[(std::net::IpAddr, u8)],
+) -> Result<(), ApiError> {
     // Trim first: `" http://evil"` must not slip past the scheme check
     // (downstream reqwest clients trim/parse it as plain http anyway).
     let Some(url) = url.map(str::trim).filter(|u| !u.is_empty()) else {
         return Ok(());
     };
+    validate_upstream_url_field(field, url, allow_cidrs)
+}
+
+fn validate_upstream_url_field(
+    field: &str,
+    url: &str,
+    allow_cidrs: &[(std::net::IpAddr, u8)],
+) -> Result<(), ApiError> {
+    let url = url.trim();
+    if !(url_scheme_is_http(url) || url_scheme_is_https(url)) {
+        return Err(validation(field, "must use the http(s) scheme"));
+    }
     if url_scheme_is_http(url) && !is_loopback_host_of(url) {
-        return Err(validation(
-            field,
-            "must use https (http allowed only on loopback hosts)",
-        ));
+        let ip_ok = host_of_url(url)
+            .and_then(|h| h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok())
+            .is_some_and(|ip| ip_in_cidrs(ip, allow_cidrs));
+        if !ip_ok {
+            return Err(validation(
+                field,
+                "must use https (http allowed only on loopback hosts)",
+            ));
+        }
+    }
+    check_host_global_field(field, url, allow_cidrs)
+}
+
+fn check_host_global_field(
+    field: &str,
+    url: &str,
+    allow_cidrs: &[(std::net::IpAddr, u8)],
+) -> Result<(), ApiError> {
+    let Some(host) = host_of_url(url) else {
+        return Err(validation(field, "missing host"));
+    };
+    let bare = host.trim_matches(['[', ']']);
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        if ip.is_loopback() || ip_in_cidrs(ip, allow_cidrs) {
+            return Ok(());
+        }
+        if !is_global_ip(ip) {
+            return Err(validation(
+                field,
+                "host must be a global address (private/link-local/metadata ranges rejected; use upstream_allow_cidrs for LAN upstreams)",
+            ));
+        }
     }
     Ok(())
 }
@@ -97,18 +134,6 @@ fn url_scheme_is_https(url: &str) -> bool {
     url.get(..6)
         .is_some_and(|s| s.eq_ignore_ascii_case("https:"))
         && url.get(6..8).is_some_and(|s| s == "//")
-}
-
-/// OAuth upstream URLs must not ride plain `http://` to a non-loopback
-/// host (see `validate_secret_url`).
-fn validate_oauth_url(url: Option<&str>, auth_mode: AuthMode) -> Result<(), ApiError> {
-    if !matches!(
-        auth_mode,
-        AuthMode::OAuth2ClientCredentials | AuthMode::OAuth2Code | AuthMode::ApiKey
-    ) {
-        return Ok(());
-    }
-    validate_secret_url("url", url)
 }
 
 /// Wire shape of `POST`/`PUT` bodies: `{ slug, name, transport, url?,
@@ -149,7 +174,11 @@ fn validation(field: &str, reason: &str) -> ApiError {
 }
 
 /// Transport + wiring cross-checks (plan 02 Task 6 validation rules).
-fn validate_wiring(input: &ServerInput, transport: Transport) -> Result<(), ApiError> {
+fn validate_wiring(
+    input: &ServerInput,
+    transport: Transport,
+    allow_cidrs: &[(std::net::IpAddr, u8)],
+) -> Result<(), ApiError> {
     match transport {
         Transport::Stdio => {
             let has_command = input
@@ -172,9 +201,7 @@ fn validate_wiring(input: &ServerInput, transport: Transport) -> Result<(), ApiE
             let Some(url) = url else {
                 return Err(validation("url", "http(s) transport requires a url"));
             };
-            if !(url_scheme_is_http(url) || url_scheme_is_https(url)) {
-                return Err(validation("url", "must use the http(s) scheme"));
-            }
+            validate_upstream_url(url, allow_cidrs)?;
             // Partial PUTs carry `command: Some(None)` when the record has
             // none; only a non-empty command is a contradiction.
             if input
@@ -231,8 +258,16 @@ fn validate_auth(state: &AppState, auth_mode: AuthMode, auth: &AuthConfig) -> Re
                     "client_credentials requires a token_url",
                 ));
             }
-            validate_secret_url("auth.oauth2.token_url", o.token_url.as_deref())?;
-            validate_secret_url("auth.oauth2.authorize_url", o.authorize_url.as_deref())?;
+            validate_secret_url(
+                "auth.oauth2.token_url",
+                o.token_url.as_deref(),
+                &state.cfg.upstream_allow_cidrs,
+            )?;
+            validate_secret_url(
+                "auth.oauth2.authorize_url",
+                o.authorize_url.as_deref(),
+                &state.cfg.upstream_allow_cidrs,
+            )?;
             Ok(())
         }
         AuthMode::OAuth2Code => {
@@ -255,8 +290,16 @@ fn validate_auth(state: &AppState, auth_mode: AuthMode, auth: &AuthConfig) -> Re
                     "oauth2_code requires a configured public_base_url",
                 ));
             }
-            validate_secret_url("auth.oauth2.token_url", o.token_url.as_deref())?;
-            validate_secret_url("auth.oauth2.authorize_url", o.authorize_url.as_deref())?;
+            validate_secret_url(
+                "auth.oauth2.token_url",
+                o.token_url.as_deref(),
+                &state.cfg.upstream_allow_cidrs,
+            )?;
+            validate_secret_url(
+                "auth.oauth2.authorize_url",
+                o.authorize_url.as_deref(),
+                &state.cfg.upstream_allow_cidrs,
+            )?;
             Ok(())
         }
     }
@@ -359,9 +402,8 @@ pub async fn create(
         .auth_mode
         .ok_or_else(|| validation("auth_mode", "required"))?;
     let auth = input.auth.clone().unwrap_or_default();
-    validate_wiring(&input, transport)?;
+    validate_wiring(&input, transport, &state.cfg.upstream_allow_cidrs)?;
     validate_auth(&state, auth_mode, &auth)?;
-    validate_oauth_url(input.url.as_ref().and_then(|u| u.as_deref()), auth_mode)?;
 
     let now = now_rfc3339()?;
     let rec = McpServerRecord {
@@ -456,9 +498,8 @@ pub async fn update(
         auth: Some(auth.clone()),
         enabled: Some(enabled),
     };
-    validate_wiring(&wiring_input, transport)?;
+    validate_wiring(&wiring_input, transport, &state.cfg.upstream_allow_cidrs)?;
     validate_auth(&state, auth_mode, &auth)?;
-    validate_oauth_url(url.as_deref(), auth_mode)?;
 
     let now = now_rfc3339()?;
     let rec = McpServerRecord {
@@ -619,87 +660,65 @@ mod tests {
     #[test]
     fn stdio_requires_command() {
         let input = wiring_input(Transport::Stdio, None, None);
-        assert!(validate_wiring(&input, Transport::Stdio).is_err());
+        assert!(validate_wiring(&input, Transport::Stdio, &[]).is_err());
     }
 
     #[test]
     fn http_requires_url() {
         let input = wiring_input(Transport::StreamableHttp, None, None);
-        assert!(validate_wiring(&input, Transport::StreamableHttp).is_err());
+        assert!(validate_wiring(&input, Transport::StreamableHttp, &[]).is_err());
     }
 
     #[test]
-    fn oauth_http_non_loopback_rejected() {
-        assert!(
-            validate_oauth_url(Some("http://mcp.example.com/mcp"), AuthMode::OAuth2Code).is_err()
-        );
-        assert!(
-            validate_oauth_url(
-                Some("http://203.0.113.10/mcp"),
-                AuthMode::OAuth2ClientCredentials
-            )
-            .is_err()
-        );
+    fn upstream_http_non_loopback_rejected_all_modes() {
+        // SEC-02: plain http to a public host is rejected for every auth
+        // mode, including None (validate_wiring no longer skips it).
+        assert!(validate_upstream_url("http://mcp.example.com/mcp", &[]).is_err());
+        assert!(validate_upstream_url("http://203.0.113.10/mcp", &[]).is_err());
     }
 
     #[test]
-    fn oauth_https_and_http_loopback_allowed() {
-        assert!(
-            validate_oauth_url(Some("https://mcp.example.com/mcp"), AuthMode::OAuth2Code).is_ok()
-        );
-        assert!(
-            validate_oauth_url(Some("http://127.0.0.1:8080/mcp"), AuthMode::OAuth2Code).is_ok()
-        );
-        assert!(
-            validate_oauth_url(
-                Some("http://localhost:8080/mcp"),
-                AuthMode::OAuth2ClientCredentials
-            )
-            .is_ok()
-        );
-        // AuthMode::None carries no secret — untouched. ApiKey upstreams
-        // DO carry a secret, so plain http to a public host is rejected.
-        assert!(validate_oauth_url(Some("http://mcp.example.com/mcp"), AuthMode::None).is_ok());
+    fn upstream_https_and_http_loopback_allowed() {
+        assert!(validate_upstream_url("https://mcp.example.com/mcp", &[]).is_ok());
+        assert!(validate_upstream_url("http://127.0.0.1:8080/mcp", &[]).is_ok());
+        assert!(validate_upstream_url("http://localhost:8080/mcp", &[]).is_ok());
     }
 
     #[test]
-    fn secret_url_rejects_apikey_http_and_case_bypasses() {
-        // ApiKey upstream over plain http to a public host: the key would
-        // cross the wire unencrypted.
-        assert!(validate_oauth_url(Some("http://mcp.example.com/mcp"), AuthMode::ApiKey).is_err());
-        assert!(validate_oauth_url(Some("http://127.0.0.1:8080/mcp"), AuthMode::ApiKey).is_ok());
-        // Scheme case bypasses: `HTTP://` is still plain http.
-        assert!(
-            validate_oauth_url(Some("HTTP://mcp.example.com/mcp"), AuthMode::OAuth2Code).is_err()
-        );
-        assert!(validate_oauth_url(Some("HtTp://mcp.example.com/mcp"), AuthMode::ApiKey).is_err());
+    fn upstream_rejects_case_and_userinfo_bypasses() {
+        assert!(validate_upstream_url("HTTP://mcp.example.com/mcp", &[]).is_err());
+        assert!(validate_upstream_url("HtTp://mcp.example.com/mcp", &[]).is_err());
         // Userinfo trick: host is evil.example.com, not loopback.
-        assert!(
-            validate_oauth_url(
-                Some("http://127.0.0.1@evil.example.com/mcp"),
-                AuthMode::OAuth2Code
-            )
-            .is_err()
-        );
-        // Uppercase scheme on an allowed target still passes.
-        assert!(
-            validate_oauth_url(Some("HTTPS://mcp.example.com/mcp"), AuthMode::OAuth2Code).is_ok()
-        );
-        assert!(
-            validate_oauth_url(Some("HTTP://127.0.0.1:8080/mcp"), AuthMode::OAuth2Code).is_ok()
-        );
+        assert!(validate_upstream_url("http://127.0.0.1@evil.example.com/mcp", &[]).is_err());
+        assert!(validate_upstream_url("HTTPS://mcp.example.com/mcp", &[]).is_ok());
+        assert!(validate_upstream_url("HTTP://127.0.0.1:8080/mcp", &[]).is_ok());
         // Leading-whitespace bypass: downstream clients parse this as
         // plain http, so the check must trim before judging the scheme.
-        assert!(
-            validate_oauth_url(Some("  http://mcp.example.com/mcp"), AuthMode::OAuth2Code).is_err()
-        );
-        assert!(
-            validate_oauth_url(
-                Some("\thttp://mcp.example.com/mcp"),
-                AuthMode::OAuth2ClientCredentials
-            )
-            .is_err()
-        );
+        assert!(validate_upstream_url("  http://mcp.example.com/mcp", &[]).is_err());
+        assert!(validate_upstream_url("\thttp://mcp.example.com/mcp", &[]).is_err());
+    }
+
+    #[test]
+    fn upstream_ssrf_non_global_rejected_unless_allowlisted() {
+        // SEC-01: cloud metadata, link-local, private, CGNAT, documentation.
+        for url in [
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.5/mcp",
+            "https://192.168.1.10/mcp",
+            "https://172.16.0.2/mcp",
+            "https://100.64.0.1/mcp",
+            "https://203.0.113.10/mcp",
+            "https://[fe80::1]/mcp",
+            "https://[fd00::1]/mcp",
+        ] {
+            assert!(validate_upstream_url(url, &[]).is_err(), "{url}");
+        }
+        // Allowlisted LAN range passes, including plain http on it.
+        let allow: Vec<(std::net::IpAddr, u8)> = vec![("192.168.0.0".parse().unwrap(), 16)];
+        assert!(validate_upstream_url("https://192.168.1.10/mcp", &allow).is_ok());
+        assert!(validate_upstream_url("http://192.168.1.10/mcp", &allow).is_ok());
+        // Non-allowlisted private stays rejected.
+        assert!(validate_upstream_url("http://10.1.2.3/mcp", &allow).is_err());
     }
 
     #[test]

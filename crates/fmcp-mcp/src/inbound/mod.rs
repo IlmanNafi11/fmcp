@@ -90,6 +90,118 @@ impl<R: ServerRepo> Clone for InboundDeps<R> {
     }
 }
 
+/// Session manager that delegates to rmcp's [`LocalSessionManager`]
+/// and, on every `close_session`, invokes the registered reaper with
+/// the session id. The mount layer registers its owner-map cleanup
+/// here: without it the streamable `session_id → key_id` bindings
+/// accumulated forever (the SSE transport already removed its rows
+/// on disconnect; streamable had no equivalent once the session
+/// ended). `close_session` is the single funnel: DELETE-triggered
+/// closes and transport-error closes both pass through it.
+pub struct ReapingSessionManager {
+    inner: LocalSessionManager,
+    reaper: Arc<dyn Fn(String) + Send + Sync>,
+}
+
+impl ReapingSessionManager {
+    /// Wrap a fresh local manager; `reaper` runs (synchronously, must
+    /// be cheap/non-blocking — spawn if it needs to await) with the
+    /// session id every time a session closes.
+    pub fn new(reaper: Arc<dyn Fn(String) + Send + Sync>) -> Self {
+        Self {
+            inner: LocalSessionManager::default(),
+            reaper,
+        }
+    }
+}
+
+impl rmcp::transport::streamable_http_server::session::SessionManager for ReapingSessionManager {
+    type Error = rmcp::transport::streamable_http_server::session::local::LocalSessionManagerError;
+    type Transport = rmcp::transport::streamable_http_server::session::local::SessionTransport;
+
+    async fn create_session(
+        &self,
+    ) -> Result<
+        (
+            rmcp::transport::common::server_side_http::SessionId,
+            Self::Transport,
+        ),
+        Self::Error,
+    > {
+        self.inner.create_session().await
+    }
+
+    async fn initialize_session(
+        &self,
+        id: &rmcp::transport::common::server_side_http::SessionId,
+        message: rmcp::model::ClientJsonRpcMessage,
+    ) -> Result<rmcp::model::ServerJsonRpcMessage, Self::Error> {
+        self.inner.initialize_session(id, message).await
+    }
+
+    async fn has_session(
+        &self,
+        id: &rmcp::transport::common::server_side_http::SessionId,
+    ) -> Result<bool, Self::Error> {
+        self.inner.has_session(id).await
+    }
+
+    async fn close_session(
+        &self,
+        id: &rmcp::transport::common::server_side_http::SessionId,
+    ) -> Result<(), Self::Error> {
+        let out = self.inner.close_session(id).await;
+        (self.reaper)(id.to_string());
+        out
+    }
+
+    async fn create_stream(
+        &self,
+        id: &rmcp::transport::common::server_side_http::SessionId,
+        message: rmcp::model::ClientJsonRpcMessage,
+    ) -> Result<
+        impl futures_util::Stream<Item = rmcp::transport::common::server_side_http::ServerSseMessage>
+        + Send
+        + 'static,
+        Self::Error,
+    > {
+        self.inner.create_stream(id, message).await
+    }
+
+    async fn accept_message(
+        &self,
+        id: &rmcp::transport::common::server_side_http::SessionId,
+        message: rmcp::model::ClientJsonRpcMessage,
+    ) -> Result<(), Self::Error> {
+        self.inner.accept_message(id, message).await
+    }
+
+    async fn create_standalone_stream(
+        &self,
+        id: &rmcp::transport::common::server_side_http::SessionId,
+    ) -> Result<
+        impl futures_util::Stream<Item = rmcp::transport::common::server_side_http::ServerSseMessage>
+        + Send
+        + 'static,
+        Self::Error,
+    > {
+        self.inner.create_standalone_stream(id).await
+    }
+
+    async fn resume(
+        &self,
+        id: &rmcp::transport::common::server_side_http::SessionId,
+        last_event_id: String,
+    ) -> Result<
+        impl futures_util::Stream<Item = rmcp::transport::common::server_side_http::ServerSseMessage>
+        + Send
+        + 'static,
+        Self::Error,
+    > {
+        self.inner.resume(id, last_event_id).await
+    }
+}
+
 /// Streamable HTTP service for one scope: stateful, 15 s keep-alive.
 /// `factory` must build a fresh [`InboundHandler`] per session.
 pub fn streamable_service<R, F>(
@@ -102,6 +214,27 @@ where
     StreamableHttpService::new(
         factory,
         Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig {
+            stateful_mode: true,
+            sse_keep_alive: Some(Duration::from_secs(15)),
+        },
+    )
+}
+
+/// Streamable HTTP service whose session manager reaps owner bindings
+/// on [`SessionManager::close_session`](rmcp::transport::streamable_http_server::session::SessionManager::close_session):
+/// `on_close` receives the closing session id (spawn cleanup there).
+pub fn streamable_service_reaping<R, F>(
+    factory: F,
+    on_close: Arc<dyn Fn(String) + Send + Sync>,
+) -> StreamableHttpService<InboundHandler<R>, ReapingSessionManager>
+where
+    R: ServerRepo,
+    F: Fn() -> Result<InboundHandler<R>, std::io::Error> + Send + Sync + 'static,
+{
+    StreamableHttpService::new(
+        factory,
+        Arc::new(ReapingSessionManager::new(on_close)),
         StreamableHttpServerConfig {
             stateful_mode: true,
             sse_keep_alive: Some(Duration::from_secs(15)),

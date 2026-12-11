@@ -1,6 +1,6 @@
 //! Configuration: file (`fmcp.toml`) first, then `FMCP_*` environment overrides.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use crate::error::FmcpError;
@@ -37,8 +37,9 @@ struct ConfigFile {
     http_listen: Option<String>,
     data_dir: Option<PathBuf>,
     public_base_url: Option<String>,
-    secret_key: Option<SecretKeyValueFile>,
     cookie_secure: Option<bool>,
+    secret_key: Option<SecretKeyValueFile>,
+    upstream_allow_cidrs: Option<Vec<String>>,
 }
 
 /// `secret_key` in the file: either a path string or `{ file = "..." }`.
@@ -63,6 +64,10 @@ pub struct Config {
     pub cookie_secure: bool,
     /// Secret key source; none means "generate `data_dir/secret.key` on first boot".
     pub secret_key: Option<SecretKeyValue>,
+    /// CIDR ranges (network, prefix-len) whose IPs are exempt from the
+    /// upstream-URL SSRF rejection of non-global addresses (SEC-01).
+    /// Parsed from `upstream_allow_cidrs` / `FMCP_UPSTREAM_ALLOW_CIDRS`.
+    pub upstream_allow_cidrs: Vec<(IpAddr, u8)>,
 }
 
 impl Config {
@@ -95,6 +100,7 @@ impl Config {
             public_base_url: None,
             cookie_secure: false,
             secret_key: None,
+            upstream_allow_cidrs: Vec::new(),
         };
 
         let path = explicit_path.map_or_else(|| Path::new("fmcp.toml"), Path::new);
@@ -111,6 +117,9 @@ impl Config {
             }
             cfg.public_base_url = file.public_base_url;
             cookie_secure = file.cookie_secure.or(cookie_secure);
+            if let Some(list) = &file.upstream_allow_cidrs {
+                cfg.upstream_allow_cidrs = parse_cidrs(list)?;
+            }
             if let Some(sk) = file.secret_key {
                 let file_path = match sk {
                     SecretKeyValueFile::File(p) => p,
@@ -131,15 +140,22 @@ impl Config {
                 "FMCP_COOKIE_SECURE" => {
                     cookie_secure = Some(parse_bool(value)?);
                 }
+                "FMCP_UPSTREAM_ALLOW_CIDRS" => {
+                    cfg.upstream_allow_cidrs =
+                        parse_cidrs(&value.split(',').map(str::trim).collect::<Vec<_>>())?;
+                }
                 _ => {}
             }
         }
 
+        // SEC-05: secure by default. Only a plain-http loopback
+        // public_base_url (local dev) defaults to insecure; no URL at
+        // all (container/loopback or TLS-terminating proxy) leans secure.
         cfg.cookie_secure = cookie_secure.unwrap_or_else(|| {
-            cfg.public_base_url.as_deref().is_some_and(|u| {
-                u.get(..8)
-                    .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
-            })
+            !matches!(
+                &cfg.public_base_url,
+                Some(u) if url_is_loopback_http(u)
+            )
         });
         Ok(cfg)
     }
@@ -160,6 +176,56 @@ fn parse_bool(value: &str) -> Result<bool, FmcpError> {
         ))),
     }
 }
+/// Parse `a.b.c.d/prefix` (v4) or `ipv6/prefix` entries (SEC-01 allowlist).
+fn parse_cidrs(list: &[impl AsRef<str>]) -> Result<Vec<(IpAddr, u8)>, FmcpError> {
+    let mut out = Vec::new();
+    for entry in list {
+        let entry = entry.as_ref().trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (ip_str, prefix_str) = entry.split_once('/').ok_or_else(|| {
+            FmcpError::Config(format!(
+                "invalid upstream_allow_cidrs entry {entry:?}: expected CIDR ip/prefix"
+            ))
+        })?;
+        let ip: IpAddr = ip_str.trim().parse().map_err(|e| {
+            FmcpError::Config(format!("invalid upstream_allow_cidrs entry {entry:?}: {e}"))
+        })?;
+        let prefix: u8 = prefix_str.trim().parse().map_err(|e| {
+            FmcpError::Config(format!("invalid upstream_allow_cidrs entry {entry:?}: {e}"))
+        })?;
+        let max = if ip.is_ipv4() { 32 } else { 128 };
+        if prefix > max {
+            return Err(FmcpError::Config(format!(
+                "invalid upstream_allow_cidrs entry {entry:?}: prefix > {max}"
+            )));
+        }
+        out.push((ip, prefix));
+    }
+    Ok(out)
+}
+
+/// True for plain-`http://` loopback URLs (`localhost`, `127.0.0.0/8`, `::1`).
+fn url_is_loopback_http(url: &str) -> bool {
+    let url = url.trim();
+    let scheme_ok = url
+        .split_once("://")
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("http"));
+    if !scheme_ok {
+        return false;
+    }
+    let Some(bare) = crate::net::host_of_url(url) else {
+        return false;
+    };
+    bare == "localhost"
+        || bare == "[::1]"
+        || bare == "::1"
+        || bare
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
 
 #[cfg(test)]
 mod tests {
@@ -175,7 +241,10 @@ mod tests {
             Config::from_parts(None, &[("FMCP_PUBLIC_BASE_URL", "http://localhost:8080")]).unwrap();
         assert!(!http.cookie_secure);
         let none = Config::from_parts(None, &[]).unwrap();
-        assert!(!none.cookie_secure);
+        assert!(
+            none.cookie_secure,
+            "SEC-05: no public_base_url defaults secure"
+        );
         // Scheme case must not downgrade the default: `HTTPS://` is https.
         let upper =
             Config::from_parts(None, &[("FMCP_PUBLIC_BASE_URL", "HTTPS://mcp.example.com")])
@@ -221,5 +290,18 @@ mod tests {
     fn secret_key_display_does_not_leak_value() {
         let sk = SecretKeyValue::EnvWithValue("supersecret".into());
         assert!(!sk.to_string().contains("supersecret"));
+    }
+
+    #[test]
+    fn upstream_allow_cidrs_parse_and_validate() {
+        let cfg = Config::from_parts(
+            None,
+            &[("FMCP_UPSTREAM_ALLOW_CIDRS", "10.0.0.0/8, 192.168.0.0/16")],
+        )
+        .unwrap();
+        assert_eq!(cfg.upstream_allow_cidrs.len(), 2);
+        assert!(Config::from_parts(None, &[("FMCP_UPSTREAM_ALLOW_CIDRS", "10.0.0.0")]).is_err());
+        assert!(Config::from_parts(None, &[("FMCP_UPSTREAM_ALLOW_CIDRS", "10.0.0.0/33")]).is_err());
+        assert!(Config::from_parts(None, &[("FMCP_UPSTREAM_ALLOW_CIDRS", "bogus/8")]).is_err());
     }
 }

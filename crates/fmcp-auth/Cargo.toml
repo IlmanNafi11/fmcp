@@ -9,7 +9,6 @@ fmcp-core = { workspace = true }
 fmcp-store = { workspace = true }
 time = { workspace = true }
 uuid = { workspace = true }
-subtle = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

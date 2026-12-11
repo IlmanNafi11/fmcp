@@ -571,7 +571,7 @@ pub struct UpstreamConnection {
 }
 
 impl UpstreamConnection {
-    fn new(
+    pub(crate) fn new(
         service: RunningService<RoleClient, RelayClient>,
         server_id: String,
         ct: CancellationToken,
@@ -845,8 +845,19 @@ pub(crate) fn apply_query_api_key(
     let Some(key) = &secrets.api_key else {
         return url.to_string();
     };
-    let sep = if url.contains('?') { '&' } else { '?' };
-    format!("{url}{sep}{}={key}", cfg.name)
+    // Proper query encoding: a raw concat would let a key containing
+    // `&`, `#`, or `=` inject extra parameters or truncate the URL.
+    // Unparseable URLs (relative/dev fixtures) keep the legacy concat.
+    match url::Url::parse(url) {
+        Ok(mut parsed) => {
+            parsed.query_pairs_mut().append_pair(&cfg.name, key);
+            parsed.to_string()
+        }
+        Err(_) => {
+            let sep = if url.contains('?') { '&' } else { '?' };
+            format!("{url}{sep}{}={key}", cfg.name)
+        }
+    }
 }
 
 /// Connector entry point (plan 02 task 3): dispatch by transport.

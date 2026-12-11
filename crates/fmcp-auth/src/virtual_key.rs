@@ -1,5 +1,8 @@
-//! Virtual-key authentication: SHA-256 hash lookup, constant-time hash
-//! compare, identical failure for malformed/unknown/revoked/expired tokens.
+//! Virtual-key authentication: SHA-256 hash lookup (the indexed
+//! `token_hash` equality IS the credential check — no secondary
+//! constant-time comparison is meaningful here, the DB index lookup
+//! timing dominates), identical failure for
+//! malformed/unknown/revoked/expired tokens.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -9,7 +12,6 @@ use fmcp_core::crypto::sha256_hex;
 use fmcp_core::error::FmcpError;
 use fmcp_store::VirtualRepo;
 use fmcp_store::r#virtual::{Grant, VirtualKey};
-use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -68,17 +70,6 @@ impl VirtualKeyAuth {
         let Some(key) = self.repo.get_key_by_token_hash(&hash).await? else {
             return Err(invalid());
         };
-        // Constant-time prefix check (plan-03 Task 3): the indexed hash
-        // lookup above is the real match; this keeps the equality test
-        // data-independent without exposing the stored hash column.
-        let presented_prefix = token.get(..8).unwrap_or(token);
-        if !bool::from(
-            presented_prefix
-                .as_bytes()
-                .ct_eq(key.token_prefix.as_bytes()),
-        ) {
-            return Err(invalid());
-        }
         if key.revoked_at.is_some() {
             return Err(invalid());
         }
@@ -123,9 +114,10 @@ impl VirtualKeyAuth {
         true
     }
 
-    /// Stamp `last_used_at` with the current time (unthrottled; kept for
-    /// compatibility with existing callers/tests).
-    pub async fn touch(&self, key_id: &str) -> Result<(), FmcpError> {
+    /// Stamp `last_used_at` with the current time. Internal only: the
+    /// throttled entry point is [`Self::authenticate`]; an unthrottled
+    /// public stamp would let any caller force a DB write per request.
+    async fn touch(&self, key_id: &str) -> Result<(), FmcpError> {
         let now = OffsetDateTime::now_utc()
             .format(&Rfc3339)
             .map_err(|e| FmcpError::Internal(format!("timestamp formatting failed: {e}")))?;

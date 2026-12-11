@@ -15,8 +15,9 @@
 //! - token vending: [`OAuthFlow::get_valid_token`] returns a live access
 //!   token (refreshing when expired). Refresh needs the discovered token
 //!   endpoint, so it takes the server record; the supervisor (task 5)
-//!   calls it when the record is known. [`OAuthFlow::authorized_client`]
-//!   builds an rmcp `AuthClient` for connector use.
+//!   calls it when the record is known. A stale-but-unexpired token that
+//!   the upstream rejects with 401 is refreshed once by the manager's
+//!   connect path (see `connect_with_oauth`).
 //! - client-credentials: rmcp 0.9.1 exposes no client-credentials grant on
 //!   `AuthorizationManager`, so that flow posts directly with the `oauth2`
 //!   client primitive.
@@ -35,7 +36,7 @@ use oauth2::{
     RefreshToken, Scope, StandardTokenResponse, TokenResponse, TokenUrl,
 };
 use rmcp::transport::auth::{
-    AuthClient, AuthError, AuthorizationManager, CredentialStore, OAuthState, OAuthTokenResponse,
+    AuthError, AuthorizationManager, CredentialStore, OAuthState, OAuthTokenResponse,
     StoredCredentials as RmcpStoredCredentials,
 };
 use tokio::sync::Mutex;
@@ -141,12 +142,22 @@ impl DbCredentialStore {
     }
 }
 
+/// Upper bound applied to a provider-supplied `expires_in`: 366 days.
+/// A malicious/buggy IdP answering `expires_in = 2^63` must not pin the
+/// credential as "never expires" (refresh would never run) nor, via
+/// overflow fallback to `now`, make it expire instantly and hammer the
+/// token endpoint on every call. Clamp instead: the stored expiry stays
+/// finite and refresh-ahead logic keeps working.
+const MAX_EXPIRES_IN_SECS: u64 = 366 * 24 * 60 * 60;
+
 fn expires_at_from(expires_in: Option<Duration>) -> String {
-    let secs = i64::try_from(expires_in.map_or(0, |d| d.as_secs())).unwrap_or(i64::MAX);
+    let secs = expires_in
+        .map_or(0, |d| d.as_secs())
+        .min(MAX_EXPIRES_IN_SECS);
     let now = time::OffsetDateTime::now_utc();
     let at = now
-        .checked_add(time::Duration::seconds(secs))
-        .unwrap_or(now);
+        .checked_add(time::Duration::seconds(secs as i64))
+        .unwrap_or(now + time::Duration::seconds(MAX_EXPIRES_IN_SECS as i64));
     at.format(&time::format_description::well_known::Rfc3339)
         .expect("static rfc3339 format")
 }
@@ -636,37 +647,6 @@ impl OAuthFlow {
         let (manager, _metadata) = self.configured_manager(rec, &placeholder_redirect).await?;
         let fresh = manager.refresh_token().await.map_err(map_auth_error)?;
         Ok(fresh.access_token().secret().to_string())
-    }
-
-    /// Build an rmcp `AuthClient` for connector use (401 → one refresh by
-    /// the transport). Returns `AuthRequired` when nothing is stored.
-    pub async fn authorized_client(
-        &self,
-        rec: &McpServerRecord,
-    ) -> Result<AuthClient<reqwest::Client>, UpstreamError> {
-        let placeholder_redirect = Self::server_url(rec)?;
-        let (mut manager, _metadata) = self.configured_manager(rec, &placeholder_redirect).await?;
-        let ok = manager
-            .initialize_from_store()
-            .await
-            .map_err(map_auth_error)?;
-        if !ok {
-            return Err(UpstreamError::AuthRequired(
-                "no oauth credentials stored".into(),
-            ));
-        }
-        // initialize_from_store configures id-only; restore full config
-        // (secret + scopes) so refresh calls authenticate correctly.
-        let oauth = Self::oauth_config(rec)?;
-        manager
-            .configure_client(rmcp::transport::auth::OAuthClientConfig {
-                client_id: oauth.client_id.clone(),
-                client_secret: oauth.client_secret.clone(),
-                scopes: oauth.scopes.clone(),
-                redirect_uri: placeholder_redirect,
-            })
-            .map_err(map_auth_error)?;
-        Ok(AuthClient::new(self.http.clone(), manager))
     }
 
     /// Forget stored credentials (revoke/logout path).

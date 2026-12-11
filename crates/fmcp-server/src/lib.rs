@@ -87,6 +87,15 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             middleware::admin_host_origin_guard,
         ))
+        // SEC-03: explicit body cap (mx. MCP JSON-RPC + admin JSON); the
+        // axum 2 MiB default is implicit and version-dependent.
+        .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
+        // SEC-05: HSTS on every response (harmless over loopback http;
+        // browsers ignore it there, proxies/TLS terminators keep it).
+        .layer(tower_http::set_header::SetResponseHeaderLayer::overriding(
+            axum::http::HeaderName::from_static("strict-transport-security"),
+            axum::http::HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        ))
         .fallback(crate::api_error::api_not_found_fallback);
     // Embedded admin UI (plan 04): `/` → `/workspace`, SPA fallback.
     // Compiled out without the feature so dev builds stay UI-free.

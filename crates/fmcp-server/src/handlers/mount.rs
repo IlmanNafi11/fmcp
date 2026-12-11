@@ -21,7 +21,8 @@ use fmcp_core::grants::{
     GrantMode as CoreMode, GrantTarget as CoreTarget, ResolvedGrant, ResolvedVmcpRule,
 };
 use fmcp_mcp::inbound::{
-    InboundDeps, InboundHandler, ResolvedScope, SseInbound, SseInboundDeps, streamable_service,
+    InboundDeps, InboundHandler, ResolvedScope, SseInbound, SseInboundDeps,
+    streamable_service_reaping,
 };
 use fmcp_store::VirtualRepo;
 use fmcp_store::r#virtual::{GrantTarget as StoreTarget, VmcpToolRule};
@@ -181,6 +182,12 @@ impl OwnerBinder {
         }
         self.slug.session_owner(session_id).await
     }
+
+    /// Drop both bindings (session ended on either transport).
+    async fn unbind(&self, session_id: &str) {
+        self.union.unbind_session_owner(session_id).await;
+        self.slug.unbind_session_owner(session_id).await;
+    }
 }
 
 /// Streamable session-owner enforcement, fail-closed. Runs inside the
@@ -291,16 +298,6 @@ pub fn inbound_router(state: AppState, sessions_active: SessionsActive) -> Route
     // request: Extension(OwnerBinder) → auth middleware (inserts
     // SessionOwnerKey) → owner check → streamable handler. The auth
     // middleware therefore always runs first and its extensions are
-    // visible to the owner check.
-    let union_streamable = {
-        let d = deps.clone();
-        streamable_service(move || Ok(InboundHandler::new((*d).clone())))
-    };
-    let slug_streamable = {
-        let d = deps.clone();
-        streamable_service(move || Ok(InboundHandler::new((*d).clone())))
-    };
-
     let empty_scope = || ResolvedScope::Union {
         grants: Vec::new(),
         rules: Vec::new(),
@@ -324,6 +321,34 @@ pub fn inbound_router(state: AppState, sessions_active: SessionsActive) -> Route
     let owners = OwnerBinder {
         union: Arc::new(sse_union),
         slug: Arc::new(sse_slug),
+    };
+    // Streamable sessions now reap their owner binding on close
+    // (DELETE or transport error both funnel through
+    // `close_session`); without this the maps grew without bound on
+    // a long-lived process. The reaper is sync, so spawn the async
+    // unbind.
+    let reaper_for = |owners: &OwnerBinder| -> Arc<dyn Fn(String) + Send + Sync> {
+        let owners = owners.clone();
+        Arc::new(move |session_id: String| {
+            let owners = owners.clone();
+            tokio::spawn(async move {
+                owners.unbind(&session_id).await;
+            });
+        })
+    };
+    let union_streamable = {
+        let d = deps.clone();
+        streamable_service_reaping(
+            move || Ok(InboundHandler::new((*d).clone())),
+            reaper_for(&owners),
+        )
+    };
+    let slug_streamable = {
+        let d = deps.clone();
+        streamable_service_reaping(
+            move || Ok(InboundHandler::new((*d).clone())),
+            reaper_for(&owners),
+        )
     };
 
     // Union sub-router owns `/` streamable + its SSE pair; slug

@@ -136,6 +136,12 @@ impl<R: ServerRepo> SseInbound<R> {
     pub async fn session_owner(&self, session_id: &str) -> Option<String> {
         self.state.owners.lock().await.get(session_id).cloned()
     }
+
+    /// Drop the owner binding for `session_id` (streamable session
+    /// ended; SSE rows are removed on disconnect by the transport).
+    pub async fn unbind_session_owner(&self, session_id: &str) {
+        self.state.owners.lock().await.remove(session_id);
+    }
     fn handler(&self) -> InboundHandler<R> {
         let deps = InboundDeps {
             upstreams: self.state.deps.upstreams.clone(),

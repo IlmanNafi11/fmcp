@@ -33,7 +33,8 @@ pub struct MeResponse {
 ///
 /// Built by hand (spec: no cookie crate); `Max-Age` uses the state's TTL so the
 /// cookie never outlives the stored session row. `Secure` is added iff
-/// `cfg.cookie_secure` (default: true iff `public_base_url` is https).
+/// `cfg.cookie_secure` (SEC-05: secure by default; only a plain-http
+/// loopback `public_base_url` defaults to insecure).
 fn session_cookie_headers(state: &AppState, session_id: &str) -> HeaderMap {
     let secure = if state.cfg.cookie_secure {
         "; Secure"
@@ -155,7 +156,7 @@ mod tests {
         let value = headers.get(SET_COOKIE).unwrap().to_str().unwrap();
         assert_eq!(
             value,
-            "fmcp_session=sid-123; HttpOnly; SameSite=Lax; Path=/; Max-Age=60"
+            "fmcp_session=sid-123; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=60"
         );
     }
 
