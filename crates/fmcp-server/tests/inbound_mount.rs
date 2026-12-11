@@ -262,6 +262,48 @@ async fn union_requires_key_and_filters_tools() {
     assert_eq!(datas[0]["result"]["content"][0]["text"], "yo", "{datas:?}");
 }
 
+/// DNS-rebinding guard (RUSTSEC-2026-0189 mitigation): a valid key with a
+/// foreign `Host` (rebound public name) is rejected 403 before auth; the
+/// loopback Host from the real listener still initializes.
+#[tokio::test]
+async fn foreign_host_is_rejected_before_auth() {
+    let fx = fixture().await;
+    let client = reqwest::Client::new();
+    let url = format!("{}/mcp", fx.base);
+
+    let resp = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .header("accept", ACCEPT)
+        .header("host", "evil.example.com")
+        .header("authorization", format!("Bearer {}", fx.token))
+        .body(init_body(1).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 403, "foreign Host must 403");
+    let text = resp.text().await.unwrap_or_default();
+    assert!(text.contains("forbidden"), "body: {text}");
+
+    // Per-slug surface carries the same guard.
+    let resp = client
+        .post(format!("{}/mcp/writing", fx.base))
+        .header("content-type", "application/json")
+        .header("accept", ACCEPT)
+        .header("host", "evil.example.com:8080")
+        .header("authorization", format!("Bearer {}", fx.token_vmcp))
+        .body(init_body(1).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 403, "foreign Host on slug must 403");
+
+    // Loopback listener Host (127.0.0.1:port, sent by reqwest by default)
+    // still initializes: covered by union test, re-asserted here cheaply.
+    let (status, _, datas, _) = post_rpc(&client, &url, Some(&fx.token), &init_body(1), None).await;
+    assert_eq!(status, 200, "loopback Host init: {datas:?}");
+}
+
 #[tokio::test]
 async fn per_slug_requires_vmcp_grant() {
     let fx = fixture().await;

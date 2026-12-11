@@ -99,11 +99,48 @@ fn forbidden() -> ApiError {
 }
 
 /// Union middleware: authenticate + resolve union scope into extensions.
+/// DNS-rebinding guard for the MCP inbound surface (RUSTSEC-2026-0189
+/// mitigation for the pinned `rmcp 0.9.1`, whose fixed 1.4.0 host check
+/// cannot be adopted without dropping the V1 legacy-SSE/sampling surface).
+/// Mirrors that fix's default: only loopback hostnames/IPs and the
+/// configured listen IP are accepted (any port) — a rebound public
+/// hostname resolving to loopback is rejected before virtual-key auth.
+/// When the listener is unspecified (`0.0.0.0`/`::`, e.g. Docker) any
+/// IP-literal `Host` is accepted (container-IP access) while DNS names
+/// stay rejected; front such deployments with a validating proxy.
+fn host_allowed(state: &AppState, req: &Request) -> bool {
+    let Some(host) = req.headers().get(axum::http::header::HOST) else {
+        return false;
+    };
+    let Ok(host) = host.to_str() else {
+        return false;
+    };
+    let host = host.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    // Strip `:port` (bracketed IPv6 keeps its brackets handled below).
+    let bare: &str = match host.rfind(']') {
+        Some(end) => &host[..=end],
+        None => host.split(':').next().unwrap_or(&host),
+    };
+    let listen_ip = state.cfg.http_listen.ip();
+    if bare == "localhost" || bare == "127.0.0.1" || bare == "[::1]" || bare == "::1" {
+        return true;
+    }
+    if listen_ip.is_unspecified() {
+        return bare.parse::<std::net::IpAddr>().is_ok() || bare.starts_with('[');
+    }
+    bare == listen_ip.to_string() || bare == format!("[{listen_ip}]")
+}
 async fn union_middleware(
     State(state): State<AppState>,
     mut req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
+    if !host_allowed(&state, &req) {
+        return Err(forbidden());
+    }
     let mut parts = axum::http::Request::builder()
         .body(axum::body::Body::empty())
         .unwrap()
@@ -127,6 +164,9 @@ async fn slug_middleware(
     mut req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
+    if !host_allowed(&state, &req) {
+        return Err(forbidden());
+    }
     let mut parts = axum::http::Request::builder()
         .body(axum::body::Body::empty())
         .unwrap()

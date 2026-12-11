@@ -17,7 +17,7 @@ axum = "=0.8.9"
 sqlx = { version = "=0.8.6", features = ["sqlite", "runtime-tokio", "migrate"] }
 argon2 = "=0.5.3"
 aes-gcm = "=0.10.3"
-rand = "=0.9.2"
+rand = "=0.9.3"
 sha2 = "=0.10.9"
 base64 = "=0.22.1"
 glob = "=0.3.4"
@@ -28,10 +28,10 @@ tracing-subscriber = { version = "=0.3.22", features = ["env-filter"] }
 tower-http = { version = "=0.7.1", features = ["trace", "cors"] }
 thiserror = "=2.0.17"
 serde = { version = "=1.0.228", features = ["derive"] }
-serde_json = "=1.0.148"
-time = { version = "=0.3.44", features = ["formatting", "parsing", "serde-well-known"] }
+serde_json = "=1.0.157"
+time = { version = "=0.3.47", features = ["formatting", "parsing", "serde-well-known"] }
 uuid = { version = "=1.19.0", features = ["v4"] }
-rpassword = "=7.4.0"
+rpassword = "=7.5.0"
 # Upstream MCP (plan 02)
 rmcp = { version = "=0.9.1", features = ["client", "macros", "server", "transport-io", "transport-child-process", "transport-streamable-http-client-reqwest", "transport-sse-client-reqwest", "transport-sse-server", "transport-streamable-http-server", "auth", "elicitation", "schemars"] }
 reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls", "http2", "charset", "system-proxy", "json", "stream"] }

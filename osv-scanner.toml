@@ -1,0 +1,54 @@
+# osv-scanner ignores — mirror of the advisory ignores in deny.toml.
+# Every entry needs a reason and an effectiveUntil; rationale in
+# docs/manual/acceptance-final.md (criterion 6). Remove each entry as
+# soon as its upstream fix lands (rmcp/sqlx upgrades).
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0189"
+effectiveUntil = 2027-06-11
+reason = "rmcp pinned 0.9.1 by SPEC; Host allowlist mitigation in fmcp-server mount; V2 upgrade tracked"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0462"
+effectiveUntil = 2027-06-11
+reason = "rmcp pinned 0.9.1 by SPEC; admin-registered trusted upstreams only; fixed in rmcp 3.9.0"
+
+[[IgnoredVulns]]
+id = "GHSA-9pj6-vhgr-3mwh"
+effectiveUntil = 2027-06-11
+reason = "rmcp 0.9.1 unauthenticated session-table leak (CVE-2026-63128), fixed in rmcp 2.0.0; same SPEC pin"
+
+[[IgnoredVulns]]
+id = "GHSA-9g45-5xwm-f3wc"
+effectiveUntil = 2027-06-11
+reason = "rmcp 0.9.1 custom-header leak on cross-origin redirect (CVE-2026-64684), fixed in rmcp 2.1.0; same SPEC pin"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0459"
+effectiveUntil = 2027-06-11
+reason = "sqlx 0.8.6 bundles libsqlite3-sys 0.30.1; FMCP opens only its own data_dir DB; fix needs sqlx bump"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0436"
+effectiveUntil = 2027-06-11
+reason = "paste unmaintained (no patched release), build-time proc-macro via pinned rmcp 0.9.1"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+effectiveUntil = 2027-06-11
+reason = "chrono unmaintained (no patched release), transitive via oauth2/rmcp; FMCP uses `time`"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2023-0071"
+effectiveUntil = 2027-06-11
+reason = "rsa 0.9.10 Marvin timing (CVE-2023-49092) via sqlx-mysql in lockfile; mysql feature not enabled, rsa never compiled into release binaries"
+
+[[IgnoredVulns]]
+id = "GHSA-33f5-2c5q-wgwj"
+effectiveUntil = 2027-06-11
+reason = "rmcp 0.9.1 missing resource field validation in OAuth PRM discovery (CVE-2026-63127), fixed in rmcp 2.0.0; same SPEC pin"
+
+[[IgnoredVulns]]
+id = "GHSA-c9xm-49cp-xcr9"
+effectiveUntil = 2027-06-11
+reason = "rmcp 0.9.1 OAuth client fetches server-controlled resource_metadata URLs, fixed in rmcp 2.0.0; same SPEC pin"

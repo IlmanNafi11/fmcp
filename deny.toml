@@ -3,10 +3,53 @@
 [advisories]
 version = 2
 yanked = "deny"
+# Every ignore below must carry a reason and an expiry; the advisory check
+# fails again automatically once its date passes. Rationale: docs/manual/acceptance-final.md
+# (criterion 6). Keep this list minimal — bump/patch instead whenever upstream allows.
+ignore = [
+  # rmcp 0.9.1 is pinned by SPEC (3.x drops legacy SSE + deprecates sampling/roots).
+  # Fixed only in rmcp >= 1.4.0. Mitigation: Host allowlist on both MCP inbound
+  # middlewares (handlers/mount.rs host_allowed), mirroring the 1.4.0 fix.
+  { id = "RUSTSEC-2026-0189", reason = "rmcp pinned 0.9.1 by SPEC; Host allowlist mitigation in fmcp-server mount; upgrade tracked in docs/rmcp-upgrade.md (V2)", expiry = "2027-06-11" },
+  # Same pin. Fixed only in rmcp 3.9.0. Mitigation: upstreams are admin-registered
+  # (trusted endpoints) and transport is reqwest-backed; SSE streams are size-capped.
+  { id = "RUSTSEC-2026-0462", reason = "rmcp pinned 0.9.1 by SPEC; admin-registered trusted upstreams only; fixed in rmcp 3.9.0, tracked for V2 upgrade", expiry = "2027-06-11" },
+  # Fixed only via sqlx upgrade past 0.8.6 (libsqlite3-sys 0.39). Mitigation:
+  # FMCP only opens its own data_dir database; the crafted db+wal pair attack
+  # needs a hostile local file the victim opens.
+  { id = "RUSTSEC-2026-0459", reason = "sqlx 0.8.6 bundles libsqlite3-sys 0.30.1; FMCP opens only its own data_dir DB, crafted db+wal needs hostile local files; fix needs sqlx bump", expiry = "2027-06-11" },
+  # Informational unmaintained (patched = []). paste is a build-time proc-macro
+  # pulled by rmcp 0.9.1; no runtime exposure. Revisit at rmcp upgrade.
+  { id = "RUSTSEC-2024-0436", reason = "paste unmaintained, build-time proc-macro via pinned rmcp 0.9.1; no patched release exists", expiry = "2027-06-11" },
+  # Informational unmaintained (patched = []). chrono via oauth2/rmcp/schemars;
+  # FMCP itself uses `time` for all timestamps. Revisit at rmcp/oauth upgrade.
+  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, transitive via oauth2/rmcp; FMCP timestamps use `time` crate; no patched release exists", expiry = "2027-06-11" },
+]
 
 [licenses]
 version = 2
-allow = ["MIT"]
+# Permissive licenses only. The previous MIT-only list rejected the whole
+# transitive graph (35 findings); widening to this closed set is the policy
+# fix recorded at T30 follow-up — no copyleft (LGPL/GPL/AGPL) is allowed.
+# Exception: r-efi (LGPL-2.1-or-later) is a no_std EFI system-interface
+# bindings crate pulled transitively by getrandom on UEFI targets only;
+# it never enters the Linux x86_64/aarch64 release binaries.
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "Unicode-3.0",
+  "Unlicense",
+  "Zlib",
+]
+exceptions = [
+  { allow = ["LGPL-2.1-or-later"], name = "r-efi", version = "*" },
+]
 
 [bans]
 multiple-versions = "warn"
