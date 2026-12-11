@@ -212,3 +212,46 @@ async fn health_still_works_with_embed() {
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(v["status"], "ok");
 }
+
+/// M-1: traversal-shaped paths under `/workspace` must never escape
+/// the embedded asset set: every variant resolves to the SPA shell
+/// (200 `index.html`) or a clean 4xx — never a 500, never host file
+/// content, never a redirect loop.
+#[tokio::test]
+async fn workspace_traversal_paths_never_escape_embed() {
+    let (_dir, router) = test_router().await;
+    let shell = {
+        let (status, _h, body) = get(router.clone(), "/workspace").await;
+        assert_eq!(status, StatusCode::OK);
+        body
+    };
+    for uri in [
+        "/workspace/../Cargo.toml",
+        "/workspace/%2e%2e/Cargo.toml",
+        "/workspace/%2e%2e%2fCargo.toml",
+        "/workspace/..%2f..%2fetc%2fpasswd",
+        "/workspace//etc/passwd",
+        "/workspace/assets/../../secret.key",
+        "/workspace/%2e%2e/%2e%2e/secret.key",
+    ] {
+        let (status, _h, body) = get(router.clone(), uri).await;
+        assert!(
+            status.is_success() || status.is_client_error(),
+            "{uri} must be 2xx/4xx, got {status}"
+        );
+        assert_ne!(status, StatusCode::INTERNAL_SERVER_ERROR, "{uri} -> 500");
+        if status == StatusCode::OK {
+            assert_eq!(
+                body,
+                shell,
+                "{uri} must fall back to the SPA shell, got {} bytes",
+                body.len()
+            );
+        }
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            !text.contains("root:") && !text.contains("[workspace]"),
+            "{uri} leaked host file content"
+        );
+    }
+}

@@ -19,10 +19,12 @@ use tokio_util::sync::CancellationToken;
 
 use fmcp_core::crypto::Crypto;
 use fmcp_core::events::{EventLevel, EventSink, NewEvent};
-use fmcp_mcp::auth::{InMemoryBackend, OAuthFlow, PendingAuthRegistry};
+use fmcp_mcp::auth::{CredentialBackend as _, InMemoryBackend, OAuthFlow, PendingAuthRegistry};
 use fmcp_mcp::connect::RelayClient;
 use fmcp_mcp::manager::{Change, ServerRepo, UpstreamManager};
-use fmcp_mcp::types::{AuthConfig, AuthMode, McpServerRecord, ServerStatus, Transport};
+use fmcp_mcp::types::{
+    AuthConfig, AuthMode, McpServerRecord, OAuth2Auth, ServerStatus, StoredCredentials, Transport,
+};
 
 /// Echo upstream whose tool set can grow at runtime (for the
 /// `tools/list_changed` refresh test).
@@ -882,4 +884,150 @@ async fn failed_secrets_build_leaves_no_orphan_handle() {
         "error carries the failure: {err}"
     );
     assert_eq!(mgr.status("srv-1"), None);
+}
+
+/// I-4b: a stale-but-unexpired access token rejected with 401 at
+/// connect triggers exactly one refresh + one retry in
+/// `connect_with_oauth` (the production path). The guarded echo only
+/// accepts the refreshed token (`tok-2`); the stored token (`tok-1`)
+/// is unexpired, so `get_valid_token` alone would never save the call.
+#[tokio::test]
+async fn oauth_401_connect_refreshes_once_and_retries() {
+    use axum::response::IntoResponse as _;
+    use axum::routing::{get, post};
+
+    #[derive(Clone, Default)]
+    struct MockState {
+        base: Arc<std::sync::OnceLock<String>>,
+        refresh_count: Arc<AtomicUsize>,
+    }
+
+    async fn well_known(
+        axum::extract::State(st): axum::extract::State<MockState>,
+    ) -> axum::Json<serde_json::Value> {
+        let base = st.base.get().expect("base set").clone();
+        axum::Json(serde_json::json!({
+            "issuer": base,
+            "authorization_endpoint": format!("{base}/authorize"),
+            "token_endpoint": format!("{base}/token"),
+            "registration_endpoint": format!("{base}/register"),
+            "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
+            "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic", "none"],
+            "scopes_supported": ["read"],
+        }))
+    }
+
+    #[derive(Deserialize)]
+    struct TokenForm {
+        grant_type: String,
+    }
+
+    async fn token(
+        axum::extract::State(st): axum::extract::State<MockState>,
+        axum::extract::Form(form): axum::extract::Form<TokenForm>,
+    ) -> axum::Json<serde_json::Value> {
+        match form.grant_type.as_str() {
+            "refresh_token" => {
+                st.refresh_count.fetch_add(1, Ordering::SeqCst);
+                axum::Json(serde_json::json!({
+                    "access_token": "tok-2",
+                    "token_type": "Bearer",
+                    "expires_in": 3600u64,
+                    "refresh_token": "refresh-2",
+                    "scope": "read",
+                }))
+            }
+            _ => axum::Json(serde_json::json!({
+                "access_token": "tok-2",
+                "token_type": "Bearer",
+                "expires_in": 3600u64,
+                "scope": "read",
+            })),
+        }
+    }
+
+    async fn bearer_guard(
+        req: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        let ok = req
+            .headers()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v == "Bearer tok-2");
+        if !ok {
+            return axum::http::StatusCode::UNAUTHORIZED.into_response();
+        }
+        next.run(req).await
+    }
+
+    // One origin: OAuth discovery/token + guarded echo at /mcp.
+    let st = MockState::default();
+    let handler = Echo::new();
+    let service: StreamableHttpService<Echo, LocalSessionManager> = StreamableHttpService::new(
+        move || Ok(handler.clone()),
+        Default::default(),
+        StreamableHttpServerConfig::default(),
+    );
+    let mcp = axum::Router::new()
+        .nest_service("/mcp", service)
+        .layer(axum::middleware::from_fn(bearer_guard));
+    let app = axum::Router::new()
+        .route("/.well-known/oauth-authorization-server", get(well_known))
+        .route("/.well-known/oauth-protected-resource", get(well_known))
+        .route("/token", post(token))
+        .merge(mcp)
+        .with_state(st.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let _ = st.base.set(base.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Stored credentials: stale access token, still "unexpired".
+    let backend = InMemoryBackend::default();
+    backend
+        .save(
+            "srv-1",
+            &StoredCredentials {
+                client_id: "fmcp-client".into(),
+                client_secret: Some("cs-secret".into()),
+                access_token: "tok-1".into(),
+                refresh_token: Some("refresh-1".into()),
+                expires_at: "2999-01-01T00:00:00Z".into(),
+                scope: Some("read".into()),
+                token_type: Some("Bearer".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let flow = Arc::new(OAuthFlow::new(backend, PendingAuthRegistry::new(), None));
+
+    let mut rec = record(format!("{base}/mcp"));
+    rec.auth_mode = AuthMode::OAuth2Code;
+    rec.auth_config = AuthConfig {
+        oauth2: Some(OAuth2Auth {
+            client_id: "fmcp-client".into(),
+            client_secret: Some("cs-secret".into()),
+            scopes: vec!["read".into()],
+            authorize_url: None,
+            token_url: None,
+        }),
+        ..Default::default()
+    };
+    let mgr = UpstreamManager::new(MemRepo::with(rec), crypto(), flow);
+
+    let conn = mgr
+        .session("inbound-1", "srv-1", RelayClient::new())
+        .await
+        .expect("session must succeed after one 401 refresh + retry");
+    conn.close().await;
+    assert_eq!(
+        st.refresh_count.load(Ordering::SeqCst),
+        1,
+        "exactly one refresh on the 401 path"
+    );
 }

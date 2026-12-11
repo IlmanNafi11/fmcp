@@ -306,6 +306,80 @@ async fn relay_handle_surface_exists() {
     ct.cancel();
 }
 
+/// M-3: upstream dies mid-call. `hang` never replies; cancelling the
+/// server ct closes the transport while the call is in flight. The
+/// client call must surface a mapped `UpstreamError` quickly — never
+/// hang until the 120 s `call_tool` timeout, never panic.
+#[tokio::test]
+async fn upstream_death_mid_call_maps_to_unavailable_not_hang() {
+    // Dedicated upstream whose serve task we can ABORT (hard kill):
+    // graceful shutdown would wait for the in-flight `hang` SSE
+    // stream, which is exactly the hang this test must not hide.
+    let handler = Echo::new();
+    let hang_entered = handler.hang_signal();
+    let service: StreamableHttpService<Echo, LocalSessionManager> = StreamableHttpService::new(
+        move || Ok(handler.clone()),
+        Default::default(),
+        StreamableHttpServerConfig {
+            stateful_mode: true,
+            sse_keep_alive: Some(Duration::from_secs(15)),
+        },
+    );
+    let router = axum::Router::new().nest_service("/mcp", service);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let rec = record(Transport::StreamableHttp, format!("http://{addr}/mcp"));
+    let conn = Connector::connect(&rec, &AuthSecrets::default(), CancellationToken::new())
+        .await
+        .expect("connect");
+
+    // Sanity: the instant tool works before the kill.
+    let ok = conn
+        .call_tool(
+            "echo",
+            Some(
+                serde_json::json!({"text": "before"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await
+        .expect("echo before kill");
+    assert!(!ok.is_error, "echo before kill must succeed: {ok:?}");
+    let call_conn = std::sync::Arc::new(conn);
+    let client_ct2 = call_conn.session_ct();
+    let call = tokio::spawn(async move {
+        call_conn
+            .call_tool(
+                "hang",
+                Some(serde_json::json!({}).as_object().unwrap().clone()),
+            )
+            .await
+    });
+    // Deterministic rendezvous: kill only once `hang` is actually
+    // running server-side — abort the serve task AND cancel the
+    // client session ct (the `kill_child` path).
+    tokio::time::timeout(Duration::from_secs(5), hang_entered.notified())
+        .await
+        .expect("hang tool never entered");
+    server.abort();
+    client_ct2.cancel();
+
+    let err = tokio::time::timeout(Duration::from_secs(10), call)
+        .await
+        .expect("call must not hang after upstream death")
+        .expect("spawned call task")
+        .expect_err("mid-call death must error, not succeed");
+    assert!(
+        matches!(err, fmcp_mcp::error::UpstreamError::Unavailable(_)),
+        "mid-call death maps to Unavailable, got {err:?}"
+    );
+}
+
 /// API-key auth lands on the wire: upstream without the key answers 401,
 /// connector maps that to `UpstreamError::AuthRequired`.
 #[tokio::test]

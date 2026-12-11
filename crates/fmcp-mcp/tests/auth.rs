@@ -446,6 +446,40 @@ async fn expired_token_without_refresh_token_is_auth_required() {
 /// endpoint) maps to `AuthRequired` — never Protocol — and the stored
 /// credentials stay untouched (no half-written token).
 #[tokio::test]
+async fn refresh_invalid_grant_is_auth_required_and_keeps_stored() {
+    let (base, refresh_count) = spawn_mock_oauth_fail_refresh().await;
+    let (_dir, repo, flow) = setup(None).await;
+    let rec = record(&base, AuthMode::OAuth2Code);
+    let creds = fmcp_mcp::types::StoredCredentials {
+        client_id: "fmcp-client".into(),
+        client_secret: Some("cs-secret".into()),
+        access_token: "tok-dead".into(),
+        refresh_token: Some("refresh-revoked".into()),
+        expires_at: "2000-01-01T00:00:00Z".into(),
+        scope: Some("read".into()),
+        token_type: Some("Bearer".into()),
+    };
+    repo.save("srv-oauth", &creds).await.unwrap();
+
+    let err = flow.get_valid_token(&rec).await.unwrap_err();
+    assert!(
+        matches!(err, fmcp_mcp::error::UpstreamError::AuthRequired(_)),
+        "invalid_grant must map to AuthRequired, got {err:?}"
+    );
+    assert_eq!(
+        refresh_count.load(Ordering::SeqCst),
+        1,
+        "exactly one refresh attempt"
+    );
+    let after = repo.load("srv-oauth").await.unwrap().expect("still stored");
+    assert_eq!(
+        after.access_token, "tok-dead",
+        "failed refresh must not overwrite"
+    );
+    assert_eq!(after.refresh_token.as_deref(), Some("refresh-revoked"));
+}
+
+#[tokio::test]
 async fn rmcp_store_roundtrip_preserves_expiry_and_scope() {
     let (_dir, repo, _flow) = setup(None).await;
     let store = DbCredentialStore::new(repo.clone(), "srv-oauth".to_string());
