@@ -413,6 +413,7 @@ pub struct OAuthFlow {
     backend: Arc<dyn CredentialBackend>,
     pending: PendingAuthRegistry,
     public_base_url: Option<String>,
+    allow_cidrs: Vec<(std::net::IpAddr, u8)>,
     http: reqwest::Client,
 }
 
@@ -453,11 +454,17 @@ impl OAuthFlow {
             backend,
             pending,
             public_base_url,
+            allow_cidrs: allow_cidrs.clone(),
             http: crate::connect::guarded_client_builder(&allow_cidrs)
                 .timeout(Duration::from_secs(30))
                 .build()
                 .expect("static oauth http client"),
         }
+    }
+
+    /// The SEC-01 CIDR allowlist this flow was wired with.
+    pub fn allow_cidrs(&self) -> &[(std::net::IpAddr, u8)] {
+        &self.allow_cidrs
     }
 
     fn callback_url(&self, server_id: &str) -> Result<String, UpstreamError> {
@@ -761,5 +768,82 @@ pub(crate) fn map_auth_error(e: AuthError) -> UpstreamError {
                 UpstreamError::Protocol(msg)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod prune_tests {
+    use super::*;
+
+    // /ship test gap: expired pending entries must be pruned (and a
+    // pruned entry can never complete a flow).
+    #[tokio::test]
+    async fn prune_expired_removes_stale_entries_only() {
+        let reg = PendingAuthRegistry::new();
+        // Seed one live + one expired entry directly (TTL is realm-fixed
+        // at 10 min; white-box seeding is the only way to age an entry).
+        {
+            let mut map = reg.inner.lock().await;
+            let mk = |mgr: AuthorizationManager, expires| PendingEntry {
+                manager: mgr,
+                state_hash: sha256_hex("state"),
+                admin_id: "admin-1".into(),
+                authorize_url: "http://x/authorize".into(),
+                expires,
+            };
+            map.insert(
+                "live".into(),
+                mk(
+                    unreachable_manager().await,
+                    std::time::Instant::now() + Duration::from_secs(60),
+                ),
+            );
+            map.insert(
+                "stale".into(),
+                mk(
+                    unreachable_manager().await,
+                    std::time::Instant::now() - Duration::from_secs(1),
+                ),
+            );
+        }
+        reg.prune_expired().await;
+        let map = reg.inner.lock().await;
+        assert!(map.contains_key("live"), "live entry survives prune");
+        assert!(!map.contains_key("stale"), "expired entry is pruned");
+    }
+
+    #[tokio::test]
+    async fn expired_entry_cannot_be_taken_via_complete_path() {
+        let reg = PendingAuthRegistry::new();
+        {
+            let mut map = reg.inner.lock().await;
+            map.insert(
+                "srv".into(),
+                PendingEntry {
+                    manager: unreachable_manager().await,
+                    state_hash: sha256_hex("state"),
+                    admin_id: "admin-1".into(),
+                    authorize_url: "http://x/authorize".into(),
+                    expires: std::time::Instant::now() - Duration::from_secs(1),
+                },
+            );
+        }
+        let taken = reg
+            .take_if_state_matches_for_admin("srv", "state", "admin-1")
+            .await;
+        assert!(taken.is_none(), "expired entry must never complete");
+        assert!(
+            reg.inner.lock().await.get("srv").is_none(),
+            "expired entry is removed by the take attempt"
+        );
+    }
+
+    async fn unreachable_manager() -> AuthorizationManager {
+        // Real manager (never exercised: prune/take-expiry paths must
+        // drop expired entries BEFORE touching it). new() only parses
+        // the URL — no network.
+        AuthorizationManager::new("http://127.0.0.1:9/mcp")
+            .await
+            .expect("static loopback url")
     }
 }

@@ -177,6 +177,22 @@ pub async fn admin_host_origin_guard(
     if !host_str_allowed(listen_ip, host, &trusted) {
         return Err(forbidden_host());
     }
+    // Unspecified listener (Docker default): any IP-literal Host is
+    // admitted for container-IP access. Log non-loopback admissions so
+    // the weakened rebinding posture stays observable (/ship low).
+    if listen_ip.is_unspecified() {
+        let bare = bare_host(host);
+        let is_ip_literal = bare.parse::<IpAddr>().is_ok() || bare.starts_with('[');
+        let is_loopback =
+            bare == "localhost" || bare == "127.0.0.1" || bare == "[::1]" || bare == "::1";
+        if is_ip_literal && !is_loopback {
+            tracing::warn!(
+                host = bare,
+                path,
+                "host guard: admitted non-loopback IP-literal Host on unspecified listener"
+            );
+        }
+    }
     let mutating = matches!(
         *req.method(),
         axum::http::Method::POST

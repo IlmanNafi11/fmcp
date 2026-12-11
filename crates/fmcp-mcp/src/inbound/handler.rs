@@ -10,7 +10,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use fmcp_core::grants::{
-    ExposedTool, ToolDef as CoreToolDef, ToolSource, UpstreamTools, visible_tools,
+    ExposedTool, ResolvedGrant, ResolvedVmcpRule, ToolDef as CoreToolDef, ToolSource,
+    UpstreamTools, visible_tools,
 };
 use rmcp::model::{
     CallToolRequestParam, CallToolResult, Content, ErrorData, Implementation, JsonObject,
@@ -70,8 +71,27 @@ pub(crate) fn content_from_json(v: &serde_json::Value) -> Content {
     let ty = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
     let text_of = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_owned();
     match ty {
-        "text" => Content::text(text_of("text")),
-        "image" => Content::image(text_of("data"), text_of("mimeType")),
+        "text" => {
+            let raw = rmcp::model::RawTextContent {
+                text: text_of("text"),
+                meta: meta_of(v),
+            };
+            Content {
+                raw: RawContent::Text(raw),
+                annotations: annotations_of(v),
+            }
+        }
+        "image" => {
+            let raw = rmcp::model::RawImageContent {
+                data: text_of("data"),
+                mime_type: text_of("mimeType"),
+                meta: meta_of(v),
+            };
+            Content {
+                raw: RawContent::Image(raw),
+                annotations: annotations_of(v),
+            }
+        }
         "audio" => {
             let raw = rmcp::model::RawAudioContent {
                 data: text_of("data"),
@@ -89,7 +109,7 @@ pub(crate) fn content_from_json(v: &serde_json::Value) -> Content {
             match resource {
                 Some(resource) => Content {
                     raw: RawContent::Resource(rmcp::model::RawEmbeddedResource {
-                        meta: None,
+                        meta: meta_of(v),
                         resource,
                     }),
                     annotations: annotations_of(v),
@@ -106,6 +126,11 @@ pub(crate) fn content_from_json(v: &serde_json::Value) -> Content {
         },
         _ => Content::text(v.to_string()),
     }
+}
+
+fn meta_of(v: &serde_json::Value) -> Option<rmcp::model::Meta> {
+    v.get("_meta")
+        .and_then(|m| serde_json::from_value(m.clone()).ok())
 }
 
 fn annotations_of(v: &serde_json::Value) -> Option<rmcp::model::Annotations> {
@@ -314,17 +339,22 @@ where
         // Session scope (resolved at initialize) wins; static deps scope
         // is the fallback for direct-construction tests.
         let session_scope = self.relay.scope().await;
-        let (grants, rules, is_slug) = match (&session_scope, &self.deps.scope) {
-            (Some(s), _) => (s.grants().to_vec(), s.rules().to_vec(), s.is_slug()),
-            (None, s) => (s.grants().to_vec(), s.rules().to_vec(), s.is_slug()),
+        // By-reference scope: the hot path hashes and iterates without
+        // cloning grants/rules per call (/ship perf).
+        let scope: &ResolvedScope = match (&session_scope, &self.deps.scope) {
+            (Some(s), _) => s,
+            (None, s) => s,
         };
+        let grants: &[ResolvedGrant] = scope.grants();
+        let rules: &[ResolvedVmcpRule] = scope.rules();
+        let is_slug = scope.is_slug();
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
         // Structured fingerprint: hash every input that shapes the view.
         // `DefaultHasher` is not stable across Rust versions; the cache
         // is per-process and short-lived, so that is fine.
         let mut hasher = DefaultHasher::new();
-        for g in &grants {
+        for g in grants {
             match &g.target {
                 fmcp_core::grants::GrantTarget::Server(id) => {
                     0u8.hash(&mut hasher);
@@ -338,7 +368,7 @@ where
             g.tool_pattern.hash(&mut hasher);
             (g.mode as u8).hash(&mut hasher);
         }
-        for r in &rules {
+        for r in rules {
             r.vmcp_id.hash(&mut hasher);
             r.vmcp_slug.hash(&mut hasher);
             r.server_id.hash(&mut hasher);
@@ -347,12 +377,12 @@ where
         }
         is_slug.hash(&mut hasher);
         let mut ids: Vec<String> = Vec::new();
-        for rule in &rules {
+        for rule in rules {
             if !ids.contains(&rule.server_id) {
                 ids.push(rule.server_id.clone());
             }
         }
-        for g in &grants {
+        for g in grants {
             if let fmcp_core::grants::GrantTarget::Server(id) = &g.target
                 && !ids.contains(id)
             {
@@ -364,8 +394,10 @@ where
         // status folded by variant discriminant (free-form error text
         // and timestamps do not shape the view; avoids the old
         // per-call `format!("{status:?}")` allocation), snapshot folded
-        // by fetch stamp. Any input change flips the fingerprint and
-        // forces the slow path below.
+        // by the monotonic tools version. `fingerprint_now` is a closure
+        // so the slow path can recompute it after its awaits — the
+        // cached entry is keyed to the POST-read state, never the
+        // pre-read guess (/ship R1).
         fn status_stamp(status: &Option<crate::types::ServerStatus>, h: &mut DefaultHasher) {
             use crate::types::ServerStatus as S;
             use std::hash::Hash as _;
@@ -385,13 +417,24 @@ where
                 Some(S::Failed { .. }) => 6u8.hash(h),
             }
         }
-        for id in &ids {
-            id.hash(&mut hasher);
-            self.deps.upstreams.view_stamp(id).hash(&mut hasher);
-            status_stamp(&self.deps.upstreams.status(id), &mut hasher);
-            self.deps.upstreams.tools_stamp(id).hash(&mut hasher);
-        }
-        let fingerprint = hasher.finish();
+        let fingerprint_scope = {
+            // Hash the scope part once; per-server stamps are folded in
+            // by `fingerprint_now` below.
+            let mut h = DefaultHasher::new();
+            hasher.finish().hash(&mut h);
+            h
+        };
+        let fingerprint_now = |ids: &[String]| -> u64 {
+            let mut h = fingerprint_scope.clone();
+            for id in ids {
+                id.hash(&mut h);
+                self.deps.upstreams.view_stamp(id).hash(&mut h);
+                status_stamp(&self.deps.upstreams.status(id), &mut h);
+                self.deps.upstreams.tools_stamp(id).hash(&mut h);
+            }
+            h.finish()
+        };
+        let fingerprint = fingerprint_now(&ids);
         {
             let cache = self.relay.inner.view_cache.lock().await;
             if let Some((stamp, view)) = cache.as_ref()
@@ -441,7 +484,7 @@ where
                 tools,
             });
         }
-        let all = visible_tools(&grants, &rules, &upstreams);
+        let all = visible_tools(grants, rules, &upstreams);
         let filtered = if is_slug {
             all.into_iter()
                 .filter(|t| matches!(t.source, ToolSource::Vmcp(_, _, _)))
@@ -450,6 +493,10 @@ where
             all
         };
         let shared = Arc::new(filtered);
+        // Recompute AFTER the slow path: inputs may have changed during
+        // the awaited DB reads, and the entry must key to the state the
+        // view was actually built from (/ship R1).
+        let fingerprint = fingerprint_now(&ids);
         *self.relay.inner.view_cache.lock().await = Some((fingerprint, shared.clone()));
         Ok(shared)
     }
@@ -1040,5 +1087,148 @@ mod tests {
         );
         handler.close().await;
         ct.cancel();
+    }
+    // Regression (/ship R2): _meta and annotations must survive the
+    // connect->handler round-trip for EVERY variant that can carry
+    // them. (Audio has no meta field in rmcp 0.9.1; annotations still
+    // round-trip there.)
+    #[test]
+    fn meta_and_annotations_survive_roundtrip_per_variant() {
+        use rmcp::model::{Annotations, Meta};
+
+        fn meta_with(key: &str) -> Meta {
+            let mut m = Meta::new();
+            m.insert(key.to_string(), serde_json::json!("v"));
+            m
+        }
+        let ann = || Annotations {
+            audience: None,
+            priority: Some(0.5),
+            last_modified: None,
+        };
+
+        // Text
+        let text = Content {
+            raw: RawContent::Text(rmcp::model::RawTextContent {
+                text: "hello".into(),
+                meta: Some(meta_with("trace")),
+            }),
+            annotations: Some(ann()),
+        };
+        let wire = crate::connect::content_to_json(&text);
+        assert_eq!(wire["_meta"]["trace"], "v", "text _meta encoded");
+        assert_eq!(wire["annotations"]["priority"], 0.5, "text ann encoded");
+        let back = content_from_json(&wire);
+        match &back.raw {
+            RawContent::Text(t) => {
+                assert_eq!(t.text, "hello");
+                assert_eq!(
+                    t.meta.as_ref().and_then(|m| m.get("trace")),
+                    Some(&serde_json::json!("v")),
+                    "text _meta decoded"
+                );
+            }
+            other => panic!("expected text, got {other:?}"),
+        }
+        assert_eq!(
+            back.annotations.as_ref().and_then(|a| a.priority),
+            Some(0.5)
+        );
+
+        // Image
+        let image = Content {
+            raw: RawContent::Image(rmcp::model::RawImageContent {
+                data: "AA==".into(),
+                mime_type: "image/png".into(),
+                meta: Some(meta_with("trace")),
+            }),
+            annotations: Some(ann()),
+        };
+        let wire = crate::connect::content_to_json(&image);
+        assert_eq!(wire["_meta"]["trace"], "v", "image _meta encoded");
+        let back = content_from_json(&wire);
+        match &back.raw {
+            RawContent::Image(i) => {
+                assert_eq!(
+                    i.meta.as_ref().and_then(|m| m.get("trace")),
+                    Some(&serde_json::json!("v")),
+                    "image _meta decoded"
+                );
+            }
+            other => panic!("expected image, got {other:?}"),
+        }
+        assert_eq!(
+            back.annotations.as_ref().and_then(|a| a.priority),
+            Some(0.5)
+        );
+
+        // Embedded resource
+        let resource = Content {
+            raw: RawContent::Resource(rmcp::model::RawEmbeddedResource {
+                meta: Some(meta_with("trace")),
+                resource: rmcp::model::ResourceContents::TextResourceContents {
+                    uri: "file:///a.txt".into(),
+                    text: "hello".into(),
+                    mime_type: Some("text/plain".into()),
+                    meta: None,
+                },
+            }),
+            annotations: Some(ann()),
+        };
+        let wire = crate::connect::content_to_json(&resource);
+        assert_eq!(wire["_meta"]["trace"], "v", "resource _meta encoded");
+        assert_eq!(wire["annotations"]["priority"], 0.5);
+        let back = content_from_json(&wire);
+        match &back.raw {
+            RawContent::Resource(r) => {
+                assert_eq!(
+                    r.meta.as_ref().and_then(|m| m.get("trace")),
+                    Some(&serde_json::json!("v")),
+                    "resource _meta decoded (was hardcoded None pre-fix)"
+                );
+            }
+            other => panic!("expected resource, got {other:?}"),
+        }
+        assert_eq!(
+            back.annotations.as_ref().and_then(|a| a.priority),
+            Some(0.5)
+        );
+
+        // Audio: no meta field in rmcp; annotations must still survive.
+        let audio = Content {
+            raw: RawContent::Audio(rmcp::model::RawAudioContent {
+                data: "AA==".into(),
+                mime_type: "audio/wav".into(),
+            }),
+            annotations: Some(ann()),
+        };
+        let wire = crate::connect::content_to_json(&audio);
+        assert_eq!(wire["annotations"]["priority"], 0.5, "audio ann encoded");
+        let back = content_from_json(&wire);
+        assert_eq!(
+            back.annotations.as_ref().and_then(|a| a.priority),
+            Some(0.5)
+        );
+
+        // Resource link: annotations survive; resource fields intact.
+        let link = Content {
+            raw: RawContent::ResourceLink(rmcp::model::RawResource {
+                uri: "file:///x".into(),
+                name: "x".into(),
+                title: None,
+                description: None,
+                mime_type: None,
+                size: None,
+                icons: None,
+            }),
+            annotations: Some(ann()),
+        };
+        let wire = crate::connect::content_to_json(&link);
+        assert_eq!(wire["annotations"]["priority"], 0.5, "link ann encoded");
+        let back = content_from_json(&wire);
+        assert_eq!(
+            back.annotations.as_ref().and_then(|a| a.priority),
+            Some(0.5)
+        );
     }
 }

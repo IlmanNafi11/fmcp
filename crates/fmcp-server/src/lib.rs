@@ -82,7 +82,18 @@ pub fn router(state: AppState) -> Router {
         .nest_service(
             "/mcp",
             handlers::mount::inbound_router(state.clone(), handlers::mount::new_sessions_active()),
-        )
+        );
+    // Embedded admin UI (plan 04): `/` → `/workspace`, SPA fallback.
+    // Compiled out without the feature so dev builds stay UI-free.
+    // These routes are added BEFORE the layers below: in axum,
+    // `Router::layer` only wraps routes present at call time, so routes
+    // added afterwards would silently bypass the guard layers (/ship B2).
+    #[cfg(feature = "embed-ui")]
+    let router = router
+        .route("/", axum::routing::get(embed::root))
+        .route("/workspace", axum::routing::get(embed::workspace))
+        .route("/workspace/{*path}", axum::routing::get(embed::workspace));
+    let router = router
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             middleware::admin_host_origin_guard,

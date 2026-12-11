@@ -70,6 +70,13 @@ impl GuardedResolver {
             || fmcp_core::net::is_global_ip(ip)
             || fmcp_core::net::ip_in_cidrs(ip, &self.allow_cidrs)
     }
+
+    /// Keep only permitted addresses; a dial must never even attempt a
+    /// disallowed candidate. Extracted so the mixed-answer policy is
+    /// unit-testable without a live DNS server.
+    fn filter_allowed(&self, addrs: Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAddr> {
+        addrs.into_iter().filter(|a| self.allows(a.ip())).collect()
+    }
 }
 
 impl reqwest::dns::Resolve for GuardedResolver {
@@ -809,20 +816,39 @@ pub(crate) fn content_to_json(c: &rmcp::model::Content) -> serde_json::Value {
             }
             serde_json::Value::Object(map)
         }
-        RawContent::Image(i) => serde_json::json!({
-            "type": "image",
-            "data": i.data,
-            "mimeType": i.mime_type,
-        }),
+        RawContent::Image(i) => {
+            let mut map = serde_json::Map::new();
+            map.insert("type".into(), serde_json::Value::String("image".into()));
+            map.insert("data".into(), serde_json::Value::String(i.data.clone()));
+            map.insert(
+                "mimeType".into(),
+                serde_json::Value::String(i.mime_type.clone()),
+            );
+            if let Some(meta) = &i.meta {
+                map.insert(
+                    "_meta".into(),
+                    serde_json::to_value(meta).unwrap_or(serde_json::Value::Null),
+                );
+            }
+            serde_json::Value::Object(map)
+        }
         RawContent::Audio(a) => serde_json::json!({
             "type": "audio",
             "data": a.data,
             "mimeType": a.mime_type,
         }),
-        RawContent::Resource(r) => serde_json::json!({
-            "type": "resource",
-            "resource": flatten_resource_contents(&r.resource),
-        }),
+        RawContent::Resource(r) => {
+            let mut map = serde_json::Map::new();
+            map.insert("type".into(), serde_json::Value::String("resource".into()));
+            map.insert("resource".into(), flatten_resource_contents(&r.resource));
+            if let Some(meta) = &r.meta {
+                map.insert(
+                    "_meta".into(),
+                    serde_json::to_value(meta).unwrap_or(serde_json::Value::Null),
+                );
+            }
+            serde_json::Value::Object(map)
+        }
         RawContent::ResourceLink(_) => {
             serde_json::to_value(&c.raw).unwrap_or(serde_json::Value::Null)
         }
@@ -1122,5 +1148,41 @@ mod guarded_resolver_tests {
             let first: SocketAddr = addrs.next().expect("one addr");
             assert_eq!(first.ip().to_string(), host);
         }
+    }
+
+    // Regression (/ship B1): a mixed DNS answer must never hand a
+    // disallowed address to reqwest, even when a global one is present.
+    #[test]
+    fn filter_allowed_drops_private_and_metadata_from_mixed_answer() {
+        let r = resolver("");
+        let mixed: Vec<SocketAddr> = ["93.184.216.34", "169.254.169.254", "10.0.0.5", "::1"]
+            .iter()
+            .map(|s| SocketAddr::new(s.parse::<IpAddr>().unwrap(), 0))
+            .collect();
+        let kept = r.filter_allowed(mixed);
+        let kept_ips: Vec<String> = kept.iter().map(|a| a.ip().to_string()).collect();
+        assert_eq!(kept_ips, vec!["93.184.216.34", "::1"]);
+    }
+
+    #[test]
+    fn filter_allowed_empty_when_every_candidate_disallowed() {
+        let r = resolver("");
+        let mixed: Vec<SocketAddr> = ["169.254.169.254", "192.168.1.1"]
+            .iter()
+            .map(|s| SocketAddr::new(s.parse::<IpAddr>().unwrap(), 0))
+            .collect();
+        assert!(r.filter_allowed(mixed).is_empty());
+    }
+
+    #[test]
+    fn filter_allowed_keeps_allowlisted_private_candidate() {
+        let r = resolver("10.0.0.0/8");
+        let mixed: Vec<SocketAddr> = ["10.0.0.5", "169.254.169.254"]
+            .iter()
+            .map(|s| SocketAddr::new(s.parse::<IpAddr>().unwrap(), 0))
+            .collect();
+        let kept = r.filter_allowed(mixed);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].ip().to_string(), "10.0.0.5");
     }
 }

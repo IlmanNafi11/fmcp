@@ -293,3 +293,41 @@ async fn workspace_traversal_paths_never_escape_embed() {
         );
     }
 }
+
+// Regression (/ship B2): embed routes must sit INSIDE the guard layers.
+// Before the fix they were added after `.layer(...)` calls, so the
+// Host/Origin guard and the HSTS/nosniff layers never applied to them.
+#[tokio::test]
+async fn embed_routes_are_inside_host_guard() {
+    let (_dir, router) = test_router().await;
+    let (status, _h, body) = send_raw(
+        router.clone(),
+        "GET",
+        "/workspace",
+        "evil.example.com",
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "evil Host on embed route must be guarded, body: {body:?}"
+    );
+    // Loopback Host still serves the shell.
+    let (status, _h, _body) = send_raw(router, "GET", "/workspace", "127.0.0.1", Vec::new()).await;
+    assert_eq!(status, StatusCode::OK, "loopback Host serves the shell");
+}
+
+#[tokio::test]
+async fn embed_root_is_inside_host_guard() {
+    // `/` is a GET-only embed route too; the guard layer must reject a
+    // foreign Host before the redirect handler runs (same layering
+    // proof as /workspace above).
+    let (_dir, router) = test_router().await;
+    let (status, _h, body) = send_raw(router, "GET", "/", "evil.example.com", Vec::new()).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "evil Host on embed root must be guarded, body: {body:?}"
+    );
+}

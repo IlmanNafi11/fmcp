@@ -213,3 +213,58 @@ async fn mcp_exempt_from_admin_host_guard() {
     assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
     assert_eq!(body["error"]["code"], "invalid_api_key", "body: {body}");
 }
+
+// Regression (/ship test gaps): a config-trusted public hostname must be
+// accepted over HTTP (behind a TLS proxy), not 403'd. Zero HTTP-level
+// coverage of the trusted path existed before this test.
+#[tokio::test]
+async fn trusted_public_host_passes_guard_over_http() {
+    let cfg =
+        Config::from_parts(None, &[("FMCP_PUBLIC_BASE_URL", "https://mcp.example.com")]).unwrap();
+    let (_dir, router) = test_router_with_config(cfg).await;
+    let (status, _headers, body) = send_raw(
+        router,
+        "GET",
+        "/api/me",
+        Some("mcp.example.com"),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "trusted host must pass the guard to auth: {}",
+        String::from_utf8_lossy(&body)
+    );
+}
+
+#[tokio::test]
+async fn hsts_and_nosniff_headers_present_on_api_responses() {
+    let (_dir, router) = test_router().await;
+    let (status, headers, _body) =
+        send_raw(router, "GET", "/api/me", Some("localhost:4321"), Vec::new()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let hsts = headers
+        .get("strict-transport-security")
+        .expect("HSTS header from the global layer");
+    assert!(hsts.to_str().unwrap().contains("max-age=31536000"));
+    let nosniff = headers
+        .get("x-content-type-options")
+        .expect("nosniff header from the global layer");
+    assert_eq!(nosniff, "nosniff");
+}
+
+#[tokio::test]
+async fn oversized_body_is_413() {
+    let (_dir, router) = test_router().await;
+    // The cap is 1 MiB; send just over it.
+    let big = vec![b'x'; 1024 * 1024 + 1];
+    let (status, _headers, body) =
+        send_raw(router, "POST", "/api/login", Some("localhost:4321"), big).await;
+    assert_eq!(
+        status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "body: {}",
+        String::from_utf8_lossy(&body)
+    );
+}
