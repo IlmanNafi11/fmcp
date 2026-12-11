@@ -82,6 +82,21 @@ all three files together, with the same timestamp.
 3. Keep the snapshot off the host (object storage / another machine) and
    retain at least the previous release's snapshot.
 
+**Upgrading an existing Docker deployment (pre-`USER fmcp` images):**
+volumes created by root-running images are root-owned. New images run
+as `fmcp` and cannot read the root-owned `secret.key` (0600) or write
+the SQLite WAL — the container crash-loops. Two supported paths:
+
+1. **Automatic**: start the new container once as root
+   (`docker run --user root …`). The entrypoint `chown`s the data dir
+   to `fmcp` and drops privileges before exec'ing the server. Verify
+   `/health`, then remove `--user root`.
+2. **Manual**: `chown -R fmcp:fmcp /data` on the volume (host-side, with
+   the service stopped), then start normally.
+
+Rolling back to a root-running image afterwards is safe: root reads
+files owned by any user.
+
 WAL note: SQLite runs in WAL mode. If you snapshot while the service is
 running, checkpoint first so recent commits are folded into `fmcp.db`
 instead of only living in `fmcp.db-wal`:

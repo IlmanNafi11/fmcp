@@ -50,6 +50,25 @@ function fixture(addedLines) {
   return { dir, base, head, newLineNumbers };
 }
 
+/** Like fixture(), but the head commit appends to an arbitrary path. */
+function fixtureFile(relPath, addedLines) {
+  const dir = mkdtempSync(join(tmpdir(), "coverage-gate-test-"));
+  git(dir, ["init", "-q", "-b", "main"]);
+  git(dir, ["config", "user.email", "test@example.com"]);
+  git(dir, ["config", "user.name", "Gate Test"]);
+  const target = join(dir, relPath);
+  execFileSync("mkdir", ["-p", join(dir, relPath.split("/").slice(0, -1).join("/"))]);
+  const baseContent = "// base\npub fn a() {}\n";
+  writeFileSync(target, baseContent);
+  git(dir, ["add", "."]);
+  git(dir, ["commit", "-q", "-m", "base"]);
+  const base = git(dir, ["rev-parse", "HEAD"]).trim();
+  writeFileSync(target, baseContent + addedLines.join("\n") + "\n");
+  git(dir, ["add", "."]);
+  git(dir, ["commit", "-q", "-m", "head"]);
+  return { dir, base };
+}
+
 function writeLcov(dir, entries) {
   // entries: [{ file, da: Map<line, hits> }]
   const path = join(dir, "coverage.lcov");
@@ -137,4 +156,85 @@ test("missing lcov report fails", () => {
   });
   assert.equal(status, 1, out);
   assert.match(out, /lcov report not found/);
+});
+
+test("invalid COV_THRESHOLD fails loudly (gate cannot be neutered via env)", () => {
+  const fx = fixture(["pub fn b() {}"]);
+  const da = new Map(fx.newLineNumbers.map((n) => [n, 0]));
+  const lcov = writeLcov(fx.dir, [{ file: "src/lib.rs", da }]);
+  for (const bad of ["0", "-1", "101", "bogus", "NaN"]) {
+    const { status, out } = runGate({
+      dir: fx.dir,
+      lcov,
+      env: { BASE_REF: fx.base, COV_THRESHOLD: bad },
+    });
+    assert.equal(status, 1, `threshold ${bad}: ${out}`);
+    assert.match(out, /COV_THRESHOLD must be a number in \(0, 100\]/);
+  }
+});
+
+test("all-zeros BASE_REF (new branch push) falls back to HEAD~1 instead of failing", () => {
+  const fx = fixture(["pub fn b() {}"]);
+  const da = new Map(fx.newLineNumbers.map((n) => [n, 9]));
+  const lcov = writeLcov(fx.dir, [{ file: "src/lib.rs", da }]);
+  const { status, out } = runGate({
+    dir: fx.dir,
+    lcov,
+    env: { BASE_REF: "0".repeat(40) },
+  });
+  assert.equal(status, 0, out);
+  assert.match(out, /all-zeros SHA/);
+});
+
+test("empty diff (docs-only change) passes with no coverable lines", () => {
+  const dir = mkdtempSync(join(tmpdir(), "coverage-gate-test-"));
+  git(dir, ["init", "-q", "-b", "main"]);
+  git(dir, ["config", "user.email", "test@example.com"]);
+  git(dir, ["config", "user.name", "Gate Test"]);
+  writeFileSync(join(dir, "README.md"), "one\n");
+  git(dir, ["add", "."]);
+  git(dir, ["commit", "-q", "-m", "base"]);
+  const base = git(dir, ["rev-parse", "HEAD"]).trim();
+  writeFileSync(join(dir, "README.md"), "one\ntwo\n");
+  git(dir, ["add", "."]);
+  git(dir, ["commit", "-q", "-m", "docs"]);
+  const lcov = writeLcov(dir, []);
+  const { status, out } = runGate({ dir, lcov, env: { BASE_REF: base } });
+  assert.equal(status, 0, out);
+  assert.match(out, /no changed coverable Rust lines/);
+});
+
+test("absolute SF path inside the repo matches the repo-relative diff path", () => {
+  // cargo-llvm-cov emits absolute SF paths; git diff emits repo-relative
+  // ones. The gate must normalize or every changed file looks absent.
+  const fx = fixture(["pub fn b() {}", "pub fn c() {}"]);
+  const da = new Map(fx.newLineNumbers.map((n) => [n, 1]));
+  const lcov = writeLcov(fx.dir, [{ file: join(fx.dir, "src/lib.rs"), da }]);
+  const { status, out } = runGate({ dir: fx.dir, lcov, env: { BASE_REF: fx.base } });
+  assert.equal(status, 0, out);
+  assert.match(out, /2\/2 changed Rust lines covered \(100\.0%/);
+});
+
+test("absent file with only declaration lines added is reported, not failed", () => {
+  // lib.rs gaining a `pub mod`: the file has no DA records at all, but
+  // nothing executable was added, so there is nothing to cover.
+  const fx = fixtureFile("src/lib.rs", ["pub mod datetime;"]);
+  const lcov = writeLcov(fx.dir, [
+    { file: "src/other.rs", da: new Map([[1, 1]]) },
+  ]);
+  const { status, out } = runGate({ dir: fx.dir, lcov, env: { BASE_REF: fx.base } });
+  assert.equal(status, 0, out);
+  assert.match(out, /no changed coverable Rust lines|without DA records/);
+});
+
+test("changes under tests/ are excluded, not treated as absent", () => {
+  // Test sources are never instrumented themselves; a changed test file
+  // absent from the report must not fail the gate.
+  const fx = fixtureFile("tests/it.rs", ["pub fn helper() {}"]);
+  const lcov = writeLcov(fx.dir, [
+    { file: "src/lib.rs", da: new Map([[2, 1]]) },
+  ]);
+  const { status, out } = runGate({ dir: fx.dir, lcov, env: { BASE_REF: fx.base } });
+  assert.equal(status, 0, out);
+  assert.match(out, /no changed coverable Rust lines/);
 });

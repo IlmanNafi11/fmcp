@@ -14,6 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
@@ -31,11 +33,18 @@ jobs:
         run: mise exec -- npm run check:fast
       - name: Tests
         run: cargo test --workspace
+      - name: Dependency & architecture gate (cargo-deny / osv / rmcp confinement)
+        run: |
+          mise exec -- cargo deny check
+          mise exec -- osv-scanner scan source -r .
+          sh scripts/check-arch.sh
 
   embed-ui:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
       - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
@@ -53,6 +62,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
         with:
           node-version: '22'
@@ -68,6 +79,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: llvm-tools-preview
@@ -75,13 +87,18 @@ jobs:
       - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
         with:
           node-version: '22'
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Build UI (embedded into the binary; embed.rs is cfg-gated)
+        working-directory: ui
+        run: npm ci && npm run build
       - name: Coverage-gate script tests
         run: node --test scripts/coverage-gate.test.mjs
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
         with:
           tool: cargo-llvm-cov
-      - name: Collect coverage (lcov)
-        run: cargo llvm-cov --workspace --lcov --output-path target/coverage.lcov
+      - name: Collect coverage (lcov, embed-ui feature on)
+        run: cargo llvm-cov --workspace --features fmcp-server/embed-ui --lcov --output-path target/coverage.lcov
       - name: Changed-line coverage gate (>= 80%)
         if: github.event_name == 'push' || github.event_name == 'pull_request'
         env:

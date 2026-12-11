@@ -10,7 +10,57 @@ tag (`vX.Y.Z`); unreleased work accumulates under **Unreleased**.
 
 ## [Unreleased]
 
+### Changed (breaking)
+
+- **Exposed tool names changed**: every `_` in a slug/tool name now escapes
+  to `_u_` (previously only `__` separators were escaped). MCP clients
+  with hardcoded exposed names (e.g. `__svc__get_users`) must refresh
+  their tool list — old names now return `-32601`. New shape:
+  `__svc__get_u_users`.
+- **All existing admin sessions are invalidated on upgrade**: session ids
+  are stored as SHA-256 hashes; rows written by older versions (plaintext
+  ids) never match, so every admin is logged out once. Log in again;
+  virtual keys are unaffected.
+- **Upstream URLs pointing at private networks are rejected**: registering
+  an upstream whose host resolves to a non-global address (RFC1918,
+  link-local incl. `169.254.169.254`, CGNAT, documentation ranges) now
+  fails validation with a 400. Deployments that legitimately reach
+  upstreams on a LAN must list those CIDRs in
+  `FMCP_UPSTREAM_ALLOW_CIDRS` (comma-separated).
+- **`http://` upstreams require loopback for every auth mode**: plain
+  `http://` to a non-loopback host is rejected even for `AuthMode::None`
+  transports (tool-call traffic, including results, crossed the wire
+  unencrypted). Use `https://`, or front the upstream with a
+  loopback-bound proxy.
+- **Session cookie `Secure` is now on by default**: cookies carry
+  `Secure` unless the server binds a loopback-only plaintext listener
+  (or `FMCP_COOKIE_SECURE=false` is set explicitly). Set
+  `FMCP_PUBLIC_BASE_URL=https://…` behind a TLS proxy as before.
+
 ### Fixed
+
+- **Existing Docker volumes migrate automatically**: images before the
+  non-root `USER fmcp` change left `/data` root-owned, so the new image
+  crash-looped on `secret.key`/WAL access. The entrypoint now detects a
+  root start, `chown`s the data dir to `fmcp`, and drops privileges
+  before exec'ing the server. (Manual equivalent:
+  `chown -R fmcp:fmcp /data`.)
+- **Stale tool view after disable/rename**: the inbound view cache
+  fingerprint omitted each server's `enabled` flag and `slug`, so a
+  server disabled or renamed while its manager status stayed
+  `Connected` kept serving its old tools (or old exposed names)
+  indefinitely. The fingerprint now hashes every view-shaping input.
+- **Streamable owner-map leak**: `mcp-session-id → key_id` bindings were
+  never removed when a streamable session ended, growing without bound
+  on long-lived processes. The session manager now reaps the binding on
+  every session close.
+- **OAuth bearer token never reached the wire**: OAuth upstream records
+  reused the shared pooled HTTP client, which carries no per-connect
+  `Authorization` header, so upstream calls went out unauthenticated and
+  parked in `NeedsReauth`. OAuth connects now build their client from
+  the per-connect secrets, and a 401 against a stale-but-unexpired token
+  triggers exactly one refresh + one retry (a failed refresh still
+  surfaces as auth-required).
 
 - **Docker runtime crash (`serve: not found`)**: the image copied the binary
   to `/fmcp` but `CMD ["serve", ...]` resolved through `PATH`, which does not
