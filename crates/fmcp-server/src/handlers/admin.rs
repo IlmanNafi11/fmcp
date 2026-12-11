@@ -32,13 +32,19 @@ pub struct MeResponse {
 /// `Set-Cookie` for `fmcp_session=<id>`: HttpOnly, SameSite=Lax, path-scoped.
 ///
 /// Built by hand (spec: no cookie crate); `Max-Age` uses the state's TTL so the
-/// cookie never outlives the stored session row.
+/// cookie never outlives the stored session row. `Secure` is added iff
+/// `cfg.cookie_secure` (default: true iff `public_base_url` is https).
 fn session_cookie_headers(state: &AppState, session_id: &str) -> HeaderMap {
+    let secure = if state.cfg.cookie_secure {
+        "; Secure"
+    } else {
+        ""
+    };
     let mut headers = HeaderMap::new();
     headers.insert(
         SET_COOKIE,
         format!(
-            "{SESSION_COOKIE}={session_id}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}",
+            "{SESSION_COOKIE}={session_id}; HttpOnly{secure}; SameSite=Lax; Path=/; Max-Age={}",
             state.session_ttl.as_secs()
         )
         .parse()
@@ -48,11 +54,18 @@ fn session_cookie_headers(state: &AppState, session_id: &str) -> HeaderMap {
 }
 
 /// Cleared cookie with `Max-Age=0` so browsers drop it immediately.
-fn clear_session_cookie_headers() -> HeaderMap {
+/// Carries the same conditional `Secure` as the login cookie so the
+/// browser matches and clears it.
+fn clear_session_cookie_headers(state: &AppState) -> HeaderMap {
+    let secure = if state.cfg.cookie_secure {
+        "; Secure"
+    } else {
+        ""
+    };
     let mut headers = HeaderMap::new();
     headers.insert(
         SET_COOKIE,
-        format!("{SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
+        format!("{SESSION_COOKIE}=; HttpOnly{secure}; SameSite=Lax; Path=/; Max-Age=0")
             .parse()
             .expect("static cookie header value"),
     );
@@ -108,7 +121,7 @@ pub async fn logout(
     let session_id = crate::middleware::session_cookie(&headers).ok_or_else(invalid_credentials)?;
     state.auth.logout(&session_id).await?;
     // Cleared cookie client-side; the row is already gone server-side.
-    Ok((clear_session_cookie_headers(), StatusCode::NO_CONTENT).into_response())
+    Ok((clear_session_cookie_headers(&state), StatusCode::NO_CONTENT).into_response())
 }
 
 pub async fn me(admin: AuthedAdmin) -> Json<MeResponse> {
@@ -143,6 +156,50 @@ mod tests {
         assert_eq!(
             value,
             "fmcp_session=sid-123; HttpOnly; SameSite=Lax; Path=/; Max-Age=60"
+        );
+    }
+
+    #[tokio::test]
+    async fn secure_config_adds_secure_attribute() {
+        let dir = tempfile::tempdir().unwrap();
+        let crypto = Arc::new(fmcp_core::crypto::Crypto::resolve(None, dir.path()).unwrap());
+        // https public_base_url defaults cookie_secure=true (core config).
+        let cfg = fmcp_core::config::Config::from_parts(
+            None,
+            &[("FMCP_PUBLIC_BASE_URL", "https://mcp.example.com")],
+        )
+        .unwrap();
+        assert!(cfg.cookie_secure);
+        let state = crate::state::AppStateBuilder::new()
+            .store(
+                fmcp_store::Store::open(&dir.path().join("fmcp.sqlite"))
+                    .await
+                    .unwrap(),
+            )
+            .crypto(crypto)
+            .config(Arc::new(cfg))
+            .session_ttl(Duration::from_secs(60))
+            .build()
+            .unwrap();
+        let value = session_cookie_headers(&state, "sid-123")
+            .get(SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            value.contains("; Secure"),
+            "secure config must add Secure attribute: {value}"
+        );
+        let clear = clear_session_cookie_headers(&state)
+            .get(SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            clear.contains("; Secure") && clear.contains("Max-Age=0"),
+            "clear cookie must carry Secure too: {clear}"
         );
     }
 }

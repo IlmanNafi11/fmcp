@@ -561,7 +561,7 @@ async fn one_upstream_sampling_reaches_client() {
 
     let result = call_tool(
         service.peer(),
-        "__one__sample_ask",
+        "__one__sample_u_ask",
         json!({"text": "hello"}),
     )
     .await
@@ -592,12 +592,12 @@ async fn two_upstreams_sampling_same_session_both_answered() {
     let (r1, r2) = tokio::join!(
         call_tool(
             &peer,
-            "__one__sample_wait",
+            "__one__sample_u_wait",
             json!({"text": "prompt-one", "delay_ms": 250}),
         ),
         call_tool(
             &peer,
-            "__two__sample_wait",
+            "__two__sample_u_wait",
             json!({"text": "prompt-two", "delay_ms": 250}),
         ),
     );
@@ -624,7 +624,7 @@ async fn client_without_sampling_capability_gets_clean_error() {
 
     // Must answer (abstract error), never hang or panic.
     let param = CallToolRequestParam {
-        name: "__one__sample_ask".into(),
+        name: "__one__sample_u_ask".into(),
         arguments: Some(json!({"text": "hello"}).as_object().unwrap().clone()),
     };
     let outcome = tokio::time::timeout(TIMEOUT, service.peer().call_tool(param)).await;
@@ -649,7 +649,7 @@ async fn elicitation_and_roots_reach_client() {
 
     let elicited = call_tool(
         service.peer(),
-        "__one__elicit_ask",
+        "__one__elicit_u_ask",
         json!({"text": "your answer?"}),
     )
     .await
@@ -668,7 +668,7 @@ async fn elicitation_and_roots_reach_client() {
         vec!["your answer?".to_string()]
     );
 
-    let roots = call_tool(service.peer(), "__two__roots_ask", json!({}))
+    let roots = call_tool(service.peer(), "__two__roots_u_ask", json!({}))
         .await
         .expect("roots call");
     let text = result_text(&roots);
@@ -697,7 +697,7 @@ async fn tool_list_changed_progress_and_logging_forwarded() {
         meta: Some(meta),
     };
     let request = rmcp::model::ClientRequest::CallToolRequest(Request::new(CallToolRequestParam {
-        name: "__one__notify_all".into(),
+        name: "__one__notify_u_all".into(),
         arguments: Some(serde_json::Map::new()),
     }));
     let handle = service

@@ -32,14 +32,6 @@ struct MockState {
 #[derive(Deserialize)]
 struct TokenForm {
     grant_type: String,
-    #[allow(dead_code)]
-    code: Option<String>,
-    #[allow(dead_code)]
-    code_verifier: Option<String>,
-    #[allow(dead_code)]
-    redirect_uri: Option<String>,
-    #[allow(dead_code)]
-    refresh_token: Option<String>,
 }
 
 async fn well_known(State(st): State<MockState>) -> Json<serde_json::Value> {
@@ -189,10 +181,25 @@ async fn code_flow_persists_credentials_and_refreshes() {
     let (_dir, repo, flow) = setup(Some(PUBLIC_BASE.into())).await;
     let rec = record(&base, AuthMode::OAuth2Code);
 
-    let pending = flow.begin_code_flow(&rec, "srv-oauth").await.unwrap();
+    let pending = flow
+        .begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .unwrap();
     assert!(
         pending.authorize_url.contains("code_challenge_method=S256"),
         "pkce missing: {}",
+        pending.authorize_url
+    );
+    assert!(!pending.csrf.is_empty(), "csrf/state required");
+    assert_eq!(pending.admin_id, "admin-1");
+    assert!(
+        pending.authorize_url.contains("client_id=fmcp-client"),
+        "client_id missing: {}",
+        pending.authorize_url
+    );
+    assert!(
+        pending.authorize_url.contains(&pending.csrf),
+        "state missing: {}",
         pending.authorize_url
     );
     assert!(!pending.csrf.is_empty(), "csrf/state required");
@@ -235,7 +242,10 @@ async fn client_credentials_persists() {
 async fn missing_public_base_url_is_config_error() {
     let (_dir, _repo, flow) = setup(None).await;
     let rec = record("http://127.0.0.1:1/mcp", AuthMode::OAuth2Code);
-    let err = flow.begin_code_flow(&rec, "srv-oauth").await.unwrap_err();
+    let err = flow
+        .begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .unwrap_err();
     assert!(matches!(err, fmcp_mcp::error::UpstreamError::Config(_)));
     assert!(err.detail().contains("public_base_url"));
 }
@@ -396,6 +406,7 @@ async fn complete_code_flow_without_pending_is_auth_required() {
     let pending = fmcp_mcp::auth::PendingAuth {
         authorize_url: "http://x/authorize".into(),
         csrf: "state-1".into(),
+        admin_id: "admin-1".into(),
     };
     let err = flow
         .complete_code_flow(pending, "srv-oauth", "code", "state-1")
@@ -405,6 +416,47 @@ async fn complete_code_flow_without_pending_is_auth_required() {
         err,
         fmcp_mcp::error::UpstreamError::AuthRequired(_)
     ));
+}
+
+#[tokio::test]
+async fn wrong_state_keeps_pending_and_correct_retry_succeeds() {
+    let (base, _refresh, _cc) = spawn_mock_oauth().await;
+    let (_dir, _repo, flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let rec = record(&base, AuthMode::OAuth2Code);
+    let pending = flow
+        .begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .unwrap();
+
+    let peeked = flow.pending_for("srv-oauth").await.expect("pending kept");
+    assert_eq!(peeked.authorize_url, pending.authorize_url);
+    assert!(
+        peeked.authorize_url.contains("code_challenge_method=S256"),
+        "{}",
+        peeked.authorize_url
+    );
+    assert!(peeked.authorize_url.contains("client_id=fmcp-client"));
+    assert!(peeked.authorize_url.contains(&peeked.csrf));
+
+    // Wrong state: rejected, pending survives.
+    let err = flow
+        .complete_code_flow(pending.clone(), "srv-oauth", "mock-code", "wrong-state")
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        fmcp_mcp::error::UpstreamError::AuthRequired(_)
+    ));
+    assert!(
+        flow.pending_for("srv-oauth").await.is_some(),
+        "pending must survive a state mismatch"
+    );
+
+    // Correct retry succeeds on the same pending flow.
+    flow.complete_code_flow(pending.clone(), "srv-oauth", "mock-code", &pending.csrf)
+        .await
+        .unwrap();
+    assert!(flow.pending_for("srv-oauth").await.is_none());
 }
 
 #[tokio::test]

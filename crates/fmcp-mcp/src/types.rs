@@ -31,14 +31,24 @@ pub enum ApiKeyLocation {
     Query,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiKeyAuth {
     pub location: ApiKeyLocation,
     pub name: String,
     pub value: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl std::fmt::Debug for ApiKeyAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiKeyAuth")
+            .field("location", &self.location)
+            .field("name", &self.name)
+            .field("value", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OAuth2Auth {
     pub client_id: String,
     pub client_secret: Option<String>,
@@ -48,8 +58,23 @@ pub struct OAuth2Auth {
     pub token_url: Option<String>,
 }
 
+impl std::fmt::Debug for OAuth2Auth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuth2Auth")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("scopes", &self.scopes)
+            .field("authorize_url", &self.authorize_url)
+            .field("token_url", &self.token_url)
+            .finish()
+    }
+}
+
 /// Encrypted at rest (T8). `value`/`client_secret` must never reach responses.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct AuthConfig {
     pub api_key: Option<ApiKeyAuth>,
     pub oauth2: Option<OAuth2Auth>,
@@ -57,7 +82,19 @@ pub struct AuthConfig {
     pub headers: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl std::fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let headers: BTreeMap<&String, &str> =
+            self.headers.keys().map(|k| (k, "[REDACTED]")).collect();
+        f.debug_struct("AuthConfig")
+            .field("api_key", &self.api_key)
+            .field("oauth2", &self.oauth2)
+            .field("headers", &headers)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerRecord {
     pub id: String,
     pub slug: String,
@@ -76,6 +113,28 @@ pub struct McpServerRecord {
     pub created_at: String,
     pub updated_at: String,
     pub verified_at: Option<String>,
+}
+
+impl std::fmt::Debug for McpServerRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let env: BTreeMap<&String, &str> = self.env.keys().map(|k| (k, "[REDACTED]")).collect();
+        f.debug_struct("McpServerRecord")
+            .field("id", &self.id)
+            .field("slug", &self.slug)
+            .field("name", &self.name)
+            .field("transport", &self.transport)
+            .field("url", &self.url)
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("env", &env)
+            .field("auth_mode", &self.auth_mode)
+            .field("auth_config", &self.auth_config)
+            .field("enabled", &self.enabled)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .field("verified_at", &self.verified_at)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,7 +166,7 @@ pub struct ToolSnapshot {
 
 /// OAuth tokens for one upstream server (encrypted at rest by `fmcp-store`).
 /// Carries secrets — never serialize to clients.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredCredentials {
     pub client_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -121,6 +180,26 @@ pub struct StoredCredentials {
     pub scope: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_type: Option<String>,
+}
+
+impl std::fmt::Debug for StoredCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredCredentials")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("access_token", &"[REDACTED]")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("expires_at", &self.expires_at)
+            .field("scope", &self.scope)
+            .field("token_type", &self.token_type)
+            .finish()
+    }
 }
 
 impl StoredCredentials {
@@ -305,5 +384,68 @@ mod tests {
         };
         let json = serde_json::to_string(&snap).unwrap();
         assert_eq!(serde_json::from_str::<ToolSnapshot>(&json).unwrap(), snap);
+    }
+}
+
+#[cfg(test)]
+mod debug_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn secret_debugs_are_redacted() {
+        let rec = McpServerRecord {
+            id: "1".into(),
+            slug: "s".into(),
+            name: "S".into(),
+            transport: Transport::Stdio,
+            url: None,
+            command: Some("cmd".into()),
+            args: vec![],
+            env: BTreeMap::from([("KEY".into(), "env-secret-value".into())]),
+            auth_mode: AuthMode::ApiKey,
+            auth_config: AuthConfig {
+                api_key: Some(ApiKeyAuth {
+                    location: ApiKeyLocation::Header,
+                    name: "X-Key".into(),
+                    value: "apikey-secret-value".into(),
+                }),
+                oauth2: Some(OAuth2Auth {
+                    client_id: "cid".into(),
+                    client_secret: Some("cs-secret-value".into()),
+                    scopes: vec![],
+                    authorize_url: None,
+                    token_url: None,
+                }),
+                headers: BTreeMap::from([("X-H".into(), "header-secret-value".into())]),
+            },
+            enabled: true,
+            created_at: "t".into(),
+            updated_at: "t".into(),
+            verified_at: None,
+        };
+        let rendered = format!("{rec:?}");
+        for secret in [
+            "env-secret-value",
+            "apikey-secret-value",
+            "cs-secret-value",
+            "header-secret-value",
+        ] {
+            assert!(!rendered.contains(secret), "leaked {secret}: {rendered}");
+        }
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+
+        let creds = StoredCredentials {
+            client_id: "cid".into(),
+            client_secret: Some("cs2-secret".into()),
+            access_token: "access-secret".into(),
+            refresh_token: Some("refresh-secret".into()),
+            expires_at: "2999-01-01T00:00:00Z".into(),
+            scope: None,
+            token_type: Some("Bearer".into()),
+        };
+        let rendered = format!("{creds:?}");
+        for secret in ["cs2-secret", "access-secret", "refresh-secret"] {
+            assert!(!rendered.contains(secret), "leaked {secret}: {rendered}");
+        }
     }
 }

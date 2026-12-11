@@ -33,6 +33,13 @@ use tokio_util::sync::CancellationToken;
 use crate::error::UpstreamError;
 use crate::types::{ApiKeyLocation, McpServerRecord, ToolDef};
 
+/// Recover a poisoned std mutex via `into_inner` instead of panicking:
+/// a panicked holder must not cascade into every later lock. Used for
+/// ALL std `Mutex` sites in this crate (`lock_recover`).
+pub(crate) fn lock_recover<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Map a client-initialize failure from any transport onto
 /// `UpstreamError`. `status_hint` is used when the transport's inner
 /// reqwest error carries an HTTP status (401 → auth-required).
@@ -100,7 +107,18 @@ fn downcast_http_error(boxed: &(dyn std::error::Error + Send + Sync + 'static)) 
 /// Decrypted secrets for a connector (plan 02 task 3). Populated by the
 /// supervisor from the encrypted store; the connector itself never touches
 /// crypto. Query-param api keys are applied to the request URL.
-#[derive(Debug, Default, Clone)]
+impl fmt::Debug for AuthSecrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> std::fmt::Result {
+        let headers: BTreeMap<&String, &str> =
+            self.headers.keys().map(|k| (k, "[REDACTED]")).collect();
+        f.debug_struct("AuthSecrets")
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("headers", &headers)
+            .finish()
+    }
+}
+
+#[derive(Default, Clone)]
 pub struct AuthSecrets {
     pub api_key: Option<String>,
     pub headers: BTreeMap<String, String>,
@@ -155,6 +173,10 @@ pub struct RelaySink {
     /// no client request asked for progress, so all upstream progress is
     /// dropped rather than leaked with a foreign token.
     progress_tokens: Arc<std::sync::Mutex<std::collections::HashSet<serde_json::Value>>>,
+    /// Bounds concurrently spawned relay-forward tasks; on saturation the
+    /// notification is dropped with a warning instead of spawning
+    /// unboundedly.
+    spawn_permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl RelaySink {
@@ -162,23 +184,18 @@ impl RelaySink {
         Self {
             peer,
             progress_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            spawn_permits: Arc::new(tokio::sync::Semaphore::new(64)),
         }
     }
 
     /// Register a client progress token (serialized form) as active.
     pub fn register_progress_token(&self, token: serde_json::Value) {
-        self.progress_tokens
-            .lock()
-            .expect("progress token lock")
-            .insert(token);
+        lock_recover(&self.progress_tokens).insert(token);
     }
 
     /// Forget a client progress token (request completed).
     pub fn forget_progress_token(&self, token: &serde_json::Value) {
-        self.progress_tokens
-            .lock()
-            .expect("progress token lock")
-            .remove(token);
+        lock_recover(&self.progress_tokens).remove(token);
     }
 
     fn spawn_progress(&self, params: ProgressNotificationParam) {
@@ -186,11 +203,7 @@ impl RelaySink {
             Ok(v) => v,
             Err(_) => return,
         };
-        let active = self
-            .progress_tokens
-            .lock()
-            .expect("progress token lock")
-            .contains(&token);
+        let active = lock_recover(&self.progress_tokens).contains(&token);
         if !active {
             tracing::debug!(
                 token = %token,
@@ -199,16 +212,33 @@ impl RelaySink {
             return;
         }
         let peer = self.peer.clone();
-        tokio::spawn(async move {
+        self.spawn_bounded("progress", async move {
             if let Err(e) = peer.notify_progress(params).await {
                 tracing::debug!(error = %e, "relay progress to client failed");
             }
         });
     }
 
+    fn spawn_bounded<F>(&self, what: &'static str, fut: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        match self.spawn_permits.clone().try_acquire_owned() {
+            Ok(permit) => {
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    fut.await;
+                });
+            }
+            Err(_) => {
+                tracing::warn!(what, "relay spawn saturated; dropping notification");
+            }
+        }
+    }
+
     fn spawn_logging(&self, params: LoggingMessageNotificationParam) {
         let peer = self.peer.clone();
-        tokio::spawn(async move {
+        self.spawn_bounded("logging", async move {
             if let Err(e) = peer.notify_logging_message(params).await {
                 tracing::debug!(error = %e, "relay logging to client failed");
             }
@@ -217,7 +247,7 @@ impl RelaySink {
 
     fn spawn_tool_list_changed(&self) {
         let peer = self.peer.clone();
-        tokio::spawn(async move {
+        self.spawn_bounded("tool_list_changed", async move {
             if let Err(e) = peer.notify_tool_list_changed().await {
                 tracing::debug!(error = %e, "relay tool list changed to client failed");
             }
@@ -257,50 +287,34 @@ impl RelayClient {
 
     /// Install the delegate invoked for server-initiated requests.
     pub fn set_delegate(&self, delegate: RelayDelegate) {
-        *self.inner.relay.lock().expect("relay lock poisoned") = Some(delegate);
+        *lock_recover(&self.inner.relay) = Some(delegate);
     }
 
     /// Install the callback fired on upstream `tools/list_changed`.
     pub fn set_tool_changed(&self, f: Arc<dyn Fn() + Send + Sync>) {
-        *self
-            .inner
-            .tool_changed
-            .lock()
-            .expect("tool hook lock poisoned") = Some(f);
+        *lock_recover(&self.inner.tool_changed) = Some(f);
     }
 
     /// Install the notification sink forwarding upstream progress,
     /// logging and `tools/list_changed` to the inbound client (T19).
     pub fn set_inbound_sink(&self, sink: RelaySink) {
-        *self.inner.inbound.lock().expect("relay lock poisoned") = Some(sink);
+        *lock_recover(&self.inner.inbound) = Some(sink);
     }
 
     pub fn inbound_sink(&self) -> Option<RelaySink> {
-        self.inner
-            .inbound
-            .lock()
-            .expect("relay lock poisoned")
-            .clone()
+        lock_recover(&self.inner.inbound).clone()
     }
 
     /// Install hooks fired for layer-1 sessions (supervisor cache refresh);
     /// distinct from the inbound sink, which layer 2 uses.
     pub fn set_upstream_hooks(&self, on_progress: ProgressHook, on_logging: LoggingHook) {
-        *self
-            .inner
-            .upstream_progress
-            .lock()
-            .expect("relay lock poisoned") = Some(on_progress);
-        *self
-            .inner
-            .upstream_logging
-            .lock()
-            .expect("relay lock poisoned") = Some(on_logging);
+        *lock_recover(&self.inner.upstream_progress) = Some(on_progress);
+        *lock_recover(&self.inner.upstream_logging) = Some(on_logging);
     }
 
     async fn forward(&self, req: RelayRequest) -> Result<serde_json::Value, McpError> {
         let handler = {
-            let guard = self.inner.relay.lock().expect("relay lock poisoned");
+            let guard = lock_recover(&self.inner.relay);
             guard.as_ref().map(|d| Arc::clone(&d.handler))
         };
         let Some(handler) = handler else {
@@ -375,12 +389,7 @@ impl ClientHandler for RelayClient {
             sink.spawn_progress(params);
             return;
         }
-        let hook = self
-            .inner
-            .upstream_progress
-            .lock()
-            .expect("relay lock poisoned")
-            .clone();
+        let hook = lock_recover(&self.inner.upstream_progress).clone();
         if let Some(f) = hook {
             f(params);
         } else {
@@ -396,12 +405,7 @@ impl ClientHandler for RelayClient {
         if let Some(sink) = self.inbound_sink() {
             sink.spawn_logging(params.clone());
         }
-        let hook = self
-            .inner
-            .upstream_logging
-            .lock()
-            .expect("relay lock poisoned")
-            .clone();
+        let hook = lock_recover(&self.inner.upstream_logging).clone();
         if let Some(f) = hook {
             f(params);
         } else if self.inbound_sink().is_none() {
@@ -418,12 +422,7 @@ impl ClientHandler for RelayClient {
         if let Some(sink) = self.inbound_sink() {
             sink.spawn_tool_list_changed();
         }
-        let hook = self
-            .inner
-            .tool_changed
-            .lock()
-            .expect("tool hook lock")
-            .clone();
+        let hook = lock_recover(&self.inner.tool_changed).clone();
         if let Some(f) = hook {
             f();
         }
@@ -471,13 +470,11 @@ impl RelayHandle {
 
     /// Install the inbound client peer for this session (plan 03).
     pub fn set_inbound_peer(&self, peer: Peer<rmcp::RoleServer>) {
-        *self.inbound.lock().expect("inbound lock poisoned") = Some(peer);
+        *lock_recover(&self.inbound) = Some(peer);
     }
 
     fn inbound(&self) -> Result<Peer<rmcp::RoleServer>, McpError> {
-        self.inbound
-            .lock()
-            .expect("inbound lock poisoned")
+        lock_recover(&self.inbound)
             .clone()
             .ok_or_else(|| McpError::internal_error("client does not support sampling", None))
     }
@@ -716,12 +713,67 @@ pub(crate) fn tool_def_from_rmcp(tool: &rmcp::model::Tool) -> ToolDef {
     }
 }
 
+/// Serialize one rmcp `Content` block to the MCP-standard JSON shape so
+/// every variant (text/image/audio/resource/resource_link) survives the
+/// JSON-own `CallToolOutcome` boundary. Resource contents are flattened
+/// (`{uri, text|blob, mimeType}`) instead of rmcp's externally-tagged
+/// enum shape.
+pub(crate) fn content_to_json(c: &rmcp::model::Content) -> serde_json::Value {
+    use rmcp::model::RawContent;
+    let mut value = match &c.raw {
+        RawContent::Text(t) => {
+            let mut map = serde_json::Map::new();
+            map.insert("type".into(), serde_json::Value::String("text".into()));
+            map.insert("text".into(), serde_json::Value::String(t.text.clone()));
+            if let Some(meta) = &t.meta {
+                map.insert(
+                    "_meta".into(),
+                    serde_json::to_value(meta).unwrap_or(serde_json::Value::Null),
+                );
+            }
+            serde_json::Value::Object(map)
+        }
+        RawContent::Image(i) => serde_json::json!({
+            "type": "image",
+            "data": i.data,
+            "mimeType": i.mime_type,
+        }),
+        RawContent::Audio(a) => serde_json::json!({
+            "type": "audio",
+            "data": a.data,
+            "mimeType": a.mime_type,
+        }),
+        RawContent::Resource(r) => serde_json::json!({
+            "type": "resource",
+            "resource": flatten_resource_contents(&r.resource),
+        }),
+        RawContent::ResourceLink(_) => {
+            serde_json::to_value(&c.raw).unwrap_or(serde_json::Value::Null)
+        }
+    };
+    if let Some(annotations) = &c.annotations
+        && let serde_json::Value::Object(map) = &mut value
+    {
+        map.insert(
+            "annotations".into(),
+            serde_json::to_value(annotations).unwrap_or(serde_json::Value::Null),
+        );
+    }
+    value
+}
+
+fn flatten_resource_contents(rc: &rmcp::model::ResourceContents) -> serde_json::Value {
+    match serde_json::to_value(rc) {
+        Ok(serde_json::Value::Object(map)) if map.len() == 1 => {
+            map.into_values().next().unwrap_or(serde_json::Value::Null)
+        }
+        Ok(other) => other,
+        Err(_) => serde_json::Value::Null,
+    }
+}
+
 pub(crate) fn call_outcome_from_rmcp(result: rmcp::model::CallToolResult) -> CallToolOutcome {
-    let content = result
-        .content
-        .into_iter()
-        .map(|c| serde_json::to_value(&c).unwrap_or(serde_json::Value::Null))
-        .collect();
+    let content = result.content.iter().map(content_to_json).collect();
     CallToolOutcome {
         content,
         structured: result.structured_content,
@@ -773,11 +825,11 @@ pub(crate) fn build_reqwest_client(
         headers.insert(hname, hvalue);
     }
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .default_headers(headers)
         .build()
         .map_err(|e| UpstreamError::Config(format!("reqwest build: {e}")))
 }
-
 /// Apply a query-location api key to the endpoint URL.
 pub(crate) fn apply_query_api_key(
     rec: &McpServerRecord,
@@ -828,5 +880,69 @@ impl Connector {
             }
             crate::types::Transport::Stdio => stdio::connect_wrapped(rec, ct, relay).await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_secrets_debug_redacts_values() {
+        let secrets = AuthSecrets {
+            api_key: Some("s3cr3t-key-value".into()),
+            headers: BTreeMap::from([(
+                "Authorization".to_string(),
+                "Bearer s3cr3t-token".to_string(),
+            )]),
+        };
+        let rendered = format!("{secrets:?}");
+        assert!(!rendered.contains("s3cr3t-key-value"), "{rendered}");
+        assert!(!rendered.contains("s3cr3t-token"), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+    }
+
+    #[test]
+    fn call_outcome_preserves_image_and_text_shapes() {
+        let result = rmcp::model::CallToolResult {
+            content: vec![
+                rmcp::model::Content::image("aGVsbG8=", "image/png"),
+                rmcp::model::Content::text("hi"),
+            ],
+            structured_content: None,
+            is_error: Some(false),
+            meta: None,
+        };
+        let out = call_outcome_from_rmcp(result);
+        assert_eq!(
+            out.content[0],
+            serde_json::json!({"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"})
+        );
+        assert_eq!(
+            out.content[1],
+            serde_json::json!({"type": "text", "text": "hi"})
+        );
+    }
+
+    #[test]
+    fn call_outcome_preserves_resource_link_shape() {
+        let link = rmcp::model::RawContent::resource_link(rmcp::model::RawResource {
+            uri: "file:///test.txt".into(),
+            name: "test.txt".into(),
+            title: None,
+            description: Some("A test file".into()),
+            mime_type: Some("text/plain".into()),
+            size: Some(100),
+            icons: None,
+        });
+        let content = rmcp::model::Content {
+            raw: link,
+            annotations: None,
+        };
+        let json = content_to_json(&content);
+        assert_eq!(json["type"], "resource_link");
+        assert_eq!(json["uri"], "file:///test.txt");
+        assert_eq!(json["name"], "test.txt");
+        assert_eq!(json["mimeType"], "text/plain");
     }
 }

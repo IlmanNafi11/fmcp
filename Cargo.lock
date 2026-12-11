@@ -874,6 +874,7 @@ dependencies = [
  "sqlx",
  "tempfile",
  "thiserror 2.0.17",
+ "time",
  "toml",
 ]
 
@@ -888,6 +889,7 @@ dependencies = [
  "criterion",
  "fmcp-auth",
  "fmcp-core",
+ "fmcp-mcp",
  "fmcp-store",
  "futures-util",
  "oauth2",
@@ -897,6 +899,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "tempfile",
  "thiserror 2.0.17",

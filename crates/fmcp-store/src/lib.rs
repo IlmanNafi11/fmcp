@@ -8,6 +8,7 @@ pub mod catalog;
 pub mod events;
 
 use std::path::Path;
+use std::time::Duration;
 
 use fmcp_core::error::FmcpError;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
@@ -15,13 +16,15 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 pub mod mcp_servers;
 pub mod oauth_credentials;
 pub mod r#virtual;
+pub mod virtual_keys;
 pub use events::EventsRepo;
 pub use mcp_servers::{AuthSummary, McpServerSummary, McpServersRepo};
 pub use oauth_credentials::{OAuthCredentialRepo, StoredCredentials};
 pub use r#virtual::VirtualRepo;
 
-/// Row of `admin_users`.
-#[derive(Debug, Clone, sqlx::FromRow)]
+/// Row of `admin_users`. `password_hash` is a credential: the manual `Debug`
+/// impl redacts it so accidental `{:?}` logging never leaks the hash.
+#[derive(Clone, sqlx::FromRow)]
 pub struct AdminUser {
     pub id: String,
     pub email: String,
@@ -29,7 +32,21 @@ pub struct AdminUser {
     pub created_at: String,
 }
 
-/// Row of `sessions`.
+impl std::fmt::Debug for AdminUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminUser")
+            .field("id", &self.id)
+            .field("email", &self.email)
+            .field("password_hash", &"<redacted>")
+            .field("created_at", &self.created_at)
+            .finish()
+    }
+}
+
+/// Row of `sessions`. `id` is the SHA-256 hex hash of the plaintext session
+/// id — the plaintext is never persisted. Callers presenting a plaintext id
+/// must hash before lookup/delete (see `fmcp-auth::session`); the store
+/// itself treats `id` as an opaque stored key.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct Session {
     pub id: String,
@@ -51,10 +68,15 @@ fn map_db_error(e: sqlx::Error) -> FmcpError {
     FmcpError::Database(e)
 }
 
-fn now_rfc3339() -> Result<String, FmcpError> {
-    time::OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .map_err(|e| FmcpError::Internal(format!("timestamp formatting failed: {e}")))
+pub(crate) fn now_rfc3339() -> Result<String, FmcpError> {
+    // Delegates to the single core implementation; the Result wrapper keeps
+    // existing store-internal call sites (`now_rfc3339()?`) unchanged.
+    let now = fmcp_core::datetime::now_rfc3339();
+    if now.is_empty() {
+        Err(FmcpError::Internal("timestamp formatting failed".into()))
+    } else {
+        Ok(now)
+    }
 }
 
 impl Store {
@@ -69,7 +91,8 @@ impl Store {
             .filename(db_path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
-            .foreign_keys(true);
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5));
         let pool = SqlitePoolOptions::new()
             .max_connections(5)
             .connect_with(options)
@@ -318,5 +341,45 @@ mod tests {
         s.delete_session("s1").await.unwrap();
         assert!(s.get_session("s1").await.unwrap().is_none());
         assert!(s.get_session("s2").await.unwrap().is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_writers_do_not_hit_database_locked() {
+        // Regression: the 5-connection WAL pool without busy_timeout failed
+        // concurrent writers with `database is locked`. busy_timeout(5s) on
+        // every connection must let all writers complete.
+        let (_d, s) = open_store().await;
+        let mut handles = Vec::new();
+        for task in 0..8 {
+            let store = s.clone();
+            handles.push(tokio::spawn(async move {
+                for i in 0..20 {
+                    store
+                        .set_meta(&format!("k-{task}-{i}"), &format!("v-{i}"))
+                        .await
+                        .unwrap_or_else(|e| panic!("writer {task} iter {i} failed: {e:?}"));
+                }
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert_eq!(s.get_meta("k-3-7").await.unwrap(), Some("v-7".into()));
+    }
+
+    #[test]
+    fn admin_user_debug_redacts_password_hash() {
+        let admin = AdminUser {
+            id: "1".into(),
+            email: "a@b.c".into(),
+            password_hash: "$argon2id$secret-hash-value".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+        };
+        let dbg = format!("{admin:?}");
+        assert!(
+            !dbg.contains("secret-hash-value"),
+            "debug leaked hash: {dbg}"
+        );
+        assert!(dbg.contains("<redacted>"));
     }
 }

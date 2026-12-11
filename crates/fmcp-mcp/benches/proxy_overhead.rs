@@ -146,6 +146,7 @@ fn proxy_overhead(c: &mut Criterion) {
     // manager's internal pool — the difference isolates layer-2
     // bookkeeping (repo read, session registry), not TLS/client setup.
     let shared_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("shared bench client");
 

@@ -83,6 +83,10 @@ pub fn router(state: AppState) -> Router {
             "/mcp",
             handlers::mount::inbound_router(state.clone(), handlers::mount::new_sessions_active()),
         )
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            middleware::admin_host_origin_guard,
+        ))
         .fallback(crate::api_error::api_not_found_fallback);
     // Embedded admin UI (plan 04): `/` → `/workspace`, SPA fallback.
     // Compiled out without the feature so dev builds stay UI-free.

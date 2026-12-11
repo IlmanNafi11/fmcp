@@ -1,7 +1,9 @@
 //! Virtual-key authentication: SHA-256 hash lookup, constant-time hash
 //! compare, identical failure for malformed/unknown/revoked/expired tokens.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use fmcp_core::crypto::sha256_hex;
 use fmcp_core::error::FmcpError;
@@ -13,6 +15,9 @@ use time::format_description::well_known::Rfc3339;
 
 /// Stable failure code for every virtual-key rejection (plan-03 Task 3).
 pub const INVALID_API_KEY: &str = "invalid_api_key";
+
+/// Minimum interval between `last_used_at` DB writes per key.
+pub const TOUCH_INTERVAL: Duration = Duration::from_secs(60);
 
 fn invalid() -> FmcpError {
     FmcpError::Auth(INVALID_API_KEY.into())
@@ -26,21 +31,35 @@ pub struct AuthenticatedKey {
     pub grants: Vec<Grant>,
 }
 
-/// Resolves virtual keys from the store. Holds no request state.
+/// Pure gate: should this auth write `last_used_at` to the DB?
+pub fn should_touch(last: Option<Instant>, now: Instant) -> bool {
+    match last {
+        None => true,
+        Some(last) => now.duration_since(last) >= TOUCH_INTERVAL,
+    }
+}
+
+/// Resolves virtual keys from the store. Holds in-memory last-touch times so
+/// the hot auth path writes `last_used_at` at most once per key per minute.
 pub struct VirtualKeyAuth {
     repo: Arc<VirtualRepo>,
+    last_touch: Mutex<HashMap<String, Instant>>,
 }
 
 impl VirtualKeyAuth {
     pub fn new(repo: Arc<VirtualRepo>) -> Self {
-        Self { repo }
+        Self {
+            repo,
+            last_touch: Mutex::new(HashMap::new()),
+        }
     }
 
     /// Look up a plaintext token; return the stored key row.
     ///
     /// Fails with `FmcpError::Auth("invalid_api_key")` identically for
     /// malformed, unknown, revoked, and expired tokens. On success,
-    /// `last_used_at` is stamped (best-effort).
+    /// `last_used_at` is stamped best-effort, throttled to once per
+    /// [`TOUCH_INTERVAL`] per key.
     pub async fn authenticate(&self, token: &str) -> Result<VirtualKey, FmcpError> {
         if token.is_empty() {
             return Err(invalid());
@@ -69,7 +88,10 @@ impl VirtualKeyAuth {
                 return Err(invalid());
             }
         }
-        let _ = self.touch(&key.id).await;
+        if self.claim_touch(&key.id) {
+            // Best-effort: a failed stamp never rejects a valid key.
+            let _ = self.touch(&key.id).await;
+        }
         Ok(key)
     }
 
@@ -84,11 +106,72 @@ impl VirtualKeyAuth {
         })
     }
 
-    /// Stamp `last_used_at` with the current time.
+    /// Claim the per-key touch slot if the interval has elapsed. Returns
+    /// true when the caller should perform the DB write. The slot is
+    /// consumed even if that write then fails (best-effort stamping), so a
+    /// broken DB is not hammered on every request.
+    fn claim_touch(&self, key_id: &str) -> bool {
+        let now = Instant::now();
+        let mut last_touch = self
+            .last_touch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !should_touch(last_touch.get(key_id).copied(), now) {
+            return false;
+        }
+        last_touch.insert(key_id.to_owned(), now);
+        true
+    }
+
+    /// Stamp `last_used_at` with the current time (unthrottled; kept for
+    /// compatibility with existing callers/tests).
     pub async fn touch(&self, key_id: &str) -> Result<(), FmcpError> {
         let now = OffsetDateTime::now_utc()
             .format(&Rfc3339)
             .map_err(|e| FmcpError::Internal(format!("timestamp formatting failed: {e}")))?;
         self.repo.touch_last_used(key_id, &now).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_touch_first_time_and_after_interval() {
+        let now = Instant::now();
+        assert!(should_touch(None, now));
+        assert!(!should_touch(Some(now), now));
+        assert!(!should_touch(Some(now), now + Duration::from_secs(59)));
+        assert!(should_touch(Some(now), now + Duration::from_secs(60)));
+        assert!(should_touch(Some(now), now + Duration::from_secs(3600)));
+    }
+
+    #[tokio::test]
+    async fn touch_throttle_writes_at_most_once_per_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = fmcp_store::Store::open(&dir.path().join("fmcp.sqlite"))
+            .await
+            .unwrap();
+        let repo = Arc::new(VirtualRepo::new(store.pool().clone()));
+        let (key, _plaintext) = repo
+            .create_key(&fmcp_store::r#virtual::NewKey {
+                name: "k".into(),
+                expires_at: None,
+            })
+            .await
+            .unwrap();
+        let auth = VirtualKeyAuth::new(repo.clone());
+        // First touch claims the slot and performs the write path; the stamp
+        // is best-effort. A second immediate touch must be gated out.
+        assert!(auth.claim_touch(&key.id), "first touch claims the slot");
+        assert!(
+            !auth.claim_touch(&key.id),
+            "immediate second touch is gated"
+        );
+        // Direct touch() still writes unconditionally.
+        auth.touch(&key.id).await.unwrap();
+        let stamped = repo.get_key(&key.id).await.unwrap().unwrap();
+        assert!(stamped.last_used_at.is_some());
     }
 }

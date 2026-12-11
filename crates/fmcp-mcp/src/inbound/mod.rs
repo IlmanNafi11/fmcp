@@ -28,7 +28,7 @@ use rmcp::transport::streamable_http_server::{
 use crate::manager::{ServerRepo, UpstreamManager};
 
 pub use handler::InboundHandler;
-pub use sse::{SseInbound, SseInboundDeps};
+pub use sse::{SessionOwnerKey, SseInbound, SseInboundDeps};
 
 /// Per-session visibility scope, resolved by the caller.
 #[derive(Debug, Clone)]

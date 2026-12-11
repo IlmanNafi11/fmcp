@@ -1,4 +1,4 @@
-//! In-memory login throttle keyed by `(ip, email)`.
+//! In-memory login throttle keyed by `(ip, email)`, plus a per-email budget.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -15,11 +15,29 @@ pub struct ThrottleKey {
 
 /// Sliding-window failure counter.
 ///
-/// inflight: login attempts, entries expire with window
+/// `check` rejects when the `(ip, email)` pair has `max_attempts` failures
+/// inside the window, OR when the email alone (across all IPs) has
+/// `max_attempts * 4` failures. The per-email budget is a distributed-attack
+/// brake: an attacker rotating IPs still trips it, while a single-IP
+/// attacker needs 4x the per-pair budget to lock out a victim email — no
+/// worse than the old pair-only behavior for the common case, and the email
+/// budget only matters once failures come from many IPs.
+///
+/// Pruning is per-key on every op; a full sweep runs only when the pair map
+/// grows past [`SWEEP_THRESHOLD`] keys, so the hot path stays O(1)-ish
+/// instead of retaining the whole map per check.
 pub struct LoginThrottle {
     max_attempts: u32,
     window: Duration,
-    attempts: Mutex<HashMap<ThrottleKey, Vec<Instant>>>,
+    attempts: Mutex<ThrottleState>,
+}
+
+const SWEEP_THRESHOLD: usize = 1024;
+
+#[derive(Default)]
+struct ThrottleState {
+    by_pair: HashMap<ThrottleKey, Vec<Instant>>,
+    by_email: HashMap<String, Vec<Instant>>,
 }
 
 impl LoginThrottle {
@@ -27,37 +45,76 @@ impl LoginThrottle {
         Self {
             max_attempts,
             window,
-            attempts: Mutex::new(HashMap::new()),
+            attempts: Mutex::new(ThrottleState::default()),
         }
     }
 
-    /// Reject the key once it has `max_attempts` failures inside the window.
+    /// Reject the key once it has `max_attempts` failures inside the window,
+    /// or the email has `max_attempts * 4` failures across all IPs.
     pub fn check(&self, key: &ThrottleKey) -> Result<(), FmcpError> {
-        let mut attempts = self.lock();
-        prune(&mut attempts, self.window);
-        match attempts.get(key) {
-            Some(times) if times.len() >= self.max_attempts as usize => {
-                Err(FmcpError::Auth("too_many_attempts".into()))
-            }
-            _ => Ok(()),
+        let mut state = self.lock();
+        self.prune_pair(&mut state, key);
+        self.prune_email(&mut state, &key.email);
+        let pair_count = state.by_pair.get(key).map_or(0, |times| times.len());
+        let email_count = state
+            .by_email
+            .get(&key.email)
+            .map_or(0, |times| times.len());
+        let email_budget = (self.max_attempts as usize).saturating_mul(4);
+        if pair_count >= self.max_attempts as usize || email_count >= email_budget {
+            return Err(FmcpError::Auth("too_many_attempts".into()));
         }
+        Ok(())
     }
 
     pub fn record_failure(&self, key: &ThrottleKey) {
-        let mut attempts = self.lock();
-        prune(&mut attempts, self.window);
-        attempts
-            .entry(key.clone())
+        let mut state = self.lock();
+        if state.by_pair.len() > SWEEP_THRESHOLD {
+            self.prune_all(&mut state);
+        }
+        self.prune_pair(&mut state, key);
+        self.prune_email(&mut state, &key.email);
+        let now = Instant::now();
+        state.by_pair.entry(key.clone()).or_default().push(now);
+        state
+            .by_email
+            .entry(key.email.clone())
             .or_default()
-            .push(Instant::now());
+            .push(now);
     }
 
-    /// Forget a key after a successful login.
+    /// Forget a key after a successful login: drops the pair entry and the
+    /// email entry (the email budget is shared, so a success resets it for
+    /// that email — matching the pre-existing pair-only `clear` semantics
+    /// extended to the email map).
     pub fn clear(&self, key: &ThrottleKey) {
-        self.lock().remove(key);
+        let mut state = self.lock();
+        state.by_pair.remove(key);
+        state.by_email.remove(&key.email);
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<ThrottleKey, Vec<Instant>>> {
+    fn prune_pair(&self, state: &mut ThrottleState, key: &ThrottleKey) {
+        prune_key(&mut state.by_pair, key, self.window);
+    }
+
+    fn prune_email(&self, state: &mut ThrottleState, email: &str) {
+        prune_key(&mut state.by_email, &email.to_owned(), self.window);
+    }
+
+    fn prune_all(&self, state: &mut ThrottleState) {
+        let now = Instant::now();
+        let window = self.window;
+        state.by_pair.retain(|_, times| {
+            times.retain(|at| now.duration_since(*at) < window);
+            !times.is_empty()
+        });
+        state.by_email.retain(|_, times| {
+            times.retain(|at| now.duration_since(*at) < window);
+            !times.is_empty()
+        });
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ThrottleState> {
         // A poisoned lock still holds a consistent map: recover instead of panicking.
         self.attempts
             .lock()
@@ -65,12 +122,18 @@ impl LoginThrottle {
     }
 }
 
-fn prune(attempts: &mut HashMap<ThrottleKey, Vec<Instant>>, window: Duration) {
+fn prune_key<K: Eq + std::hash::Hash>(
+    map: &mut HashMap<K, Vec<Instant>>,
+    key: &K,
+    window: Duration,
+) {
     let now = Instant::now();
-    attempts.retain(|_, times| {
+    if let Some(times) = map.get_mut(key) {
         times.retain(|at| now.duration_since(*at) < window);
-        !times.is_empty()
-    });
+    }
+    if map.get(key).is_some_and(|t| t.is_empty()) {
+        map.remove(key);
+    }
 }
 
 #[cfg(test)]
@@ -126,5 +189,52 @@ mod tests {
         assert!(t.check(&k).is_err());
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(t.check(&k).is_ok());
+    }
+
+    #[test]
+    fn email_budget_trips_across_distributed_ips() {
+        // max_attempts=3 -> email budget = 12. No single pair reaches 3, but
+        // 12 failures against the same email from rotating IPs must trip.
+        let t = LoginThrottle::new(3, Duration::from_secs(60));
+        for i in 0..12 {
+            let k = key(&format!("10.0.0.{i}"), "victim@b.c");
+            t.record_failure(&k);
+            let _ = i;
+        }
+        let fresh = key("203.0.113.9", "victim@b.c");
+        assert!(matches!(t.check(&fresh), Err(FmcpError::Auth(_))));
+        // A different email is unaffected.
+        assert!(t.check(&key("203.0.113.9", "other@b.c")).is_ok());
+    }
+
+    #[test]
+    fn email_budget_not_tripped_below_threshold() {
+        let t = LoginThrottle::new(3, Duration::from_secs(60));
+        for i in 0..11 {
+            t.record_failure(&key(&format!("10.0.1.{i}"), "victim@b.c"));
+        }
+        assert!(t.check(&key("203.0.113.9", "victim@b.c")).is_ok());
+    }
+
+    #[test]
+    fn sweep_path_prunes_stale_keys_when_map_grows() {
+        let t = LoginThrottle::new(5, Duration::from_millis(30));
+        for i in 0..(SWEEP_THRESHOLD + 4) {
+            t.record_failure(&key(&format!("192.0.2.{i}"), "stale@b.c"));
+        }
+        std::thread::sleep(Duration::from_millis(40));
+        // Trigger a sweep via a fresh record past the threshold.
+        t.record_failure(&key("198.51.100.1", "fresh@b.c"));
+        let state = t.lock();
+        // Stale pair (only 1 failure, expired) is gone after the sweep; the
+        // long-lived throttle behavior (check allows) is preserved.
+        assert!(
+            !state.by_pair.contains_key(&key("192.0.2.0", "stale@b.c"))
+                || state
+                    .by_pair
+                    .get(&key("192.0.2.0", "stale@b.c"))
+                    .is_some_and(|v| v.is_empty()),
+            "sweep should have pruned the stale entry"
+        );
     }
 }

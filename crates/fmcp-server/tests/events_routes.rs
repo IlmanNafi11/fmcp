@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 const EMAIL: &str = "a@b.c";
-const PASSWORD: &str = "password123";
+const PASSWORD: &str = "password1234";
 
 async fn test_state() -> (tempfile::TempDir, axum::Router, AppState) {
     let dir = tempfile::tempdir().unwrap();

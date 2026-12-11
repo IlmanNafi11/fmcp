@@ -23,13 +23,31 @@ impl Pattern {
     }
 }
 
-/// A literal `__` in a name escapes to `_u_` inside exposed names.
+/// Escape a slug/tool name for an exposed name: every `_` becomes `_u_`, so
+/// escaped parts never contain a bare `__` separator and distinct raw names
+/// (`a__b` vs `a_u_b`) always produce distinct exposed names.
 pub fn escape_name(name: &str) -> String {
-    name.replace("__", "_u_")
+    name.replace('_', "_u_")
 }
 
-fn unescape_name(name: &str) -> String {
-    name.replace("_u_", "__")
+/// Unescape one already-split part; a leftover bare `__` separator inside the
+/// part makes the whole exposed name malformed (`None`).
+fn unescape_name(name: &str) -> Option<String> {
+    let mut out = String::with_capacity(name.len());
+    let mut rest = name;
+    while !rest.is_empty() {
+        if let Some(stripped) = rest.strip_prefix("_u_") {
+            out.push('_');
+            rest = stripped;
+        } else if rest.starts_with("__") {
+            return None;
+        } else {
+            let ch = rest.chars().next()?;
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    Some(out)
 }
 
 /// Reference to a raw upstream tool: server slug + raw tool name.
@@ -52,16 +70,34 @@ impl ToolRef {
 
 /// Parse an exposed name back into a [`ToolRef`] (roundtrip); `None` when
 /// malformed.
+///
+/// Token-aware scan after the leading `__`: `_u_` is a literal underscore
+/// inside a part, while a bare `__` (an underscore not starting `_u_`) is the
+/// slug/tool separator. No separator, or a leftover separator inside the tool
+/// part, is malformed.
 pub fn parse_exposed(exposed: &str) -> Option<ToolRef> {
     let rest = exposed.strip_prefix("__")?;
-    let (slug, tool) = rest.split_once("__")?;
-    // Escaped parts never contain `__`; a leftover one means malformed input.
-    if slug.contains("__") || tool.contains("__") {
-        return None;
+    let mut slug = String::new();
+    let mut remainder = rest;
+    loop {
+        if remainder.is_empty() {
+            return None;
+        }
+        if let Some(stripped) = remainder.strip_prefix("_u_") {
+            slug.push('_');
+            remainder = stripped;
+        } else if let Some(stripped) = remainder.strip_prefix("__") {
+            remainder = stripped;
+            break;
+        } else {
+            let ch = remainder.chars().next()?;
+            slug.push(ch);
+            remainder = &remainder[ch.len_utf8()..];
+        }
     }
     Some(ToolRef {
-        server_slug: unescape_name(slug),
-        tool: unescape_name(tool),
+        server_slug: slug,
+        tool: unescape_name(remainder)?,
     })
 }
 
@@ -132,23 +168,30 @@ pub struct ExposedTool {
     pub tool_def: ToolDef,
 }
 
-fn pattern_matches(pattern: &Option<String>, name: &str) -> bool {
+/// Compiled form of an optional tool pattern: `None` pattern matches all,
+/// `Some(None)` is an invalid glob that never matches.
+type CompiledPattern = Option<Option<Pattern>>;
+
+fn compile_pattern(pattern: &Option<String>) -> CompiledPattern {
+    pattern.as_ref().map(|p| Pattern::parse(p).ok())
+}
+
+fn pattern_matches(pattern: &CompiledPattern, name: &str) -> bool {
     match pattern {
-        Some(p) => Pattern::parse(p)
-            .map(|pat| pat.matches(name))
-            .unwrap_or(false),
         None => true,
+        Some(Some(pat)) => pat.matches(name),
+        Some(None) => false,
     }
 }
 
 /// Key-level visibility for one target's tool under a grant set:
 /// include beats exclude; `All` never narrows.
-fn key_grant_visible(grants: &[&ResolvedGrant], tool: &str) -> bool {
+fn key_grant_visible(grants: &[(&ResolvedGrant, &CompiledPattern)], tool: &str) -> bool {
     let mut has_include = false;
-    for g in grants {
+    for (g, compiled) in grants {
         if g.mode == GrantMode::Include {
             has_include = true;
-            if pattern_matches(&g.tool_pattern, tool) {
+            if pattern_matches(compiled, tool) {
                 return true;
             }
         }
@@ -158,16 +201,16 @@ fn key_grant_visible(grants: &[&ResolvedGrant], tool: &str) -> bool {
     }
     !grants
         .iter()
-        .any(|g| g.mode == GrantMode::Exclude && pattern_matches(&g.tool_pattern, tool))
+        .any(|(g, compiled)| g.mode == GrantMode::Exclude && pattern_matches(compiled, tool))
 }
 
 /// VMCP rule visibility for one server's tool: include beats exclude.
-fn rules_visible(rules: &[&ResolvedVmcpRule], tool: &str) -> bool {
+fn rules_visible(rules: &[(&ResolvedVmcpRule, &CompiledPattern)], tool: &str) -> bool {
     let mut has_include = false;
-    for r in rules {
+    for (r, compiled) in rules {
         if r.mode != GrantMode::Exclude {
             has_include = true;
-            if r.mode == GrantMode::All || pattern_matches(&r.tool_pattern, tool) {
+            if r.mode == GrantMode::All || pattern_matches(compiled, tool) {
                 return true;
             }
         }
@@ -177,7 +220,7 @@ fn rules_visible(rules: &[&ResolvedVmcpRule], tool: &str) -> bool {
     }
     !rules
         .iter()
-        .any(|r| r.mode == GrantMode::Exclude && pattern_matches(&r.tool_pattern, tool))
+        .any(|(r, compiled)| r.mode == GrantMode::Exclude && pattern_matches(compiled, tool))
 }
 
 /// Pure, I/O-free visibility rule. VMCP-wins dedupe guarantees unique
@@ -198,10 +241,19 @@ pub fn visible_tools(
             vmcp_ids.push(id);
         }
     }
+    let compiled_grants: Vec<CompiledPattern> = key_grants
+        .iter()
+        .map(|g| compile_pattern(&g.tool_pattern))
+        .collect();
+    let compiled_rules: Vec<CompiledPattern> = vmcp_rules
+        .iter()
+        .map(|r| compile_pattern(&r.tool_pattern))
+        .collect();
     for vmcp_id in vmcp_ids {
-        let grants: Vec<&ResolvedGrant> = key_grants
+        let grants: Vec<(&ResolvedGrant, &CompiledPattern)> = key_grants
             .iter()
-            .filter(|g| g.target == GrantTarget::Vmcp(vmcp_id.to_owned()))
+            .zip(&compiled_grants)
+            .filter(|(g, _)| g.target == GrantTarget::Vmcp(vmcp_id.to_owned()))
             .collect();
         let vmcp_slug = vmcp_rules
             .iter()
@@ -211,9 +263,10 @@ pub fn visible_tools(
             continue;
         };
         for upstream in upstreams {
-            let rules: Vec<&ResolvedVmcpRule> = vmcp_rules
+            let rules: Vec<(&ResolvedVmcpRule, &CompiledPattern)> = vmcp_rules
                 .iter()
-                .filter(|r| r.vmcp_id == vmcp_id && r.server_id == upstream.server_id)
+                .zip(&compiled_rules)
+                .filter(|(r, _)| r.vmcp_id == vmcp_id && r.server_id == upstream.server_id)
                 .collect();
             if rules.is_empty() {
                 continue;
@@ -238,9 +291,10 @@ pub fn visible_tools(
 
     // Direct server grants.
     for upstream in upstreams {
-        let grants: Vec<&ResolvedGrant> = key_grants
+        let grants: Vec<(&ResolvedGrant, &CompiledPattern)> = key_grants
             .iter()
-            .filter(|g| g.target == GrantTarget::Server(upstream.server_id.clone()))
+            .zip(&compiled_grants)
+            .filter(|(g, _)| g.target == GrantTarget::Server(upstream.server_id.clone()))
             .collect();
         if grants.is_empty() {
             continue;
@@ -332,17 +386,21 @@ mod tests {
             (
                 "all_grant_exposes_all",
                 vec![grant(Server("s1".to_owned()), None, All)],
-                &["__svc__admin_reset", "__svc__get_users", "__svc__list_all"],
+                &[
+                    "__svc__admin_u_reset",
+                    "__svc__get_u_users",
+                    "__svc__list_u_all",
+                ],
             ),
             (
                 "include_whitelists",
                 vec![grant(Server("s1".to_owned()), Some("get_*"), Include)],
-                &["__svc__get_users"],
+                &["__svc__get_u_users"],
             ),
             (
                 "exclude_blacklists",
                 vec![grant(Server("s1".to_owned()), Some("admin_*"), Exclude)],
-                &["__svc__get_users", "__svc__list_all"],
+                &["__svc__get_u_users", "__svc__list_u_all"],
             ),
             (
                 "include_beats_exclude",
@@ -350,7 +408,7 @@ mod tests {
                     grant(Server("s1".to_owned()), Some("get_*"), Include),
                     grant(Server("s1".to_owned()), Some("get_users"), Exclude),
                 ],
-                &["__svc__get_users"],
+                &["__svc__get_u_users"],
             ),
             (
                 "grant_for_other_server_ignores",
@@ -371,7 +429,7 @@ mod tests {
         let rules = [rule("v1", "vm1", "s1", Some("admin_*"), Exclude)];
         let out = visible_tools(&grants, &rules, &upstreams);
         // A key-level `all` grant cannot undo the VMCP's exclude.
-        assert_eq!(sorted(&out), ["__vm1__get_users"]);
+        assert_eq!(sorted(&out), ["__vm1__get_u_users"]);
     }
 
     #[test]
@@ -392,10 +450,10 @@ mod tests {
         let out = visible_tools(&grants, &rules, &upstreams);
         // get_users survives the VMCP excludes via the direct view;
         // post_issue arrives only through the VMCP view; admin_reset nowhere.
-        assert_eq!(sorted(&out), ["__svc__get_users", "__vm1__post_issue"]);
+        assert_eq!(sorted(&out), ["__svc__get_u_users", "__vm1__post_u_issue"]);
         let get_users = out
             .iter()
-            .find(|e| e.exposed_name == "__svc__get_users")
+            .find(|e| e.exposed_name == "__svc__get_u_users")
             .expect("get_users exposed");
         assert_eq!(
             get_users.source,
@@ -420,7 +478,7 @@ mod tests {
             rule("v1", "vm1", "s1", Some("*"), Exclude),
         ];
         let out = visible_tools(&grants, &rules, &upstreams);
-        assert_eq!(sorted(&out), ["__vm1__get_users"]);
+        assert_eq!(sorted(&out), ["__vm1__get_u_users"]);
     }
 
     #[test]
@@ -463,7 +521,7 @@ mod tests {
             tool: "__x".to_owned(),
         };
         let exposed = r.exposed_name();
-        assert_eq!(exposed, "__svc___u_x");
+        assert_eq!(exposed, "__svc___u__u_x");
         let back = parse_exposed(&exposed).expect("exposed name parses back");
         assert_eq!(back, r);
         assert_eq!(back.exposed_name(), exposed);
@@ -472,14 +530,39 @@ mod tests {
             server_slug: "svc".to_owned(),
             tool: "get_users".to_owned(),
         };
-        assert_eq!(plain.exposed_name(), "__svc__get_users");
-        assert_eq!(parse_exposed("__svc__get_users"), Some(plain));
+        assert_eq!(plain.exposed_name(), "__svc__get_u_users");
+        assert_eq!(parse_exposed("__svc__get_u_users"), Some(plain));
+    }
+
+    #[test]
+    fn escape_collision_a_double_b_vs_a_u_b() {
+        // Under the old `__` -> `_u_` scheme both raw names collapsed to the
+        // same exposed name; the new every-`_`-escapes scheme keeps them apart.
+        let double = ToolRef {
+            server_slug: "svc".to_owned(),
+            tool: "a__b".to_owned(),
+        };
+        let u_form = ToolRef {
+            server_slug: "svc".to_owned(),
+            tool: "a_u_b".to_owned(),
+        };
+        assert_eq!(double.exposed_name(), "__svc__a_u__u_b");
+        assert_eq!(u_form.exposed_name(), "__svc__a_u_u_u_b");
+        assert_ne!(double.exposed_name(), u_form.exposed_name());
+        assert_eq!(parse_exposed(&double.exposed_name()), Some(double));
+        assert_eq!(parse_exposed(&u_form.exposed_name()), Some(u_form));
     }
 
     #[test]
     fn parse_exposed_rejects_malformed() {
         assert_eq!(parse_exposed("svc__t"), None);
         assert_eq!(parse_exposed("__svct"), None);
+        assert_eq!(
+            parse_exposed("__svc__a__b"),
+            None,
+            "leftover separator in tool"
+        );
+        assert_eq!(parse_exposed("__svc__get__users"), None);
     }
 
     #[test]

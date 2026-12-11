@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 const EMAIL: &str = "a@b.c";
-const PASSWORD: &str = "password123";
+const PASSWORD: &str = "password1234";
 const PROTO: &str = "2025-03-26";
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -382,13 +382,13 @@ fn bridge_lists_calls_relays_sampling_and_eof_exits() {
     handshake(&mut bridge);
     let tools = list_until_tools(&mut bridge);
     assert!(
-        tools.iter().any(|t| t == "__relay1__sample_ask"),
+        tools.iter().any(|t| t == "__relay1__sample_u_ask"),
         "granted tool must be listed: {tools:?}"
     );
     bridge.send(&json!({
         "jsonrpc": "2.0", "id": 7, "method": "tools/call",
         "params": {
-            "name": "__relay1__sample_ask",
+            "name": "__relay1__sample_u_ask",
             "arguments": {"text": "hello"}
         }
     }));

@@ -22,7 +22,7 @@ use fmcp_store::Store;
 use tokio_util::sync::CancellationToken;
 
 const EMAIL: &str = "a@b.c";
-const PASSWORD: &str = "password123";
+const PASSWORD: &str = "password1234";
 const API_KEY: &str = "sk-t12-super-secret-1";
 
 /// Real state: temp DB, seeded admin, registry repo implementing

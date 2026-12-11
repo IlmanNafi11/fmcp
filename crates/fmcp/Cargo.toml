@@ -27,3 +27,4 @@ tokio-util = { workspace = true }
 tempfile = { workspace = true }
 assert_cmd = { workspace = true }
 reqwest = { workspace = true }
+fmcp-mcp = { workspace = true, features = ["test-fixtures"] }

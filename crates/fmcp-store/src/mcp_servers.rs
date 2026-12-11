@@ -152,22 +152,44 @@ impl McpServersRepo {
         &self.pool
     }
 
-    /// Seal a JSON value with AES-256-GCM. The only encryption touchpoint.
-    fn seal_json<T: Serialize>(&self, value: &T) -> Result<String, FmcpError> {
+    /// Seal a JSON value with AES-256-GCM bound to `context` as AAD. The only
+    /// encryption touchpoint; contexts are `mcp_server:{id}:auth_config` and
+    /// `mcp_server:{id}:env` so ciphertext cannot be transplanted between
+    /// rows or columns.
+    ///
+    /// Note: rows sealed before this change hold legacy `v1` tokens. Reading
+    /// them through the contextual path is rejected by [`Crypto::decrypt_ctx`]
+    /// (v1 + non-empty context); there is no automatic migration — operators
+    /// must re-enter secrets (which re-seals as v2) or stay on the old binary.
+    fn seal_json_ctx<T: Serialize>(&self, value: &T, context: &str) -> Result<String, FmcpError> {
         let json = serde_json::to_string(value)
             .map_err(|e| FmcpError::Internal(format!("secret serialization failed: {e}")))?;
-        self.crypto.encrypt(&json)
+        self.crypto.encrypt_ctx(&json, context)
     }
 
-    fn unseal_json<T: for<'de> Deserialize<'de>>(&self, token: &str) -> Result<T, FmcpError> {
-        let json = self.crypto.decrypt(token)?;
+    fn unseal_json_ctx<T: for<'de> Deserialize<'de>>(
+        &self,
+        token: &str,
+        context: &str,
+    ) -> Result<T, FmcpError> {
+        let json = self.crypto.decrypt_ctx(token, context)?;
         serde_json::from_str(&json)
             .map_err(|e| FmcpError::Storage(format!("stored secret payload malformed: {e}")))
     }
 
+    fn auth_context(id: &str) -> String {
+        format!("mcp_server:{id}:auth_config")
+    }
+
+    fn env_context(id: &str) -> String {
+        format!("mcp_server:{id}:env")
+    }
+
     fn row_to_record(&self, row: &Row) -> Result<McpServerRecord, FmcpError> {
-        let auth_config: AuthConfig = self.unseal_json(&row.auth_config_enc)?;
-        let env: BTreeMap<String, String> = self.unseal_json(&row.env_enc)?;
+        let auth_config: AuthConfig =
+            self.unseal_json_ctx(&row.auth_config_enc, &Self::auth_context(&row.id))?;
+        let env: BTreeMap<String, String> =
+            self.unseal_json_ctx(&row.env_enc, &Self::env_context(&row.id))?;
         let args: Vec<String> = serde_json::from_str(&row.args_json)
             .map_err(|e| FmcpError::Storage(format!("stored args malformed: {e}")))?;
         Ok(McpServerRecord {
@@ -194,8 +216,8 @@ impl McpServersRepo {
         if !is_valid_slug(&rec.slug) {
             return Err(FmcpError::Storage(format!("invalid slug: {}", rec.slug)));
         }
-        let auth_enc = self.seal_json(&rec.auth_config)?;
-        let env_enc = self.seal_json(&rec.env)?;
+        let auth_enc = self.seal_json_ctx(&rec.auth_config, &Self::auth_context(&rec.id))?;
+        let env_enc = self.seal_json_ctx(&rec.env, &Self::env_context(&rec.id))?;
         let args_json = serde_json::to_string(&rec.args)
             .map_err(|e| FmcpError::Internal(format!("args serialization failed: {e}")))?;
         sqlx::query(
@@ -229,8 +251,8 @@ impl McpServersRepo {
         if !is_valid_slug(&rec.slug) {
             return Err(FmcpError::Storage(format!("invalid slug: {}", rec.slug)));
         }
-        let auth_enc = self.seal_json(&rec.auth_config)?;
-        let env_enc = self.seal_json(&rec.env)?;
+        let auth_enc = self.seal_json_ctx(&rec.auth_config, &Self::auth_context(&rec.id))?;
+        let env_enc = self.seal_json_ctx(&rec.env, &Self::env_context(&rec.id))?;
         let args_json = serde_json::to_string(&rec.args)
             .map_err(|e| FmcpError::Internal(format!("args serialization failed: {e}")))?;
         let result = sqlx::query(
@@ -533,12 +555,34 @@ mod tests {
             assert!(!env_enc.contains(secret), "env_enc leaked {secret}");
         }
         assert!(
-            auth_enc.starts_with("v1:"),
-            "expected v1 token, got {auth_enc}"
+            auth_enc.starts_with("v2:"),
+            "expected v2 (AAD-bound) token, got {auth_enc}"
         );
         assert!(
-            env_enc.starts_with("v1:"),
-            "expected v1 token, got {env_enc}"
+            env_enc.starts_with("v2:"),
+            "expected v2 (AAD-bound) token, got {env_enc}"
+        );
+    }
+
+    #[tokio::test]
+    async fn transplanted_ciphertext_across_rows_fails_to_decrypt() {
+        // AAD binds each sealed column to its row id + column name: copying
+        // id-2's env ciphertext into id-1 must fail, not silently decrypt.
+        let (_d, repo) = open_repo().await;
+        repo.insert(&sample_record("id-1", "echo")).await.unwrap();
+        repo.insert(&sample_record("id-2", "echo2")).await.unwrap();
+        let env2: String = sqlx::query_scalar("SELECT env_enc FROM mcp_servers WHERE id = 'id-2'")
+            .fetch_one(repo.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE mcp_servers SET env_enc = ? WHERE id = 'id-1'")
+            .bind(&env2)
+            .execute(repo.pool())
+            .await
+            .unwrap();
+        assert!(
+            repo.get("id-1").await.is_err(),
+            "transplanted env ciphertext must not decrypt under id-1 context"
         );
     }
 

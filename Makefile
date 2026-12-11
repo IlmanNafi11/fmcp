@@ -6,7 +6,7 @@ MISE := mise exec --
 CARGO := $(MISE) cargo
 UI := cd ui && npm ci && npm run build
 
-.PHONY: help build build-ui ui test test-ui lint fmt run docker docker-build release
+.PHONY: help build build-ui ui test test-ui test-ui-unit lint fmt run docker docker-build release
 
 help:
 	@grep -E '^[a-z-]+:' Makefile | cut -d: -f1 | sed 's/^/  make /'
@@ -29,6 +29,10 @@ test:
 # file compiles to zero tests (see crates/fmcp-server/tests/embed_ui.rs).
 test-ui: build-ui
 	$(CARGO) test -p fmcp-server --features embed-ui --test embed_ui
+
+# UI unit tests only (node:test over src/api + src/components); no embed build.
+test-ui-unit:
+	cd ui && npm ci && npm test
 
 lint:
 	$(CARGO) clippy --workspace --all-targets -- -D warnings

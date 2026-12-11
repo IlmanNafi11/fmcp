@@ -18,7 +18,7 @@ use serde_json::json;
 use tower::ServiceExt;
 
 const EMAIL: &str = "a@b.c";
-const PASSWORD: &str = "password123";
+const PASSWORD: &str = "password1234";
 const SESSION_COOKIE: &str = "fmcp_session";
 
 /// Assemble a real state + router: tempdir data dir, generated secret key,

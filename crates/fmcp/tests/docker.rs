@@ -55,8 +55,12 @@ fn dockerfile_is_multi_stage_musl_with_embedded_ui() {
         "ENTRYPOINT/CMD missing"
     );
     assert!(
-        dockerfile.contains("serve") && dockerfile.contains("/data/fmcp.toml"),
-        "default CMD must serve with /data/fmcp.toml"
+        dockerfile.contains(r#"CMD ["/fmcp", "serve", "--config", "/data/fmcp.toml"]"#),
+        "default CMD must be the absolute binary path with /data/fmcp.toml"
+    );
+    assert!(
+        dockerfile.contains("USER fmcp"),
+        "runtime stage must drop to the unprivileged fmcp user"
     );
 }
 

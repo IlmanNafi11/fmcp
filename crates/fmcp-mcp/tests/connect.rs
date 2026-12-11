@@ -45,6 +45,12 @@ impl Echo {
     fn echo(&self, Parameters(args): Parameters<EchoArgs>) -> String {
         args.text
     }
+
+    #[tool(description = "returns an image content block")]
+    fn echo_image(&self, Parameters(args): Parameters<EchoArgs>) -> rmcp::model::Content {
+        let _ = &args;
+        rmcp::model::Content::image("aGVsbG8=", "image/png")
+    }
 }
 
 impl Default for Echo {
@@ -344,3 +350,39 @@ async fn api_key_auth_maps_401_to_auth_required() {
 }
 
 use axum::response::IntoResponse;
+
+#[tokio::test]
+async fn image_content_survives_call_tool_outcome() {
+    let ct = CancellationToken::new();
+    let url = spawn_streamable_upstream(ct.clone()).await;
+    let rec = record(Transport::StreamableHttp, url);
+    let conn = Connector::connect(&rec, &AuthSecrets::default(), CancellationToken::new())
+        .await
+        .expect("connect");
+    assert!(
+        conn.list_tools()
+            .await
+            .expect("list tools")
+            .iter()
+            .any(|t| t.name == "echo_image"),
+        "fixture must serve echo_image"
+    );
+    let mut args = serde_json::Map::new();
+    args.insert("text".into(), serde_json::Value::String("ignored".into()));
+    let out = conn
+        .call_tool("echo_image", Some(args))
+        .await
+        .expect("call");
+    assert_eq!(
+        out.content,
+        vec![serde_json::json!({
+            "type": "image",
+            "data": "aGVsbG8=",
+            "mimeType": "image/png"
+        })],
+        "image content must survive in MCP-standard shape: {:?}",
+        out.content
+    );
+    conn.close().await;
+    ct.cancel();
+}

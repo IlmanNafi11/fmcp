@@ -36,6 +36,7 @@ futures-util = "=0.3.34"
 bytes = "=1.12.2"
 tokio-stream = "=0.1.19"
 uuid = { workspace = true }
+sha2 = { workspace = true }
 
 [[bench]]
 name = "proxy_overhead"
@@ -53,3 +54,4 @@ bytes = "=1.12.2"
 futures-util = "=0.3.34"
 tokio-util = { workspace = true }
 criterion = { workspace = true }
+fmcp-mcp = { path = ".", features = ["test-fixtures"] }

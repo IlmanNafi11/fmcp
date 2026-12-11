@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
 use axum::Router;
-use axum::extract::{FromRequestParts, Path, Request, State};
+use axum::extract::{Extension, FromRequestParts, Path, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::Response;
@@ -98,16 +98,10 @@ fn forbidden() -> ApiError {
     ApiError::new(StatusCode::FORBIDDEN, "forbidden", "Forbidden.")
 }
 
-/// Union middleware: authenticate + resolve union scope into extensions.
-/// DNS-rebinding guard for the MCP inbound surface (RUSTSEC-2026-0189
-/// mitigation for the pinned `rmcp 0.9.1`, whose fixed 1.4.0 host check
-/// cannot be adopted without dropping the V1 legacy-SSE/sampling surface).
-/// Mirrors that fix's default: only loopback hostnames/IPs and the
-/// configured listen IP are accepted (any port) — a rebound public
-/// hostname resolving to loopback is rejected before virtual-key auth.
-/// When the listener is unspecified (`0.0.0.0`/`::`, e.g. Docker) any
-/// IP-literal `Host` is accepted (container-IP access) while DNS names
-/// stay rejected; front such deployments with a validating proxy.
+/// DNS-rebinding guard delegating to the shared
+/// [`crate::middleware::host_str_allowed`] allowlist (single definition,
+/// also used by the admin-API Host/Origin guard). A missing `Host` is
+/// rejected here (inbound MCP always arrives over HTTP with one).
 fn host_allowed(state: &AppState, req: &Request) -> bool {
     let Some(host) = req.headers().get(axum::http::header::HOST) else {
         return false;
@@ -115,64 +109,81 @@ fn host_allowed(state: &AppState, req: &Request) -> bool {
     let Ok(host) = host.to_str() else {
         return false;
     };
-    let host = host.trim().to_ascii_lowercase();
-    if host.is_empty() {
-        return false;
-    }
-    // Strip `:port` (bracketed IPv6 keeps its brackets handled below).
-    let bare: &str = match host.rfind(']') {
-        Some(end) => &host[..=end],
-        None => host.split(':').next().unwrap_or(&host),
-    };
-    let listen_ip = state.cfg.http_listen.ip();
-    if bare == "localhost" || bare == "127.0.0.1" || bare == "[::1]" || bare == "::1" {
-        return true;
-    }
-    if listen_ip.is_unspecified() {
-        return bare.parse::<std::net::IpAddr>().is_ok() || bare.starts_with('[');
-    }
-    bare == listen_ip.to_string() || bare == format!("[{listen_ip}]")
+    crate::middleware::host_str_allowed(state.cfg.http_listen.ip(), host)
 }
-async fn union_middleware(
-    State(state): State<AppState>,
-    mut req: Request,
-    next: Next,
-) -> Result<Response, ApiError> {
-    if !host_allowed(&state, &req) {
-        return Err(forbidden());
-    }
+
+/// Request `Parts` carrying only the headers, for the
+/// `AuthedVirtualKey` extractor (which reads headers only).
+fn auth_parts(req: &Request) -> axum::http::request::Parts {
     let mut parts = axum::http::Request::builder()
         .body(axum::body::Body::empty())
         .unwrap()
         .into_parts()
         .0;
     parts.headers = req.headers().clone();
+    parts
+}
+
+async fn union_middleware(
+    State(state): State<AppState>,
+    Extension(owners): Extension<OwnerBinder>,
+    mut req: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    if !host_allowed(&state, &req) {
+        return Err(forbidden());
+    }
+    let mut parts = auth_parts(&req);
     let key = AuthedVirtualKey::from_request_parts(&mut parts, &state).await?;
     let authenticated = key.0;
     let rules = union_rules(&state, &authenticated).await?;
+    let key_id = authenticated.key_id.clone();
+    req.extensions_mut()
+        .insert(fmcp_mcp::inbound::sse::SessionOwnerKey(key_id.clone()));
     req.extensions_mut().insert(ResolvedScope::Union {
         grants: core_grants(authenticated.grants.clone()),
         rules,
     });
-    Ok(next.run(req).await)
+    let resp = next.run(req).await;
+    if let Some(sid) = resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+    {
+        owners.bind(sid, &key_id).await;
+    }
+    Ok(resp)
+}
+
+/// Both SSE transports' owner binders, delivered to the auth
+/// middlewares as an `Extension` layer (see `inbound_router`).
+/// `SseInbound` is not `Clone`, so the binder holds `Arc`s sharing
+/// the same owner maps as the routed transports.
+#[derive(Clone)]
+pub struct OwnerBinder {
+    union: Arc<SseInbound<fmcp_store::McpServersRepo>>,
+    slug: Arc<SseInbound<fmcp_store::McpServersRepo>>,
+}
+
+impl OwnerBinder {
+    async fn bind(&self, session_id: &str, key_id: &str) {
+        self.union.bind_session_owner(session_id, key_id).await;
+        self.slug.bind_session_owner(session_id, key_id).await;
+    }
 }
 
 /// Per-slug middleware: authenticate + grant check + resolve slug scope.
 async fn slug_middleware(
     State(state): State<AppState>,
     Path(slug): Path<String>,
+    Extension(owners): Extension<OwnerBinder>,
     mut req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
     if !host_allowed(&state, &req) {
         return Err(forbidden());
     }
-    let mut parts = axum::http::Request::builder()
-        .body(axum::body::Body::empty())
-        .unwrap()
-        .into_parts()
-        .0;
-    parts.headers = req.headers().clone();
+    let mut parts = auth_parts(&req);
     let key = AuthedVirtualKey::from_request_parts(&mut parts, &state).await?;
     let authenticated = key.0;
     let repo = vrepo(&state);
@@ -187,11 +198,22 @@ async fn slug_middleware(
         return Err(forbidden());
     }
     let rules = repo.tools_for_vmcp(&vmcp.id).await?;
+    let key_id = authenticated.key_id.clone();
+    req.extensions_mut()
+        .insert(fmcp_mcp::inbound::sse::SessionOwnerKey(key_id.clone()));
     req.extensions_mut().insert(ResolvedScope::Slug {
         grants: core_grants(authenticated.grants.clone()),
         rules: core_rules(&vmcp.id, &vmcp.slug, rules),
     });
-    Ok(next.run(req).await)
+    let resp = next.run(req).await;
+    if let Some(sid) = resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+    {
+        owners.bind(sid, &key_id).await;
+    }
+    Ok(resp)
 }
 
 /// Static deps for factory-built handlers: empty scope (the real scope
@@ -249,28 +271,36 @@ pub fn inbound_router(state: AppState, sessions_active: SessionsActive) -> Route
         },
         "/mcp/{slug}",
     );
+    let owners = OwnerBinder {
+        union: Arc::new(sse_union),
+        slug: Arc::new(sse_slug),
+    };
 
     // Union sub-router owns `/` streamable + its SSE pair; slug
     // sub-router owns `/{slug}` streamable + its SSE pair. Each carries
     // only its own auth middleware, so union requests never hit the
     // slug grant check (and vice versa). Streamable services are nested
-    // so the mounted prefix strips cleanly.
+    // so the mounted prefix strips cleanly. An outer `Extension` layer
+    // delivers the `OwnerBinder` (request extension) to the auth
+    // middlewares, which bind `Mcp-Session-Id` -> key id after `next.run`.
+    // Layer order: `Extension` is outermost (runs first), then the
+    // per-sub-router auth middleware.
     let union = Router::new()
         .route_service("/", union_streamable)
-        .merge(sse_union.routes_at(""))
+        .merge(owners.union.routes_at(""))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             union_middleware,
         ));
     let slug = Router::new()
         .route_service("/{slug}", slug_streamable)
-        .merge(sse_slug.routes_at("/{slug}"))
+        .merge(owners.slug.routes_at("/{slug}"))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             slug_middleware,
         ));
 
-    union.merge(slug)
+    union.merge(slug).layer(Extension(owners))
 }
 
 /// Sessions counter shared by one inbound router instance.

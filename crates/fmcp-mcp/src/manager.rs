@@ -29,7 +29,9 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::OAuthFlow;
-use crate::connect::{AuthSecrets, CallToolOutcome, Connector, RelayClient, UpstreamConnection};
+use crate::connect::{
+    AuthSecrets, CallToolOutcome, Connector, RelayClient, UpstreamConnection, lock_recover,
+};
 use crate::error::UpstreamError;
 use crate::types::{McpServerRecord, ServerStatus, ToolSnapshot};
 
@@ -81,13 +83,16 @@ pub struct UpstreamManager<R: ServerRepo> {
     repo: R,
     oauth: Arc<OAuthFlow>,
     http: reqwest::Client,
-    servers: tokio::sync::Mutex<HashMap<String, ServerHandle>>,
-    sessions: tokio::sync::Mutex<HashMap<String, HashMap<String, CancellationToken>>>,
+    servers: std::sync::Mutex<HashMap<String, ServerHandle>>,
+    sessions: std::sync::Mutex<HashMap<String, HashMap<String, CancellationToken>>>,
     snapshots: Arc<std::sync::Mutex<HashMap<String, ToolSnapshot>>>,
     /// Pooled clients carrying a record's static auth headers, keyed by
     /// `(server_id, updated_at)`. Static secrets only change when the record
     /// does, so `updated_at` is the cache stamp.
     clients: std::sync::Mutex<HashMap<String, (String, reqwest::Client)>>,
+    /// Serializes `apply_change` mutations (teardown + respawn) so two
+    /// concurrent changes can never double-spawn a supervisor.
+    apply_lock: tokio::sync::Mutex<()>,
     root_ct: CancellationToken,
     /// Lifecycle event sink (connect/disconnect/reconnect/needs_reauth/
     /// refresh-tools); defaults to [`NoopSink`] until wired to the store
@@ -96,9 +101,7 @@ pub struct UpstreamManager<R: ServerRepo> {
 }
 
 fn now_rfc3339() -> String {
-    time::OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_default()
+    fmcp_core::datetime::now_rfc3339()
 }
 
 impl<R: ServerRepo> UpstreamManager<R> {
@@ -106,11 +109,15 @@ impl<R: ServerRepo> UpstreamManager<R> {
         Self {
             repo,
             oauth,
-            http: reqwest::Client::builder().build().expect("static client"),
-            servers: tokio::sync::Mutex::new(HashMap::new()),
-            sessions: tokio::sync::Mutex::new(HashMap::new()),
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("static client"),
+            servers: std::sync::Mutex::new(HashMap::new()),
+            sessions: std::sync::Mutex::new(HashMap::new()),
             snapshots: Arc::new(std::sync::Mutex::new(HashMap::new())),
             clients: std::sync::Mutex::new(HashMap::new()),
+            apply_lock: tokio::sync::Mutex::new(()),
             root_ct: CancellationToken::new(),
             event_sink: Arc::new(NoopSink),
         }
@@ -140,7 +147,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
         {
             return Ok(self.http.clone());
         }
-        let mut cache = self.clients.lock().expect("client cache lock");
+        let mut cache = lock_recover(&self.clients);
         if let Some((stamp, client)) = cache.get(&rec.id)
             && stamp == &rec.updated_at
         {
@@ -177,7 +184,43 @@ impl<R: ServerRepo> UpstreamManager<R> {
     /// Full record for the inbound handler (slug needed for exposed
     /// names); `None` when the server is unknown.
     pub async fn record(&self, server_id: &str) -> Option<McpServerRecord> {
-        self.repo.get(server_id).await.ok().flatten()
+        match self.record_result(server_id).await {
+            Ok(rec) => rec,
+            Err(e) => {
+                tracing::warn!(server_id, error = %e, "manager record lookup failed");
+                None
+            }
+        }
+    }
+
+    /// Fallible variant of [`UpstreamManager::record`]: `Ok(None)` is an
+    /// unknown server, `Err(..)` is a DB failure the caller must surface
+    /// (never silently degrade to "unknown").
+    pub async fn record_result(
+        &self,
+        server_id: &str,
+    ) -> Result<Option<McpServerRecord>, FmcpError> {
+        self.repo.get(server_id).await
+    }
+
+    /// Forget every layer-2 session registered under `inbound_id`
+    /// (called when an inbound session ends, so the session table cannot
+    /// leak tokens for dead inbound sessions).
+    pub async fn deregister_session(&self, inbound_id: &str) {
+        let tokens: Vec<CancellationToken> = {
+            let mut guard = lock_recover(&self.sessions);
+            let mut out = Vec::new();
+            for map in guard.values_mut() {
+                if let Some(token) = map.remove(inbound_id) {
+                    out.push(token);
+                }
+            }
+            guard.retain(|_, map| !map.is_empty());
+            out
+        };
+        for token in tokens {
+            token.cancel();
+        }
     }
 
     async fn spawn_supervisor(
@@ -192,10 +235,16 @@ impl<R: ServerRepo> UpstreamManager<R> {
         if !fresh.enabled {
             return Ok(());
         }
+        // All fallible preparation happens BEFORE the handle is inserted:
+        // a failed secrets/client build must not leave an orphan
+        // `ServerHandle` with no supervisor behind it.
+        let secrets = self.repo.secrets(&fresh).await?;
+        let client = self.client_for_static(&fresh, &secrets)?;
+        let snapshots = self.snapshots.clone();
         let (status_tx, status_rx) = watch::channel(ServerStatus::Connecting);
         let (cmd_tx, cmd_rx) = mpsc::channel(8);
         let (refresh_tx, refresh_rx) = mpsc::channel::<()>(4);
-        self.servers.lock().await.insert(
+        lock_recover(&self.servers).insert(
             fresh.id.clone(),
             ServerHandle {
                 cmd_tx,
@@ -204,9 +253,6 @@ impl<R: ServerRepo> UpstreamManager<R> {
                 ct: ct.child_token(),
             },
         );
-        let snapshots = self.snapshots.clone();
-        let secrets = self.repo.secrets(&fresh).await?;
-        let client = self.client_for_static(&fresh, &secrets)?;
         tokio::spawn(supervisor_loop(
             fresh,
             secrets,
@@ -227,19 +273,22 @@ impl<R: ServerRepo> UpstreamManager<R> {
 
     /// Registry change hook: idempotent, re-reads the DB.
     pub async fn apply_change(&self, server_id: &str, action: Change) -> Result<(), FmcpError> {
+        // Held across remove/teardown/spawn so concurrent changes for
+        // this manager serialize and can never double-spawn.
+        let _apply_guard = self.apply_lock.lock().await;
         match action {
             Change::Removed => {
                 self.teardown(server_id).await;
-                self.snapshots
-                    .lock()
-                    .expect("snapshots lock")
-                    .remove(server_id);
+                lock_recover(&self.snapshots).remove(server_id);
                 return Ok(());
             }
             Change::Disabled => {
-                if let Some(h) = self.servers.lock().await.get(server_id) {
-                    let _ = h.status_tx.send(ServerStatus::Disabled);
-                    h.ct.cancel();
+                {
+                    let guard = lock_recover(&self.servers);
+                    if let Some(h) = guard.get(server_id) {
+                        let _ = h.status_tx.send(ServerStatus::Disabled);
+                        h.ct.cancel();
+                    }
                 }
                 self.close_sessions(server_id).await;
                 return Ok(());
@@ -252,13 +301,16 @@ impl<R: ServerRepo> UpstreamManager<R> {
             .await?
             .ok_or_else(|| FmcpError::NotFound(format!("mcp server {server_id}")))?;
         if !rec.enabled {
-            if let Some(h) = self.servers.lock().await.get(server_id) {
-                let _ = h.status_tx.send(ServerStatus::Disabled);
+            {
+                let guard = lock_recover(&self.servers);
+                if let Some(h) = guard.get(server_id) {
+                    let _ = h.status_tx.send(ServerStatus::Disabled);
+                }
             }
             self.teardown(server_id).await;
             return Ok(());
         }
-        let old = self.servers.lock().await.remove(server_id);
+        let old = lock_recover(&self.servers).remove(server_id);
         if let Some(old) = old {
             old.ct.cancel();
         }
@@ -267,7 +319,8 @@ impl<R: ServerRepo> UpstreamManager<R> {
     }
 
     async fn teardown(&self, server_id: &str) {
-        if let Some(h) = self.servers.lock().await.remove(server_id) {
+        let old = lock_recover(&self.servers).remove(server_id);
+        if let Some(h) = old {
             h.ct.cancel();
         }
         self.close_sessions(server_id).await;
@@ -275,24 +328,26 @@ impl<R: ServerRepo> UpstreamManager<R> {
 
     /// Close every layer-2 session for one server (Updated/Removed/Disabled).
     async fn close_sessions(&self, server_id: &str) {
-        let mut guard = self.sessions.lock().await;
-        if let Some(map) = guard.remove(server_id) {
-            for (_, token) in map {
-                token.cancel();
+        let tokens: Vec<CancellationToken> = {
+            let mut guard = lock_recover(&self.sessions);
+            match guard.remove(server_id) {
+                Some(map) => map.into_values().collect(),
+                None => Vec::new(),
             }
+        };
+        for token in tokens {
+            token.cancel();
         }
     }
 
     pub fn status(&self, server_id: &str) -> Option<ServerStatus> {
-        let guard = self.servers.try_lock().ok()?;
+        let guard = lock_recover(&self.servers);
         let h = guard.get(server_id)?;
         Some(h.status_rx.borrow().clone())
     }
 
     pub fn statuses(&self) -> Vec<(String, ServerStatus)> {
-        let Ok(guard) = self.servers.try_lock() else {
-            return Vec::new();
-        };
+        let guard = lock_recover(&self.servers);
         guard
             .iter()
             .map(|(id, h)| (id.clone(), h.status_rx.borrow().clone()))
@@ -301,12 +356,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
 
     /// Layer-1 tool cache. `stale=true` while the server is not Connected.
     pub fn tools(&self, server_id: &str) -> Option<ToolSnapshot> {
-        let snap = self
-            .snapshots
-            .lock()
-            .expect("snapshots lock")
-            .get(server_id)?
-            .clone();
+        let snap = lock_recover(&self.snapshots).get(server_id)?.clone();
         let connected = matches!(self.status(server_id), Some(ServerStatus::Connected { .. }));
         Some(ToolSnapshot {
             stale: !connected,
@@ -336,9 +386,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
             .client_for_static(&rec, &secrets)
             .map_err(|e| UpstreamError::Config(e.to_string()))?;
         let conn = connect_with_oauth(&rec, &secrets, &self.oauth, relay, client).await?;
-        self.sessions
-            .lock()
-            .await
+        lock_recover(&self.sessions)
             .entry(server_id.to_string())
             .or_default()
             .insert(inbound_id.to_string(), conn.session_ct());
@@ -381,7 +429,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
     pub async fn reconnect_now(&self, server_id: &str) -> Result<(), UpstreamError> {
         let (reply_tx, mut reply_rx) = mpsc::channel(1);
         let cmd_tx = {
-            let guard = self.servers.lock().await;
+            let guard = lock_recover(&self.servers);
             guard.get(server_id).map(|h| h.cmd_tx.clone())
         };
         let Some(cmd_tx) = cmd_tx else {
@@ -597,13 +645,28 @@ async fn supervisor_loop(
             }
         }
 
-        // Watch phase: ping every 30 s, refresh on tool-list changes.
-        match watch_phase(&conn, &mut cmd_rx, &mut refresh_rx, &ct).await {
+        // Watch phase: single 30 s health ping, tool-list refresh handled
+        // internally (the connection stays up across a refresh).
+        match watch_phase(
+            &conn,
+            WatchArgs {
+                cmd_rx: &mut cmd_rx,
+                refresh_rx: &mut refresh_rx,
+                ct: &ct,
+                snapshots: &snapshots,
+                rec_id: &rec.id,
+                event_sink: &event_sink,
+                status_tx: &status_tx,
+            },
+        )
+        .await
+        {
             Watch::Cancelled => {
                 conn.close().await;
                 return;
             }
             Watch::Lost => {
+                attempt = attempt.saturating_add(1);
                 emit(
                     &event_sink,
                     EventLevel::Warn,
@@ -613,11 +676,11 @@ async fn supervisor_loop(
                 )
                 .await;
                 status_tx.send_replace(ServerStatus::Reconnecting {
-                    attempt: 1,
+                    attempt,
                     last_error: "upstream_unavailable".into(),
                 });
                 conn.close().await;
-                if sleep_or_cancel(backoff.next(0), &ct).await {
+                if sleep_or_cancel(backoff.next(attempt), &ct).await {
                     return;
                 }
             }
@@ -632,20 +695,6 @@ async fn supervisor_loop(
                 .await;
                 conn.close().await;
             }
-            Watch::Refresh => {
-                if let Ok(tools) = conn.list_tools().await {
-                    let tool_count = tools.len();
-                    publish_to(&snapshots, &rec.id, tools);
-                    emit(
-                        &event_sink,
-                        EventLevel::Info,
-                        &rec.id,
-                        "tools refreshed",
-                        Some(format!("{tool_count} tools")),
-                    )
-                    .await;
-                }
-            }
         }
     }
 }
@@ -655,7 +704,7 @@ fn publish_to(
     server_id: &str,
     tools: Vec<crate::types::ToolDef>,
 ) {
-    snapshots.lock().expect("snapshots lock").insert(
+    lock_recover(snapshots).insert(
         server_id.to_string(),
         ToolSnapshot {
             server_id: server_id.to_string(),
@@ -692,19 +741,34 @@ enum Watch {
     Cancelled,
     Lost,
     Reconnect,
-    Refresh,
 }
 
-async fn watch_phase(
-    conn: &UpstreamConnection,
-    cmd_rx: &mut mpsc::Receiver<Command>,
-    refresh_rx: &mut mpsc::Receiver<()>,
-    ct: &CancellationToken,
-) -> Watch {
+/// Watch a live layer-1 connection. A `tools/list_changed` refresh is
+/// handled internally (re-list + republish + status update) and the loop
+/// continues on the same connection; only cancellation, a failed 30 s
+/// health ping, or an explicit reconnect request leaves the watch.
+struct WatchArgs<'a> {
+    cmd_rx: &'a mut mpsc::Receiver<Command>,
+    refresh_rx: &'a mut mpsc::Receiver<()>,
+    ct: &'a CancellationToken,
+    snapshots: &'a Arc<std::sync::Mutex<HashMap<String, ToolSnapshot>>>,
+    rec_id: &'a str,
+    event_sink: &'a Arc<dyn EventSink>,
+    status_tx: &'a watch::Sender<ServerStatus>,
+}
+
+async fn watch_phase(conn: &UpstreamConnection, args: WatchArgs<'_>) -> Watch {
+    let WatchArgs {
+        cmd_rx,
+        refresh_rx,
+        ct,
+        snapshots,
+        rec_id,
+        event_sink,
+        status_tx,
+    } = args;
     let mut health_tick = tokio::time::interval(Duration::from_secs(30));
     health_tick.tick().await;
-    let mut liveness = tokio::time::interval(Duration::from_millis(250));
-    liveness.tick().await;
     loop {
         tokio::select! {
             _ = ct.cancelled() => return Watch::Cancelled,
@@ -717,23 +781,37 @@ async fn watch_phase(
             },
             refresh = refresh_rx.recv() => {
                 if refresh.is_some() {
-                    return Watch::Refresh;
-                }
-            },
-            _ = liveness.tick() => {
-                // stateless streamable HTTP has no transport state; a ping
-                // is the only liveness signal.
-                if conn.ping().await.is_err() {
-                    return Watch::Lost;
+                    match conn.list_tools().await {
+                        Ok(tools) => {
+                            let tool_count = tools.len();
+                            publish_to(snapshots, rec_id, tools);
+                            status_tx.send_replace(ServerStatus::Connected {
+                                tools: tool_count,
+                                since: now_rfc3339(),
+                            });
+                            emit(
+                                event_sink,
+                                EventLevel::Info,
+                                rec_id,
+                                "tools refreshed",
+                                Some(format!("{tool_count} tools")),
+                            )
+                            .await;
+                        }
+                        Err(e) => {
+                            tracing::warn!(server_id = rec_id, code = %e.client_code(), "tool refresh failed");
+                        }
+                    }
                 }
             },
             _ = health_tick.tick() => {
                 if conn.is_transport_closed() {
                     return Watch::Lost;
                 }
-                match conn.ping().await {
-                    Ok(()) => {}
-                    Err(_) => return Watch::Lost,
+                // `ping` carries its own 10 s timeout; a failure is a
+                // lost connection (no separate fast liveness cadence).
+                if conn.ping().await.is_err() {
+                    return Watch::Lost;
                 }
             }
         }

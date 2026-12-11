@@ -45,10 +45,44 @@ use crate::types::{McpServerRecord, OAuth2Auth, StoredCredentials};
 
 /// Public handle for an in-flight code flow. The PKCE verifier stays
 /// server-side in [`PendingAuthRegistry`]; callers only see these.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PendingAuth {
     pub authorize_url: String,
     pub csrf: String,
+    /// Admin that initiated the flow (`""` for handles built outside a
+    /// real begin, e.g. tests).
+    pub admin_id: String,
+}
+
+impl std::fmt::Debug for PendingAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingAuth")
+            .field("authorize_url", &self.authorize_url)
+            .field("csrf", &"[REDACTED]")
+            .field("admin_id", &self.admin_id)
+            .finish()
+    }
+}
+
+/// sha256 hex digest of `input` (state values are stored hashed only).
+fn sha256_hex(input: &str) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(input.as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Constant-time byte equality (lengths are not secret here: both sides
+/// are sha256 hex digests).
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (x, y) = (a.as_bytes(), b.as_bytes());
+    let mut diff: u8 = if x.len() == y.len() { 0 } else { 1 };
+    let n = x.len().max(y.len());
+    for i in 0..n {
+        let xv = if i < x.len() { x[i] } else { 0 };
+        let yv = if i < y.len() { y[i] } else { 0 };
+        diff |= xv ^ yv;
+    }
+    diff == 0
 }
 
 /// Object-safe credential backend. Implemented by `fmcp-store`'s
@@ -95,15 +129,12 @@ impl DbCredentialStore {
     }
 }
 
-fn now_rfc3339() -> String {
-    time::OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .expect("static rfc3339 format")
-}
-
 fn expires_at_from(expires_in: Option<Duration>) -> String {
-    let secs = expires_in.map_or(0, |d| d.as_secs());
-    let at = time::OffsetDateTime::now_utc() + time::Duration::seconds(secs as i64);
+    let secs = i64::try_from(expires_in.map_or(0, |d| d.as_secs())).unwrap_or(i64::MAX);
+    let now = time::OffsetDateTime::now_utc();
+    let at = now
+        .checked_add(time::Duration::seconds(secs))
+        .unwrap_or(now);
     at.format(&time::format_description::well_known::Rfc3339)
         .expect("static rfc3339 format")
 }
@@ -214,6 +245,12 @@ const PENDING_TTL: Duration = Duration::from_secs(10 * 60);
 struct PendingEntry {
     manager: AuthorizationManager,
     csrf: String,
+    /// sha256 hex of the CSRF `state` value; the raw state is never stored.
+    state_hash: String,
+    /// Admin that began the flow; completion is bound to this initiator.
+    admin_id: String,
+    /// Full provider authorize URL minted at begin time.
+    authorize_url: String,
     expires: std::time::Instant,
 }
 
@@ -236,33 +273,60 @@ impl PendingAuthRegistry {
         Self::default()
     }
 
-    async fn insert(&self, server_id: String, manager: AuthorizationManager, csrf: String) {
+    async fn insert(
+        &self,
+        server_id: String,
+        manager: AuthorizationManager,
+        csrf: String,
+        admin_id: String,
+        authorize_url: String,
+    ) {
+        let state_hash = sha256_hex(&csrf);
         let mut map = self.inner.lock().await;
         map.insert(
             server_id,
             PendingEntry {
                 manager,
                 csrf,
+                state_hash,
+                admin_id,
+                authorize_url,
                 expires: std::time::Instant::now() + PENDING_TTL,
             },
         );
     }
 
-    async fn take(&self, server_id: &str) -> Option<(AuthorizationManager, String)> {
+    /// Remove and return the pending manager ONLY when the incoming
+    /// state's hash constant-time-matches the stored hash. On mismatch
+    /// the pending entry is KEPT (a wrong/guessed state must not burn
+    /// the legitimate flow). Expired entries are pruned.
+    async fn take_if_state_matches(
+        &self,
+        server_id: &str,
+        incoming_state: &str,
+    ) -> Option<(AuthorizationManager, String)> {
+        let incoming_hash = sha256_hex(incoming_state);
         let mut map = self.inner.lock().await;
-        let entry = map.remove(server_id)?;
+        let entry = map.get(server_id)?;
         if entry.expires <= std::time::Instant::now() {
+            map.remove(server_id);
             return None;
         }
+        if !ct_eq(&incoming_hash, &entry.state_hash) {
+            return None;
+        }
+        let entry = map.remove(server_id)?;
         Some((entry.manager, entry.csrf))
     }
 
     /// Peek the pending `PendingAuth` for a server without consuming it.
+    /// Returns the FULL authorize URL minted at begin time.
     pub async fn pending_for(&self, server_id: &str) -> Option<PendingAuth> {
         let map = self.inner.lock().await;
         map.get(server_id).map(|e| PendingAuth {
-            authorize_url: String::new(),
+            authorize_url: e.authorize_url.clone(),
             csrf: e.csrf.clone(),
+            admin_id: e.admin_id.clone(),
         })
     }
 
@@ -341,9 +405,10 @@ impl OAuthFlow {
             pending,
             public_base_url,
             http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(30))
                 .build()
-                .expect("static reqwest client"),
+                .expect("static oauth http client"),
         }
     }
 
@@ -438,9 +503,12 @@ impl OAuthFlow {
 
     /// Begin authorization-code + PKCE. Returns the provider authorize URL
     /// (with `code_challenge_method=S256`) and the CSRF state to echo back.
+    /// `admin_id` is the authenticated admin initiating the flow; it is
+    /// stored with the pending entry.
     pub async fn begin_code_flow(
         &self,
         rec: &McpServerRecord,
+        admin_id: &str,
         server_id: &str,
     ) -> Result<PendingAuth, UpstreamError> {
         let callback = self.callback_url(server_id)?;
@@ -453,17 +521,28 @@ impl OAuthFlow {
             .map_err(map_auth_error)?;
         let csrf = extract_query_param(&url, "state").unwrap_or_default();
         self.pending
-            .insert(server_id.to_string(), manager, csrf.clone())
+            .insert(
+                server_id.to_string(),
+                manager,
+                csrf.clone(),
+                admin_id.to_string(),
+                url.clone(),
+            )
             .await;
         Ok(PendingAuth {
             authorize_url: url,
             csrf,
+            admin_id: admin_id.to_string(),
         })
     }
 
     /// Complete the code flow for `server_id`: verify the returned `state`
     /// against the pending CSRF secret, exchange `code` (PKCE verifier is
     /// consumed inside rmcp), persist via [`DbCredentialStore`].
+    ///
+    /// The pending entry is removed ONLY after the incoming state
+    /// constant-time-matches (by sha256 hash); a mismatch returns
+    /// `AuthRequired` and KEEPS the pending flow alive.
     pub async fn complete_code_flow(
         &self,
         pending: PendingAuth,
@@ -472,17 +551,17 @@ impl OAuthFlow {
         state: &str,
     ) -> Result<(), UpstreamError> {
         self.pending.prune_expired().await;
-        let (manager, expected_csrf) = self
+        // The handle's csrf (when present) must agree with the incoming
+        // state; the authoritative check is the stored-hash compare in
+        // `take_if_state_matches` below.
+        if !pending.csrf.is_empty() && !ct_eq(&sha256_hex(&pending.csrf), &sha256_hex(state)) {
+            return Err(UpstreamError::AuthRequired("oauth state mismatch".into()));
+        }
+        let (manager, _expected_csrf) = self
             .pending
-            .take(server_id)
+            .take_if_state_matches(server_id, state)
             .await
-            .ok_or_else(|| UpstreamError::AuthRequired("no pending oauth flow".into()))?;
-        if !pending.csrf.is_empty() && pending.csrf != expected_csrf {
-            return Err(UpstreamError::AuthRequired("oauth state mismatch".into()));
-        }
-        if state != expected_csrf {
-            return Err(UpstreamError::AuthRequired("oauth state mismatch".into()));
-        }
+            .ok_or_else(|| UpstreamError::AuthRequired("oauth state mismatch".into()))?;
         // rmcp's exchange_code_for_token also compares `state` against its
         // internal AuthorizationState secret and saves via CredentialStore.
         manager
@@ -518,7 +597,7 @@ impl OAuthFlow {
             .load(&rec.id)
             .await?
             .ok_or_else(|| UpstreamError::AuthRequired("no oauth credentials".into()))?;
-        if !creds.is_expired(&now_rfc3339()) {
+        if !creds.is_expired(&fmcp_core::datetime::now_rfc3339()) {
             return Ok(creds.access_token.clone());
         }
         self.refresh(rec).await

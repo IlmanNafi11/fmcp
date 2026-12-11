@@ -19,6 +19,7 @@ import {
 } from "../api/servers";
 import { blankForm, formFromServer, ServerForm } from "./views/ServerForm";
 import { ServerStatusBadge } from "./views/ServerStatusBadge";
+import { Modal } from "../components/Modal";
 
 /**
  * MCP Servers page (plan 04 Task 2): registry table with live supervisor
@@ -31,46 +32,6 @@ import { ServerStatusBadge } from "./views/ServerStatusBadge";
  * is stripped from the URL so a refresh doesn't re-announce it.
  */
 
-/** Modal shell: fixed overlay + centred panel; close on backdrop click. */
-function Modal({
-  title,
-  testId,
-  onClose,
-  children,
-}: {
-  title: string;
-  testId: string;
-  onClose: () => void;
-  children: React.ReactNode;
-}) {
-  return (
-    <div
-      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/40 p-4"
-      data-testid={testId}
-      onClick={onClose}
-    >
-      <div
-        role="dialog"
-        aria-label={title}
-        className="w-full max-w-2xl rounded-lg bg-white p-6 shadow-xl"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="mb-4 flex items-center justify-between">
-          <h2 className="text-lg font-semibold">{title}</h2>
-          <button
-            type="button"
-            data-testid={`${testId}-close`}
-            className="rounded-md border border-line px-2 py-1 text-sm hover:bg-black/5"
-            onClick={onClose}
-          >
-            Close
-          </button>
-        </div>
-        {children}
-      </div>
-    </div>
-  );
-}
 
 type FormMode =
   | { kind: "closed" }

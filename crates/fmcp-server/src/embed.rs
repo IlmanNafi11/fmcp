@@ -62,7 +62,34 @@ fn file_response(path: &str, file: &rust_embed::EmbeddedFile, immutable: bool) -
             "no-cache".parse().unwrap()
         },
     );
+    security_headers(&mut headers);
     (StatusCode::OK, headers, file.data.clone()).into_response()
+}
+
+/// Security headers for every embedded UI response.
+///
+/// CSP choice: `ui/index.html` loads only an external module script
+/// (`<script type="module" src="/src/main.tsx">`, Vite-built to
+/// `assets/*.js`) — no inline scripts — so `script-src 'self'` is safe.
+/// Styles need `'unsafe-inline'` for React inline `style=` attributes;
+/// images may be `data:` (avatars/icons). Everything else falls back
+/// to `default-src 'self'` (same-origin API included).
+fn security_headers(headers: &mut HeaderMap) {
+    headers.insert(
+        header::HeaderName::from_static("content-security-policy"),
+        "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'"
+            .parse()
+            .unwrap(),
+    );
+    headers.insert(
+        header::HeaderName::from_static("x-frame-options"),
+        "DENY".parse().unwrap(),
+    );
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
+    headers.insert(
+        header::HeaderName::from_static("referrer-policy"),
+        "no-referrer".parse().unwrap(),
+    );
 }
 
 /// Minimal extension → media type for Vite output. Hand-rolled like the

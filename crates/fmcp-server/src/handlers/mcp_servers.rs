@@ -26,6 +26,67 @@ use crate::api_error::ApiError;
 use crate::middleware::AuthedAdmin;
 use crate::state::AppState;
 
+pub mod oauth;
+
+pub use oauth::{oauth_authorize, oauth_callback};
+
+/// RFC3339 timestamp for `created_at`/`updated_at` (core batch:
+/// `fmcp_core::datetime::now_rfc3339`); kept as a local alias so handler
+/// bodies stay unchanged.
+pub(crate) fn now_rfc3339() -> Result<String, FmcpError> {
+    Ok(fmcp_core::datetime::now_rfc3339())
+}
+
+/// Host part of `url` (`scheme://host[:port]/…`), lowercased, port stripped.
+fn url_host(url: &str) -> Option<String> {
+    let authority = url.split_once("://")?.1;
+    let end = authority.find(['/', '?', '#']).unwrap_or(authority.len());
+    let authority = &authority[..end];
+    if authority.is_empty() {
+        return None;
+    }
+    let bare = match authority.rfind(']') {
+        Some(end) => authority[..=end].to_owned(),
+        None => authority.split(':').next().unwrap_or(authority).to_owned(),
+    };
+    Some(bare.trim().to_ascii_lowercase())
+}
+
+/// True for loopback hosts (`localhost`, `127.0.0.0/8`, `::1`).
+pub(crate) fn is_loopback_host_of(url: &str) -> bool {
+    let Some(host) = url_host(url) else {
+        return false;
+    };
+    if host == "localhost" || host == "[::1]" || host == "::1" {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// OAuth upstream URLs must not ride plain `http://` to a non-loopback
+/// host: bearer tokens and the authorization-code exchange would cross
+/// the wire unencrypted. Local development (`http://127.0.0.1:…`,
+/// `http://localhost:…`) stays allowed.
+fn validate_oauth_url(url: Option<&str>, auth_mode: AuthMode) -> Result<(), ApiError> {
+    if !matches!(
+        auth_mode,
+        AuthMode::OAuth2ClientCredentials | AuthMode::OAuth2Code
+    ) {
+        return Ok(());
+    }
+    let Some(url) = url.filter(|u| !u.trim().is_empty()) else {
+        return Ok(());
+    };
+    if url.starts_with("http://") && !is_loopback_host_of(url) {
+        return Err(validation(
+            "url",
+            "oauth2 upstream must use https (http allowed only on loopback hosts)",
+        ));
+    }
+    Ok(())
+}
+
 /// Wire shape of `POST`/`PUT` bodies: `{ slug, name, transport, url?,
 /// command?, args?, env?, auth_mode, auth, enabled? }`. Secret-bearing
 /// values ride in `auth` (`AuthConfig`); absent on PUT = unchanged.
@@ -53,12 +114,6 @@ pub struct ServerView {
     #[serde(flatten)]
     pub summary: McpServerSummary,
     pub status: fmcp_mcp::types::ServerStatus,
-}
-
-pub(crate) fn now_rfc3339() -> Result<String, FmcpError> {
-    time::OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .map_err(|e| FmcpError::Internal(format!("timestamp formatting failed: {e}")))
 }
 
 fn validation(field: &str, reason: &str) -> ApiError {
@@ -278,6 +333,7 @@ pub async fn create(
     let auth = input.auth.clone().unwrap_or_default();
     validate_wiring(&input, transport)?;
     validate_auth(&state, auth_mode, &auth)?;
+    validate_oauth_url(input.url.as_ref().and_then(|u| u.as_deref()), auth_mode)?;
 
     let now = now_rfc3339()?;
     let rec = McpServerRecord {
@@ -374,6 +430,7 @@ pub async fn update(
     };
     validate_wiring(&wiring_input, transport)?;
     validate_auth(&state, auth_mode, &auth)?;
+    validate_oauth_url(url.as_deref(), auth_mode)?;
 
     let now = now_rfc3339()?;
     let rec = McpServerRecord {
@@ -453,7 +510,16 @@ pub async fn test_connection(
         return Err(validation("enabled", "server is disabled"));
     }
     // Force reconnect so the probe uses the current stored config.
-    let _ = state.upstreams.reconnect_now(&id).await;
+    // A supervisor failure is reported in-band (`reconnect_error`,
+    // stable client code only — never the raw detail) instead of being
+    // swallowed: the status/tools snapshot below would otherwise claim
+    // a healthy probe for a server that never reconnected.
+    let reconnect_error = state
+        .upstreams
+        .reconnect_now(&id)
+        .await
+        .err()
+        .map(|e| e.client_code().to_owned());
     let conn_status = state.upstreams.status(&id);
     // Wait briefly for the supervisor to reach a terminal-ish state.
     let mut status = conn_status;
@@ -473,9 +539,11 @@ pub async fn test_connection(
         fmcp_mcp::types::ServerStatus::Connected { tools, .. } => *tools,
         _ => 0,
     });
-    Ok(Json(
-        serde_json::json!({ "status": status, "tools": tools }),
-    ))
+    Ok(Json(serde_json::json!({
+        "status": status,
+        "tools": tools,
+        "reconnect_error": reconnect_error,
+    })))
 }
 
 /// `GET /:id/tools` — layer-1 tool cache snapshot.
@@ -495,72 +563,6 @@ pub async fn tools(
             "tool snapshot for mcp server {id}"
         )))),
     }
-}
-
-/// `POST /:id/oauth/authorize` → `{ authorize_url }`.
-pub async fn oauth_authorize(
-    State(state): State<AppState>,
-    _admin: AuthedAdmin,
-    Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let rec = repo(&state)
-        .get(&id)
-        .await?
-        .ok_or_else(|| ApiError::from(FmcpError::NotFound(format!("mcp server {id}"))))?;
-    if rec.auth_config.oauth2.is_none() {
-        return Err(validation("auth_mode", "server is not oauth2"));
-    }
-    let pending = state
-        .oauth_flow()
-        .begin_code_flow(&rec, &id)
-        .await
-        .map_err(FmcpError::from)?;
-    Ok(Json(
-        serde_json::json!({ "authorize_url": pending.authorize_url }),
-    ))
-}
-
-/// `GET /:id/oauth/callback?code=&state=` → 302 to the UI.
-pub async fn oauth_callback(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
-) -> Result<Response, ApiError> {
-    let query = raw_query.unwrap_or_default();
-    let mut code = None;
-    let mut flow_state = None;
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            match k {
-                "code" => code = Some(v.to_owned()),
-                "state" => flow_state = Some(v.to_owned()),
-                _ => {}
-            }
-        }
-    }
-    let code = code.ok_or_else(|| validation("code", "required"))?;
-    let flow_state = flow_state.ok_or_else(|| validation("state", "required"))?;
-    let rec = repo(&state)
-        .get(&id)
-        .await?
-        .ok_or_else(|| ApiError::from(FmcpError::NotFound(format!("mcp server {id}"))))?;
-    let pending = state
-        .oauth_flow()
-        .pending_for(&id)
-        .await
-        .ok_or_else(|| validation("state", "no pending flow"))?;
-    state
-        .oauth_flow()
-        .complete_code_flow(pending, &id, &code, &flow_state)
-        .await
-        .map_err(FmcpError::from)?;
-    let _ = rec;
-    // Back to the servers page; the UI refetches and sees the new status.
-    Ok((
-        StatusCode::FOUND,
-        [("Location", "/workspace/servers?reauth=ok")],
-    )
-        .into_response())
 }
 
 #[cfg(test)]
@@ -596,5 +598,49 @@ mod tests {
     fn http_requires_url() {
         let input = wiring_input(Transport::StreamableHttp, None, None);
         assert!(validate_wiring(&input, Transport::StreamableHttp).is_err());
+    }
+
+    #[test]
+    fn oauth_http_non_loopback_rejected() {
+        assert!(
+            validate_oauth_url(Some("http://mcp.example.com/mcp"), AuthMode::OAuth2Code).is_err()
+        );
+        assert!(
+            validate_oauth_url(
+                Some("http://203.0.113.10/mcp"),
+                AuthMode::OAuth2ClientCredentials
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn oauth_https_and_http_loopback_allowed() {
+        assert!(
+            validate_oauth_url(Some("https://mcp.example.com/mcp"), AuthMode::OAuth2Code).is_ok()
+        );
+        assert!(
+            validate_oauth_url(Some("http://127.0.0.1:8080/mcp"), AuthMode::OAuth2Code).is_ok()
+        );
+        assert!(
+            validate_oauth_url(
+                Some("http://localhost:8080/mcp"),
+                AuthMode::OAuth2ClientCredentials
+            )
+            .is_ok()
+        );
+        // Non-oauth modes are untouched.
+        assert!(validate_oauth_url(Some("http://mcp.example.com/mcp"), AuthMode::None).is_ok());
+        assert!(validate_oauth_url(Some("http://mcp.example.com/mcp"), AuthMode::ApiKey).is_ok());
+    }
+
+    #[test]
+    fn loopback_host_detection() {
+        assert!(is_loopback_host_of("http://127.0.0.1:9/mcp"));
+        assert!(is_loopback_host_of("http://127.1.2.3/mcp"));
+        assert!(is_loopback_host_of("http://[::1]:8080/mcp"));
+        assert!(is_loopback_host_of("https://LOCALHOST/mcp"));
+        assert!(!is_loopback_host_of("https://example.com/mcp"));
+        assert!(!is_loopback_host_of("https://10.0.0.5/mcp"));
     }
 }

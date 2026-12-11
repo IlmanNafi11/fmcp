@@ -1,15 +1,18 @@
-//! Session-cookie auth and the client-ip extractor.
+//! Session-cookie auth, the client-ip extractor, and the admin-API
+//! Host/Origin guard.
 //!
 //! Any handler that takes `AuthedAdmin` is behind session auth; extraction
 //! failures become a 401 with the same wire body for every cause (missing,
 //! unknown, or expired session), so responses never reveal which one it was.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
-use axum::extract::{ConnectInfo, FromRequestParts};
+use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
 use axum::http::StatusCode;
-use axum::http::header;
+use axum::http::header::{self, HOST, ORIGIN};
 use axum::http::request::Parts;
+use axum::middleware::Next;
+use axum::response::Response;
 use fmcp_core::error::FmcpError;
 
 use crate::api_error::ApiError;
@@ -92,6 +95,121 @@ pub fn invalid_api_key() -> ApiError {
     )
 }
 
+/// The single 403 body for Host/Origin guard rejections.
+pub fn forbidden_host() -> ApiError {
+    ApiError::new(StatusCode::FORBIDDEN, "forbidden", "Forbidden.")
+}
+
+/// Strip `:port` (and IPv6 brackets' port) and lowercase a `Host`-style
+/// authority. Returns the bare host: `example.com`, `127.0.0.1`, or
+/// `[::1]` for bracketed IPv6.
+pub(crate) fn bare_host(host: &str) -> String {
+    let host = host.trim().to_ascii_lowercase();
+    match host.rfind(']') {
+        Some(end) => host[..=end].to_owned(),
+        None => host.split(':').next().unwrap_or(&host).to_owned(),
+    }
+}
+
+/// Shared Host allowlist (DNS-rebinding guard, RUSTSEC-2026-0189 style):
+/// loopback names/IPs and the configured listen IP are accepted (any
+/// port). When the listener is unspecified (`0.0.0.0`/`::`, e.g. Docker)
+/// any IP-literal host is accepted (container-IP access) while DNS names
+/// stay rejected; front such deployments with a validating proxy.
+pub(crate) fn host_str_allowed(listen_ip: IpAddr, host: &str) -> bool {
+    let bare = bare_host(host);
+    if bare.is_empty() {
+        return false;
+    }
+    if bare == "localhost" || bare == "127.0.0.1" || bare == "[::1]" || bare == "::1" {
+        return true;
+    }
+    if listen_ip.is_unspecified() {
+        return bare.parse::<IpAddr>().is_ok() || bare.starts_with('[');
+    }
+    bare == listen_ip.to_string() || bare == format!("[{listen_ip}]")
+}
+
+/// Host authority (`host[:port]`) from an `Origin` header value.
+fn origin_host(origin: &str) -> Option<String> {
+    let authority = origin
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(origin);
+    let end = authority.find(['/', '?', '#']).unwrap_or(authority.len());
+    let authority = &authority[..end];
+    (!authority.is_empty()).then(|| authority.to_owned())
+}
+
+/// Host/Origin guard for the admin API (`/api/*`).
+///
+/// - `Host` present and not on the allowlist → 403. `Host` absent → allow
+///   (non-browser clients and `oneshot` tests send none; browsers always
+///   send `Host`, so the check still stops DNS-rebinding in practice).
+/// - Mutating methods (`POST`/`PUT`/`PATCH`/`DELETE`) with an `Origin`
+///   header: the origin host must equal the request `Host` host or pass
+///   the same allowlist, else 403. No `Origin` → allow (curl/native).
+/// - Skips `/health` and the `/mcp` nest (which has its own guard).
+pub async fn admin_host_origin_guard(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let path = req.uri().path();
+    if path == "/health" || path == "/mcp" || path.starts_with("/mcp/") {
+        return Ok(next.run(req).await);
+    }
+    let listen_ip = state.cfg.http_listen.ip();
+    let request_host = req
+        .headers()
+        .get(HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|h| !h.is_empty());
+    if let Some(host) = request_host
+        && !host_str_allowed(listen_ip, host)
+    {
+        return Err(forbidden_host());
+    }
+    let mutating = matches!(
+        *req.method(),
+        axum::http::Method::POST
+            | axum::http::Method::PUT
+            | axum::http::Method::PATCH
+            | axum::http::Method::DELETE
+    );
+    if mutating && let Some(origin) = req.headers().get(ORIGIN).and_then(|v| v.to_str().ok()) {
+        let oh = origin_host(origin.trim());
+        let ok = match (&oh, request_host) {
+            (Some(o), Some(rh)) if bare_host(o) == bare_host(rh) => true,
+            (Some(o), _) => host_str_allowed(listen_ip, o),
+            (None, _) => false,
+        };
+        if !ok {
+            return Err(forbidden_host());
+        }
+    }
+    Ok(next.run(req).await)
+}
+
+/// Resolve the admin from the session cookie, if any. Used by the OAuth
+/// callback to compare the caller against the flow initiator without
+/// turning a missing/invalid cookie into a bare 401 (the callback body
+/// stays the generic 403 either way).
+pub async fn resolve_admin_from_cookie(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+) -> Option<AuthedAdmin> {
+    let session_id = session_cookie(headers)?;
+    match state.auth.session_admin(&session_id).await {
+        Ok(admin) => Some(AuthedAdmin {
+            id: admin.id,
+            email: admin.email,
+        }),
+        Err(_) => None,
+    }
+}
+
 /// Virtual key resolved from `Authorization: Bearer <token>` or
 /// `x-api-key: <token>`. Both headers present with different values is a
 /// 401; every failure cause shares the identical `invalid_api_key` body.
@@ -160,5 +278,55 @@ mod tests {
         assert!(session_cookie(&headers(&[("cookie", "theme=dark")])).is_none());
         assert!(session_cookie(&headers(&[("cookie", "fmcp_session=")])).is_none());
         assert!(session_cookie(&HeaderMap::new()).is_none());
+    }
+
+    fn listen(ip: &str) -> IpAddr {
+        ip.parse().unwrap()
+    }
+
+    #[test]
+    fn host_str_allowed_loopback_and_listen_ip() {
+        let loopback = listen("127.0.0.1");
+        assert!(host_str_allowed(loopback, "localhost"));
+        assert!(host_str_allowed(loopback, "localhost:4321"));
+        assert!(host_str_allowed(loopback, "127.0.0.1:8080"));
+        assert!(host_str_allowed(loopback, "[::1]:8080"));
+        assert!(!host_str_allowed(loopback, "evil.example.com"));
+        assert!(!host_str_allowed(loopback, "evil.example.com:8080"));
+        assert!(!host_str_allowed(loopback, ""));
+        // Configured listen IP is allowed on any port.
+        let custom = listen("192.168.1.50");
+        assert!(host_str_allowed(custom, "192.168.1.50:9999"));
+        assert!(!host_str_allowed(custom, "192.168.1.51"));
+    }
+
+    #[test]
+    fn host_str_allowed_unspecified_listen_accepts_ip_literals_only() {
+        let unspecified = listen("0.0.0.0");
+        assert!(host_str_allowed(unspecified, "172.18.0.5:8080"));
+        assert!(host_str_allowed(unspecified, "[fd00::1]:8080"));
+        assert!(!host_str_allowed(unspecified, "evil.example.com"));
+    }
+
+    #[test]
+    fn bare_host_strips_port_and_lowercases() {
+        assert_eq!(bare_host("LOCALHOST:3000"), "localhost");
+        assert_eq!(bare_host("127.0.0.1:8080"), "127.0.0.1");
+        assert_eq!(bare_host("[::1]:8080"), "[::1]");
+        assert_eq!(bare_host("example.com"), "example.com");
+    }
+
+    #[test]
+    fn origin_host_extracts_authority() {
+        assert_eq!(
+            origin_host("https://evil.example.com:8443/path").as_deref(),
+            Some("evil.example.com:8443")
+        );
+        assert_eq!(
+            origin_host("http://localhost:4321").as_deref(),
+            Some("localhost:4321")
+        );
+        assert!(origin_host("").is_none());
+        assert!(origin_host("https://").is_none());
     }
 }

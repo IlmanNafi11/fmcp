@@ -345,9 +345,11 @@ async fn status_transitions_connect_and_reconnect() {
         mgr.status("srv-1")
     );
 
-    // Kill the upstream: within backoff base + ε the supervisor notices and
-    // flips to Reconnecting.
+    // Kill the upstream and ask for an immediate reconnect (the 30 s
+    // health ping is the spec'd dead-upstream detector; this test drives
+    // the reconnect path directly instead of waiting out the ping).
     up.stop();
+    mgr.reconnect_now("srv-1").await.expect("reconnect request");
     assert!(
         wait_for(Duration::from_secs(3), || {
             matches!(mgr.status("srv-1"), Some(ServerStatus::Reconnecting { .. }))
@@ -426,8 +428,9 @@ async fn tools_served_from_cache_while_down() {
     assert!(fresh.tools.iter().any(|t| t.name == "echo"));
 
     up.stop();
+    mgr.reconnect_now("srv-1").await.expect("reconnect request");
     assert!(
-        wait_for(Duration::from_secs(3), || {
+        wait_for(Duration::from_secs(10), || {
             matches!(mgr.status("srv-1"), Some(ServerStatus::Reconnecting { .. }))
         })
         .await
@@ -634,6 +637,7 @@ async fn manager_emits_lifecycle_events_to_sink() {
     );
 
     up.stop();
+    mgr.reconnect_now("srv-1").await.expect("reconnect request");
     assert!(
         wait_for(Duration::from_secs(10), || has("reconnect")).await,
         "no reconnect event after upstream stop: {:?}",

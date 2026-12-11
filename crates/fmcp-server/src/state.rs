@@ -210,8 +210,8 @@ mod tests {
             AppStateBuilder::new().build(),
             Err(FmcpError::Config(_))
         ));
-        let store = store(&dir).await;
         let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());
+        let store = store(&dir).await;
         let cfg = Arc::new(Config::from_parts(None, &[]).unwrap());
         let state = AppStateBuilder::new()
             .store(store)
@@ -225,9 +225,11 @@ mod tests {
     #[tokio::test]
     async fn explicit_session_ttl_is_used() {
         let dir = tempfile::tempdir().unwrap();
+        let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());
+        let store = store(&dir).await;
         let state = AppStateBuilder::new()
-            .store(store(&dir).await)
-            .crypto(Arc::new(Crypto::resolve(None, dir.path()).unwrap()))
+            .store(store)
+            .crypto(crypto)
             .config(Arc::new(Config::from_parts(None, &[]).unwrap()))
             .session_ttl(Duration::from_secs(60))
             .build()

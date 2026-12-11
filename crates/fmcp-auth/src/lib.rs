@@ -12,7 +12,7 @@ use fmcp_store::{AdminUser, Store};
 
 pub use throttle::{LoginThrottle, ThrottleKey};
 
-const MIN_PASSWORD_LEN: usize = 8;
+const MIN_PASSWORD_LEN: usize = 12;
 
 /// Admin authentication over the store; owns no request state.
 pub struct AuthService {
@@ -68,7 +68,7 @@ impl AuthService {
     }
 
     pub async fn logout(&self, session_id: &str) -> Result<(), FmcpError> {
-        self.store.delete_session(session_id).await
+        session::delete(&self.store, session_id).await
     }
 }
 
@@ -90,23 +90,30 @@ mod tests {
     async fn create_admin_validates_email_and_password() {
         let (_dir, _store, auth) = setup(Duration::from_secs(3600)).await;
         assert!(matches!(
-            auth.create_admin("nope", "password123").await,
+            auth.create_admin("nope", "password1234").await,
             Err(FmcpError::Config(_))
         ));
         assert!(matches!(
             auth.create_admin("a@b.c", "short").await,
             Err(FmcpError::Config(_))
         ));
-        auth.create_admin("A@B.C", "password123").await.unwrap();
+        assert!(
+            matches!(
+                auth.create_admin("a@b.c", "password123").await,
+                Err(FmcpError::Config(_))
+            ),
+            "11 chars must be rejected by the 12-char minimum"
+        );
+        auth.create_admin("A@B.C", "password1234").await.unwrap();
         assert_eq!(auth.admin_count().await.unwrap(), 1);
     }
 
     #[tokio::test]
     async fn duplicate_admin_email_is_conflict() {
         let (_dir, _store, auth) = setup(Duration::from_secs(3600)).await;
-        auth.create_admin("a@b.c", "password123").await.unwrap();
+        auth.create_admin("a@b.c", "password1234").await.unwrap();
         assert!(matches!(
-            auth.create_admin("A@b.c", "password123").await,
+            auth.create_admin("A@b.c", "password1234").await,
             Err(FmcpError::Conflict(_))
         ));
     }
@@ -114,9 +121,9 @@ mod tests {
     #[tokio::test]
     async fn login_creates_session_and_logout_invalidates_it() {
         let (_dir, _store, auth) = setup(Duration::from_secs(3600)).await;
-        auth.create_admin("a@b.c", "password123").await.unwrap();
+        auth.create_admin("a@b.c", "password1234").await.unwrap();
 
-        let session_id = auth.login("A@B.C", "password123").await.unwrap();
+        let session_id = auth.login("A@B.C", "password1234").await.unwrap();
         let admin = auth.session_admin(&session_id).await.unwrap();
         assert_eq!(admin.email, "a@b.c");
 
@@ -130,7 +137,7 @@ mod tests {
     #[tokio::test]
     async fn wrong_password_and_unknown_email_share_one_error() {
         let (_dir, _store, auth) = setup(Duration::from_secs(3600)).await;
-        auth.create_admin("a@b.c", "password123").await.unwrap();
+        auth.create_admin("a@b.c", "password1234").await.unwrap();
 
         let wrong = auth.login("a@b.c", "not-the-password").await.unwrap_err();
         let unknown = auth
@@ -144,11 +151,11 @@ mod tests {
     #[tokio::test]
     async fn expired_session_is_rejected_and_deleted() {
         let (_dir, store, auth) = setup(Duration::from_secs(3600)).await;
-        auth.create_admin("a@b.c", "password123").await.unwrap();
+        auth.create_admin("a@b.c", "password1234").await.unwrap();
         let admin = store.get_admin_by_email("a@b.c").await.unwrap().unwrap();
         store
             .insert_session(&Session {
-                id: "expired-session".into(),
+                id: fmcp_core::crypto::sha256_hex("expired-session"),
                 admin_id: admin.id,
                 expires_at: "2000-01-01T00:00:00Z".into(),
             })
@@ -161,7 +168,7 @@ mod tests {
         ));
         assert!(
             store
-                .get_session("expired-session")
+                .get_session(&fmcp_core::crypto::sha256_hex("expired-session"))
                 .await
                 .unwrap()
                 .is_none()
@@ -189,11 +196,11 @@ mod tests {
     #[tokio::test]
     async fn corrupt_session_expiry_is_storage_error() {
         let (_dir, store, auth) = setup(Duration::from_secs(3600)).await;
-        auth.create_admin("a@b.c", "password123").await.unwrap();
+        auth.create_admin("a@b.c", "password1234").await.unwrap();
         let admin = store.get_admin_by_email("a@b.c").await.unwrap().unwrap();
         store
             .insert_session(&Session {
-                id: "corrupt".into(),
+                id: fmcp_core::crypto::sha256_hex("corrupt"),
                 admin_id: admin.id,
                 expires_at: "not-a-timestamp".into(),
             })
@@ -210,9 +217,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("fmcp.sqlite")).await.unwrap();
         let auth = AuthService::new(store, Duration::MAX);
-        auth.create_admin("a@b.c", "password123").await.unwrap();
+        auth.create_admin("a@b.c", "password1234").await.unwrap();
         assert!(matches!(
-            auth.login("a@b.c", "password123").await,
+            auth.login("a@b.c", "password1234").await,
             Err(FmcpError::Config(_))
         ));
     }

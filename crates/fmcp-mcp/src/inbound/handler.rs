@@ -35,11 +35,14 @@ pub struct SessionRelay {
 }
 
 struct SessionRelayInner {
+    /// Stable per-session id (UUID); keys the manager's layer-2 session
+    /// table and is deregistered on `close()`.
+    id: String,
     /// server_id → live layer-2 session (shared; closed on drop).
     peers: Mutex<HashMap<String, Arc<UpstreamConnection>>>,
     /// inbound request id (string form) → owning upstream server id.
     request_server: Mutex<HashMap<String, String>>,
-    /// Inbound client peer, installed at `initialize` (T19 relay).
+    /// inbound client peer, installed at `initialize` (T19 relay).
     client_peer: Mutex<Option<Peer<RoleServer>>>,
     /// Resolved scope for this session (set at `initialize`).
     scope: Mutex<Option<super::ResolvedScope>>,
@@ -51,12 +54,67 @@ struct SessionRelayInner {
     /// Forwarded progress from upstreams must carry one of these tokens:
     /// never remapped, dropped when unknown (T19).
     progress_tokens: Mutex<HashMap<String, serde_json::Value>>,
+    /// Cached assembled visible view, keyed by a fingerprint of
+    /// (scope grants/rules, per-server status + snapshot fetched_at).
+    /// Reused while the fingerprint matches; recomputed otherwise.
+    view_cache: Mutex<Option<(String, Vec<ExposedTool>)>>,
+}
+
+/// Map one JSON-own outcome content block back to an rmcp `Content`.
+/// Unknown/malformed shapes degrade to a text block carrying the JSON.
+pub(crate) fn content_from_json(v: &serde_json::Value) -> Content {
+    use rmcp::model::{RawContent, ResourceContents};
+    let ty = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    let text_of = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_owned();
+    match ty {
+        "text" => Content::text(text_of("text")),
+        "image" => Content::image(text_of("data"), text_of("mimeType")),
+        "audio" => {
+            let raw = rmcp::model::RawAudioContent {
+                data: text_of("data"),
+                mime_type: text_of("mimeType"),
+            };
+            Content {
+                raw: RawContent::Audio(raw),
+                annotations: annotations_of(v),
+            }
+        }
+        "resource" => {
+            let resource = v
+                .get("resource")
+                .and_then(|r| serde_json::from_value::<ResourceContents>(r.clone()).ok());
+            match resource {
+                Some(resource) => Content {
+                    raw: RawContent::Resource(rmcp::model::RawEmbeddedResource {
+                        meta: None,
+                        resource,
+                    }),
+                    annotations: annotations_of(v),
+                },
+                None => Content::text(v.to_string()),
+            }
+        }
+        "resource_link" => match serde_json::from_value::<rmcp::model::RawResource>(v.clone()) {
+            Ok(link) => Content {
+                raw: RawContent::ResourceLink(link),
+                annotations: annotations_of(v),
+            },
+            Err(_) => Content::text(v.to_string()),
+        },
+        _ => Content::text(v.to_string()),
+    }
+}
+
+fn annotations_of(v: &serde_json::Value) -> Option<rmcp::model::Annotations> {
+    v.get("annotations")
+        .and_then(|a| serde_json::from_value(a.clone()).ok())
 }
 
 impl SessionRelay {
     fn new(sessions_active: Option<Arc<std::sync::atomic::AtomicUsize>>) -> Self {
         Self {
             inner: Arc::new(SessionRelayInner {
+                id: uuid::Uuid::new_v4().to_string(),
                 peers: Mutex::new(HashMap::new()),
                 request_server: Mutex::new(HashMap::new()),
                 client_peer: Mutex::new(None),
@@ -64,6 +122,7 @@ impl SessionRelay {
                 sessions_active,
                 marked: std::sync::atomic::AtomicBool::new(false),
                 progress_tokens: Mutex::new(HashMap::new()),
+                view_cache: Mutex::new(None),
             }),
         }
     }
@@ -212,7 +271,14 @@ where
 
     /// Assemble the currently visible tools. Reads only the layer-1
     /// cache; servers without a snapshot contribute nothing.
-    async fn visible(&self) -> Vec<ExposedTool> {
+    ///
+    /// Servers that are `Disabled`/`NeedsReauth` or `!enabled` are
+    /// excluded entirely; `Disconnected`/`Reconnecting`/`Failed` keep
+    /// serving their cached snapshot stale (SPEC failure semantics).
+    /// A DB error propagates (mapped via `client_rpc_error` by callers)
+    /// instead of silently degrading to an empty/-32601 view; an unknown
+    /// server (`Ok(None)`) contributes nothing.
+    async fn visible(&self) -> Result<Vec<ExposedTool>, UpstreamError> {
         // Session scope (resolved at initialize) wins; static deps scope
         // is the fallback for direct-construction tests.
         let session_scope = self.relay.scope().await;
@@ -234,11 +300,30 @@ where
             }
         }
         let mut upstreams: Vec<UpstreamTools> = Vec::new();
+        let mut fingerprint = format!("{grants:?}|{rules:?}|slug={is_slug}");
         for id in &ids {
-            let Some(rec) = self.deps.upstreams.record(id).await else {
-                continue;
+            let rec = match self.deps.upstreams.record_result(id).await {
+                Ok(Some(rec)) => rec,
+                Ok(None) => continue,
+                Err(e) => return Err(UpstreamError::Config(e.to_string())),
             };
-            let tools = match self.deps.upstreams.tools(id) {
+            let status = self.deps.upstreams.status(id);
+            fingerprint.push_str(&format!("|{id}:{status:?}"));
+            if !rec.enabled
+                || matches!(
+                    status,
+                    Some(crate::types::ServerStatus::Disabled)
+                        | Some(crate::types::ServerStatus::NeedsReauth)
+                )
+            {
+                continue;
+            }
+            let snap = self.deps.upstreams.tools(id);
+            fingerprint.push_str(&match &snap {
+                Some(s) => format!(":{}", s.fetched_at),
+                None => ":none".to_string(),
+            });
+            let tools = match snap {
                 Some(snap) => snap
                     .tools
                     .into_iter()
@@ -258,14 +343,24 @@ where
             });
         }
 
+        {
+            let cache = self.relay.inner.view_cache.lock().await;
+            if let Some((stamp, view)) = cache.as_ref()
+                && stamp == &fingerprint
+            {
+                return Ok(view.clone());
+            }
+        }
         let all = visible_tools(&grants, &rules, &upstreams);
-        if is_slug {
+        let filtered = if is_slug {
             all.into_iter()
                 .filter(|t| matches!(t.source, ToolSource::Vmcp(_, _, _)))
                 .collect()
         } else {
             all
-        }
+        };
+        *self.relay.inner.view_cache.lock().await = Some((fingerprint, filtered.clone()));
+        Ok(filtered)
     }
 
     /// Live layer-2 session for `server_id`, opened lazily and reused
@@ -290,31 +385,49 @@ where
             .session(&self.session_id(), server_id, relay_client)
             .await?;
         let conn = Arc::new(conn);
-        let mut peers = self.relay.inner.peers.lock().await;
-        match peers.entry(server_id.to_owned()) {
-            std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert(conn.clone());
-                Ok(conn)
-            }
-            std::collections::hash_map::Entry::Occupied(mut e) => {
-                let existing = e.get().clone();
-                if !existing.is_transport_closed() {
-                    Ok(existing)
-                } else {
+        let winner: Arc<UpstreamConnection>;
+        let loser: Option<Arc<UpstreamConnection>>;
+        {
+            let mut peers = self.relay.inner.peers.lock().await;
+            match peers.entry(server_id.to_owned()) {
+                std::collections::hash_map::Entry::Vacant(e) => {
                     e.insert(conn.clone());
-                    Ok(conn)
+                    winner = conn.clone();
+                    loser = None;
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    let existing = e.get().clone();
+                    if !existing.is_transport_closed() {
+                        // Live existing session wins; our fresh conn loses
+                        // and is closed AFTER the peers lock is dropped.
+                        winner = existing;
+                        loser = Some(conn.clone());
+                    } else {
+                        e.insert(conn.clone());
+                        winner = conn.clone();
+                        loser = Some(existing);
+                    }
                 }
             }
         }
+        if let Some(loser) = loser {
+            loser.kill_child().await;
+        }
+        Ok(winner)
     }
 
     fn session_id(&self) -> String {
-        format!("inbound-{:p}", Arc::as_ptr(&self.relay.inner))
+        self.relay.inner.id.clone()
     }
 
-    /// Close every layer-2 session (called when the transport ends).
+    /// Close every layer-2 session (called when the transport ends) and
+    /// deregister this session from the manager's session table.
     pub async fn close(&self) {
         self.relay.close_all().await;
+        self.deps
+            .upstreams
+            .deregister_session(&self.session_id())
+            .await;
     }
 }
 
@@ -371,6 +484,7 @@ where
         let tools: Vec<Tool> = self
             .visible()
             .await
+            .map_err(|e| client_rpc_error(&e))?
             .into_iter()
             .map(|t| {
                 let schema: JsonObject = match &t.tool_def.input_schema {
@@ -398,8 +512,11 @@ where
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let exposed = request.name.as_ref();
-        let visible = self.visible().await;
-        let Some(tool) = visible.iter().find(|t| t.exposed_name == exposed) else {
+        let visible_tools_list = self.visible().await.map_err(|e| client_rpc_error(&e))?;
+        let Some(tool) = visible_tools_list
+            .iter()
+            .find(|t| t.exposed_name == exposed)
+        else {
             return Err(ErrorData::method_not_found::<
                 rmcp::model::CallToolRequestMethod,
             >());
@@ -448,17 +565,7 @@ where
             sink.forget_progress_token(value);
         }
         let outcome = result.map_err(|e| client_rpc_error(&e))?;
-        let content: Vec<Content> = outcome
-            .content
-            .into_iter()
-            .map(|v| {
-                if let Some(s) = v.get("text").and_then(|t| t.as_str()) {
-                    Content::text(s.to_owned())
-                } else {
-                    Content::text(v.to_string())
-                }
-            })
-            .collect();
+        let content: Vec<Content> = outcome.content.iter().map(content_from_json).collect();
         Ok(CallToolResult {
             content,
             structured_content: outcome.structured,
@@ -474,8 +581,10 @@ where
     ) {
         let rid = notification.request_id.to_string();
         if let Some(server_id) = self.relay.server_for_request(&rid).await {
-            let peers = self.relay.inner.peers.lock().await;
-            if let Some(conn) = peers.get(&server_id) {
+            // Clone the connection out, drop the peers guard, THEN await
+            // the upstream notification (never await under the lock).
+            let conn = self.relay.session_for(&server_id).await;
+            if let Some(conn) = conn {
                 let _ = conn
                     .relay()
                     .notify_cancelled(
@@ -502,5 +611,69 @@ where
             progress = notification.progress,
             "client progress notification"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rmcp::model::RawContent;
+
+    #[test]
+    fn image_content_roundtrips_connect_to_handler() {
+        // connect-side shape
+        let outcome = crate::connect::call_outcome_from_rmcp(rmcp::model::CallToolResult {
+            content: vec![Content::image("aGVsbG8=", "image/png")],
+            structured_content: None,
+            is_error: Some(false),
+            meta: None,
+        });
+        assert_eq!(outcome.content.len(), 1);
+        // handler-side mapping back
+        let back = content_from_json(&outcome.content[0]);
+        match &back.raw {
+            RawContent::Image(img) => {
+                assert_eq!(img.data, "aGVsbG8=");
+                assert_eq!(img.mime_type, "image/png");
+            }
+            other => panic!("expected image content, got {other:?}"),
+        }
+        let wire = serde_json::to_value(&back).unwrap();
+        assert_eq!(wire["type"], "image");
+        assert_eq!(wire["data"], "aGVsbG8=");
+        assert_eq!(wire["mimeType"], "image/png");
+    }
+
+    #[test]
+    fn text_and_unknown_content_fallbacks() {
+        let back = content_from_json(&serde_json::json!({"type": "text", "text": "hi"}));
+        assert_eq!(serde_json::to_value(&back).unwrap()["text"], "hi");
+        let unknown = content_from_json(&serde_json::json!({"type": "mystery", "x": 1}));
+        match &unknown.raw {
+            RawContent::Text(t) => assert!(t.text.contains("mystery"), "{}", t.text),
+            other => panic!("expected text fallback, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resource_and_audio_content_roundtrip() {
+        let audio = content_from_json(
+            &serde_json::json!({"type": "audio", "data": "AA==", "mimeType": "audio/wav"}),
+        );
+        assert!(matches!(audio.raw, RawContent::Audio(_)), "{audio:?}");
+        let res = content_from_json(&serde_json::json!({
+            "type": "resource",
+            "resource": {"uri": "file:///a.txt", "text": "hello", "mimeType": "text/plain"}
+        }));
+        match &res.raw {
+            RawContent::Resource(r) => match &r.resource {
+                rmcp::model::ResourceContents::TextResourceContents { uri, text, .. } => {
+                    assert_eq!(uri, "file:///a.txt");
+                    assert_eq!(text, "hello");
+                }
+                other => panic!("expected text resource, got {other:?}"),
+            },
+            other => panic!("expected resource content, got {other:?}"),
+        }
     }
 }

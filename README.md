@@ -44,6 +44,45 @@ direct_fresh 25.73 ms, layer2_fresh 27.30 ms) include a common-mode
 transport, present on both sides); it cancels in the subtraction.
 Reproduce: `mise exec -- cargo bench -p fmcp-mcp --bench proxy_overhead`.
 
+## Deployment
+
+### Docker quickstart
+
+```bash
+docker run -d --name fmcp \
+  -v fmcp-data:/data -p 127.0.0.1:8080:8080 \
+  ghcr.io/ilmannafi11/fmcp:stable
+```
+
+On first run the entrypoint writes a default `/data/fmcp.toml` (listening on
+`0.0.0.0:8080` inside the container) and `fmcp serve` creates `fmcp.db` and
+`secret.key` in the volume. The container runs as the unprivileged `fmcp`
+user, which owns `/data`.
+
+### Bind loopback by default; TLS termination is mandatory off-loopback
+
+FMCP serves **plaintext HTTP**. It binds loopback by default — keep the host
+port published on loopback only (`-p 127.0.0.1:8080:8080`), as above.
+
+For any non-loopback access you **MUST** front FMCP with a TLS-terminating,
+validating reverse proxy (e.g. Caddy, nginx, Traefik) that terminates HTTPS
+and forwards to the loopback port. Exposing the plaintext port directly on a
+public interface leaks admin credentials, virtual-key tokens, and stored
+upstream secrets in cleartext.
+
+Behind TLS, set `public_base_url` to the `https://` URL in `fmcp.toml` (or
+`FMCP_COOKIE_SECURE=true`): a public `https://` base URL (or the env override)
+enables the `Secure` flag on the session cookie, so credentials are never
+sent over plaintext.
+
+### Back up `/data` as a unit
+
+The data directory holds `fmcp.db`, `secret.key`, and `fmcp.toml`. **Back up
+all three together: the DB without `secret.key` is useless (its encrypted
+credentials cannot be decrypted), and `secret.key` without the DB protects
+nothing.** Snapshot before every upgrade — see the backup/restore and
+rollback procedures in [`docs/release.md`](docs/release.md).
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

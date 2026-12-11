@@ -33,3 +33,4 @@ tower = { workspace = true }
 reqwest = { workspace = true }
 bytes = "=1.12.2"
 futures-util = "=0.3.34"
+fmcp-mcp = { workspace = true, features = ["test-fixtures"] }

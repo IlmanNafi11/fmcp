@@ -12,9 +12,7 @@ use fmcp_core::error::FmcpError;
 /// Runtime boot sequence: delete expired sessions, then seed the first admin
 /// from `FMCP_ADMIN_EMAIL` + `FMCP_ADMIN_PASSWORD` when the store has none.
 pub async fn run_boot(state: &AppState) -> Result<(), FmcpError> {
-    let now = time::OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .map_err(|e| FmcpError::Internal(format!("timestamp formatting failed: {e}")))?;
+    let now = fmcp_core::datetime::now_rfc3339();
     state.store.delete_expired_sessions(&now).await?;
     prune_events(state).await;
     seed_catalog(state).await;

@@ -39,16 +39,22 @@ impl OAuthCredentialRepo {
                 .await
                 .map_err(FmcpError::Database)?;
         let Some(enc) = row else { return Ok(None) };
-        let json = self.crypto.decrypt(&enc)?;
+        let json = self.crypto.decrypt_ctx(&enc, &Self::context(server_id))?;
         let creds: StoredCredentials = serde_json::from_str(&json)
             .map_err(|e| FmcpError::Storage(format!("corrupt oauth credentials: {e}")))?;
         Ok(Some(creds))
     }
 
+    /// AAD context binding the whole sealed payload (access + refresh tokens
+    /// together) to its server row.
+    fn context(server_id: &str) -> String {
+        format!("oauth_cred:{server_id}")
+    }
+
     pub async fn save(&self, server_id: &str, creds: &StoredCredentials) -> Result<(), FmcpError> {
         let json = serde_json::to_string(creds)
             .map_err(|e| FmcpError::Storage(format!("serialize oauth credentials: {e}")))?;
-        let enc = self.crypto.encrypt(&json)?;
+        let enc = self.crypto.encrypt_ctx(&json, &Self::context(server_id))?;
         sqlx::query(
             "INSERT INTO oauth_credentials (server_id, credentials_enc, updated_at) \
              VALUES (?, ?, ?) \
@@ -159,6 +165,10 @@ mod tests {
         .unwrap();
         assert!(!enc.contains("tok-2"));
         assert!(!enc.contains("refresh-secret"));
+        assert!(
+            enc.starts_with("v2:"),
+            "expected AAD-bound v2 token, got {enc}"
+        );
 
         repo.clear("srv-1").await.unwrap();
         assert!(repo.load("srv-1").await.unwrap().is_none());

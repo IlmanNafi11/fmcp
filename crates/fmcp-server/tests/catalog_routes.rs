@@ -21,7 +21,7 @@ use fmcp_store::Store;
 use tokio_util::sync::CancellationToken;
 
 const EMAIL: &str = "a@b.c";
-const PASSWORD: &str = "password123";
+const PASSWORD: &str = "password1234";
 
 async fn test_state() -> (tempfile::TempDir, axum::Router) {
     let dir = tempfile::tempdir().unwrap();
