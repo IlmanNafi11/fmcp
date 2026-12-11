@@ -53,6 +53,7 @@ async fn get(router: axum::Router, uri: &str) -> (StatusCode, axum::http::Header
             Request::builder()
                 .uri(uri)
                 .method("GET")
+                .header("host", "127.0.0.1")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -119,6 +120,42 @@ async fn workspace_serves_spa_shell() {
             .to_str()
             .unwrap();
         assert!(cache.contains("no-cache"), "{uri} cache-control: {cache}");
+        // Security headers on every UI response (ship regression).
+        let csp = headers
+            .get("content-security-policy")
+            .expect("CSP header")
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("default-src 'self'"), "CSP: {csp}");
+        assert!(csp.contains("script-src 'self'"), "CSP: {csp}");
+        assert!(
+            !csp.contains("'unsafe-eval'"),
+            "CSP must not allow eval: {csp}"
+        );
+        assert_eq!(
+            headers
+                .get("x-frame-options")
+                .expect("x-frame-options")
+                .to_str()
+                .unwrap(),
+            "DENY"
+        );
+        assert_eq!(
+            headers
+                .get(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+                .expect("nosniff")
+                .to_str()
+                .unwrap(),
+            "nosniff"
+        );
+        assert_eq!(
+            headers
+                .get("referrer-policy")
+                .expect("referrer-policy")
+                .to_str()
+                .unwrap(),
+            "no-referrer"
+        );
     }
 }
 

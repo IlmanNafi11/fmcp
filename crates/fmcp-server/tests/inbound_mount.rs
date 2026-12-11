@@ -390,6 +390,116 @@ async fn sse_union_endpoint_flow() {
     assert_eq!(v["id"], 1);
 }
 
+/// Session-owner enforcement (ship regression): a session created by one
+/// virtual key must not be usable by another key that learns its id.
+/// Covers both transports fail-closed:
+/// - streamable: key B + key A's `mcp-session-id` → 403; key A → works;
+///   a fabricated session id (no recorded owner) → 403.
+/// - legacy SSE: POST to key A's session with key B → 403.
+#[tokio::test]
+async fn session_owner_binding_rejects_other_keys_on_both_transports() {
+    let fx = fixture().await;
+    let client = reqwest::Client::new();
+    let url = format!("{}/mcp", fx.base);
+
+    // Key A (fx.token, direct grant) initializes a streamable session.
+    let (status, sid, _, _) = post_rpc(&client, &url, Some(&fx.token), &init_body(1), None).await;
+    assert_eq!(status, 200, "owner initialize must succeed");
+    let sid = sid.expect("session id");
+
+    // Key B (fx.token_vmcp, also a valid key) presenting A's session id → 403.
+    let (status, _, _, text) = post_rpc(
+        &client,
+        &url,
+        Some(&fx.token_vmcp),
+        &json!({"jsonrpc": "2.0", "id": 9, "method": "tools/list", "params": {}}),
+        Some(&sid),
+    )
+    .await;
+    assert_eq!(status, 403, "foreign key must not ride the session: {text}");
+
+    // Fabricated session id (no recorded owner anywhere) → fail-closed 403,
+    // even for the would-be owner key.
+    let (status, _, _, _) = post_rpc(
+        &client,
+        &url,
+        Some(&fx.token),
+        &json!({"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}}),
+        Some("fabricated-session-id"),
+    )
+    .await;
+    assert_eq!(status, 403, "unowned session id must fail closed");
+
+    // The owner key itself keeps working on its session.
+    let (status, _, _, _) = post_rpc(
+        &client,
+        &url,
+        Some(&fx.token),
+        &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        Some(&sid),
+    )
+    .await;
+    assert_eq!(status, 202, "owner initialized notification");
+    let (status, _, datas, _) = post_rpc(
+        &client,
+        &url,
+        Some(&fx.token),
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+        Some(&sid),
+    )
+    .await;
+    assert_eq!(status, 200, "owner must keep using its session");
+    assert!(
+        datas[0]["result"]["tools"].is_array(),
+        "owner tools/list: {datas:?}"
+    );
+
+    // Legacy SSE: open with key A, post with key B → 403.
+    let sse_url = format!("{}/mcp/sse", fx.base);
+    let resp = client
+        .get(&sse_url)
+        .header("accept", "text/event-stream")
+        .header("authorization", format!("Bearer {}", fx.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let mut stream = Box::pin(resp.bytes_stream());
+    let mut buf = String::new();
+    let endpoint = read_until(&mut stream, &mut buf, "endpoint")
+        .await
+        .trim()
+        .to_owned();
+
+    let foreign = client
+        .post(format!("{}{endpoint}", fx.base))
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {}", fx.token_vmcp))
+        .body(init_body(1).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        foreign.status().as_u16(),
+        403,
+        "SSE POST by foreign key must 403"
+    );
+
+    let own = client
+        .post(format!("{}{endpoint}", fx.base))
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {}", fx.token))
+        .body(init_body(1).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        own.status().as_u16(),
+        202,
+        "SSE POST by owner must be accepted"
+    );
+}
+
 async fn read_until(
     stream: &mut (impl futures_util::StreamExt<Item = reqwest::Result<bytes::Bytes>> + Unpin),
     buf: &mut String,

@@ -157,10 +157,9 @@ impl McpServersRepo {
     /// `mcp_server:{id}:env` so ciphertext cannot be transplanted between
     /// rows or columns.
     ///
-    /// Note: rows sealed before this change hold legacy `v1` tokens. Reading
-    /// them through the contextual path is rejected by [`Crypto::decrypt_ctx`]
-    /// (v1 + non-empty context); there is no automatic migration — operators
-    /// must re-enter secrets (which re-seals as v2) or stay on the old binary.
+    /// Legacy `v1` rows are re-sealed to `v2` by
+    /// [`migrate_legacy_secrets`](Self::migrate_legacy_secrets) at boot,
+    /// before any contextual read happens.
     fn seal_json_ctx<T: Serialize>(&self, value: &T, context: &str) -> Result<String, FmcpError> {
         let json = serde_json::to_string(value)
             .map_err(|e| FmcpError::Internal(format!("secret serialization failed: {e}")))?;
@@ -208,6 +207,50 @@ impl McpServersRepo {
             updated_at: row.updated_at.clone(),
             verified_at: row.verified_at.clone(),
         })
+    }
+
+    fn reseal_legacy(&self, token: &str, context: &str) -> Result<Option<String>, FmcpError> {
+        if !token.starts_with("v1:") {
+            return Ok(None);
+        }
+        let json = self.crypto.decrypt_ctx(token, "")?;
+        Ok(Some(self.crypto.encrypt_ctx(&json, context)?))
+    }
+
+    /// One-shot v1→v2 re-seal of every legacy sealed column, run at boot
+    /// before serving. Rows sealed before AAD contexts landed hold `v1:`
+    /// tokens (no AAD); the contextual read path rejects them, which would
+    /// brick every pre-existing upstream secret after upgrade. Each column
+    /// is decrypted with the empty (v1) context and re-sealed under its row
+    /// context; already-v2 values are untouched, so the pass is idempotent.
+    /// Any decrypt failure propagates — boot must stop rather than serve
+    /// unreadable secrets silently.
+    pub async fn migrate_legacy_secrets(&self) -> Result<u64, FmcpError> {
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT id, auth_config_enc, env_enc FROM mcp_servers \
+             WHERE auth_config_enc LIKE 'v1:%' OR env_enc LIKE 'v1:%'",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(FmcpError::Database)?;
+        let mut migrated = 0u64;
+        for (id, auth_enc, env_enc) in rows {
+            let new_auth = self.reseal_legacy(&auth_enc, &Self::auth_context(&id))?;
+            let new_env = self.reseal_legacy(&env_enc, &Self::env_context(&id))?;
+            sqlx::query(
+                "UPDATE mcp_servers SET \
+                 auth_config_enc = COALESCE(?, auth_config_enc), \
+                 env_enc = COALESCE(?, env_enc) WHERE id = ?",
+            )
+            .bind(&new_auth)
+            .bind(&new_env)
+            .bind(&id)
+            .execute(&self.pool)
+            .await
+            .map_err(FmcpError::Database)?;
+            migrated += 1;
+        }
+        Ok(migrated)
     }
 
     /// Insert a new record. Slug syntax is validated up front; slug uniqueness
@@ -610,5 +653,79 @@ mod tests {
         let (_d, repo) = open_repo().await;
         assert!(repo.get("missing").await.unwrap().is_none());
         assert!(repo.get_by_slug("missing").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn legacy_v1_rows_are_resealed_to_v2_by_migration() {
+        // Pre-AAD rows hold v1 tokens (empty context). The contextual read
+        // path must reject them before migration, and read back the exact
+        // record after migrate_legacy_secrets re-seals them as v2.
+        let (_d, repo) = open_repo().await;
+        let rec = sample_record("id-1", "echo");
+        repo.insert(&rec).await.unwrap();
+        let crypto = test_crypto();
+        let legacy_auth = crypto
+            .encrypt(&serde_json::to_string(&rec.auth_config).unwrap())
+            .unwrap();
+        let legacy_env = crypto
+            .encrypt(&serde_json::to_string(&rec.env).unwrap())
+            .unwrap();
+        assert!(legacy_auth.starts_with("v1:") && legacy_env.starts_with("v1:"));
+        sqlx::query("UPDATE mcp_servers SET auth_config_enc = ?, env_enc = ? WHERE id = 'id-1'")
+            .bind(&legacy_auth)
+            .bind(&legacy_env)
+            .execute(repo.pool())
+            .await
+            .unwrap();
+
+        // Pre-migration: contextual read rejects the legacy tokens.
+        assert!(repo.get("id-1").await.is_err());
+
+        assert_eq!(repo.migrate_legacy_secrets().await.unwrap(), 1);
+        assert_eq!(repo.get("id-1").await.unwrap().as_ref(), Some(&rec));
+
+        // Idempotent: a second pass finds nothing to do and data survives.
+        assert_eq!(repo.migrate_legacy_secrets().await.unwrap(), 0);
+        assert_eq!(repo.get("id-1").await.unwrap().as_ref(), Some(&rec));
+    }
+
+    #[tokio::test]
+    async fn transplanted_auth_config_across_rows_fails_to_decrypt() {
+        // AAD binds auth_config to its row too (the env direction is covered
+        // by transplanted_ciphertext_across_rows_fails_to_decrypt).
+        let (_d, repo) = open_repo().await;
+        repo.insert(&sample_record("id-1", "echo")).await.unwrap();
+        repo.insert(&sample_record("id-2", "echo-2")).await.unwrap();
+        let auth2: String =
+            sqlx::query_scalar("SELECT auth_config_enc FROM mcp_servers WHERE id = 'id-2'")
+                .fetch_one(repo.pool())
+                .await
+                .unwrap();
+        sqlx::query("UPDATE mcp_servers SET auth_config_enc = ? WHERE id = 'id-1'")
+            .bind(&auth2)
+            .execute(repo.pool())
+            .await
+            .unwrap();
+        assert!(repo.get("id-1").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn transplanted_env_to_auth_column_same_row_fails_to_decrypt() {
+        // Cross-column transplant within one row: env ciphertext moved into
+        // auth_config_enc must fail (distinct AAD contexts per column).
+        let (_d, repo) = open_repo().await;
+        repo.insert(&sample_record("id-1", "echo")).await.unwrap();
+        let env_enc: String =
+            sqlx::query_scalar("SELECT env_enc FROM mcp_servers WHERE id = 'id-1'")
+                .fetch_one(repo.pool())
+                .await
+                .unwrap();
+        sqlx::query("UPDATE mcp_servers SET auth_config_enc = ?, env_enc = ? WHERE id = 'id-1'")
+            .bind(&env_enc)
+            .bind(&env_enc)
+            .execute(repo.pool())
+            .await
+            .unwrap();
+        assert!(repo.get("id-1").await.is_err());
     }
 }

@@ -618,3 +618,86 @@ async fn sse_disconnect_closes_session() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
+
+/// Repo whose `get` always fails: `visible()` must surface the DB error
+/// (fail-closed), never degrade to an empty tool list.
+struct FailingRepo;
+
+impl ServerRepo for FailingRepo {
+    async fn get(&self, _id: &str) -> Result<Option<McpServerRecord>, fmcp_core::error::FmcpError> {
+        Err(fmcp_core::error::FmcpError::Config("db is down".into()))
+    }
+
+    async fn enabled(&self) -> Result<Vec<McpServerRecord>, fmcp_core::error::FmcpError> {
+        Ok(vec![])
+    }
+
+    async fn secrets(
+        &self,
+        _rec: &McpServerRecord,
+    ) -> Result<fmcp_mcp::connect::AuthSecrets, fmcp_core::error::FmcpError> {
+        Ok(fmcp_mcp::connect::AuthSecrets::default())
+    }
+}
+
+#[tokio::test]
+async fn tools_list_db_error_fails_closed_not_empty() {
+    // Manager over a failing repo + a scope granting one server: the
+    // record lookup inside `visible()` errors, so tools/list must come
+    // back as a JSON-RPC internal error — NOT a successful empty list
+    // (which would silently hide every tool from the client).
+    let manager = Arc::new(UpstreamManager::new(
+        FailingRepo,
+        Arc::new(Crypto::from_raw_key([7u8; 32])),
+        oauth(),
+    ));
+    let scope = ResolvedScope::Union {
+        grants: vec![ResolvedGrant {
+            target: CoreTarget::Server("id-echo1".into()),
+            tool_pattern: None,
+            mode: CoreMode::All,
+        }],
+        rules: Vec::new(),
+    };
+    let deps = InboundDeps {
+        upstreams: manager.clone(),
+        grants: scope.grants().to_vec(),
+        vmcp_rules: Vec::new(),
+        scope,
+        sessions_active: None,
+        slug: None,
+    };
+    let d = Arc::new(deps);
+    let service = streamable_service(move || Ok(InboundHandler::new((*d).clone())));
+    let router = axum::Router::new().nest_service("/mcp", service);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ct = CancellationToken::new();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move { ct.cancelled_owned().await })
+            .await;
+    });
+    let url = format!("http://{addr}/mcp");
+    let client = reqwest::Client::new();
+
+    let (_sid, datas) = rpc(
+        &client,
+        &url,
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+    )
+    .await;
+    assert_eq!(datas.len(), 1, "one JSON-RPC response expected: {datas:?}");
+    let err = &datas[0]["error"];
+    assert_eq!(
+        err["code"], -32603,
+        "internal error, not empty list: {datas:?}"
+    );
+    // The raw DB detail must not leak to the client.
+    let msg = err["message"].as_str().unwrap_or_default();
+    assert!(!msg.contains("db is down"), "DB detail leaked: {msg}");
+    assert!(
+        datas[0].get("result").is_none(),
+        "no result field on a failed tools/list: {datas:?}"
+    );
+}

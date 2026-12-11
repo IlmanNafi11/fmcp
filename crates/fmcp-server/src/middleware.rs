@@ -143,9 +143,10 @@ fn origin_host(origin: &str) -> Option<String> {
 
 /// Host/Origin guard for the admin API (`/api/*`).
 ///
-/// - `Host` present and not on the allowlist → 403. `Host` absent → allow
-///   (non-browser clients and `oneshot` tests send none; browsers always
-///   send `Host`, so the check still stops DNS-rebinding in practice).
+/// - `Host` absent or not on the allowlist → 403. HTTP/1.1 always
+///   carries `Host`; a request without one cannot be distinguished from
+///   a rebinding attempt, so it is rejected outright. (In-process
+///   `oneshot` tests must set a loopback `Host` explicitly.)
 /// - Mutating methods (`POST`/`PUT`/`PATCH`/`DELETE`) with an `Origin`
 ///   header: the origin host must equal the request `Host` host or pass
 ///   the same allowlist, else 403. No `Origin` → allow (curl/native).
@@ -166,9 +167,10 @@ pub async fn admin_host_origin_guard(
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|h| !h.is_empty());
-    if let Some(host) = request_host
-        && !host_str_allowed(listen_ip, host)
-    {
+    let Some(host) = request_host else {
+        return Err(forbidden_host());
+    };
+    if !host_str_allowed(listen_ip, host) {
         return Err(forbidden_host());
     }
     let mutating = matches!(

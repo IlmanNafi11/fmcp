@@ -83,14 +83,16 @@ impl LoginThrottle {
             .push(now);
     }
 
-    /// Forget a key after a successful login: drops the pair entry and the
-    /// email entry (the email budget is shared, so a success resets it for
-    /// that email — matching the pre-existing pair-only `clear` semantics
-    /// extended to the email map).
+    /// Forget a pair after a successful login by that `(ip, email)`.
+    ///
+    /// Deliberately does NOT touch the shared `by_email` budget: one
+    /// successful login (which an attacker can obtain with their own
+    /// valid account from a single IP) must not reset the distributed
+    /// failure count accumulated against a victim email from other IPs.
+    /// The email entry ages out by the sliding window instead.
     pub fn clear(&self, key: &ThrottleKey) {
         let mut state = self.lock();
         state.by_pair.remove(key);
-        state.by_email.remove(&key.email);
     }
 
     fn prune_pair(&self, state: &mut ThrottleState, key: &ThrottleKey) {
@@ -179,6 +181,26 @@ mod tests {
         assert!(t.check(&k).is_err());
         t.clear(&k);
         assert!(t.check(&k).is_ok());
+    }
+
+    #[test]
+    fn clear_does_not_reset_shared_email_budget() {
+        // max_attempts=3 -> email budget = 12. Saturate the email budget
+        // from rotating IPs, then a successful login clears only its own
+        // pair: the shared budget must still reject a fresh IP.
+        let t = LoginThrottle::new(3, Duration::from_secs(60));
+        for i in 0..12 {
+            t.record_failure(&key(&format!("10.0.0.{i}"), "victim@b.c"));
+        }
+        let own = key("10.0.0.0", "victim@b.c");
+        t.clear(&own);
+        // The shared budget still trips even for the cleared pair's IP.
+        assert!(t.check(&own).is_err(), "email budget must still trip");
+        let fresh = key("203.0.113.9", "victim@b.c");
+        assert!(
+            matches!(t.check(&fresh), Err(FmcpError::Auth(_))),
+            "clear must not reset the shared email budget"
+        );
     }
 
     #[tokio::test]

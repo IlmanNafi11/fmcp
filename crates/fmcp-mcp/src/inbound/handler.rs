@@ -305,7 +305,7 @@ where
             let rec = match self.deps.upstreams.record_result(id).await {
                 Ok(Some(rec)) => rec,
                 Ok(None) => continue,
-                Err(e) => return Err(UpstreamError::Config(e.to_string())),
+                Err(e) => return Err(UpstreamError::Unavailable(e.to_string())),
             };
             let status = self.deps.upstreams.status(id);
             fingerprint.push_str(&format!("|{id}:{status:?}"));

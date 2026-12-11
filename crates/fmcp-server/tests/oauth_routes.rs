@@ -1,0 +1,356 @@
+//! OAuth callback initiator-enforcement integration tests (ship-fix batch).
+//!
+//! Driven through `tower::ServiceExt::oneshot` against a real router with a
+//! mock IdP over a loopback socket. Contract under test:
+//! - no/invalid session cookie → generic 403 (never reveals server/flow existence)
+//! - valid cookie, wrong admin → generic 403
+//! - valid cookie, initiating admin → completes the flow (302 to the UI)
+//! - `POST .../oauth/authorize` records the calling admin as the initiator
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use fmcp_auth::AuthService;
+use fmcp_core::config::Config;
+use fmcp_core::crypto::Crypto;
+use fmcp_mcp::types::{AuthConfig, AuthMode, McpServerRecord, OAuth2Auth, Transport};
+use fmcp_server::{AppState, AppStateBuilder, router};
+use fmcp_store::Store;
+use http_body_util::BodyExt;
+use serde_json::json;
+use tower::ServiceExt;
+
+// --- Mock IdP ---------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct MockState {
+    base: Arc<std::sync::OnceLock<String>>,
+}
+
+async fn well_known(
+    axum::extract::State(st): axum::extract::State<MockState>,
+) -> Json<serde_json::Value> {
+    let base = st.base.get().expect("base set").clone();
+    Json(json!({
+        "issuer": base,
+        "authorization_endpoint": format!("{base}/authorize"),
+        "token_endpoint": format!("{base}/token"),
+        "registration_endpoint": format!("{base}/register"),
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic", "none"],
+        "scopes_supported": ["read"],
+    }))
+}
+
+async fn authorize(
+    axum::extract::State(st): axum::extract::State<MockState>,
+    axum::extract::Query(q): axum::extract::Query<BTreeMap<String, String>>,
+) -> axum::response::Redirect {
+    let redirect = q
+        .get("redirect_uri")
+        .cloned()
+        .unwrap_or_else(|| format!("{}/cb", st.base.get().unwrap()));
+    let state_param = q.get("state").cloned().unwrap_or_default();
+    axum::response::Redirect::temporary(&format!("{redirect}?code=mock-code&state={state_param}"))
+}
+
+async fn register() -> Json<serde_json::Value> {
+    Json(json!({
+        "client_id": "fmcp-client",
+        "client_secret": "cs-secret",
+        "client_name": "FMCP",
+        "redirect_uris": [],
+    }))
+}
+
+#[derive(serde::Deserialize)]
+struct TokenForm {
+    grant_type: String,
+}
+
+async fn token(
+    axum::extract::Form(form): axum::extract::Form<TokenForm>,
+) -> Json<serde_json::Value> {
+    match form.grant_type.as_str() {
+        "authorization_code" => Json(json!({
+            "access_token": "tok-1",
+            "token_type": "Bearer",
+            "expires_in": 3600u64,
+            "refresh_token": "refresh-1",
+            "scope": "read",
+        })),
+        other => Json(json!({"error": format!("unsupported grant {other}")})),
+    }
+}
+
+async fn spawn_mock_oauth() -> String {
+    let st = MockState::default();
+    let app = Router::new()
+        .route("/.well-known/oauth-authorization-server", get(well_known))
+        .route("/.well-known/oauth-protected-resource", get(well_known))
+        .route("/authorize", get(authorize))
+        .route("/register", post(register))
+        .route("/token", post(token))
+        .with_state(st.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let _ = st.base.set(base.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    base
+}
+
+// --- App fixture ------------------------------------------------------------
+
+const ALICE: &str = "alice@example.com";
+const BOB: &str = "bob@example.com";
+const PASSWORD: &str = "password1234";
+const SERVER_ID: &str = "srv-oauth";
+
+fn record(base: &str) -> McpServerRecord {
+    McpServerRecord {
+        id: SERVER_ID.into(),
+        slug: "oauth-echo".into(),
+        name: "OAuth Echo".into(),
+        transport: Transport::StreamableHttp,
+        url: Some(base.into()),
+        command: None,
+        args: vec![],
+        env: BTreeMap::new(),
+        auth_mode: AuthMode::OAuth2Code,
+        auth_config: AuthConfig {
+            oauth2: Some(OAuth2Auth {
+                client_id: "fmcp-client".into(),
+                client_secret: Some("cs-secret".into()),
+                scopes: vec!["read".into()],
+                authorize_url: None,
+                token_url: None,
+            }),
+            ..Default::default()
+        },
+        enabled: true,
+        created_at: "2026-12-11T00:00:00Z".into(),
+        updated_at: "2026-12-11T00:00:00Z".into(),
+        verified_at: None,
+    }
+}
+
+async fn test_router(base: &str) -> (tempfile::TempDir, axum::Router, AppState) {
+    let dir = tempfile::tempdir().unwrap();
+    // OAuth flows require public_base_url (it becomes the redirect_uri).
+    let cfg =
+        Config::from_parts(None, &[("FMCP_PUBLIC_BASE_URL", "http://127.0.0.1:19090")]).unwrap();
+    let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());
+    let store = Store::open(&dir.path().join("fmcp.sqlite")).await.unwrap();
+    let hash = fmcp_core::crypto::hash_password(PASSWORD).unwrap();
+    store.insert_admin(ALICE, &hash).await.unwrap();
+    store.insert_admin(BOB, &hash).await.unwrap();
+    let auth = Arc::new(AuthService::new(store.clone(), Duration::from_secs(3600)));
+    let repo = fmcp_store::McpServersRepo::new(store.pool().clone(), crypto.clone());
+    repo.insert(&record(base)).await.unwrap();
+    let state = AppStateBuilder::new()
+        .config(Arc::new(cfg))
+        .crypto(crypto)
+        .store(store)
+        .auth(auth)
+        .build()
+        .unwrap();
+    let router = router(state.clone());
+    (dir, router, state)
+}
+
+async fn login_cookie(router: &axum::Router, email: &str) -> String {
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/login")
+                .method("POST")
+                .header("Content-Type", "application/json")
+                .header("host", "127.0.0.1")
+                .body(Body::from(
+                    json!({ "email": email, "password": PASSWORD }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "login as {email} must succeed"
+    );
+    let set_cookie = resp.headers().get("set-cookie").unwrap().to_str().unwrap();
+    format!(
+        "fmcp_session={}",
+        set_cookie
+            .split(';')
+            .next()
+            .unwrap()
+            .split('=')
+            .nth(1)
+            .unwrap()
+    )
+}
+
+fn state_of(authorize_url: &str) -> String {
+    authorize_url
+        .split('?')
+        .nth(1)
+        .unwrap_or_default()
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("state="))
+        .expect("authorize URL must carry a state")
+        .to_string()
+}
+
+/// POST authorize as `cookie`; returns the minted authorize URL.
+async fn authorize_via_api(router: &axum::Router, cookie: &str) -> String {
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/mcp-servers/{SERVER_ID}/oauth/authorize"))
+                .method("POST")
+                .header("Cookie", cookie)
+                .header("host", "127.0.0.1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "authorize must succeed");
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    body["authorize_url"]
+        .as_str()
+        .expect("authorize_url")
+        .to_string()
+}
+
+/// GET the callback; returns (status, body text).
+async fn callback(
+    router: &axum::Router,
+    query: &str,
+    cookie: Option<&str>,
+) -> (StatusCode, String) {
+    let mut req = Request::builder()
+        .uri(format!(
+            "/api/mcp-servers/{SERVER_ID}/oauth/callback?{query}"
+        ))
+        .method("GET");
+    req = req.header("host", "127.0.0.1");
+    if let Some(cookie) = cookie {
+        req = req.header("Cookie", cookie);
+    }
+    let resp = router
+        .clone()
+        .oneshot(req.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[tokio::test]
+async fn authorize_records_caller_as_initiator() {
+    let base = spawn_mock_oauth().await;
+    let (_dir, router, state) = test_app(&base).await;
+    let alice_cookie = login_cookie(&router, ALICE).await;
+
+    let url = authorize_via_api(&router, &alice_cookie).await;
+    let pending = state
+        .oauth_flow()
+        .pending_for(SERVER_ID)
+        .await
+        .expect("pending flow after authorize");
+    assert_eq!(pending.authorize_url, url);
+    // The recorded initiator is alice's admin id (resolved from her cookie).
+    assert!(!pending.admin_id.is_empty(), "initiator must be recorded");
+    let me = state
+        .auth
+        .session_admin(alice_cookie.strip_prefix("fmcp_session=").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(pending.admin_id, me.id);
+}
+
+#[tokio::test]
+async fn callback_without_cookie_is_generic_403_and_does_not_burn_flow() {
+    let base = spawn_mock_oauth().await;
+    let (_dir, router, state) = test_app(&base).await;
+    let alice_cookie = login_cookie(&router, ALICE).await;
+    let url = authorize_via_api(&router, &alice_cookie).await;
+    let flow_state = state_of(&url);
+
+    // No cookie at all.
+    let (status, body) =
+        callback(&router, &format!("code=mock-code&state={flow_state}"), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(
+        body.contains("Forbidden"),
+        "generic body expected, got {body}"
+    );
+
+    // Garbage cookie.
+    let (status, _) = callback(
+        &router,
+        &format!("code=mock-code&state={flow_state}"),
+        Some("fmcp_session=not-a-real-session"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // None of the unauthenticated probes consumed or revealed the flow.
+    assert!(
+        state.oauth_flow().pending_for(SERVER_ID).await.is_some(),
+        "pending must survive unauthenticated probes"
+    );
+}
+
+#[tokio::test]
+async fn callback_by_wrong_admin_is_403_and_initiator_can_complete() {
+    let base = spawn_mock_oauth().await;
+    let (_dir, router, state) = test_app(&base).await;
+    let alice_cookie = login_cookie(&router, ALICE).await;
+    let bob_cookie = login_cookie(&router, BOB).await;
+    let url = authorize_via_api(&router, &alice_cookie).await;
+    let flow_state = state_of(&url);
+
+    // Bob (valid session, not the initiator) → generic 403, flow survives.
+    let (status, body) = callback(
+        &router,
+        &format!("code=mock-code&state={flow_state}"),
+        Some(&bob_cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(
+        body.contains("Forbidden"),
+        "generic body expected, got {body}"
+    );
+    assert!(state.oauth_flow().pending_for(SERVER_ID).await.is_some());
+
+    // Alice (the initiator) completes → 302 to the UI, flow consumed.
+    let (status, _) = callback(
+        &router,
+        &format!("code=mock-code&state={flow_state}"),
+        Some(&alice_cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert!(state.oauth_flow().pending_for(SERVER_ID).await.is_none());
+}
+
+async fn test_app(base: &str) -> (tempfile::TempDir, axum::Router, AppState) {
+    test_router(base).await
+}

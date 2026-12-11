@@ -63,6 +63,7 @@ async fn login(router: &axum::Router) -> String {
                 .method("POST")
                 .uri("/api/login")
                 .header("content-type", "application/json")
+                .header("host", "127.0.0.1")
                 .body(Body::from(
                     json!({ "email": EMAIL, "password": PASSWORD }).to_string(),
                 ))
@@ -90,6 +91,7 @@ async fn req_json(
     body: Option<Value>,
 ) -> (StatusCode, Value) {
     let mut builder = Request::builder().method(method).uri(uri);
+    builder = builder.header("host", "127.0.0.1");
     builder = builder.header(COOKIE, cookie);
     let request = match body {
         Some(v) => builder

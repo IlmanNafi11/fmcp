@@ -136,9 +136,10 @@ impl Config {
         }
 
         cfg.cookie_secure = cookie_secure.unwrap_or_else(|| {
-            cfg.public_base_url
-                .as_deref()
-                .is_some_and(|u| u.starts_with("https://"))
+            cfg.public_base_url.as_deref().is_some_and(|u| {
+                u.get(..8)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+            })
         });
         Ok(cfg)
     }
@@ -175,6 +176,11 @@ mod tests {
         assert!(!http.cookie_secure);
         let none = Config::from_parts(None, &[]).unwrap();
         assert!(!none.cookie_secure);
+        // Scheme case must not downgrade the default: `HTTPS://` is https.
+        let upper =
+            Config::from_parts(None, &[("FMCP_PUBLIC_BASE_URL", "HTTPS://mcp.example.com")])
+                .unwrap();
+        assert!(upper.cookie_secure, "uppercase https scheme must be secure");
     }
 
     #[test]

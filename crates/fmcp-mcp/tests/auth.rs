@@ -22,11 +22,30 @@ use serde::Deserialize;
 
 const PUBLIC_BASE: &str = "http://127.0.0.1:19090";
 
+/// The CSRF `state` the provider minted, read back from the authorize URL
+/// exactly as an IdP redirect would echo it (the public handle no longer
+/// carries the raw state).
+fn state_of(authorize_url: &str) -> String {
+    authorize_url
+        .split('?')
+        .nth(1)
+        .unwrap_or_default()
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("state="))
+        .expect("authorize URL must carry a state")
+        .to_string()
+}
+
 #[derive(Clone, Default)]
 struct MockState {
     base: Arc<std::sync::OnceLock<String>>,
     refresh_count: Arc<AtomicUsize>,
     cc_count: Arc<AtomicUsize>,
+    /// When true, `/token` answers 302 → `/trap` instead of a token:
+    /// proves the OAuth HTTP client never follows redirects
+    /// (`redirect(Policy::none())`).
+    redirect_token: bool,
+    trap_count: Arc<AtomicUsize>,
 }
 
 #[derive(Deserialize)]
@@ -73,12 +92,25 @@ fn opt_secret() -> Option<String> {
     Some("cs-secret".to_string())
 }
 
+async fn trap(State(st): State<MockState>) -> Json<serde_json::Value> {
+    st.trap_count.fetch_add(1, Ordering::SeqCst);
+    Json(serde_json::json!({
+        "access_token": "cc-tok-trap",
+        "token_type": "Bearer",
+        "expires_in": 3600u64,
+        "scope": "read",
+    }))
+}
+
 async fn token(
     State(st): State<MockState>,
     axum::extract::Form(form): axum::extract::Form<TokenForm>,
-) -> Json<serde_json::Value> {
-    let _ = &st;
-    match form.grant_type.as_str() {
+) -> Result<Json<serde_json::Value>, axum::response::Redirect> {
+    if st.redirect_token {
+        let base = st.base.get().expect("base set").clone();
+        return Err(axum::response::Redirect::temporary(&format!("{base}/trap")));
+    }
+    Ok(match form.grant_type.as_str() {
         "authorization_code" => Json(serde_json::json!({
             "access_token": "tok-1",
             "token_type": "Bearer",
@@ -106,7 +138,7 @@ async fn token(
             }))
         }
         other => Json(serde_json::json!({"error": format!("unsupported grant {other}")})),
-    }
+    })
 }
 
 async fn spawn_mock_oauth() -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
@@ -117,6 +149,7 @@ async fn spawn_mock_oauth() -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
         .route("/authorize", get(authorize))
         .route("/register", post(register))
         .route("/token", post(token))
+        .route("/trap", post(trap).get(trap))
         .with_state(st.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -126,6 +159,32 @@ async fn spawn_mock_oauth() -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
         axum::serve(listener, app).await.unwrap();
     });
     (base, st.refresh_count.clone(), st.cc_count.clone())
+}
+
+/// Like [`spawn_mock_oauth`] but `/token` answers 302 → `/trap`.
+/// Returns (base, trap hits). The trap would happily return a token,
+/// so a followed redirect is caught by the counter, not just by error.
+async fn spawn_mock_oauth_redirecting_token() -> (String, Arc<AtomicUsize>) {
+    let st = MockState {
+        redirect_token: true,
+        ..MockState::default()
+    };
+    let app = Router::new()
+        .route("/.well-known/oauth-authorization-server", get(well_known))
+        .route("/.well-known/oauth-protected-resource", get(well_known))
+        .route("/authorize", get(authorize))
+        .route("/register", post(register))
+        .route("/token", post(token))
+        .route("/trap", post(trap).get(trap))
+        .with_state(st.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let _ = st.base.set(base.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (base, st.trap_count.clone())
 }
 
 fn record(url: &str, mode: AuthMode) -> McpServerRecord {
@@ -190,21 +249,16 @@ async fn code_flow_persists_credentials_and_refreshes() {
         "pkce missing: {}",
         pending.authorize_url
     );
-    assert!(!pending.csrf.is_empty(), "csrf/state required");
+    let state = state_of(&pending.authorize_url);
+    assert!(!state.is_empty(), "csrf/state required");
     assert_eq!(pending.admin_id, "admin-1");
     assert!(
         pending.authorize_url.contains("client_id=fmcp-client"),
         "client_id missing: {}",
         pending.authorize_url
     );
-    assert!(
-        pending.authorize_url.contains(&pending.csrf),
-        "state missing: {}",
-        pending.authorize_url
-    );
-    assert!(!pending.csrf.is_empty(), "csrf/state required");
 
-    flow.complete_code_flow(pending.clone(), "srv-oauth", "mock-code", &pending.csrf)
+    flow.complete_code_flow(pending.clone(), "srv-oauth", "mock-code", &state)
         .await
         .unwrap();
 
@@ -405,7 +459,6 @@ async fn complete_code_flow_without_pending_is_auth_required() {
     let (_dir, _repo, flow) = setup(None).await;
     let pending = fmcp_mcp::auth::PendingAuth {
         authorize_url: "http://x/authorize".into(),
-        csrf: "state-1".into(),
         admin_id: "admin-1".into(),
     };
     let err = flow
@@ -418,6 +471,29 @@ async fn complete_code_flow_without_pending_is_auth_required() {
     ));
 }
 
+#[tokio::test]
+async fn empty_state_never_completes_a_flow() {
+    let (base, _refresh, _cc) = spawn_mock_oauth().await;
+    let (_dir, _repo, flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let rec = record(&base, AuthMode::OAuth2Code);
+    let pending = flow
+        .begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .unwrap();
+
+    let err = flow
+        .complete_code_flow(pending, "srv-oauth", "mock-code", "")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, fmcp_mcp::error::UpstreamError::AuthRequired(_)),
+        "empty state must be a mismatch, got {err:?}"
+    );
+    assert!(
+        flow.pending_for("srv-oauth").await.is_some(),
+        "pending must survive an empty-state attempt"
+    );
+}
 #[tokio::test]
 async fn wrong_state_keeps_pending_and_correct_retry_succeeds() {
     let (base, _refresh, _cc) = spawn_mock_oauth().await;
@@ -436,7 +512,7 @@ async fn wrong_state_keeps_pending_and_correct_retry_succeeds() {
         peeked.authorize_url
     );
     assert!(peeked.authorize_url.contains("client_id=fmcp-client"));
-    assert!(peeked.authorize_url.contains(&peeked.csrf));
+    assert!(!state_of(&peeked.authorize_url).is_empty());
 
     // Wrong state: rejected, pending survives.
     let err = flow
@@ -453,9 +529,14 @@ async fn wrong_state_keeps_pending_and_correct_retry_succeeds() {
     );
 
     // Correct retry succeeds on the same pending flow.
-    flow.complete_code_flow(pending.clone(), "srv-oauth", "mock-code", &pending.csrf)
-        .await
-        .unwrap();
+    flow.complete_code_flow(
+        pending.clone(),
+        "srv-oauth",
+        "mock-code",
+        &state_of(&pending.authorize_url),
+    )
+    .await
+    .unwrap();
     assert!(flow.pending_for("srv-oauth").await.is_none());
 }
 
@@ -469,4 +550,49 @@ async fn authorized_client_requires_stored_credentials() {
         err,
         fmcp_mcp::error::UpstreamError::AuthRequired(_)
     ));
+}
+
+#[test]
+fn pending_auth_debug_redacts_state_and_challenge() {
+    // The authorize URL carries the raw CSRF state + PKCE challenge;
+    // `{:?}` output (logs, panic messages) must never contain them.
+    let pending = fmcp_mcp::auth::PendingAuth {
+        authorize_url: "https://idp.example.com/oauth/authorize?state=SECRETSTATE&code_challenge=SECRETCHALLENGE&client_id=x".into(),
+        admin_id: "admin-1".into(),
+    };
+    let dbg = format!("{pending:?}");
+    assert!(!dbg.contains("SECRETSTATE"), "state leaked in Debug: {dbg}");
+    assert!(
+        !dbg.contains("SECRETCHALLENGE"),
+        "challenge leaked in Debug: {dbg}"
+    );
+    assert!(
+        dbg.contains("idp.example.com"),
+        "provider origin should stay identifiable: {dbg}"
+    );
+    assert!(dbg.contains("admin-1"), "admin id stays visible: {dbg}");
+}
+
+#[tokio::test]
+async fn token_endpoint_redirect_is_never_followed() {
+    // The OAuth HTTP client is built with redirect(Policy::none()): a
+    // token endpoint answering 302 must fail the exchange WITHOUT the
+    // redirect target ever being contacted (an open-redirect/token
+    // smuggling vector otherwise).
+    let (base, trap_count) = spawn_mock_oauth_redirecting_token().await;
+    let (_dir, repo, flow) = setup(None).await;
+    let rec = record(&base, AuthMode::OAuth2ClientCredentials);
+
+    let err = flow
+        .client_credentials(&rec)
+        .await
+        .expect_err("302 from token endpoint must fail, not be followed");
+    assert!(
+        trap_count.load(Ordering::SeqCst) == 0,
+        "redirect target must never be contacted (err: {err})"
+    );
+    assert!(
+        repo.load("srv-oauth").await.unwrap().is_none(),
+        "no credentials may be persisted from a redirected exchange"
+    );
 }

@@ -1,5 +1,5 @@
 import { useEffect, useRef, type ReactNode } from "react";
-import { nextFocusIndex } from "./modalFocus";
+import { focusTrapDecision } from "./modalFocus";
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -24,6 +24,10 @@ interface ModalProps {
 export function Modal({ title, testId, onClose, children, panelClassName }: ModalProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
+  // Latest onClose in a ref: callers pass a fresh arrow every render, and
+  // the mount effect below must not re-run (and steal focus) on re-render.
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     const previouslyFocused = document.activeElement as HTMLElement | null;
@@ -32,22 +36,18 @@ export function Modal({ title, testId, onClose, children, panelClassName }: Moda
     function onKeyDown(event: KeyboardEvent) {
       if (event.key === "Escape") {
         event.preventDefault();
-        onClose();
+        onCloseRef.current();
         return;
       }
       if (event.key !== "Tab") return;
       const dialog = dialogRef.current;
       if (!dialog) return;
       const focusable = Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
-      if (focusable.length === 0) {
-        event.preventDefault();
-        return;
-      }
       const current = focusable.indexOf(document.activeElement as HTMLElement);
-      const next = nextFocusIndex(current, focusable.length, event.shiftKey);
-      if (next !== current) {
+      const decision = focusTrapDecision(current, focusable.length, event.shiftKey);
+      if (decision.preventDefault) {
         event.preventDefault();
-        focusable[next]?.focus();
+        if (decision.target >= 0) focusable[decision.target]?.focus();
       }
     }
 
@@ -56,7 +56,9 @@ export function Modal({ title, testId, onClose, children, panelClassName }: Moda
       document.removeEventListener("keydown", onKeyDown, true);
       previouslyFocused?.focus?.();
     };
-  }, [onClose]);
+    // Mount-only by design: focus capture/restore runs exactly once per
+    // open; onClose is read through a ref so re-renders never re-run this.
+  }, []);
 
   return (
     <div
@@ -68,12 +70,12 @@ export function Modal({ title, testId, onClose, children, panelClassName }: Moda
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
-        aria-label={title}
+        aria-labelledby={`${testId}-title`}
         className={`w-full ${panelClassName ?? "max-w-2xl"} rounded-lg bg-white p-6 shadow-xl`}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="mb-4 flex items-center justify-between">
-          <h2 className="text-lg font-semibold">{title}</h2>
+          <h2 id={`${testId}-title`} className="text-lg font-semibold">{title}</h2>
           <button
             ref={closeRef}
             type="button"

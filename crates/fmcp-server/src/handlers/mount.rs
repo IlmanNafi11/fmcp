@@ -159,6 +159,10 @@ async fn union_middleware(
 /// middlewares as an `Extension` layer (see `inbound_router`).
 /// `SseInbound` is not `Clone`, so the binder holds `Arc`s sharing
 /// the same owner maps as the routed transports.
+///
+/// `bind` deliberately writes to BOTH binders (union + slug maps are
+/// disjoint): a session created on either transport must be owned in
+/// the map its owner-check will consult. Do not "optimize" this to one.
 #[derive(Clone)]
 pub struct OwnerBinder {
     union: Arc<SseInbound<fmcp_store::McpServersRepo>>,
@@ -170,6 +174,47 @@ impl OwnerBinder {
         self.union.bind_session_owner(session_id, key_id).await;
         self.slug.bind_session_owner(session_id, key_id).await;
     }
+
+    async fn owner_of(&self, session_id: &str) -> Option<String> {
+        if let Some(owner) = self.union.session_owner(session_id).await {
+            return Some(owner);
+        }
+        self.slug.session_owner(session_id).await
+    }
+}
+
+/// Streamable session-owner enforcement, fail-closed. Runs inside the
+/// auth middleware (which inserted `SessionOwnerKey`): any request that
+/// carries an `mcp-session-id` names a running session, so a recorded
+/// owner must exist and must equal the caller. Requests without the
+/// header are session-creating (initialize) — the auth middleware binds
+/// the owner from the response header right after this check would
+/// have run, which is the single point where a session has no owner yet.
+async fn streamable_owner_check(
+    Extension(owners): Extension<OwnerBinder>,
+    req: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let Some(session_id) = req
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+    else {
+        return Ok(next.run(req).await);
+    };
+    let caller = req
+        .extensions()
+        .get::<fmcp_mcp::inbound::sse::SessionOwnerKey>()
+        .map(|k| k.0.clone());
+    let owned = match (&caller, owners.owner_of(&session_id).await) {
+        (Some(caller), Some(owner)) => &owner == caller,
+        _ => false,
+    };
+    if !owned {
+        return Err(forbidden());
+    }
+    Ok(next.run(req).await)
 }
 
 /// Per-slug middleware: authenticate + grant check + resolve slug scope.
@@ -242,6 +287,11 @@ fn factory_deps(
 pub fn inbound_router(state: AppState, sessions_active: SessionsActive) -> Router {
     let deps = Arc::new(factory_deps(&state, sessions_active.clone()));
 
+    // Owner check (below) wraps each streamable service. Layer order per
+    // request: Extension(OwnerBinder) → auth middleware (inserts
+    // SessionOwnerKey) → owner check → streamable handler. The auth
+    // middleware therefore always runs first and its extensions are
+    // visible to the owner check.
     let union_streamable = {
         let d = deps.clone();
         streamable_service(move || Ok(InboundHandler::new((*d).clone())))
@@ -285,15 +335,16 @@ pub fn inbound_router(state: AppState, sessions_active: SessionsActive) -> Route
     // middlewares, which bind `Mcp-Session-Id` -> key id after `next.run`.
     // Layer order: `Extension` is outermost (runs first), then the
     // per-sub-router auth middleware.
-    let union = Router::new()
+    let union_streamable = Router::new()
         .route_service("/", union_streamable)
-        .merge(owners.union.routes_at(""))
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            union_middleware,
-        ));
-    let slug = Router::new()
+        .layer(axum::middleware::from_fn(streamable_owner_check));
+    let slug_streamable = Router::new()
         .route_service("/{slug}", slug_streamable)
+        .layer(axum::middleware::from_fn(streamable_owner_check));
+    let union = union_streamable.merge(owners.union.routes_at("")).layer(
+        axum::middleware::from_fn_with_state(state.clone(), union_middleware),
+    );
+    let slug = slug_streamable
         .merge(owners.slug.routes_at("/{slug}"))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

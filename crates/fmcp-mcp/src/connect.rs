@@ -945,4 +945,24 @@ mod tests {
         assert_eq!(json["name"], "test.txt");
         assert_eq!(json["mimeType"], "text/plain");
     }
+
+    #[test]
+    fn lock_recover_survives_poisoned_mutex() {
+        // Poison the mutex via a panicking holder thread, then prove
+        // `lock_recover` still hands out the guard (no panic propagates
+        // into supervisor/handler paths).
+        let mutex = std::sync::Arc::new(std::sync::Mutex::new(41u32));
+        let held = mutex.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = held.lock().unwrap();
+            panic!("intentional poison for lock_recover test");
+        })
+        .join();
+        assert!(mutex.is_poisoned(), "setup must actually poison");
+        let mut guard = lock_recover(&mutex);
+        assert_eq!(*guard, 41, "pre-panic value survives recovery");
+        *guard = 42;
+        drop(guard);
+        assert_eq!(*lock_recover(&mutex), 42, "recovered guard stays usable");
+    }
 }

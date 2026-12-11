@@ -48,17 +48,29 @@ use crate::types::{McpServerRecord, OAuth2Auth, StoredCredentials};
 #[derive(Clone, PartialEq, Eq)]
 pub struct PendingAuth {
     pub authorize_url: String,
-    pub csrf: String,
     /// Admin that initiated the flow (`""` for handles built outside a
     /// real begin, e.g. tests).
+    ///
+    /// The raw CSRF `state` never leaves the registry: only its SHA-256
+    /// hash is kept at rest, and the public handle carries no state value.
     pub admin_id: String,
 }
 
 impl std::fmt::Debug for PendingAuth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The authorize URL carries the raw CSRF `state` and the PKCE
+        // challenge; never let it reach logs via `{:?}`. Show only the
+        // origin (scheme + authority) so the provider stays identifiable.
+        let origin = self
+            .authorize_url
+            .split_once("://")
+            .map(|(scheme, rest)| {
+                let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+                format!("{scheme}://{authority}/…")
+            })
+            .unwrap_or_else(|| "…".to_owned());
         f.debug_struct("PendingAuth")
-            .field("authorize_url", &self.authorize_url)
-            .field("csrf", &"[REDACTED]")
+            .field("authorize_url", &origin)
             .field("admin_id", &self.admin_id)
             .finish()
     }
@@ -244,7 +256,6 @@ const PENDING_TTL: Duration = Duration::from_secs(10 * 60);
 
 struct PendingEntry {
     manager: AuthorizationManager,
-    csrf: String,
     /// sha256 hex of the CSRF `state` value; the raw state is never stored.
     state_hash: String,
     /// Admin that began the flow; completion is bound to this initiator.
@@ -281,13 +292,20 @@ impl PendingAuthRegistry {
         admin_id: String,
         authorize_url: String,
     ) {
+        // Structural fail-safe: never store an entry whose state hash is
+        // sha256("") — a callback with an empty/missing `state` would
+        // otherwise hash-match it. `begin_code_flow` already rejects
+        // providers that mint no state; this guard keeps the invariant
+        // true for every future caller of `insert`.
+        if csrf.is_empty() {
+            return;
+        }
         let state_hash = sha256_hex(&csrf);
         let mut map = self.inner.lock().await;
         map.insert(
             server_id,
             PendingEntry {
                 manager,
-                csrf,
                 state_hash,
                 admin_id,
                 authorize_url,
@@ -304,7 +322,12 @@ impl PendingAuthRegistry {
         &self,
         server_id: &str,
         incoming_state: &str,
-    ) -> Option<(AuthorizationManager, String)> {
+    ) -> Option<AuthorizationManager> {
+        // An empty incoming state can never complete a flow, whatever is
+        // (or is not) stored.
+        if incoming_state.is_empty() {
+            return None;
+        }
         let incoming_hash = sha256_hex(incoming_state);
         let mut map = self.inner.lock().await;
         let entry = map.get(server_id)?;
@@ -316,7 +339,7 @@ impl PendingAuthRegistry {
             return None;
         }
         let entry = map.remove(server_id)?;
-        Some((entry.manager, entry.csrf))
+        Some(entry.manager)
     }
 
     /// Peek the pending `PendingAuth` for a server without consuming it.
@@ -325,7 +348,6 @@ impl PendingAuthRegistry {
         let map = self.inner.lock().await;
         map.get(server_id).map(|e| PendingAuth {
             authorize_url: e.authorize_url.clone(),
-            csrf: e.csrf.clone(),
             admin_id: e.admin_id.clone(),
         })
     }
@@ -520,18 +542,22 @@ impl OAuthFlow {
             .await
             .map_err(map_auth_error)?;
         let csrf = extract_query_param(&url, "state").unwrap_or_default();
+        if csrf.is_empty() {
+            return Err(UpstreamError::AuthRequired(
+                "oauth provider minted no state parameter".into(),
+            ));
+        }
         self.pending
             .insert(
                 server_id.to_string(),
                 manager,
-                csrf.clone(),
+                csrf,
                 admin_id.to_string(),
                 url.clone(),
             )
             .await;
         Ok(PendingAuth {
             authorize_url: url,
-            csrf,
             admin_id: admin_id.to_string(),
         })
     }
@@ -545,19 +571,19 @@ impl OAuthFlow {
     /// `AuthRequired` and KEEPS the pending flow alive.
     pub async fn complete_code_flow(
         &self,
-        pending: PendingAuth,
+        _pending: PendingAuth,
         server_id: &str,
         code: &str,
         state: &str,
     ) -> Result<(), UpstreamError> {
         self.pending.prune_expired().await;
-        // The handle's csrf (when present) must agree with the incoming
-        // state; the authoritative check is the stored-hash compare in
-        // `take_if_state_matches` below.
-        if !pending.csrf.is_empty() && !ct_eq(&sha256_hex(&pending.csrf), &sha256_hex(state)) {
+        // Empty incoming state can never match a stored hash (begin rejects
+        // providers that mint no state); the authoritative check is the
+        // stored-hash compare in `take_if_state_matches` below.
+        if state.is_empty() {
             return Err(UpstreamError::AuthRequired("oauth state mismatch".into()));
         }
-        let (manager, _expected_csrf) = self
+        let manager = self
             .pending
             .take_if_state_matches(server_id, state)
             .await

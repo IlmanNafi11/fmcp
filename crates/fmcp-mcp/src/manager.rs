@@ -37,6 +37,10 @@ use crate::types::{McpServerRecord, ServerStatus, ToolSnapshot};
 
 pub use backoff::Backoff;
 
+/// Default layer-1 health-ping cadence: a dead upstream is detected on
+/// the next tick when its `ping` fails.
+pub const DEFAULT_HEALTH_INTERVAL: Duration = Duration::from_secs(30);
+
 /// Registry reads the supervisor needs. `fmcp_store::McpServersRepo`
 /// implements this (impl lives in `fmcp-store`).
 pub trait ServerRepo: Send + Sync + 'static {
@@ -98,6 +102,8 @@ pub struct UpstreamManager<R: ServerRepo> {
     /// refresh-tools); defaults to [`NoopSink`] until wired to the store
     /// repo via [`UpstreamManager::with_event_sink`].
     event_sink: Arc<dyn EventSink>,
+    /// Cadence of the layer-1 health ping that detects a dead upstream.
+    health_interval: Duration,
 }
 
 fn now_rfc3339() -> String {
@@ -120,6 +126,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
             apply_lock: tokio::sync::Mutex::new(()),
             root_ct: CancellationToken::new(),
             event_sink: Arc::new(NoopSink),
+            health_interval: DEFAULT_HEALTH_INTERVAL,
         }
     }
 
@@ -127,6 +134,13 @@ impl<R: ServerRepo> UpstreamManager<R> {
     /// Must be called before `start_all`/`apply_change` spawn supervisors.
     pub fn with_event_sink(mut self, sink: Arc<dyn EventSink>) -> Self {
         self.event_sink = sink;
+        self
+    }
+
+    /// Override the layer-1 health-ping cadence (default
+    /// [`DEFAULT_HEALTH_INTERVAL`]). Must be called before `start_all`.
+    pub fn with_health_interval(mut self, interval: Duration) -> Self {
+        self.health_interval = interval;
         self
     }
 
@@ -265,6 +279,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
                 refresh_tx,
                 refresh_rx,
                 event_sink: self.event_sink.clone(),
+                health_interval: self.health_interval,
             },
             ct.child_token(),
         ));
@@ -449,9 +464,13 @@ impl<R: ServerRepo> UpstreamManager<R> {
 }
 
 fn upstream_of(e: FmcpError) -> UpstreamError {
+    // Unknown server AND transient store failures are both "unavailable"
+    // from the client's seat (retryable); `Config` is reserved for real
+    // operator misconfiguration (bad URL, missing base), which is raised
+    // as `UpstreamError::Config` at its own sites.
     match e {
         FmcpError::NotFound(m) => UpstreamError::Unavailable(m),
-        other => UpstreamError::Config(other.to_string()),
+        other => UpstreamError::Unavailable(other.to_string()),
     }
 }
 
@@ -528,6 +547,7 @@ struct SupervisorArgs {
     refresh_tx: mpsc::Sender<()>,
     refresh_rx: mpsc::Receiver<()>,
     event_sink: Arc<dyn EventSink>,
+    health_interval: Duration,
 }
 
 async fn supervisor_loop(
@@ -545,6 +565,7 @@ async fn supervisor_loop(
         refresh_tx,
         mut refresh_rx,
         event_sink,
+        health_interval,
     } = args;
     let backoff = Backoff::default_policy();
     let mut attempt: u32 = 0;
@@ -657,6 +678,7 @@ async fn supervisor_loop(
                 rec_id: &rec.id,
                 event_sink: &event_sink,
                 status_tx: &status_tx,
+                health_interval,
             },
         )
         .await
@@ -755,6 +777,7 @@ struct WatchArgs<'a> {
     rec_id: &'a str,
     event_sink: &'a Arc<dyn EventSink>,
     status_tx: &'a watch::Sender<ServerStatus>,
+    health_interval: Duration,
 }
 
 async fn watch_phase(conn: &UpstreamConnection, args: WatchArgs<'_>) -> Watch {
@@ -766,8 +789,9 @@ async fn watch_phase(conn: &UpstreamConnection, args: WatchArgs<'_>) -> Watch {
         rec_id,
         event_sink,
         status_tx,
+        health_interval,
     } = args;
-    let mut health_tick = tokio::time::interval(Duration::from_secs(30));
+    let mut health_tick = tokio::time::interval(health_interval);
     health_tick.tick().await;
     loop {
         tokio::select! {

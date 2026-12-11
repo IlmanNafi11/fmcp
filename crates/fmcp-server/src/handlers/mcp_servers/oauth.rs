@@ -70,32 +70,36 @@ pub async fn oauth_callback(
     headers: HeaderMap,
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
 ) -> Result<Response, ApiError> {
+    // Authenticate first: every unauthenticated failure (no/invalid cookie,
+    // unknown server, no pending flow) collapses to the same generic 403 so
+    // the route never reveals whether a server or a flow exists.
+    let caller = resolve_admin_from_cookie(&state, &headers)
+        .await
+        .ok_or_else(forbidden)?;
     let query = raw_query.unwrap_or_default();
     let mut code = None;
     let mut flow_state = None;
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             match k {
-                "code" => code = Some(v.to_owned()),
-                "state" => flow_state = Some(v.to_owned()),
+                "code" => code = Some(percent_decode(v)),
+                "state" => flow_state = Some(percent_decode(v)),
                 _ => {}
             }
         }
     }
     let code = code.ok_or_else(|| validation("code", "required"))?;
     let flow_state = flow_state.ok_or_else(|| validation("state", "required"))?;
-    let rec = repo(&state)
-        .get(&id)
-        .await?
-        .ok_or_else(|| ApiError::from(FmcpError::NotFound(format!("mcp server {id}"))))?;
+    if repo(&state).get(&id).await?.is_none() {
+        return Err(forbidden());
+    }
     let pending = state
         .oauth_flow()
         .pending_for(&id)
         .await
-        .ok_or_else(|| validation("state", "no pending flow"))?;
-    let caller = resolve_admin_from_cookie(&state, &headers).await;
-    match (&caller, pending.admin_id.as_str()) {
-        (Some(admin), initiator) if !initiator.is_empty() && initiator == admin.id => {}
+        .ok_or_else(forbidden)?;
+    match pending.admin_id.as_str() {
+        initiator if !initiator.is_empty() && initiator == caller.id => {}
         _ => return Err(forbidden()),
     }
     state
@@ -103,11 +107,72 @@ pub async fn oauth_callback(
         .complete_code_flow(pending, &id, &code, &flow_state)
         .await
         .map_err(FmcpError::from)?;
-    let _ = rec;
     // Back to the servers page; the UI refetches and sees the new status.
     Ok((
         StatusCode::FOUND,
         [("Location", "/workspace/servers?reauth=ok")],
     )
         .into_response())
+}
+
+/// Percent-decode one `application/x-www-form-urlencoded` query value:
+/// `%XX` bytes and `+` → space. Invalid escapes pass through literally;
+/// invalid UTF-8 is lossy-decoded (a malformed code/state then simply
+/// fails the downstream state check rather than panicking).
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = |b: u8| -> Option<u8> {
+                    match b {
+                        b'0'..=b'9' => Some(b - b'0'),
+                        b'a'..=b'f' => Some(b - b'a' + 10),
+                        b'A'..=b'F' => Some(b - b'A' + 10),
+                        _ => None,
+                    }
+                };
+                match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    (Some(hi), Some(lo)) => {
+                        out.push((hi << 4) | lo);
+                        i += 3;
+                    }
+                    _ => {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::percent_decode;
+
+    #[test]
+    fn decodes_percent_escapes_and_plus() {
+        assert_eq!(percent_decode("a%2Fb%3Dc%2Bd+e"), "a/b=c+d e");
+        assert_eq!(percent_decode("%20spaced%20"), " spaced ");
+        assert_eq!(percent_decode("plain"), "plain");
+    }
+
+    #[test]
+    fn invalid_escapes_pass_through_literally() {
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%zz"), "%zz");
+        assert_eq!(percent_decode("%2"), "%2");
+    }
 }

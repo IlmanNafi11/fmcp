@@ -1,9 +1,10 @@
 //! Host/Origin guard integration tests (ship-fix batch).
 //!
 //! The router is driven through `tower::ServiceExt::oneshot` — no socket.
-//! Guard contract: evil `Host` → 403 on `/api/*`; loopback `Host` passes
-//! (401 unauthenticated); mutating requests with an evil `Origin` → 403;
-//! matching `Origin` passes; `/health` and `/mcp` are exempted.
+//! Guard contract: evil or absent `Host` → 403 on `/api/*`; loopback
+//! `Host` passes (401 unauthenticated); mutating requests with an evil
+//! `Origin` → 403; matching `Origin` passes; `/health` and `/mcp` are
+//! exempted.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -93,10 +94,13 @@ async fn loopback_host_passes_guard_to_401() {
 }
 
 #[tokio::test]
-async fn absent_host_passes_guard() {
+async fn absent_host_is_403() {
+    // A request without `Host` cannot be told apart from a rebinding
+    // probe; HTTP/1.1 clients always send one, so reject outright.
     let (_dir, router) = test_router().await;
     let (status, body) = send(router, "GET", "/api/me", None, None).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
+    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+    assert_eq!(body["error"]["code"], "forbidden");
 }
 
 #[tokio::test]
@@ -150,4 +154,35 @@ async fn health_exempt_from_host_guard() {
     let (status, body) = send(router, "GET", "/health", Some("evil.example.com"), None).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(body["status"], "ok");
+}
+
+#[tokio::test]
+async fn evil_origin_on_put_patch_delete_is_403() {
+    // The Origin check covers every mutating method, not only POST.
+    let (_dir, router) = test_router().await;
+    for method in ["PUT", "PATCH", "DELETE"] {
+        let (status, body) = send(
+            router.clone(),
+            method,
+            "/api/me",
+            Some("localhost:4321"),
+            Some("https://evil.example.com"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} body: {body}");
+        assert_eq!(body["error"]["code"], "forbidden", "{method}");
+    }
+}
+
+#[tokio::test]
+async fn mcp_exempt_from_admin_host_guard() {
+    // `/mcp` carries its own guard. With a valid loopback Host but no
+    // credentials, the request must pass the ADMIN guard (exempt) and
+    // fail at mount auth with 401 invalid_api_key — a 403 "forbidden"
+    // here would mean the exemption regressed (or the mount rejected
+    // the host, which loopback must not).
+    let (_dir, router) = test_router().await;
+    let (status, body) = send(router, "POST", "/mcp", Some("127.0.0.1"), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
+    assert_eq!(body["error"]["code"], "invalid_api_key", "body: {body}");
 }

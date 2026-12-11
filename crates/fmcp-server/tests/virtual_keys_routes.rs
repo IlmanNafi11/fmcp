@@ -73,6 +73,7 @@ async fn login(router: &axum::Router) -> String {
                 .method("POST")
                 .uri("/api/login")
                 .header("content-type", "application/json")
+                .header("host", "127.0.0.1")
                 .body(Body::from(
                     json!({ "email": EMAIL, "password": PASSWORD }).to_string(),
                 ))
@@ -101,6 +102,7 @@ async fn req_json(
 ) -> (StatusCode, Value) {
     let mut builder = Request::builder().method(method).uri(uri);
     builder = builder.header(COOKIE, cookie);
+    builder = builder.header("host", "127.0.0.1");
     let request = match body {
         Some(v) => builder
             .header("content-type", "application/json")
@@ -122,6 +124,7 @@ async fn req_json(
 /// Probe request with raw headers: (name, value) pairs.
 async fn probe_req(router: &axum::Router, headers: &[(&str, &str)]) -> (StatusCode, Value) {
     let mut builder = Request::builder().method("GET").uri("/probe-key");
+    builder = builder.header("host", "127.0.0.1");
     for (name, value) in headers {
         builder = builder.header(*name, *value);
     }
@@ -598,6 +601,7 @@ async fn admin_routes_require_session() {
                 Request::builder()
                     .method("GET")
                     .uri(uri)
+                    .header("host", "127.0.0.1")
                     .body(Body::empty())
                     .unwrap(),
             )

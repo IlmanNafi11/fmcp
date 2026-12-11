@@ -331,6 +331,55 @@ async fn manager_with(rec: McpServerRecord) -> UpstreamManager<MemRepo> {
     mgr
 }
 
+/// Dead-upstream detection via the health ping (ship regression): kill
+/// the upstream and, WITHOUT any `reconnect_now`, the supervisor's ping
+/// must notice and flip the server to `Reconnecting`, then recover when
+/// the upstream returns on the same port.
+#[tokio::test]
+async fn health_ping_detects_dead_upstream_without_reconnect_now() {
+    let up = ToggleUpstream::start().await;
+    // Short ping cadence so the detector fires inside the test budget
+    // (production default is `DEFAULT_HEALTH_INTERVAL` = 30 s).
+    let mgr = UpstreamManager::new(MemRepo::with(record(up.url.clone())), crypto(), oauth())
+        .with_health_interval(Duration::from_millis(150));
+    let ct = CancellationToken::new();
+    mgr.start_all(ct).await;
+
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            matches!(mgr.status("srv-1"), Some(ServerStatus::Connected { .. }))
+        })
+        .await,
+        "never connected: {:?}",
+        mgr.status("srv-1")
+    );
+
+    // Kill it. No reconnect_now: only the ping path can react.
+    up.stop();
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            matches!(
+                mgr.status("srv-1"),
+                Some(ServerStatus::Reconnecting { last_error, .. }) if !last_error.is_empty()
+            )
+        })
+        .await,
+        "ping never detected the dead upstream (or last_error empty): {:?}",
+        mgr.status("srv-1")
+    );
+
+    // It comes back on the same port and the supervisor recovers.
+    up.restart().await;
+    assert!(
+        wait_for(Duration::from_secs(15), || {
+            matches!(mgr.status("srv-1"), Some(ServerStatus::Connected { .. }))
+        })
+        .await,
+        "never reconnected after ping detection: {:?}",
+        mgr.status("srv-1")
+    );
+}
+
 #[tokio::test]
 async fn status_transitions_connect_and_reconnect() {
     let up = ToggleUpstream::start().await;
@@ -656,4 +705,180 @@ async fn manager_emits_lifecycle_events_to_sink() {
             .any(|e| e.level == EventLevel::Info && e.message.contains("connected")),
         "connect is an info event: {events:?}"
     );
+}
+
+#[tokio::test]
+async fn deregister_session_cancels_only_that_inbound() {
+    let up = ToggleUpstream::start().await;
+    let mgr = manager_with(record(up.url.clone())).await;
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            matches!(mgr.status("srv-1"), Some(ServerStatus::Connected { .. }))
+        })
+        .await
+    );
+
+    let s1 = mgr
+        .session("in-1", "srv-1", RelayClient::new())
+        .await
+        .expect("session 1");
+    let s2 = mgr
+        .session("in-2", "srv-1", RelayClient::new())
+        .await
+        .expect("session 2");
+
+    mgr.deregister_session("in-1").await;
+    assert!(
+        s1.session_ct().is_cancelled(),
+        "deregistered inbound's token must be cancelled"
+    );
+    assert!(
+        !s2.session_ct().is_cancelled(),
+        "other inbound sessions must stay live"
+    );
+    // The surviving session still serves requests.
+    let tools = s2.list_tools().await.expect("survivor lists tools");
+    assert!(tools.iter().any(|t| t.name == "echo"));
+
+    s1.close().await;
+    s2.close().await;
+}
+
+/// Repo whose `get` always fails, to prove DB errors propagate instead
+/// of silently degrading to "unknown server".
+struct FailingRepo;
+
+impl ServerRepo for FailingRepo {
+    async fn get(&self, _id: &str) -> Result<Option<McpServerRecord>, fmcp_core::error::FmcpError> {
+        Err(fmcp_core::error::FmcpError::Config("db is down".into()))
+    }
+
+    async fn enabled(&self) -> Result<Vec<McpServerRecord>, fmcp_core::error::FmcpError> {
+        Ok(vec![])
+    }
+
+    async fn secrets(
+        &self,
+        _rec: &McpServerRecord,
+    ) -> Result<fmcp_mcp::connect::AuthSecrets, fmcp_core::error::FmcpError> {
+        Ok(fmcp_mcp::connect::AuthSecrets::default())
+    }
+}
+
+#[tokio::test]
+async fn record_result_propagates_db_error() {
+    let mgr = UpstreamManager::new(FailingRepo, crypto(), oauth());
+    let err = mgr
+        .record_result("srv-1")
+        .await
+        .expect_err("DB failure must propagate, not degrade to unknown");
+    assert!(
+        err.to_string().contains("db is down"),
+        "error must carry the DB failure: {err}"
+    );
+    // The legacy infallible wrapper still degrades to None (logged).
+    assert!(mgr.record("srv-1").await.is_none());
+
+    // And the healthy path distinguishes known vs unknown.
+    let mgr = manager_with(record("http://127.0.0.1:1/mcp".into())).await;
+    assert!(mgr.record_result("srv-1").await.unwrap().is_some());
+    assert!(mgr.record_result("nope").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn concurrent_apply_added_spawns_single_supervisor() {
+    let up = ToggleUpstream::start().await;
+    let mgr = UpstreamManager::new(MemRepo::with(record(up.url.clone())), crypto(), oauth());
+    let ct = CancellationToken::new();
+    mgr.start_all(ct).await;
+
+    // Two racing Added changes for the same server must serialize on
+    // the apply lock: exactly one supervisor survives, and a later
+    // Removed tears it fully down (no orphaned second supervisor).
+    let (a, b) = tokio::join!(
+        mgr.apply_change("srv-1", Change::Added),
+        mgr.apply_change("srv-1", Change::Added),
+    );
+    a.expect("first Added");
+    b.expect("second Added");
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            matches!(mgr.status("srv-1"), Some(ServerStatus::Connected { .. }))
+        })
+        .await,
+        "never connected: {:?}",
+        mgr.status("srv-1")
+    );
+
+    mgr.apply_change("srv-1", Change::Removed).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        mgr.status("srv-1"),
+        None,
+        "Removed must tear down the single supervisor completely"
+    );
+    up.stop();
+}
+
+/// Repo whose record loads fine but secret decryption fails (e.g. a
+/// rotated key): `spawn_supervisor` must prepare BEFORE inserting, so a
+/// failed build leaves no handle behind.
+struct SecretsFailRepo {
+    rec: McpServerRecord,
+}
+
+impl ServerRepo for SecretsFailRepo {
+    async fn get(&self, id: &str) -> Result<Option<McpServerRecord>, fmcp_core::error::FmcpError> {
+        Ok((self.rec.id == id).then(|| self.rec.clone()))
+    }
+
+    async fn enabled(&self) -> Result<Vec<McpServerRecord>, fmcp_core::error::FmcpError> {
+        Ok(vec![self.rec.clone()])
+    }
+
+    async fn secrets(
+        &self,
+        _rec: &McpServerRecord,
+    ) -> Result<fmcp_mcp::connect::AuthSecrets, fmcp_core::error::FmcpError> {
+        Err(fmcp_core::error::FmcpError::Config(
+            "cannot decrypt secrets".into(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn failed_secrets_build_leaves_no_orphan_handle() {
+    let mgr = UpstreamManager::new(
+        SecretsFailRepo {
+            rec: record("http://127.0.0.1:1/mcp".into()),
+        },
+        crypto(),
+        oauth(),
+    );
+    let ct = CancellationToken::new();
+    mgr.start_all(ct).await;
+
+    // start_all swallowed the spawn error into status/logs; crucially no
+    // handle may be registered for a supervisor that never started.
+    assert_eq!(
+        mgr.status("srv-1"),
+        None,
+        "failed preparation must not leave an orphan handle"
+    );
+    assert!(
+        mgr.statuses().is_empty(),
+        "manager must report zero servers: {:?}",
+        mgr.statuses()
+    );
+
+    // apply_change surfaces the same failure and still registers nothing.
+    let err = mgr
+        .apply_change("srv-1", Change::Added)
+        .await
+        .expect_err("secrets failure must propagate");
+    assert!(
+        err.to_string().contains("cannot decrypt"),
+        "error carries the failure: {err}"
+    );
+    assert_eq!(mgr.status("srv-1"), None);
 }

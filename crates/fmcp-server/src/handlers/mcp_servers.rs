@@ -64,27 +64,51 @@ pub(crate) fn is_loopback_host_of(url: &str) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
-/// OAuth upstream URLs must not ride plain `http://` to a non-loopback
-/// host: bearer tokens and the authorization-code exchange would cross
-/// the wire unencrypted. Local development (`http://127.0.0.1:…`,
-/// `http://localhost:…`) stays allowed.
-fn validate_oauth_url(url: Option<&str>, auth_mode: AuthMode) -> Result<(), ApiError> {
-    if !matches!(
-        auth_mode,
-        AuthMode::OAuth2ClientCredentials | AuthMode::OAuth2Code
-    ) {
-        return Ok(());
-    }
-    let Some(url) = url.filter(|u| !u.trim().is_empty()) else {
+/// Secret-bearing URLs (OAuth upstream/token/authorize endpoints and
+/// ApiKey upstreams) must not ride plain `http://` to a non-loopback
+/// host: bearer tokens, client secrets, and API keys would cross the
+/// wire unencrypted. Local development (`http://127.0.0.1:…`,
+/// `http://localhost:…`) stays allowed. Scheme comparison is
+/// case-insensitive (`HTTP://` is still `http`).
+fn validate_secret_url(field: &str, url: Option<&str>) -> Result<(), ApiError> {
+    // Trim first: `" http://evil"` must not slip past the scheme check
+    // (downstream reqwest clients trim/parse it as plain http anyway).
+    let Some(url) = url.map(str::trim).filter(|u| !u.is_empty()) else {
         return Ok(());
     };
-    if url.starts_with("http://") && !is_loopback_host_of(url) {
+    if url_scheme_is_http(url) && !is_loopback_host_of(url) {
         return Err(validation(
-            "url",
-            "oauth2 upstream must use https (http allowed only on loopback hosts)",
+            field,
+            "must use https (http allowed only on loopback hosts)",
         ));
     }
     Ok(())
+}
+
+/// True when `url` carries the `http` scheme (any ASCII case).
+fn url_scheme_is_http(url: &str) -> bool {
+    url.get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http:"))
+        && url.get(5..7).is_some_and(|s| s == "//")
+}
+
+/// True when `url` carries the `https` scheme (any ASCII case).
+fn url_scheme_is_https(url: &str) -> bool {
+    url.get(..6)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https:"))
+        && url.get(6..8).is_some_and(|s| s == "//")
+}
+
+/// OAuth upstream URLs must not ride plain `http://` to a non-loopback
+/// host (see `validate_secret_url`).
+fn validate_oauth_url(url: Option<&str>, auth_mode: AuthMode) -> Result<(), ApiError> {
+    if !matches!(
+        auth_mode,
+        AuthMode::OAuth2ClientCredentials | AuthMode::OAuth2Code | AuthMode::ApiKey
+    ) {
+        return Ok(());
+    }
+    validate_secret_url("url", url)
 }
 
 /// Wire shape of `POST`/`PUT` bodies: `{ slug, name, transport, url?,
@@ -148,7 +172,7 @@ fn validate_wiring(input: &ServerInput, transport: Transport) -> Result<(), ApiE
             let Some(url) = url else {
                 return Err(validation("url", "http(s) transport requires a url"));
             };
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
+            if !(url_scheme_is_http(url) || url_scheme_is_https(url)) {
                 return Err(validation("url", "must use the http(s) scheme"));
             }
             // Partial PUTs carry `command: Some(None)` when the record has
@@ -207,6 +231,8 @@ fn validate_auth(state: &AppState, auth_mode: AuthMode, auth: &AuthConfig) -> Re
                     "client_credentials requires a token_url",
                 ));
             }
+            validate_secret_url("auth.oauth2.token_url", o.token_url.as_deref())?;
+            validate_secret_url("auth.oauth2.authorize_url", o.authorize_url.as_deref())?;
             Ok(())
         }
         AuthMode::OAuth2Code => {
@@ -229,6 +255,8 @@ fn validate_auth(state: &AppState, auth_mode: AuthMode, auth: &AuthConfig) -> Re
                     "oauth2_code requires a configured public_base_url",
                 ));
             }
+            validate_secret_url("auth.oauth2.token_url", o.token_url.as_deref())?;
+            validate_secret_url("auth.oauth2.authorize_url", o.authorize_url.as_deref())?;
             Ok(())
         }
     }
@@ -629,9 +657,49 @@ mod tests {
             )
             .is_ok()
         );
-        // Non-oauth modes are untouched.
+        // AuthMode::None carries no secret — untouched. ApiKey upstreams
+        // DO carry a secret, so plain http to a public host is rejected.
         assert!(validate_oauth_url(Some("http://mcp.example.com/mcp"), AuthMode::None).is_ok());
-        assert!(validate_oauth_url(Some("http://mcp.example.com/mcp"), AuthMode::ApiKey).is_ok());
+    }
+
+    #[test]
+    fn secret_url_rejects_apikey_http_and_case_bypasses() {
+        // ApiKey upstream over plain http to a public host: the key would
+        // cross the wire unencrypted.
+        assert!(validate_oauth_url(Some("http://mcp.example.com/mcp"), AuthMode::ApiKey).is_err());
+        assert!(validate_oauth_url(Some("http://127.0.0.1:8080/mcp"), AuthMode::ApiKey).is_ok());
+        // Scheme case bypasses: `HTTP://` is still plain http.
+        assert!(
+            validate_oauth_url(Some("HTTP://mcp.example.com/mcp"), AuthMode::OAuth2Code).is_err()
+        );
+        assert!(validate_oauth_url(Some("HtTp://mcp.example.com/mcp"), AuthMode::ApiKey).is_err());
+        // Userinfo trick: host is evil.example.com, not loopback.
+        assert!(
+            validate_oauth_url(
+                Some("http://127.0.0.1@evil.example.com/mcp"),
+                AuthMode::OAuth2Code
+            )
+            .is_err()
+        );
+        // Uppercase scheme on an allowed target still passes.
+        assert!(
+            validate_oauth_url(Some("HTTPS://mcp.example.com/mcp"), AuthMode::OAuth2Code).is_ok()
+        );
+        assert!(
+            validate_oauth_url(Some("HTTP://127.0.0.1:8080/mcp"), AuthMode::OAuth2Code).is_ok()
+        );
+        // Leading-whitespace bypass: downstream clients parse this as
+        // plain http, so the check must trim before judging the scheme.
+        assert!(
+            validate_oauth_url(Some("  http://mcp.example.com/mcp"), AuthMode::OAuth2Code).is_err()
+        );
+        assert!(
+            validate_oauth_url(
+                Some("\thttp://mcp.example.com/mcp"),
+                AuthMode::OAuth2ClientCredentials
+            )
+            .is_err()
+        );
     }
 
     #[test]

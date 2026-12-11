@@ -48,7 +48,10 @@ async fn get_me(
     router: axum::Router,
     session_cookie: Option<&str>,
 ) -> (StatusCode, serde_json::Value) {
-    let mut req = Request::builder().uri("/api/me").method("GET");
+    let mut req = Request::builder()
+        .uri("/api/me")
+        .method("GET")
+        .header("host", "127.0.0.1");
     if let Some(cookie) = session_cookie {
         req = req.header("Cookie", cookie.to_owned());
     }
@@ -79,6 +82,7 @@ async fn login(
                 .uri("/api/login")
                 .method("POST")
                 .header("Content-Type", "application/json")
+                .header("host", "127.0.0.1")
                 .body(Body::from(
                     json!({ "email": email, "password": password }).to_string(),
                 ))
@@ -169,6 +173,7 @@ async fn logout_invalidates_session() {
                 .uri("/api/logout")
                 .method("POST")
                 .header("Cookie", set_cookie.clone())
+                .header("host", "127.0.0.1")
                 .body(Body::empty())
                 .unwrap(),
         )

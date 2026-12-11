@@ -9,14 +9,33 @@ use tracing::warn;
 use crate::state::AppState;
 use fmcp_core::error::FmcpError;
 
-/// Runtime boot sequence: delete expired sessions, then seed the first admin
-/// from `FMCP_ADMIN_EMAIL` + `FMCP_ADMIN_PASSWORD` when the store has none.
+/// Runtime boot sequence: re-seal legacy v1 secrets to v2 (hard error —
+/// serving unreadable secrets is never acceptable), delete expired
+/// sessions, then seed the first admin from `FMCP_ADMIN_EMAIL` +
+/// `FMCP_ADMIN_PASSWORD` when the store has none.
 pub async fn run_boot(state: &AppState) -> Result<(), FmcpError> {
+    migrate_legacy_secrets(state).await?;
     let now = fmcp_core::datetime::now_rfc3339();
     state.store.delete_expired_sessions(&now).await?;
     prune_events(state).await;
     seed_catalog(state).await;
     seed_first_admin(state).await;
+    Ok(())
+}
+
+/// Re-seal legacy `v1:` secrets (upstreams + OAuth credentials) to the
+/// AAD-bound `v2:` format. Runs before anything serves traffic and
+/// propagates failures: booting on top of unreadable secrets would brick
+/// every pre-existing upstream silently.
+async fn migrate_legacy_secrets(state: &AppState) -> Result<(), FmcpError> {
+    let servers = state.mcp_servers_repo().migrate_legacy_secrets().await?;
+    let oauth_creds =
+        fmcp_store::OAuthCredentialRepo::new(state.store.pool().clone(), state.crypto.clone())
+            .migrate_legacy_secrets()
+            .await?;
+    if servers > 0 || oauth_creds > 0 {
+        tracing::info!(servers, oauth_creds, "re-sealed legacy v1 secrets to v2");
+    }
     Ok(())
 }
 

@@ -247,17 +247,16 @@ async fn sse_post<R: ServerRepo>(
     parts: axum::http::request::Parts,
     axum::Json(message): axum::Json<ClientJsonRpcMessage>,
 ) -> StatusCode {
-    // Owner binding: when the mount middleware installed a
-    // `SessionOwnerKey` AND this session has a recorded owner, a
-    // mismatched key is rejected with 403 (documented choice; the
-    // session exists, the caller is just not its owner). When either
-    // side is missing, current behavior is preserved (backward compat
-    // for non-mount usage and tests).
+    // Owner binding, fail-closed under mount auth: when the mount
+    // middleware installed a `SessionOwnerKey`, the session MUST have a
+    // recorded owner and it must be this caller. A missing record means
+    // the session was never bound (expired map entry, non-mount usage
+    // that nevertheless carries an owner extension) — allow nothing.
+    // Without an owner extension (bare tests/non-mount embedders) the
+    // historical open behavior is preserved.
     if let Some(caller) = parts.extensions.get::<SessionOwnerKey>() {
         let owner = state.owners.lock().await.get(&q.session_id).cloned();
-        if let Some(owner) = owner
-            && owner != caller.0
-        {
+        if owner.as_deref() != Some(caller.0.as_str()) {
             return StatusCode::FORBIDDEN;
         }
     }

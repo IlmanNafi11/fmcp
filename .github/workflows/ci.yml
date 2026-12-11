@@ -21,7 +21,7 @@ jobs:
       - uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2
       - name: Install semgrep (uv tool; not provided by mise install)
         run: |
-          uv tool install semgrep
+          uv tool install "semgrep==1.189.0"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Format
         run: cargo fmt --all -- --check
@@ -72,6 +72,11 @@ jobs:
         with:
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+      - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
+        with:
+          node-version: '22'
+      - name: Coverage-gate script tests
+        run: node --test scripts/coverage-gate.test.mjs
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
         with:
           tool: cargo-llvm-cov

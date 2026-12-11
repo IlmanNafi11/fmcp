@@ -340,6 +340,27 @@ mod tests {
     }
 
     #[test]
+    fn transplant_across_keys_fails_for_v1_and_v2() {
+        // A token sealed under key A must never open under key B — not
+        // even when the AAD context matches (v2) or is empty (v1).
+        let a = Crypto::from_raw_key([7u8; 32]);
+        let b = Crypto::from_raw_key([9u8; 32]);
+        let v2 = a.encrypt_ctx("secret", "mcp_server:id-1:env").unwrap();
+        assert!(
+            b.decrypt_ctx(&v2, "mcp_server:id-1:env").is_err(),
+            "v2 transplant to another key must fail even with matching AAD"
+        );
+        let v1 = a.encrypt("secret").unwrap();
+        assert!(
+            b.decrypt_ctx(&v1, "").is_err(),
+            "v1 transplant to another key must fail"
+        );
+        // And the plain-context path agrees: v2 under empty context is
+        // rejected on the SAME key (no silent downgrade to v1 rules).
+        assert!(a.decrypt_ctx(&v2, "").is_err());
+    }
+
+    #[test]
     fn missing_key_with_existing_database_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("fmcp.sqlite"), b"not-empty-db").unwrap();

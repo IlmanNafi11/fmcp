@@ -574,4 +574,33 @@ mod tests {
         assert!(!p.matches("GET_USERS"), "case sensitive");
         assert!(Pattern::parse("a[").is_err(), "invalid glob rejected");
     }
+
+    #[test]
+    fn invalid_glob_never_matches_and_never_panics() {
+        let upstreams = [upstream("s1", "svc", &["get_users", "admin_reset"])];
+        // A malformed include pattern matches nothing (fail-closed), even
+        // though `Pattern::parse` alone already rejected it at compile.
+        let grants = [grant(Server("s1".to_owned()), Some("a["), Include)];
+        assert_eq!(
+            sorted(&visible_tools(&grants, &[], &upstreams)),
+            Vec::<&str>::new(),
+            "invalid include glob must expose nothing"
+        );
+        // A malformed exclude pattern hides nothing.
+        let grants = [
+            grant(Server("s1".to_owned()), None, All),
+            grant(Server("s1".to_owned()), Some("["), Exclude),
+        ];
+        assert_eq!(
+            sorted(&visible_tools(&grants, &[], &upstreams)),
+            ["__svc__admin_u_reset", "__svc__get_u_users"]
+        );
+        // A malformed VMCP rule pattern matches nothing in the VMCP view.
+        let grants = [grant(Vmcp("v1".to_owned()), None, All)];
+        let rules = [rule("v1", "vm1", "s1", Some("a["), Include)];
+        assert!(
+            visible_tools(&grants, &rules, &upstreams).is_empty(),
+            "invalid rule glob must expose nothing"
+        );
+    }
 }

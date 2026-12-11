@@ -60,6 +60,7 @@ async fn login(router: &axum::Router) -> String {
                 .method("POST")
                 .uri("/api/login")
                 .header("content-type", "application/json")
+                .header("host", "127.0.0.1")
                 .body(Body::from(
                     json!({ "email": EMAIL, "password": PASSWORD }).to_string(),
                 ))
@@ -89,6 +90,7 @@ async fn req_json(
         Some(v) => Request::builder()
             .method(method)
             .uri(uri)
+            .header("host", "127.0.0.1")
             .header(COOKIE, cookie)
             .header("content-type", "application/json")
             .body(Body::from(v.to_string()))
@@ -96,6 +98,7 @@ async fn req_json(
         None => Request::builder()
             .method(method)
             .uri(uri)
+            .header("host", "127.0.0.1")
             .header(COOKIE, cookie)
             .body(Body::empty())
             .unwrap(),
@@ -150,6 +153,7 @@ async fn unauthenticated_catalog_is_401() {
         .oneshot(
             Request::builder()
                 .uri("/api/catalog")
+                .header("host", "127.0.0.1")
                 .body(Body::empty())
                 .unwrap(),
         )

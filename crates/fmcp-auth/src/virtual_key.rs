@@ -174,4 +174,34 @@ mod tests {
         let stamped = repo.get_key(&key.id).await.unwrap().unwrap();
         assert!(stamped.last_used_at.is_some());
     }
+
+    #[tokio::test]
+    async fn authenticate_success_stamps_last_used_failure_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = fmcp_store::Store::open(&dir.path().join("fmcp.sqlite"))
+            .await
+            .unwrap();
+        let repo = Arc::new(VirtualRepo::new(store.pool().clone()));
+        let (key, plaintext) = repo
+            .create_key(&fmcp_store::r#virtual::NewKey {
+                name: "k".into(),
+                expires_at: None,
+            })
+            .await
+            .unwrap();
+        let auth = VirtualKeyAuth::new(repo.clone());
+
+        // Failed authentication must not stamp.
+        assert!(auth.authenticate("fmk_bogus-token").await.is_err());
+        let before = repo.get_key(&key.id).await.unwrap().unwrap();
+        assert!(before.last_used_at.is_none(), "failure must not stamp");
+
+        // Successful authentication stamps last_used_at.
+        auth.authenticate(&plaintext).await.unwrap();
+        let after = repo.get_key(&key.id).await.unwrap().unwrap();
+        assert!(
+            after.last_used_at.is_some(),
+            "successful authenticate() must stamp last_used_at"
+        );
+    }
 }
