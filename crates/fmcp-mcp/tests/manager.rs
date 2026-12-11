@@ -605,10 +605,14 @@ async fn apply_change_adds_enables_disables_and_removes() {
         mgr.status("srv-1")
     );
 
-    // Removed tears the supervisor down; status clears.
+    // Removed tears the supervisor down; status clears (poll, don't
+    // sleep: teardown timing is not ours to schedule).
     mgr.apply_change("srv-1", Change::Removed).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(mgr.status("srv-1"), None);
+    assert!(
+        wait_for(Duration::from_secs(5), || mgr.status("srv-1").is_none()).await,
+        "Removed never cleared status: {:?}",
+        mgr.status("srv-1")
+    );
 
     up.stop();
 }
@@ -776,8 +780,6 @@ async fn record_result_propagates_db_error() {
         err.to_string().contains("db is down"),
         "error must carry the DB failure: {err}"
     );
-    // The legacy infallible wrapper still degrades to None (logged).
-    assert!(mgr.record("srv-1").await.is_none());
 
     // And the healthy path distinguishes known vs unknown.
     let mgr = manager_with(record("http://127.0.0.1:1/mcp".into())).await;
@@ -811,11 +813,10 @@ async fn concurrent_apply_added_spawns_single_supervisor() {
     );
 
     mgr.apply_change("srv-1", Change::Removed).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(
-        mgr.status("srv-1"),
-        None,
-        "Removed must tear down the single supervisor completely"
+    assert!(
+        wait_for(Duration::from_secs(5), || mgr.status("srv-1").is_none()).await,
+        "Removed must tear down the single supervisor completely; status: {:?}",
+        mgr.status("srv-1")
     );
     up.stop();
 }

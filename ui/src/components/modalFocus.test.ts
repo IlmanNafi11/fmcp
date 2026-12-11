@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { focusTrapDecision, nextFocusIndex } from "./modalFocus.ts";
+import { captureFocus, focusTrapDecision, nextFocusIndex, restoreFocus } from "./modalFocus.ts";
 
 describe("nextFocusIndex", () => {
   test("empty list never traps", () => {
@@ -59,5 +59,49 @@ describe("focusTrapDecision", () => {
   test("single element traps to itself", () => {
     assert.deepEqual(focusTrapDecision(0, 1, false), { preventDefault: true, target: 0 });
     assert.deepEqual(focusTrapDecision(0, 1, true), { preventDefault: true, target: 0 });
+  });
+});
+
+describe("captureFocus / restoreFocus (Modal mount contract)", () => {
+  function spy() {
+    const el = {
+      calls: 0,
+      focus() {
+        el.calls += 1;
+      },
+    };
+    return el;
+  }
+
+  test("mount focuses the dialog initial control and remembers the opener", () => {
+    const opener = spy();
+    const initial = spy();
+    const remembered = captureFocus(opener, initial);
+    assert.equal(initial.calls, 1, "initial control must receive focus on mount");
+    assert.equal(opener.calls, 0, "opener must not be refocused at mount");
+    assert.equal(remembered, opener, "remembered handle must be the opener itself");
+  });
+
+  test("unmount restores focus to the remembered opener exactly once", () => {
+    const opener = spy();
+    const remembered = captureFocus(opener, spy());
+    restoreFocus(remembered);
+    assert.equal(opener.calls, 1, "opener must be refocused on unmount");
+  });
+
+  test("null opener (programmatic open) restores as a safe no-op", () => {
+    const initial = spy();
+    const remembered = captureFocus(null, initial);
+    assert.equal(remembered, null);
+    assert.equal(initial.calls, 1);
+    restoreFocus(remembered); // must not throw
+  });
+
+  test("missing initial control still remembers the opener", () => {
+    const opener = spy();
+    const remembered = captureFocus(opener, null);
+    assert.equal(remembered, opener);
+    restoreFocus(remembered);
+    assert.equal(opener.calls, 1);
   });
 });

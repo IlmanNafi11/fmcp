@@ -25,6 +25,9 @@ use fmcp_mcp::types::{AuthConfig, AuthMode, McpServerRecord, Transport};
 #[derive(Clone)]
 pub struct Echo {
     tool_router: ToolRouter<Self>,
+    /// Set when `hang` is entered, so the mid-call death test kills
+    /// deterministically instead of sleeping a grace period.
+    hang_entered: std::sync::Arc<tokio::sync::Notify>,
 }
 
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
@@ -38,7 +41,14 @@ impl Echo {
     pub fn new() -> Self {
         Self {
             tool_router: Self::tool_router(),
+            hang_entered: std::sync::Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// Shared handle so a test can await `hang` entry on the instance
+    /// the service factory clones.
+    pub fn hang_signal(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        self.hang_entered.clone()
     }
 
     #[tool(description = "echoes the text argument back")]
@@ -50,6 +60,16 @@ impl Echo {
     fn echo_image(&self, Parameters(args): Parameters<EchoArgs>) -> rmcp::model::Content {
         let _ = &args;
         rmcp::model::Content::image("aGVsbG8=", "image/png")
+    }
+
+    /// Never replies on its own; the mid-call death test kills the
+    /// server while this sleeps, after `hang_entered` fires. Backstop
+    /// sleep only.
+    #[tool(description = "hangs until cancelled (mid-call death test)")]
+    async fn hang(&self) -> String {
+        self.hang_entered.notify_waiters();
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        "unreachable".to_string()
     }
 }
 
@@ -262,6 +282,20 @@ async fn relay_handle_surface_exists() {
             .expect_err("no inbound peer installed");
         assert_eq!(err.code.0, -32603, "got: {err:?}");
         assert_eq!(err.message.as_ref(), "client does not support sampling");
+        // M-4: elicitation without an inbound peer fails through the
+        // same `inbound()` gate — clean error, never a hang.
+        let elicit_err = relay
+            .create_elicitation(serde_json::json!({
+                "message": "need input",
+                "requestedSchema": {"type": "object", "properties": {}}
+            }))
+            .await
+            .expect_err("elicitation without inbound peer");
+        assert_eq!(elicit_err.code.0, -32603, "got: {elicit_err:?}");
+        assert_eq!(
+            elicit_err.message.as_ref(),
+            "client does not support sampling"
+        );
         let roots_err = relay.list_roots().await.expect_err("no inbound peer");
         assert_eq!(roots_err.code.0, -32603);
     })

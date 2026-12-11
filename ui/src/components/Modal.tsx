@@ -1,5 +1,5 @@
 import { useEffect, useRef, type ReactNode } from "react";
-import { focusTrapDecision } from "./modalFocus";
+import { captureFocus, focusTrapDecision, restoreFocus } from "./modalFocus";
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -30,8 +30,10 @@ export function Modal({ title, testId, onClose, children, panelClassName }: Moda
   onCloseRef.current = onClose;
 
   useEffect(() => {
-    const previouslyFocused = document.activeElement as HTMLElement | null;
-    closeRef.current?.focus();
+    const previouslyFocused = captureFocus(
+      document.activeElement as HTMLElement | null,
+      closeRef.current,
+    );
 
     function onKeyDown(event: KeyboardEvent) {
       if (event.key === "Escape") {
@@ -54,7 +56,7 @@ export function Modal({ title, testId, onClose, children, panelClassName }: Moda
     document.addEventListener("keydown", onKeyDown, true);
     return () => {
       document.removeEventListener("keydown", onKeyDown, true);
-      previouslyFocused?.focus?.();
+      restoreFocus(previouslyFocused);
     };
     // Mount-only by design: focus capture/restore runs exactly once per
     // open; onClose is read through a ref so re-renders never re-run this.

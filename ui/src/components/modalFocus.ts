@@ -37,3 +37,31 @@ export function focusTrapDecision(
   // browser default would tab OUT of the dialog — keep focus pinned.
   return { preventDefault: true, target: next };
 }
+
+/** Minimal focusable surface (structural subset of `HTMLElement`). */
+export interface FocusableLike {
+  focus: () => void;
+}
+
+/**
+ * Mount half of the Modal focus contract: remember the element that
+ * had focus before the dialog opened, and move focus to the dialog's
+ * initial control. Returns the previously focused element (possibly
+ * `null`) for [`restoreFocus`] on unmount.
+ */
+export function captureFocus(
+  active: FocusableLike | null,
+  initial: FocusableLike | null,
+): FocusableLike | null {
+  initial?.focus();
+  return active;
+}
+
+/**
+ * Unmount half: hand focus back to the element captured at mount.
+ * `null` (nothing was focused, e.g. programmatic open) is a no-op —
+ * the browser leaves focus where the unmounted dialog dropped it.
+ */
+export function restoreFocus(previouslyFocused: FocusableLike | null): void {
+  previouslyFocused?.focus();
+}

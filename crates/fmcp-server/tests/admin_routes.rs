@@ -185,3 +185,88 @@ async fn logout_invalidates_session() {
     assert_eq!(me_status, StatusCode::UNAUTHORIZED);
     assert_eq!(me_body["error"]["code"], "invalid_credentials");
 }
+
+/// I-3: every admin route must reject unauthenticated requests with
+/// 401 `invalid_credentials` (table-driven; a route added without the
+/// `AuthedAdmin` extractor fails here). Public routes (`/health`,
+/// `/api/login`) are asserted separately — login without credentials is
+/// a validation/credential error, never a bare 401 from the extractor.
+#[tokio::test]
+async fn all_admin_routes_require_auth() {
+    let (_dir, router) = test_state().await;
+    // (method, uri) for every AuthedAdmin-guarded route in lib.rs.
+    let matrix: &[(&str, &str)] = &[
+        ("GET", "/api/me"),
+        ("POST", "/api/logout"),
+        ("GET", "/api/mcp-servers"),
+        ("POST", "/api/mcp-servers"),
+        ("GET", "/api/mcp-servers/some-id"),
+        ("PUT", "/api/mcp-servers/some-id"),
+        ("DELETE", "/api/mcp-servers/some-id"),
+        ("POST", "/api/mcp-servers/some-id/test"),
+        ("GET", "/api/mcp-servers/some-id/tools"),
+        // oauth/callback authenticates manually and collapses every
+        // unauthenticated failure to a generic 403 (anti-oracle).
+        ("GET", "/api/mcp-servers/some-id/oauth/callback"),
+        ("PUT", "/api/mcp-servers/by-slug/github"),
+        ("GET", "/api/catalog"),
+        ("GET", "/api/events"),
+        ("GET", "/api/virtual-keys"),
+        ("POST", "/api/virtual-keys"),
+        ("DELETE", "/api/virtual-keys/some-id"),
+        ("PUT", "/api/virtual-keys/some-id/grants"),
+        ("GET", "/api/virtual-mcp"),
+        ("POST", "/api/virtual-mcp"),
+        ("PUT", "/api/virtual-mcp/some-id"),
+        ("DELETE", "/api/virtual-mcp/some-id"),
+        ("PUT", "/api/virtual-mcp/some-id/tools"),
+        ("GET", "/api/virtual-mcp/some-id/preview-tools"),
+    ];
+    for (method, uri) in matrix {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(*uri)
+                    .method(*method)
+                    .header("host", "127.0.0.1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        let generic_forbidden = *uri == "/api/mcp-servers/some-id/oauth/callback";
+        let want_status = if generic_forbidden {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::UNAUTHORIZED
+        };
+        assert_eq!(
+            status, want_status,
+            "{method} {uri} must reject unauthenticated requests"
+        );
+        if !generic_forbidden {
+            assert_eq!(
+                body["error"]["code"], "invalid_credentials",
+                "{method} {uri} must use the invalid_credentials code"
+            );
+        }
+    }
+    // Public surface stays reachable without a session.
+    let health = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .method("GET")
+                .header("host", "127.0.0.1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK, "/health is public");
+}

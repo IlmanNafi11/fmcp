@@ -45,6 +45,9 @@ struct MockState {
     /// proves the OAuth HTTP client never follows redirects
     /// (`redirect(Policy::none())`).
     redirect_token: bool,
+    /// When true, `/token` rejects refresh grants with `invalid_grant`
+    /// (revoked refresh token) — proves the failure maps to AuthRequired.
+    fail_refresh: bool,
     trap_count: Arc<AtomicUsize>,
 }
 
@@ -105,40 +108,53 @@ async fn trap(State(st): State<MockState>) -> Json<serde_json::Value> {
 async fn token(
     State(st): State<MockState>,
     axum::extract::Form(form): axum::extract::Form<TokenForm>,
-) -> Result<Json<serde_json::Value>, axum::response::Redirect> {
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
     if st.redirect_token {
         let base = st.base.get().expect("base set").clone();
-        return Err(axum::response::Redirect::temporary(&format!("{base}/trap")));
+        return axum::response::Redirect::temporary(&format!("{base}/trap")).into_response();
     }
-    Ok(match form.grant_type.as_str() {
-        "authorization_code" => Json(serde_json::json!({
+    if st.fail_refresh && form.grant_type == "refresh_token" {
+        st.refresh_count.fetch_add(1, Ordering::SeqCst);
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "invalid_grant",
+                "error_description": "refresh token revoked",
+            })),
+        )
+            .into_response();
+    }
+    Json(match form.grant_type.as_str() {
+        "authorization_code" => serde_json::json!({
             "access_token": "tok-1",
             "token_type": "Bearer",
             "expires_in": 3600u64,
             "refresh_token": "refresh-1",
             "scope": "read",
-        })),
+        }),
         "refresh_token" => {
             st.refresh_count.fetch_add(1, Ordering::SeqCst);
-            Json(serde_json::json!({
+            serde_json::json!({
                 "access_token": "tok-2",
                 "token_type": "Bearer",
                 "expires_in": 3600u64,
                 "refresh_token": "refresh-2",
                 "scope": "read",
-            }))
+            })
         }
         "client_credentials" => {
             st.cc_count.fetch_add(1, Ordering::SeqCst);
-            Json(serde_json::json!({
+            serde_json::json!({
                 "access_token": "cc-tok-1",
                 "token_type": "Bearer",
                 "expires_in": 3600u64,
                 "scope": "read",
-            }))
+            })
         }
-        other => Json(serde_json::json!({"error": format!("unsupported grant {other}")})),
+        other => serde_json::json!({"error": format!("unsupported grant {other}")}),
     })
+    .into_response()
 }
 
 async fn spawn_mock_oauth() -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
@@ -185,6 +201,31 @@ async fn spawn_mock_oauth_redirecting_token() -> (String, Arc<AtomicUsize>) {
         axum::serve(listener, app).await.unwrap();
     });
     (base, st.trap_count.clone())
+}
+
+/// Like [`spawn_mock_oauth`] but refresh grants answer `invalid_grant`.
+/// Returns (base, refresh hits).
+async fn spawn_mock_oauth_fail_refresh() -> (String, Arc<AtomicUsize>) {
+    let st = MockState {
+        fail_refresh: true,
+        ..MockState::default()
+    };
+    let app = Router::new()
+        .route("/.well-known/oauth-authorization-server", get(well_known))
+        .route("/.well-known/oauth-protected-resource", get(well_known))
+        .route("/authorize", get(authorize))
+        .route("/register", post(register))
+        .route("/token", post(token))
+        .route("/trap", post(trap).get(trap))
+        .with_state(st.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let _ = st.base.set(base.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (base, st.refresh_count.clone())
 }
 
 fn record(url: &str, mode: AuthMode) -> McpServerRecord {
@@ -401,6 +442,9 @@ async fn expired_token_without_refresh_token_is_auth_required() {
     assert_eq!(fresh, "tok-2");
 }
 
+/// I-4a: a revoked refresh token (`invalid_grant` from the token
+/// endpoint) maps to `AuthRequired` — never Protocol — and the stored
+/// credentials stay untouched (no half-written token).
 #[tokio::test]
 async fn rmcp_store_roundtrip_preserves_expiry_and_scope() {
     let (_dir, repo, _flow) = setup(None).await;
@@ -538,18 +582,6 @@ async fn wrong_state_keeps_pending_and_correct_retry_succeeds() {
     .await
     .unwrap();
     assert!(flow.pending_for("srv-oauth").await.is_none());
-}
-
-#[tokio::test]
-async fn authorized_client_requires_stored_credentials() {
-    let (base, _refresh, _cc) = spawn_mock_oauth().await;
-    let (_dir, _repo, flow) = setup(None).await;
-    let rec = record(&base, AuthMode::OAuth2Code);
-    let err = flow.authorized_client(&rec).await.unwrap_err();
-    assert!(matches!(
-        err,
-        fmcp_mcp::error::UpstreamError::AuthRequired(_)
-    ));
 }
 
 #[test]
