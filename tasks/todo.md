@@ -146,7 +146,7 @@
   - Acceptance: push staging → beta binaries + docker; push main / tag `v*` → stable + GHCR + GitHub Release with changelog; checksums attached
   - Verify: actionlint or manual review; dry-run docker build from T28
   - Notes: actionlint 1.7.7 clean (0 errors); structure guarded by `scripts/check-release-workflows.mjs` (RED first, 30 failures → GREEN); pinned action tags verified to exist via GitHub API; Docker build itself not re-run locally (no docker binary in this env — covered by T28's verified image and CI's build-push).
-- [ ] T30 Plan-04 Final V1 acceptance checklist
+- [x] T30 Plan-04 Final V1 acceptance checklist
   - Depends on: T24, T25, T26, T29
   - Files: `docs/manual/acceptance-final.md`
   - Acceptance: manual checklist per spec success criteria 1–3 (GitHub/Notion/Context7 onboarding, key scope, docker run, channel pull) — owner-credential steps flagged
