@@ -40,16 +40,18 @@ pub(crate) fn lock_recover<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Connect-time SSRF guard (SEC-01): a reqwest DNS resolver that rejects
-/// resolutions where *no* returned address is permitted. An address is
-/// permitted when it is loopback (local upstreams are legitimate per the
-/// URL policy), globally routable, or inside an operator-allowlisted CIDR
-/// (`FMCP_UPSTREAM_ALLOW_CIDRS`). Validation-time checks alone cannot
-/// stop a DNS name that resolves (or rebinds) to a private/metadata
-/// address; this enforces the same policy on the address actually
-/// dialed. Residual TOCTOU (rebind between resolve and connect) is
-/// bounded because reqwest dials the resolver's returned addresses
-/// itself — there is no second resolution to race.
+/// Connect-time SSRF guard (SEC-01): a reqwest DNS resolver that returns
+/// only permitted addresses. An address is permitted when it is loopback
+/// (local upstreams are legitimate per the URL policy), globally routable,
+/// or inside an operator-allowlisted CIDR (`FMCP_UPSTREAM_ALLOW_CIDRS`).
+/// Validation-time checks alone cannot stop a DNS name that resolves (or
+/// rebinds) to a private/metadata address; this enforces the same policy
+/// on every address actually dialed. A mixed answer (global + metadata)
+/// has the disallowed entries dropped before reqwest ever sees them, and
+/// an answer with no permitted entry is refused outright. Residual TOCTOU
+/// (rebind between resolve and connect) is bounded because reqwest dials
+/// the resolver's returned addresses itself — there is no second
+/// resolution to race.
 #[derive(Clone, Debug)]
 pub struct GuardedResolver {
     allow_cidrs: Arc<Vec<(std::net::IpAddr, u8)>>,
@@ -94,7 +96,8 @@ impl reqwest::dns::Resolve for GuardedResolver {
                     "dns: no addresses for {host}"
                 )));
             }
-            if !addrs.iter().any(|a| guard.allows(a.ip())) {
+            let addrs = guard.filter_allowed(addrs);
+            if addrs.is_empty() {
                 return Err(Box::<dyn std::error::Error + Send + Sync>::from(format!(
                     "ssrf guard: {host} resolves only to non-global addresses"
                 )));

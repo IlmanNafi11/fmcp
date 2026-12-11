@@ -697,3 +697,68 @@ async fn complete_code_flow_rejects_wrong_admin_and_keeps_pending() {
         .unwrap();
     assert!(flow.pending_for("srv-oauth").await.is_none());
 }
+
+#[tokio::test]
+async fn double_complete_code_flow_second_caller_loses_atomically() {
+    // Regression (/ship test gap): two concurrent completions with the
+    // same state+admin — the pending entry is taken under one lock, so
+    // exactly one caller wins; the loser gets AuthRequired, never a
+    // second token exchange.
+    let (base, _refresh, _cc) = spawn_mock_oauth().await;
+    let (_dir, _repo, flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let rec = record(&base, AuthMode::OAuth2Code);
+    let pending = flow
+        .begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .unwrap();
+    let state = state_of(&pending.authorize_url);
+
+    let flow_a = flow.clone();
+    let state_a = state.clone();
+    let a = tokio::spawn(async move {
+        flow_a
+            .complete_code_flow("admin-1", "srv-oauth", "mock-code", &state_a)
+            .await
+    });
+    let b = flow
+        .complete_code_flow("admin-1", "srv-oauth", "mock-code", &state)
+        .await;
+    let a = a.await.unwrap();
+
+    let wins = [a.is_ok(), b.is_ok()].iter().filter(|w| **w).count();
+    assert_eq!(wins, 1, "exactly one completion may win: a={a:?} b={b:?}");
+    let loser = if a.is_err() { a } else { b };
+    assert!(
+        matches!(
+            loser.unwrap_err(),
+            fmcp_mcp::error::UpstreamError::AuthRequired(_)
+        ),
+        "loser must be AuthRequired (pending already consumed)"
+    );
+    assert!(flow.pending_for("srv-oauth").await.is_none());
+}
+
+#[tokio::test]
+async fn sequential_double_complete_second_is_auth_required() {
+    let (base, _refresh, _cc) = spawn_mock_oauth().await;
+    let (_dir, _repo, flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let rec = record(&base, AuthMode::OAuth2Code);
+    let pending = flow
+        .begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .unwrap();
+    let state = state_of(&pending.authorize_url);
+
+    flow.complete_code_flow("admin-1", "srv-oauth", "mock-code", &state)
+        .await
+        .unwrap();
+    // Replay with the same code+state: nothing pending anymore.
+    let err = flow
+        .complete_code_flow("admin-1", "srv-oauth", "mock-code", &state)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        fmcp_mcp::error::UpstreamError::AuthRequired(_)
+    ));
+}

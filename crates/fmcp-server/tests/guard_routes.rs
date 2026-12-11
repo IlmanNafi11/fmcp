@@ -24,8 +24,11 @@ const EMAIL: &str = "a@b.c";
 const PASSWORD: &str = "password1234";
 
 async fn test_router() -> (tempfile::TempDir, axum::Router) {
+    test_router_with_config(Config::from_parts(None, &[]).unwrap()).await
+}
+
+async fn test_router_with_config(cfg: Config) -> (tempfile::TempDir, axum::Router) {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = Config::from_parts(None, &[]).unwrap();
     let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());
     let store = Store::open(&dir.path().join("fmcp.sqlite")).await.unwrap();
     store
@@ -75,6 +78,30 @@ async fn send(
         serde_json::from_slice(&bytes).unwrap()
     };
     (status, body)
+}
+
+/// Raw variant: returns status, headers, and body bytes for header and
+/// oversized-body assertions that `send` (JSON) cannot express.
+async fn send_raw(
+    router: axum::Router,
+    method: &str,
+    uri: &str,
+    host: Option<&str>,
+    body: Vec<u8>,
+) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let mut req = Request::builder().method(method).uri(uri);
+    if let Some(host) = host {
+        req = req.header("Host", host);
+    }
+    let req = req
+        .header("Content-Type", "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    let resp = router.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, bytes.to_vec())
 }
 
 #[tokio::test]

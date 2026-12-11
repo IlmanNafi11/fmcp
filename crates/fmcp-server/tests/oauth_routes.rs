@@ -354,3 +354,62 @@ async fn callback_by_wrong_admin_is_403_and_initiator_can_complete() {
 async fn test_app(base: &str) -> (tempfile::TempDir, axum::Router, AppState) {
     test_router(base).await
 }
+
+#[tokio::test]
+async fn callback_with_percent_encoded_state_completes_flow() {
+    // Regression (/ship test gap): providers may percent-encode query
+    // values; the callback must decode before the state-hash compare.
+    let base = spawn_mock_oauth().await;
+    let (_dir, router, state) = test_app(&base).await;
+    let alice_cookie = login_cookie(&router, ALICE).await;
+    let url = authorize_via_api(&router, &alice_cookie).await;
+    let flow_state = state_of(&url);
+
+    // Percent-encode EVERY byte of the state (%XX form).
+    let encoded_state: String = flow_state.bytes().map(|b| format!("%{b:02x}")).collect();
+    assert_ne!(encoded_state, flow_state, "encoding must actually differ");
+    let (status, body) = callback(
+        &router,
+        &format!("code=mock%2Dcode&state={encoded_state}"),
+        Some(&alice_cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FOUND,
+        "percent-encoded state must complete the flow, body: {body}"
+    );
+    assert!(
+        state.oauth_flow().pending_for(SERVER_ID).await.is_none(),
+        "flow consumed after encoded callback"
+    );
+}
+
+#[tokio::test]
+async fn callback_with_malformed_params_is_generic_failure() {
+    // Malformed variants (missing/empty/garbage state) must collapse to
+    // the generic failure surface and never burn the flow.
+    let base = spawn_mock_oauth().await;
+    let (_dir, router, state) = test_app(&base).await;
+    let alice_cookie = login_cookie(&router, ALICE).await;
+    let url = authorize_via_api(&router, &alice_cookie).await;
+    let flow_state = state_of(&url);
+
+    for query in [
+        "code=mock-code".to_string(),                    // missing state
+        "state=".to_string(),                            // empty values
+        format!("code=mock-code&state=%zz{flow_state}"), // garbage escape
+        format!("code=&state={flow_state}"),             // empty code
+    ] {
+        let (status, _body) = callback(&router, &query, Some(&alice_cookie)).await;
+        assert_ne!(
+            status,
+            StatusCode::FOUND,
+            "malformed callback must not complete: {query}"
+        );
+        assert!(
+            state.oauth_flow().pending_for(SERVER_ID).await.is_some(),
+            "malformed probe must not burn the flow: {query}"
+        );
+    }
+}

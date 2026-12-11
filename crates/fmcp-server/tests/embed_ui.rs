@@ -65,6 +65,32 @@ async fn get(router: axum::Router, uri: &str) -> (StatusCode, axum::http::Header
     (status, headers, body)
 }
 
+/// B2 regression: raw request with explicit Host/method/body, for
+/// guard-ordering assertions the plain `get` helper cannot express.
+async fn send_raw(
+    router: axum::Router,
+    method: &str,
+    uri: &str,
+    host: &str,
+    body: Vec<u8>,
+) -> (StatusCode, axum::http::HeaderMap, bytes::Bytes) {
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .method(method)
+                .header("host", host)
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, bytes)
+}
+
 #[tokio::test]
 async fn root_redirects_to_workspace() {
     let (_dir, router) = test_router().await;

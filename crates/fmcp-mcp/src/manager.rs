@@ -160,13 +160,14 @@ impl<R: ServerRepo> UpstreamManager<R> {
         lock_recover(&self.view_stamps).insert(rec.id.clone(), h.finish());
     }
 
-    /// Snapshot presence + fetch stamp without cloning the tool list:
-    /// `Some(fetched_at)` when a snapshot exists. The inbound handler
-    /// only needs this to fingerprint; the tools themselves are cloned
-    /// only on a cache miss.
-    pub fn tools_stamp(&self, server_id: &str) -> Option<String> {
-        let guard = lock_recover(&self.snapshots);
-        guard.get(server_id).map(|s| s.fetched_at.clone())
+    /// Monotonic tools version for `server_id`: bumped on every snapshot
+    /// publish, removed with the snapshot. The inbound handler only
+    /// needs this to fingerprint — tools are cloned only on a cache
+    /// miss. A counter (not the `fetched_at` string) so two publishes
+    /// inside the same timestamp second still flip the fingerprint
+    /// (/ship R1).
+    pub fn tools_stamp(&self, server_id: &str) -> Option<u64> {
+        lock_recover(&self.tool_versions).get(server_id).copied()
     }
 
     /// Set the SEC-01 upstream CIDR allowlist used by every client this

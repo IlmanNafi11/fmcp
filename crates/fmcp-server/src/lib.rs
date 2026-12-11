@@ -96,13 +96,12 @@ pub fn router(state: AppState) -> Router {
             axum::http::HeaderName::from_static("strict-transport-security"),
             axum::http::HeaderValue::from_static("max-age=31536000; includeSubDomains"),
         ))
+        // Defense in depth: JSON/MCP responses elsewhere avoid sniffing
+        // too. (Embed file responses set the same header themselves.)
+        .layer(tower_http::set_header::SetResponseHeaderLayer::overriding(
+            axum::http::HeaderName::from_static("x-content-type-options"),
+            axum::http::HeaderValue::from_static("nosniff"),
+        ))
         .fallback(crate::api_error::api_not_found_fallback);
-    // Embedded admin UI (plan 04): `/` → `/workspace`, SPA fallback.
-    // Compiled out without the feature so dev builds stay UI-free.
-    #[cfg(feature = "embed-ui")]
-    let router = router
-        .route("/", axum::routing::get(embed::root))
-        .route("/workspace", axum::routing::get(embed::workspace))
-        .route("/workspace/{*path}", axum::routing::get(embed::workspace));
     router.with_state(state)
 }
