@@ -22,7 +22,11 @@ CONFIG="$DATA_DIR/fmcp.toml"
 
 if [ "$(id -u)" = "0" ]; then
     mkdir -p "$DATA_DIR"
-    chown -R fmcp:fmcp "$DATA_DIR"
+    # Intentionally unconditional on every root start: an operator who
+    # starts the container as root is explicitly asking this entrypoint
+    # to migrate ownership. `--no-dereference` keeps a planted symlink
+    # inside the volume from redirecting the recursive chown outside it.
+    chown -R --no-dereference fmcp:fmcp "$DATA_DIR"
     if [ ! -f "$CONFIG" ]; then
         printf 'http_listen = "0.0.0.0:8080"\ndata_dir = "%s"\n' "$DATA_DIR" > "$CONFIG"
         echo "entrypoint: wrote default config $CONFIG"

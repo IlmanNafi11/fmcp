@@ -11,6 +11,15 @@ tag (`vX.Y.Z`); unreleased work accumulates under **Unreleased**.
 ## [Unreleased]
 
 ### Changed (breaking)
+- **Login throttling no longer hard-locks an email**: failures against one
+  email from many IPs used to trip a shared budget that rejected every
+  login for that email (including the legitimate admin's) for the rest of
+  the window — an IP-rotating attacker could lock out the owner at will.
+  The per-email budget is now an exponential backoff delay (250 ms
+  doubling per failure past the first three, capped at 30 s) applied
+  before password verification; only the attacking `(ip, email)` pair
+  itself is still hard-rejected with 429 after `max_attempts` failures.
+  A successful login clears the accumulated budget.
 
 - **Exposed tool names changed**: every `_` in a slug/tool name now escapes
   to `_u_` (previously only `__` separators were escaped). MCP clients
@@ -26,7 +35,10 @@ tag (`vX.Y.Z`); unreleased work accumulates under **Unreleased**.
   link-local incl. `169.254.169.254`, CGNAT, documentation ranges) now
   fails validation with a 400. Deployments that legitimately reach
   upstreams on a LAN must list those CIDRs in
-  `FMCP_UPSTREAM_ALLOW_CIDRS` (comma-separated).
+  `FMCP_UPSTREAM_ALLOW_CIDRS` (comma-separated). The check is enforced at
+  connect time on every upstream connection (including DNS names that
+  resolve — or rebind — to private addresses); registration additionally
+  rejects non-global IP literals immediately.
 - **`http://` upstreams require loopback for every auth mode**: plain
   `http://` to a non-loopback host is rejected even for `AuthMode::None`
   transports (tool-call traffic, including results, crossed the wire
@@ -36,6 +48,15 @@ tag (`vX.Y.Z`); unreleased work accumulates under **Unreleased**.
   `Secure` unless the server binds a loopback-only plaintext listener
   (or `FMCP_COOKIE_SECURE=false` is set explicitly). Set
   `FMCP_PUBLIC_BASE_URL=https://…` behind a TLS proxy as before.
+- **Host/Origin guards reject untrusted DNS names**: the admin API and
+  inbound MCP mount now 403 any request whose `Host` is not loopback,
+  the listen IP, an IP literal (unspecified listener), the
+  `public_base_url` host, or a name listed in `trusted_hosts` /
+  `FMCP_TRUSTED_HOSTS` (comma-separated). A TLS reverse proxy that
+  forwards the public hostname works when that hostname is the
+  `public_base_url` host or is listed in `trusted_hosts`; other public
+  names are rejected. Set `public_base_url` (or `trusted_hosts`) before
+  upgrading a proxied deployment.
 
 ### Fixed
 

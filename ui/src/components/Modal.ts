@@ -1,5 +1,5 @@
-import { useEffect, useRef, type ReactNode } from "react";
-import { captureFocus, focusTrapDecision, restoreFocus } from "./modalFocus";
+import { createElement, useLayoutEffect, useRef, type ReactNode } from "react";
+import { captureFocus, focusTrapDecision, restoreFocus } from "./modalFocus.ts";
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -29,7 +29,7 @@ export function Modal({ title, testId, onClose, children, panelClassName }: Moda
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const previouslyFocused = captureFocus(
       document.activeElement as HTMLElement | null,
       closeRef.current,
@@ -62,34 +62,49 @@ export function Modal({ title, testId, onClose, children, panelClassName }: Moda
     // open; onClose is read through a ref so re-renders never re-run this.
   }, []);
 
-  return (
-    <div
-      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/40 p-4"
-      data-testid={testId}
-      onClick={onClose}
-    >
-      <div
-        ref={dialogRef}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={`${testId}-title`}
-        className={`w-full ${panelClassName ?? "max-w-2xl"} rounded-lg bg-white p-6 shadow-xl`}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="mb-4 flex items-center justify-between">
-          <h2 id={`${testId}-title`} className="text-lg font-semibold">{title}</h2>
-          <button
-            ref={closeRef}
-            type="button"
-            data-testid={`${testId}-close`}
-            className="rounded-md border border-line px-2 py-1 text-sm hover:bg-black/5"
-            onClick={onClose}
-          >
-            Close
-          </button>
-        </div>
-        {children}
-      </div>
-    </div>
+  // createElement instead of JSX so the node --test DOM wiring test
+  // (ui/src/components/Modal.test.ts) can import this component without a
+  // transpile step; behavior is identical to the equivalent JSX.
+  return createElement(
+    "div",
+    {
+      className:
+        "fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/40 p-4",
+      "data-testid": testId,
+      onClick: onClose,
+    },
+    createElement(
+      "div",
+      {
+        ref: dialogRef,
+        role: "dialog",
+        "aria-modal": "true",
+        "aria-labelledby": `${testId}-title`,
+        className: `w-full ${panelClassName ?? "max-w-2xl"} rounded-lg bg-white p-6 shadow-xl`,
+        onClick: (e) => e.stopPropagation(),
+      },
+      createElement(
+        "div",
+        { className: "mb-4 flex items-center justify-between" },
+        createElement(
+          "h2",
+          { id: `${testId}-title`, className: "text-lg font-semibold" },
+          title,
+        ),
+        createElement(
+          "button",
+          {
+            ref: closeRef,
+            type: "button",
+            "data-testid": `${testId}-close`,
+            className:
+              "rounded-md border border-line px-2 py-1 text-sm hover:bg-black/5",
+            onClick: onClose,
+          },
+          "Close",
+        ),
+      ),
+      children,
+    ),
   );
 }

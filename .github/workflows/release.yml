@@ -45,10 +45,6 @@ jobs:
           cache: npm
           cache-dependency-path: ui/package-lock.json
       - uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2
-      - name: Install semgrep (uv tool; not provided by mise install)
-        run: |
-          uv tool install "semgrep==1.189.0"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Fast gate (fmt, clippy, semgrep, gitleaks)
         run: mise exec -- npm run check:fast
       - name: UI build (needed by embed tests)

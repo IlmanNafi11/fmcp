@@ -75,6 +75,14 @@ Behind TLS, set `public_base_url` to the `https://` URL in `fmcp.toml` (or
 enables the `Secure` flag on the session cookie, so credentials are never
 sent over plaintext.
 
+The admin API and the MCP mount also guard the `Host` header (DNS-rebinding
+defense): only loopback names/IPs, the listen IP, IP literals, the
+`public_base_url` host, and names in `trusted_hosts` (file) /
+`FMCP_TRUSTED_HOSTS` (comma-separated env) are accepted; anything else gets
+403. Behind the proxy above, the public hostname is normally the
+`public_base_url` host and is therefore accepted automatically — list any
+additional public names in `trusted_hosts`.
+
 ### Back up `/data` as a unit
 
 The data directory holds `fmcp.db`, `secret.key`, and `fmcp.toml`. **Back up

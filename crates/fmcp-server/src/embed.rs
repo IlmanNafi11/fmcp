@@ -87,6 +87,10 @@ fn security_headers(headers: &mut HeaderMap) {
     );
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
     headers.insert(
+        header::HeaderName::from_static("strict-transport-security"),
+        "max-age=31536000; includeSubDomains".parse().unwrap(),
+    );
+    headers.insert(
         header::HeaderName::from_static("referrer-policy"),
         "no-referrer".parse().unwrap(),
     );

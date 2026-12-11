@@ -40,6 +40,79 @@ pub(crate) fn lock_recover<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Connect-time SSRF guard (SEC-01): a reqwest DNS resolver that rejects
+/// resolutions where *no* returned address is permitted. An address is
+/// permitted when it is loopback (local upstreams are legitimate per the
+/// URL policy), globally routable, or inside an operator-allowlisted CIDR
+/// (`FMCP_UPSTREAM_ALLOW_CIDRS`). Validation-time checks alone cannot
+/// stop a DNS name that resolves (or rebinds) to a private/metadata
+/// address; this enforces the same policy on the address actually
+/// dialed. Residual TOCTOU (rebind between resolve and connect) is
+/// bounded because reqwest dials the resolver's returned addresses
+/// itself — there is no second resolution to race.
+#[derive(Clone, Debug)]
+pub struct GuardedResolver {
+    allow_cidrs: Arc<Vec<(std::net::IpAddr, u8)>>,
+}
+
+impl GuardedResolver {
+    pub fn new(allow_cidrs: Vec<(std::net::IpAddr, u8)>) -> Self {
+        Self {
+            allow_cidrs: Arc::new(allow_cidrs),
+        }
+    }
+
+    /// True when connecting to `ip` is allowed by the SEC-01 policy.
+    pub fn allows(&self, ip: std::net::IpAddr) -> bool {
+        ip.is_loopback()
+            || fmcp_core::net::is_global_ip(ip)
+            || fmcp_core::net::ip_in_cidrs(ip, &self.allow_cidrs)
+    }
+}
+
+impl reqwest::dns::Resolve for GuardedResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let guard = self.clone();
+        Box::pin(async move {
+            let host = name.as_str().to_owned();
+            // IP-literal hosts are checked directly; names go through the
+            // system resolver, then every candidate is vetted.
+            let addrs: Vec<std::net::SocketAddr> =
+                match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+                    Ok(ip) => vec![std::net::SocketAddr::new(ip, 0)],
+                    Err(_) => tokio::net::lookup_host((host.as_str(), 0))
+                        .await
+                        .map_err(|e| {
+                            Box::<dyn std::error::Error + Send + Sync>::from(format!(
+                                "dns lookup failed: {e}"
+                            ))
+                        })?
+                        .collect(),
+                };
+            if addrs.is_empty() {
+                return Err(Box::<dyn std::error::Error + Send + Sync>::from(format!(
+                    "dns: no addresses for {host}"
+                )));
+            }
+            if !addrs.iter().any(|a| guard.allows(a.ip())) {
+                return Err(Box::<dyn std::error::Error + Send + Sync>::from(format!(
+                    "ssrf guard: {host} resolves only to non-global addresses"
+                )));
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// A `reqwest` client builder pre-configured with the SEC-01 connect-time
+/// resolver. Every production upstream client (pooled, per-record, OAuth)
+/// goes through here so the guard cannot be bypassed by a new code path.
+pub fn guarded_client_builder(allow_cidrs: &[(std::net::IpAddr, u8)]) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(GuardedResolver::new(allow_cidrs.to_vec())))
+}
+
 /// Map a client-initialize failure from any transport onto
 /// `UpstreamError`. `status_hint` is used when the transport's inner
 /// reqwest error carries an HTTP status (401 → auth-required).
@@ -802,6 +875,7 @@ pub(crate) fn service_error_to_upstream(e: &ServiceError) -> UpstreamError {
 pub(crate) fn build_reqwest_client(
     rec: &McpServerRecord,
     secrets: &AuthSecrets,
+    allow_cidrs: &[(std::net::IpAddr, u8)],
 ) -> Result<reqwest::Client, UpstreamError> {
     let mut headers = reqwest::header::HeaderMap::new();
     for (name, value) in &secrets.headers {
@@ -824,8 +898,7 @@ pub(crate) fn build_reqwest_client(
             .map_err(|e| UpstreamError::Config(format!("bad api key value: {e}")))?;
         headers.insert(hname, hvalue);
     }
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
+    guarded_client_builder(allow_cidrs)
         .default_headers(headers)
         .build()
         .map_err(|e| UpstreamError::Config(format!("reqwest build: {e}")))
@@ -868,8 +941,9 @@ impl Connector {
         rec: &McpServerRecord,
         secrets: &AuthSecrets,
         ct: CancellationToken,
+        allow_cidrs: &[(std::net::IpAddr, u8)],
     ) -> Result<UpstreamConnection, UpstreamError> {
-        Self::connect_with(rec, secrets, ct, RelayClient::new(), None).await
+        Self::connect_with(rec, secrets, ct, RelayClient::new(), None, allow_cidrs).await
     }
 
     /// Connect with a caller-provided relay (so the supervisor's
@@ -881,13 +955,15 @@ impl Connector {
         ct: CancellationToken,
         relay: RelayClient,
         shared_client: Option<reqwest::Client>,
+        allow_cidrs: &[(std::net::IpAddr, u8)],
     ) -> Result<UpstreamConnection, UpstreamError> {
         match rec.transport {
             crate::types::Transport::StreamableHttp => {
-                streamable::connect_wrapped(rec, secrets, ct, relay, shared_client).await
+                streamable::connect_wrapped(rec, secrets, ct, relay, shared_client, allow_cidrs)
+                    .await
             }
             crate::types::Transport::Sse => {
-                sse::connect_wrapped(rec, secrets, ct, relay, shared_client).await
+                sse::connect_wrapped(rec, secrets, ct, relay, shared_client, allow_cidrs).await
             }
             crate::types::Transport::Stdio => stdio::connect_wrapped(rec, ct, relay).await,
         }
@@ -975,5 +1051,73 @@ mod tests {
         *guard = 42;
         drop(guard);
         assert_eq!(*lock_recover(&mutex), 42, "recovered guard stays usable");
+    }
+}
+
+#[cfg(test)]
+mod guarded_resolver_tests {
+    use super::GuardedResolver;
+    use std::net::{IpAddr, SocketAddr};
+    use std::str::FromStr;
+
+    fn resolver(allow: &str) -> GuardedResolver {
+        let cidrs = if allow.is_empty() {
+            Vec::new()
+        } else {
+            allow
+                .split(',')
+                .map(|c| {
+                    let (ip, prefix) = c.split_once('/').unwrap();
+                    (ip.parse::<IpAddr>().unwrap(), prefix.parse::<u8>().unwrap())
+                })
+                .collect()
+        };
+        GuardedResolver::new(cidrs)
+    }
+
+    fn allows(r: &GuardedResolver, ip: &str) -> bool {
+        r.allows(ip.parse().unwrap())
+    }
+
+    #[test]
+    fn allows_global_and_loopback_rejects_private_and_metadata() {
+        let r = resolver("");
+        assert!(allows(&r, "93.184.216.34"), "global allowed");
+        assert!(allows(&r, "127.0.0.1"), "loopback allowed (local upstream)");
+        assert!(allows(&r, "::1"), "ipv6 loopback allowed");
+        assert!(!allows(&r, "169.254.169.254"), "cloud metadata rejected");
+        assert!(!allows(&r, "10.0.0.5"), "RFC1918 rejected");
+        assert!(!allows(&r, "192.168.1.1"), "RFC1918 rejected");
+        assert!(!allows(&r, "100.64.0.1"), "CGNAT rejected");
+        assert!(!allows(&r, "fd00::1"), "ULA rejected");
+    }
+
+    #[test]
+    fn allowlisted_cidr_opens_only_that_range() {
+        let r = resolver("192.168.0.0/16");
+        assert!(allows(&r, "192.168.7.7"));
+        assert!(!allows(&r, "10.0.0.5"));
+        assert!(!allows(&r, "169.254.169.254"));
+    }
+
+    #[tokio::test]
+    async fn resolve_rejects_ip_literal_metadata_host() {
+        use reqwest::dns::Resolve as _;
+        let r = resolver("");
+        let name = reqwest::dns::Name::from_str("169.254.169.254").unwrap();
+        let out = r.resolve(name).await;
+        assert!(out.is_err(), "metadata IP literal must be refused");
+    }
+
+    #[tokio::test]
+    async fn resolve_accepts_loopback_and_global_literals() {
+        use reqwest::dns::Resolve as _;
+        let r = resolver("");
+        for host in ["127.0.0.1", "93.184.216.34"] {
+            let name = reqwest::dns::Name::from_str(host).unwrap();
+            let mut addrs = r.resolve(name).await.expect("literal allowed");
+            let first: SocketAddr = addrs.next().expect("one addr");
+            assert_eq!(first.ip().to_string(), host);
+        }
     }
 }

@@ -77,11 +77,11 @@ impl std::fmt::Debug for PendingAuth {
     }
 }
 
-/// sha256 hex digest of `input` (state values are stored hashed only).
+/// SHA-256 hex digest of `input` — delegates to the shared
+/// `fmcp_core::crypto::sha256_hex` so there is exactly one
+/// implementation of the digest encoding in the workspace.
 fn sha256_hex(input: &str) -> String {
-    use sha2::Digest as _;
-    let digest = sha2::Sha256::digest(input.as_bytes());
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+    fmcp_core::crypto::sha256_hex(input)
 }
 
 /// Constant-time byte equality (lengths are not secret here: both sides
@@ -325,18 +325,20 @@ impl PendingAuthRegistry {
         );
     }
 
-    /// Remove and return the pending manager ONLY when the incoming
-    /// state's hash constant-time-matches the stored hash. On mismatch
-    /// the pending entry is KEPT (a wrong/guessed state must not burn
-    /// the legitimate flow). Expired entries are pruned.
-    async fn take_if_state_matches(
+    /// Atomically take the pending manager only when the entry's
+    /// initiator is `expected_admin`, the entry is unexpired, and the
+    /// incoming state's hash matches. [Review: this is the callback's
+    /// authoritative check — splitting it into a `pending_for` peek
+    /// plus a separate take left a race where a second admin replacing
+    /// the flow mid-callback could be completed under the first
+    /// admin's authority.]
+    async fn take_if_state_matches_for_admin(
         &self,
         server_id: &str,
         incoming_state: &str,
+        expected_admin: &str,
     ) -> Option<AuthorizationManager> {
-        // An empty incoming state can never complete a flow, whatever is
-        // (or is not) stored.
-        if incoming_state.is_empty() {
+        if incoming_state.is_empty() || expected_admin.is_empty() {
             return None;
         }
         let incoming_hash = sha256_hex(incoming_state);
@@ -344,6 +346,9 @@ impl PendingAuthRegistry {
         let entry = map.get(server_id)?;
         if entry.expires <= std::time::Instant::now() {
             map.remove(server_id);
+            return None;
+        }
+        if entry.admin_id != expected_admin {
             return None;
         }
         if !ct_eq(&incoming_hash, &entry.state_hash) {
@@ -433,12 +438,22 @@ impl OAuthFlow {
         pending: PendingAuthRegistry,
         public_base_url: Option<String>,
     ) -> Self {
+        Self::with_allowlist(backend, pending, public_base_url, Vec::new())
+    }
+
+    /// [`Self::from_backend`] with the SEC-01 connect-time SSRF allowlist
+    /// applied to the discovery/token client.
+    pub fn with_allowlist(
+        backend: Arc<dyn CredentialBackend>,
+        pending: PendingAuthRegistry,
+        public_base_url: Option<String>,
+        allow_cidrs: Vec<(std::net::IpAddr, u8)>,
+    ) -> Self {
         Self {
             backend,
             pending,
             public_base_url,
-            http: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
+            http: crate::connect::guarded_client_builder(&allow_cidrs)
                 .timeout(Duration::from_secs(30))
                 .build()
                 .expect("static oauth http client"),
@@ -577,12 +592,16 @@ impl OAuthFlow {
     /// against the pending CSRF secret, exchange `code` (PKCE verifier is
     /// consumed inside rmcp), persist via [`DbCredentialStore`].
     ///
-    /// The pending entry is removed ONLY after the incoming state
-    /// constant-time-matches (by sha256 hash); a mismatch returns
-    /// `AuthRequired` and KEEPS the pending flow alive.
+    /// The pending entry is taken atomically only when its initiator is
+    /// `expected_admin`, it is unexpired, and the incoming state
+    /// constant-time-matches (by sha256 hash). Any mismatch returns
+    /// `AuthRequired` and KEEPs a live pending flow alive — so a second
+    /// admin replacing the flow between the callback's initiator peek
+    /// and this call can never be completed under the first admin's
+    /// authority, and a wrong/guessed state never burns the real flow.
     pub async fn complete_code_flow(
         &self,
-        _pending: PendingAuth,
+        expected_admin: &str,
         server_id: &str,
         code: &str,
         state: &str,
@@ -590,13 +609,13 @@ impl OAuthFlow {
         self.pending.prune_expired().await;
         // Empty incoming state can never match a stored hash (begin rejects
         // providers that mint no state); the authoritative check is the
-        // stored-hash compare in `take_if_state_matches` below.
+        // stored-hash compare in `take_if_state_matches_for_admin` below.
         if state.is_empty() {
             return Err(UpstreamError::AuthRequired("oauth state mismatch".into()));
         }
         let manager = self
             .pending
-            .take_if_state_matches(server_id, state)
+            .take_if_state_matches_for_admin(server_id, state, expected_admin)
             .await
             .ok_or_else(|| UpstreamError::AuthRequired("oauth state mismatch".into()))?;
         // rmcp's exchange_code_for_token also compares `state` against its

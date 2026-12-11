@@ -96,6 +96,14 @@ pub async fn login(
         }
         return Err(err.into());
     }
+    // Per-email exponential backoff (distributed failures across IPs):
+    // slows password guessing without ever hard-locking the account —
+    // a hard per-email lockout would let an IP-rotating attacker deny
+    // the legitimate admin access to their own account.
+    let backoff = state.throttle.backoff(&key);
+    if !backoff.is_zero() {
+        tokio::time::sleep(backoff).await;
+    }
     let session_id = match state.auth.login(&payload.email, &payload.password).await {
         Ok(id) => id,
         Err(FmcpError::Auth(_)) => {

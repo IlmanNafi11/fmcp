@@ -690,6 +690,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_migration_partial_failure_keeps_good_rows_intact() {
+        // migrate_legacy_secrets processes rows one by one. If a later
+        // row is corrupt, the pass must fail loudly (boot stops) — but
+        // rows already resealed must remain fully readable, never
+        // half-migrated. After the corrupt row is repaired, a second
+        // pass finishes the job and a third is a no-op.
+        let (_d, repo) = open_repo().await;
+        let crypto = test_crypto();
+        let good = sample_record("id-good", "good");
+        let bad = sample_record("id-bad", "bad");
+        repo.insert(&good).await.unwrap();
+        repo.insert(&bad).await.unwrap();
+        let legacy = |rec: &McpServerRecord| {
+            (
+                crypto
+                    .encrypt(&serde_json::to_string(&rec.auth_config).unwrap())
+                    .unwrap(),
+                crypto
+                    .encrypt(&serde_json::to_string(&rec.env).unwrap())
+                    .unwrap(),
+            )
+        };
+        let (good_auth, good_env) = legacy(&good);
+        let (bad_auth, bad_env) = legacy(&bad);
+        // Corrupt the bad row's ciphertext (valid hex shape, wrong bytes):
+        // keep the v1: prefix so the migration selects it, then break the
+        // payload so decrypt must fail.
+        let corrupt: String = bad_auth
+            .chars()
+            .enumerate()
+            .map(|(i, c)| if i > 3 { '0' } else { c })
+            .collect();
+        for (id, auth, env) in [
+            ("id-good", &good_auth, &good_env),
+            ("id-bad", &corrupt, &bad_env),
+        ] {
+            sqlx::query("UPDATE mcp_servers SET auth_config_enc = ?, env_enc = ? WHERE id = ?")
+                .bind(auth)
+                .bind(env)
+                .bind(id)
+                .execute(repo.pool())
+                .await
+                .unwrap();
+        }
+
+        // Pass 1: must fail on the corrupt row, not silently skip it.
+        assert!(
+            repo.migrate_legacy_secrets().await.is_err(),
+            "corrupt legacy row must abort the migration pass"
+        );
+        // The good row (resealed before the failure, order-independent:
+        // every row is resealed atomically by a single UPDATE) is either
+        // fully migrated and readable, or — if processed after the bad
+        // row — still legacy and rejected, never readable-but-wrong.
+        match repo.get("id-good").await {
+            Ok(Some(rec)) => assert_eq!(rec, good, "resealed row must round-trip exactly"),
+            Err(_) => {
+                // Not yet reached: token must still be the untouched v1.
+                let enc: String = sqlx::query_scalar(
+                    "SELECT auth_config_enc FROM mcp_servers WHERE id = 'id-good'",
+                )
+                .fetch_one(repo.pool())
+                .await
+                .unwrap();
+                assert!(enc.starts_with("v1:"), "unreached row stays legacy: {enc}");
+            }
+            Ok(None) => panic!("good row vanished during failed migration"),
+        }
+
+        // Repair the corrupt row with its true legacy ciphertext; pass 2
+        // must now complete everything, pass 3 must be a no-op.
+        sqlx::query("UPDATE mcp_servers SET auth_config_enc = ? WHERE id = 'id-bad'")
+            .bind(&bad_auth)
+            .execute(repo.pool())
+            .await
+            .unwrap();
+        let migrated = repo.migrate_legacy_secrets().await.unwrap();
+        assert!(migrated >= 1, "pass 2 must finish the repaired row");
+        assert_eq!(repo.get("id-good").await.unwrap().as_ref(), Some(&good));
+        assert_eq!(repo.get("id-bad").await.unwrap().as_ref(), Some(&bad));
+        assert_eq!(repo.migrate_legacy_secrets().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
     async fn transplanted_auth_config_across_rows_fails_to_decrypt() {
         // AAD binds auth_config to its row too (the env direction is covered
         // by transplanted_ciphertext_across_rows_fails_to_decrypt).

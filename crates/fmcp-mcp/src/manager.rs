@@ -104,6 +104,18 @@ pub struct UpstreamManager<R: ServerRepo> {
     event_sink: Arc<dyn EventSink>,
     /// Cadence of the layer-1 health ping that detects a dead upstream.
     health_interval: Duration,
+    /// Per-server view stamp: hash of the record fields that shape the
+    /// inbound tool view (`enabled`, `slug`, `updated_at`), refreshed
+    /// whenever the manager (re)loads the record (spawn/apply). The
+    /// inbound handler fingerprints from this stamp instead of reading
+    /// the DB on every tool call. Absent = no supervisor/record loaded
+    /// through this manager (stamp miss forces the slow path).
+    view_stamps: std::sync::Mutex<HashMap<String, u64>>,
+    /// SEC-01 connect-time SSRF allowlist (operator CIDRs exempt from the
+    /// non-global rejection); threaded into every reqwest client this
+    /// manager builds so DNS names resolving to private addresses are
+    /// refused at dial time, not just at registration time.
+    upstream_allow_cidrs: Vec<(std::net::IpAddr, u8)>,
 }
 
 fn now_rfc3339() -> String {
@@ -115,8 +127,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
         Self {
             repo,
             oauth,
-            http: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
+            http: crate::connect::guarded_client_builder(&[])
                 .build()
                 .expect("static client"),
             servers: std::sync::Mutex::new(HashMap::new()),
@@ -127,7 +138,46 @@ impl<R: ServerRepo> UpstreamManager<R> {
             root_ct: CancellationToken::new(),
             event_sink: Arc::new(NoopSink),
             health_interval: DEFAULT_HEALTH_INTERVAL,
+            upstream_allow_cidrs: Vec::new(),
+            view_stamps: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Current view stamp for `server_id`, if the manager has loaded its
+    /// record (see `view_stamps`). Synchronous by design: the inbound
+    /// hot path must not await the DB to decide a cache hit.
+    pub fn view_stamp(&self, server_id: &str) -> Option<u64> {
+        lock_recover(&self.view_stamps).get(server_id).copied()
+    }
+
+    /// Refresh the view stamp from a freshly loaded record.
+    fn refresh_view_stamp(&self, rec: &McpServerRecord) {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        rec.enabled.hash(&mut h);
+        rec.slug.hash(&mut h);
+        rec.updated_at.hash(&mut h);
+        lock_recover(&self.view_stamps).insert(rec.id.clone(), h.finish());
+    }
+
+    /// Snapshot presence + fetch stamp without cloning the tool list:
+    /// `Some(fetched_at)` when a snapshot exists. The inbound handler
+    /// only needs this to fingerprint; the tools themselves are cloned
+    /// only on a cache miss.
+    pub fn tools_stamp(&self, server_id: &str) -> Option<String> {
+        let guard = lock_recover(&self.snapshots);
+        guard.get(server_id).map(|s| s.fetched_at.clone())
+    }
+
+    /// Set the SEC-01 upstream CIDR allowlist used by every client this
+    /// manager builds (pooled, per-record, and OAuth). Must be called
+    /// before `start_all`/`session` so pooled clients pick it up.
+    pub fn with_upstream_allow_cidrs(mut self, allow_cidrs: Vec<(std::net::IpAddr, u8)>) -> Self {
+        self.upstream_allow_cidrs = allow_cidrs;
+        self.http = crate::connect::guarded_client_builder(&self.upstream_allow_cidrs)
+            .build()
+            .expect("static client");
+        self
     }
 
     /// Wire the lifecycle event sink (production: the store events repo).
@@ -167,7 +217,8 @@ impl<R: ServerRepo> UpstreamManager<R> {
         {
             return Ok(client.clone());
         }
-        let client = crate::connect::build_reqwest_client(rec, secrets)?;
+        let client =
+            crate::connect::build_reqwest_client(rec, secrets, &self.upstream_allow_cidrs)?;
         cache.insert(rec.id.clone(), (rec.updated_at.clone(), client.clone()));
         Ok(client)
     }
@@ -235,6 +286,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
             Some(r) => r,
             None => return Err(FmcpError::NotFound(format!("mcp server {}", rec.id))),
         };
+        self.refresh_view_stamp(&fresh);
         if !fresh.enabled {
             return Ok(());
         }
@@ -269,6 +321,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
                 refresh_rx,
                 event_sink: self.event_sink.clone(),
                 health_interval: self.health_interval,
+                upstream_allow_cidrs: self.upstream_allow_cidrs.clone(),
             },
             ct.child_token(),
         ));
@@ -323,6 +376,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
     }
 
     async fn teardown(&self, server_id: &str) {
+        lock_recover(&self.view_stamps).remove(server_id);
         let old = lock_recover(&self.servers).remove(server_id);
         if let Some(h) = old {
             h.ct.cancel();
@@ -389,7 +443,15 @@ impl<R: ServerRepo> UpstreamManager<R> {
         let client = self
             .client_for_static(&rec, &secrets)
             .map_err(|e| UpstreamError::Config(e.to_string()))?;
-        let conn = connect_with_oauth(&rec, &secrets, &self.oauth, relay, client).await?;
+        let conn = connect_with_oauth(
+            &rec,
+            &secrets,
+            &self.oauth,
+            relay,
+            client,
+            &self.upstream_allow_cidrs,
+        )
+        .await?;
         lock_recover(&self.sessions)
             .entry(server_id.to_string())
             .or_default()
@@ -420,6 +482,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
             RelayClient::new(),
             self.client_for_static(&rec, &secrets)
                 .map_err(|e| UpstreamError::Config(e.to_string()))?,
+            &self.upstream_allow_cidrs,
         )
         .await?;
         let outcome = tokio::time::timeout(Duration::from_millis(450), conn.call_tool(tool, args))
@@ -471,6 +534,7 @@ async fn connect_with_oauth(
     oauth: &OAuthFlow,
     relay: RelayClient,
     shared_client: reqwest::Client,
+    allow_cidrs: &[(std::net::IpAddr, u8)],
 ) -> Result<UpstreamConnection, UpstreamError> {
     match rec.auth_mode {
         crate::types::AuthMode::OAuth2ClientCredentials | crate::types::AuthMode::OAuth2Code => {
@@ -480,10 +544,13 @@ async fn connect_with_oauth(
             // `None` makes the connector build a client from `secrets`.
             let attempt = |token: String| {
                 let mut secrets = secrets.clone();
+                // Overwrite, never `or_insert_with`: a stale Authorization
+                // header already present in the record's static secrets
+                // would otherwise swallow the fresh bearer and make the
+                // 401 refresh+retry a no-op presenting the rejected token.
                 secrets
                     .headers
-                    .entry("Authorization".to_string())
-                    .or_insert_with(|| format!("Bearer {token}"));
+                    .insert("Authorization".to_string(), format!("Bearer {token}"));
                 secrets
             };
             let token = oauth.get_valid_token(rec).await?;
@@ -493,6 +560,7 @@ async fn connect_with_oauth(
                 CancellationToken::new(),
                 relay.clone(),
                 None,
+                allow_cidrs,
             )
             .await
             {
@@ -511,6 +579,7 @@ async fn connect_with_oauth(
                         CancellationToken::new(),
                         relay,
                         None,
+                        allow_cidrs,
                     )
                     .await
                 }
@@ -524,6 +593,7 @@ async fn connect_with_oauth(
                 CancellationToken::new(),
                 relay,
                 Some(shared_client),
+                allow_cidrs,
             )
             .await
         }
@@ -565,6 +635,7 @@ struct SupervisorArgs {
     refresh_rx: mpsc::Receiver<()>,
     event_sink: Arc<dyn EventSink>,
     health_interval: Duration,
+    upstream_allow_cidrs: Vec<(std::net::IpAddr, u8)>,
 }
 
 async fn supervisor_loop(
@@ -583,6 +654,7 @@ async fn supervisor_loop(
         mut refresh_rx,
         event_sink,
         health_interval,
+        upstream_allow_cidrs,
     } = args;
     let backoff = Backoff::default_policy();
     let mut attempt: u32 = 0;
@@ -598,6 +670,7 @@ async fn supervisor_loop(
             &oauth,
             layer1_relay(&refresh_tx),
             http.clone(),
+            &upstream_allow_cidrs,
         )
         .await
         {

@@ -110,7 +110,11 @@ fn host_allowed(state: &AppState, req: &Request) -> bool {
     let Ok(host) = host.to_str() else {
         return false;
     };
-    crate::middleware::host_str_allowed(state.cfg.http_listen.ip(), host)
+    crate::middleware::host_str_allowed(
+        state.cfg.http_listen.ip(),
+        host,
+        &state.cfg.trusted_host_allowlist(),
+    )
 }
 
 /// Request `Parts` carrying only the headers, for the

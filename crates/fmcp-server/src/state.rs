@@ -156,10 +156,11 @@ impl AppStateBuilder {
         });
         let oauth = match self.oauth_flow {
             Some(f) => f,
-            None => Arc::new(fmcp_mcp::auth::OAuthFlow::new(
-                fmcp_mcp::auth::InMemoryBackend::default(),
+            None => Arc::new(fmcp_mcp::auth::OAuthFlow::with_allowlist(
+                Arc::new(fmcp_mcp::auth::InMemoryBackend::default()),
                 fmcp_mcp::auth::PendingAuthRegistry::new(),
                 cfg.public_base_url.clone(),
+                cfg.upstream_allow_cidrs.clone(),
             )),
         };
         let virtual_keys = self.virtual_keys.unwrap_or_else(|| {
@@ -176,6 +177,7 @@ impl AppStateBuilder {
                 let repo = fmcp_store::McpServersRepo::new(store.pool().clone(), crypto.clone());
                 Arc::new(
                     UpstreamManager::new(repo, crypto.clone(), oauth.clone())
+                        .with_upstream_allow_cidrs(cfg.upstream_allow_cidrs.clone())
                         .with_event_sink(events.clone()),
                 )
             }

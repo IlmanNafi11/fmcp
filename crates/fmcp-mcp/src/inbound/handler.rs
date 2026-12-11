@@ -318,14 +318,11 @@ where
             (Some(s), _) => (s.grants().to_vec(), s.rules().to_vec(), s.is_slug()),
             (None, s) => (s.grants().to_vec(), s.rules().to_vec(), s.is_slug()),
         };
-        // Structured fingerprint: hash every input that shapes the view,
-        // INCLUDING each record's `enabled` and `slug` (the old string
-        // fingerprint omitted both, so disabling/renaming a server whose
-        // manager status stayed `Connected` served a stale view forever).
-        // `DefaultHasher` is not stable across Rust versions; the cache
-        // is per-process and short-lived, so that is fine.
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
+        // Structured fingerprint: hash every input that shapes the view.
+        // `DefaultHasher` is not stable across Rust versions; the cache
+        // is per-process and short-lived, so that is fine.
         let mut hasher = DefaultHasher::new();
         for g in &grants {
             match &g.target {
@@ -362,6 +359,51 @@ where
                 ids.push(id.clone());
             }
         }
+        // Fast fingerprint from in-memory state only (no DB read, no
+        // snapshot clone): view stamp covers enabled+slug+updated_at,
+        // status folded by variant discriminant (free-form error text
+        // and timestamps do not shape the view; avoids the old
+        // per-call `format!("{status:?}")` allocation), snapshot folded
+        // by fetch stamp. Any input change flips the fingerprint and
+        // forces the slow path below.
+        fn status_stamp(status: &Option<crate::types::ServerStatus>, h: &mut DefaultHasher) {
+            use crate::types::ServerStatus as S;
+            use std::hash::Hash as _;
+            match status {
+                None => 0u8.hash(h),
+                Some(S::Disabled) => 1u8.hash(h),
+                Some(S::Connecting) => 2u8.hash(h),
+                Some(S::Connected { tools, .. }) => {
+                    3u8.hash(h);
+                    tools.hash(h);
+                }
+                Some(S::Reconnecting { attempt, .. }) => {
+                    4u8.hash(h);
+                    attempt.hash(h);
+                }
+                Some(S::NeedsReauth) => 5u8.hash(h),
+                Some(S::Failed { .. }) => 6u8.hash(h),
+            }
+        }
+        for id in &ids {
+            id.hash(&mut hasher);
+            self.deps.upstreams.view_stamp(id).hash(&mut hasher);
+            status_stamp(&self.deps.upstreams.status(id), &mut hasher);
+            self.deps.upstreams.tools_stamp(id).hash(&mut hasher);
+        }
+        let fingerprint = hasher.finish();
+        {
+            let cache = self.relay.inner.view_cache.lock().await;
+            if let Some((stamp, view)) = cache.as_ref()
+                && *stamp == fingerprint
+            {
+                return Ok(view.clone());
+            }
+        }
+        // Slow path (cache miss only): read each record — a DB error
+        // propagates instead of silently degrading to an empty/-32601
+        // view; an unknown server (`Ok(None)`) contributes nothing —
+        // and clone snapshots only here.
         let mut upstreams: Vec<UpstreamTools> = Vec::new();
         for id in &ids {
             let rec = match self.deps.upstreams.record_result(id).await {
@@ -370,14 +412,6 @@ where
                 Err(e) => return Err(UpstreamError::Unavailable(e.to_string())),
             };
             let status = self.deps.upstreams.status(id);
-            // enabled + slug shape the view just as much as status does:
-            // they MUST be in the fingerprint before the `continue`.
-            id.hash(&mut hasher);
-            rec.enabled.hash(&mut hasher);
-            rec.slug.hash(&mut hasher);
-            // ServerStatus has no Hash derive (it carries free-form
-            // error strings); fold its Debug form instead.
-            format!("{status:?}").hash(&mut hasher);
             if !rec.enabled
                 || matches!(
                     status,
@@ -388,15 +422,6 @@ where
                 continue;
             }
             let snap = self.deps.upstreams.tools(id);
-            match &snap {
-                Some(s) => {
-                    1u8.hash(&mut hasher);
-                    s.fetched_at.hash(&mut hasher);
-                }
-                None => {
-                    0u8.hash(&mut hasher);
-                }
-            }
             let tools = match snap {
                 Some(snap) => snap
                     .tools
@@ -415,15 +440,6 @@ where
                 slug: rec.slug,
                 tools,
             });
-        }
-        let fingerprint = hasher.finish();
-        {
-            let cache = self.relay.inner.view_cache.lock().await;
-            if let Some((stamp, view)) = cache.as_ref()
-                && *stamp == fingerprint
-            {
-                return Ok(view.clone());
-            }
         }
         let all = visible_tools(&grants, &rules, &upstreams);
         let filtered = if is_slug {
@@ -909,8 +925,120 @@ mod tests {
         // been killed by layer2(): poll its ct via the manager session
         // table is indirect, so instead assert the installed peer is
         // the live winner and a follow-up fast-path call returns it.
+
         let again = handler.layer2("srv-1").await.expect("fast-path layer2");
         assert!(Arc::ptr_eq(&again, &w1), "fast path must reuse the winner");
         handler.close().await;
+    }
+    /// Counting repo: proves the `visible()` hot path serves repeat
+    /// calls from the view cache without touching the DB (the fix for
+    /// the per-call SQL read + snapshot clone on every tool call).
+    struct CountingRepo {
+        rec: std::sync::Arc<McpServerRecord>,
+        gets: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::manager::ServerRepo for CountingRepo {
+        async fn get(
+            &self,
+            id: &str,
+        ) -> Result<Option<McpServerRecord>, fmcp_core::error::FmcpError> {
+            self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok((self.rec.id == id).then(|| (*self.rec).clone()))
+        }
+
+        async fn enabled(&self) -> Result<Vec<McpServerRecord>, fmcp_core::error::FmcpError> {
+            Ok(vec![(*self.rec).clone()])
+        }
+
+        async fn secrets(
+            &self,
+            _rec: &McpServerRecord,
+        ) -> Result<crate::connect::AuthSecrets, fmcp_core::error::FmcpError> {
+            Ok(crate::connect::AuthSecrets::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn visible_second_call_hits_cache_without_db_read() {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let url =
+            crate::fixture::spawn_echo_http(tokio_util::sync::CancellationToken::new(), None).await;
+        let rec = McpServerRecord {
+            id: "srv-1".into(),
+            slug: "echo".into(),
+            name: "Echo".into(),
+            transport: crate::types::Transport::StreamableHttp,
+            url: Some(url),
+            command: None,
+            args: vec![],
+            env: BTreeMap::new(),
+            auth_mode: crate::types::AuthMode::None,
+            auth_config: crate::types::AuthConfig::default(),
+            enabled: true,
+            created_at: "2026-12-09T00:00:00Z".into(),
+            updated_at: "2026-12-09T00:00:00Z".into(),
+            verified_at: None,
+        };
+        let gets = Arc::new(AtomicUsize::new(0));
+        let manager = Arc::new(crate::manager::UpstreamManager::new(
+            CountingRepo {
+                rec: Arc::new(rec),
+                gets: gets.clone(),
+            },
+            Arc::new(fmcp_core::crypto::Crypto::from_raw_key([5u8; 32])),
+            Arc::new(crate::auth::OAuthFlow::new(
+                crate::auth::InMemoryBackend::default(),
+                crate::auth::PendingAuthRegistry::new(),
+                None,
+            )),
+        ));
+        let ct = tokio_util::sync::CancellationToken::new();
+        manager.start_all(ct.clone()).await;
+        // Wait for the layer-1 snapshot so the view is non-trivial.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while manager.tools_stamp("srv-1").is_none() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            manager.tools_stamp("srv-1").is_some(),
+            "snapshot never arrived"
+        );
+
+        let handler = InboundHandler::new(super::super::InboundDeps {
+            upstreams: manager,
+            grants: vec![],
+            vmcp_rules: vec![],
+            scope: super::super::ResolvedScope::Union {
+                grants: vec![super::super::ResolvedGrant {
+                    target: fmcp_core::grants::GrantTarget::Server("srv-1".into()),
+                    tool_pattern: None,
+                    mode: fmcp_core::grants::GrantMode::All,
+                }],
+                rules: vec![],
+            },
+            sessions_active: None,
+            slug: None,
+        });
+
+        let first = handler.visible().await.expect("first visible");
+        assert!(!first.is_empty(), "echo tools must be visible");
+        let after_first = gets.load(Ordering::SeqCst);
+
+        let second = handler.visible().await.expect("second visible");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "second call must reuse the view"
+        );
+        assert_eq!(
+            gets.load(Ordering::SeqCst),
+            after_first,
+            "cache-hit visible() must not read the DB"
+        );
+        handler.close().await;
+        ct.cancel();
     }
 }

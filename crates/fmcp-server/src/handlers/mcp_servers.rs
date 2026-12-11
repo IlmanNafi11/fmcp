@@ -52,7 +52,11 @@ pub(crate) fn is_loopback_host_of(url: &str) -> bool {
 }
 
 /// Full upstream-URL policy (SEC-01 + SEC-02): scheme must be http(s);
-/// plain http only for loopback hosts; host must be global or allowlisted.
+/// plain http only for loopback hosts; IP-literal hosts must be global
+/// or allowlisted. DNS names are NOT resolved here (TOCTOU-prone); the
+/// same policy is enforced authoritatively at connect time by the
+/// guarded DNS resolver on every upstream client (see fmcp-mcp), which
+/// refuses names resolving only to non-global addresses.
 fn validate_upstream_url(
     url: &str,
     allow_cidrs: &[(std::net::IpAddr, u8)],

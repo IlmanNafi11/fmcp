@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use fmcp_auth::AuthService;
+use fmcp_auth::{AuthService, LoginThrottle};
 use fmcp_core::config::Config;
 use fmcp_core::crypto::Crypto;
 use fmcp_server::{AppStateBuilder, router};
@@ -38,6 +38,32 @@ async fn test_state() -> (tempfile::TempDir, axum::Router) {
         .crypto(crypto)
         .store(store)
         .auth(auth)
+        .build()
+        .unwrap();
+    (dir, router(state))
+}
+
+/// Like `test_state`, but with a `max_attempts=1` throttle so the
+/// old per-email budget (4 * max_attempts) is reached after only a
+/// handful of failures and the new backoff stays sub-second. Keeps the
+/// lockout regression test discriminative without making the suite slow.
+async fn test_state_fast_throttle() -> (tempfile::TempDir, axum::Router) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config::from_parts(None, &[]).unwrap();
+    let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());
+    let store = Store::open(&dir.path().join("fmcp.sqlite")).await.unwrap();
+    store
+        .insert_admin(EMAIL, &fmcp_core::crypto::hash_password(PASSWORD).unwrap())
+        .await
+        .unwrap();
+    let auth = Arc::new(AuthService::new(store.clone(), Duration::from_secs(3600)));
+    let throttle = Arc::new(LoginThrottle::new(1, Duration::from_secs(15 * 60)));
+    let state = AppStateBuilder::new()
+        .config(Arc::new(cfg))
+        .crypto(crypto)
+        .store(store)
+        .auth(auth)
+        .throttle(throttle)
         .build()
         .unwrap();
     (dir, router(state))
@@ -158,6 +184,76 @@ async fn fifth_login_attempt_is_429() {
     let (status, body, _) = login(router.clone(), EMAIL, PASSWORD).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(body["error"]["code"], "too_many_attempts");
+}
+
+/// POST /api/login from a specific client IP (ConnectInfo extension),
+/// so the throttle sees distinct (ip, email) pairs per attempt.
+async fn login_from(
+    router: axum::Router,
+    ip: &str,
+    email: &str,
+    password: &str,
+) -> (StatusCode, serde_json::Value, Option<String>) {
+    let addr: std::net::SocketAddr = format!("{ip}:5000").parse().unwrap();
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/login")
+                .method("POST")
+                .header("Content-Type", "application/json")
+                .header("host", "127.0.0.1")
+                .extension(axum::extract::ConnectInfo(addr))
+                .body(Body::from(
+                    json!({ "email": email, "password": password }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let cookie = resp
+        .headers()
+        .get("Set-Cookie")
+        .map(|c| c.to_str().unwrap().to_owned());
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let body = serde_json::from_slice(&bytes).unwrap();
+    (status, body, cookie)
+}
+
+/// Login-lockout DoS regression: a wrong-password flood against the
+/// admin email from many IPs must NOT lock the legitimate admin out.
+/// The old per-email budget hard-rejected every login for that email
+/// (429) once 4*max_attempts failures accrued across IPs; now those
+/// failures only add a bounded backoff delay, and a correct password
+/// from a fresh IP still succeeds.
+#[tokio::test]
+async fn distributed_failures_do_not_lock_out_legitimate_admin() {
+    // Fast throttle (max_attempts=1): the old per-email budget
+    // (4 * 1 = 4 failures) trips after just 4 distributed failures, and
+    // the new backoff stays sub-second-to-~1s.
+    let (_dir, router) = test_state_fast_throttle().await;
+    // 6 failures from 6 distinct IPs (past the old budget of 4), none
+    // of them from the legitimate admin's address.
+    for i in 0..6u8 {
+        let (status, _, _) = login_from(
+            router.clone(),
+            &format!("198.51.100.{i}"),
+            EMAIL,
+            "not-the-password",
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "attempt {i}");
+    }
+    // The legitimate admin, from a fresh IP with the right password,
+    // still gets in (subject only to the bounded backoff delay). Under
+    // the old semantics this login was 429 `too_many_attempts`.
+    let (status, body, cookie) = login_from(router.clone(), "203.0.113.7", EMAIL, PASSWORD).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "legitimate login must not be locked out: {body}"
+    );
+    assert!(cookie.is_some(), "session cookie must be set");
 }
 
 #[tokio::test]

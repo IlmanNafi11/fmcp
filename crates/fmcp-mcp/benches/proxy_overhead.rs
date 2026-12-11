@@ -159,6 +159,7 @@ fn proxy_overhead(c: &mut Criterion) {
             direct_ct.clone(),
             RelayClient::new(),
             Some(shared_client.clone()),
+            &[],
         ))
         .expect("direct held connect");
     let _direct_ct = direct_ct;
@@ -193,6 +194,7 @@ fn proxy_overhead(c: &mut Criterion) {
                     CancellationToken::new(),
                     RelayClient::new(),
                     Some(shared_client.clone()),
+                    &[],
                 )
                 .await
                 .expect("direct connect");

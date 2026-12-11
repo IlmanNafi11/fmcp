@@ -65,13 +65,125 @@ fn dockerfile_is_multi_stage_musl_with_embedded_ui() {
 }
 
 #[test]
-fn dockerignore_excludes_build_junk() {
+fn dockerfile_stages_are_ordered_and_wired() {
+    // Parse (not substring-match) the Dockerfile: stages must be
+    // ui -> builder -> runtime in that order, every `COPY --from`
+    // must reference an earlier stage, and the unprivileged USER may
+    // only appear in the final runtime stage.
+    let dockerfile = read("Dockerfile");
+    let mut stages: Vec<(String, String)> = Vec::new(); // (alias, image)
+    for line in dockerfile.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("FROM ") else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let image = parts.next().expect("FROM image").to_string();
+        let alias = match (parts.next(), parts.next()) {
+            (Some("AS"), Some(name)) => name.to_string(),
+            _ => String::new(),
+        };
+        stages.push((alias, image));
+    }
+    let aliases: Vec<&str> = stages.iter().map(|(a, _)| a.as_str()).collect();
+    assert_eq!(
+        aliases,
+        vec!["ui", "builder", ""],
+        "stage order must be ui -> builder -> runtime, got {aliases:?}"
+    );
+    assert!(
+        stages[0].1.starts_with("node:"),
+        "ui stage must build on node, got {}",
+        stages[0].1
+    );
+    assert!(
+        stages[1].1.starts_with("rust:"),
+        "builder stage must build on rust, got {}",
+        stages[1].1
+    );
+
+    // Every COPY --from=<stage> must name a stage defined earlier.
+    let mut defined: Vec<&str> = Vec::new();
+    for line in dockerfile.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("FROM ") {
+            let mut parts = rest.split_whitespace();
+            let _ = parts.next();
+            if let (Some("AS"), Some(name)) = (parts.next(), parts.next()) {
+                defined.push(name);
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("COPY --from=") {
+            let from = rest.split_whitespace().next().expect("COPY --from value");
+            assert!(
+                defined.contains(&from),
+                "COPY --from={from} references a stage not defined earlier: {defined:?}"
+            );
+        }
+    }
+
+    // USER fmcp (privilege drop) must appear exactly once, after the
+    // last FROM — never in a build stage.
+    let last_from = dockerfile
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| l.trim_start().starts_with("FROM "))
+        .map(|(i, _)| i)
+        .last()
+        .expect("a FROM exists");
+    let user_lines: Vec<usize> = dockerfile
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| l.trim() == "USER fmcp")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(user_lines.len(), 1, "exactly one USER fmcp line");
+    assert!(
+        user_lines[0] > last_from,
+        "USER fmcp must be in the runtime stage (after last FROM)"
+    );
+
+    // Runtime stage must COPY the binary from the builder stage and use
+    // the entrypoint script (not a shell-form CMD that drops signals).
+    assert!(
+        dockerfile.contains("COPY --from=builder"),
+        "runtime must copy the binary from builder"
+    );
+    assert!(
+        dockerfile.contains("COPY --from=ui /ui/dist"),
+        "builder must receive the UI dist from the ui stage"
+    );
+}
+
+#[test]
+fn dockerignore_excludes_build_junk_and_secrets() {
     let ignore = read(".dockerignore");
     for needle in ["target", "node_modules", ".git"] {
         assert!(
             ignore
                 .lines()
                 .any(|l| l.trim() == needle || l.trim().ends_with(&format!("/{needle}"))),
+            ".dockerignore must exclude {needle}"
+        );
+    }
+    // Secrets that must never enter the build context (COPY . . in the
+    // builder stage): env files, the app's own key/SQLite state, TLS /
+    // SSH private keys. A leak here bakes credentials into an image layer.
+    for needle in [
+        ".env",
+        ".env.*",
+        "secret.key",
+        "*.sqlite",
+        "*.sqlite3",
+        "*.db-journal",
+        "*.pem",
+        "*.key",
+        "id_rsa*",
+        "id_ed25519*",
+    ] {
+        assert!(
+            ignore.lines().any(|l| l.trim() == needle),
             ".dockerignore must exclude {needle}"
         );
     }
@@ -214,5 +326,154 @@ fn entrypoint_preserves_existing_config() {
         std::fs::read_to_string(&config).unwrap(),
         sentinel,
         "existing config must not be overwritten"
+    );
+}
+
+/// Stub trio for the root-upgrade branch: `id` reports uid 0 (so the
+/// script takes the migration path), `chown`/`su` record their argv to
+/// `$FMCP_STUB_LOG_CALLS` in invocation order instead of acting.
+#[cfg(unix)]
+fn write_root_stubs(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    for (name, body) in [
+        ("id", "#!/bin/sh\nprintf '0\\n'\n"),
+        (
+            "chown",
+            "#!/bin/sh\nprintf 'chown %s\\n' \"$*\" >> \"$FMCP_STUB_LOG_CALLS\"\n",
+        ),
+        (
+            "su",
+            "#!/bin/sh\nprintf 'su %s\\n' \"$*\" >> \"$FMCP_STUB_LOG_CALLS\"\n",
+        ),
+    ] {
+        let stub = dir.join(name);
+        std::fs::write(&stub, body).unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn entrypoint_root_start_migrates_volume_before_dropping_privileges() {
+    let dir = tempfile::tempdir().unwrap();
+    // Simulate a pre-USER root-owned volume: data dir with an existing
+    // secret.key but no config yet.
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::write(data_dir.join("secret.key"), "root-owned-secret").unwrap();
+    let stub_dir = dir.path().join("bin");
+    std::fs::create_dir_all(&stub_dir).unwrap();
+    write_stub(&stub_dir);
+    write_root_stubs(&stub_dir);
+
+    let calls_log = data_dir.join("stub-calls.log");
+    let path = format!(
+        "{}:{}",
+        stub_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let stub_bin = stub_dir.join("fmcp").to_string_lossy().into_owned();
+    let out = Command::new("sh")
+        .arg(root().join("docker/entrypoint.sh"))
+        .args([&stub_bin, "serve"])
+        .env("FMCP_DATA_DIR", &data_dir)
+        .env("FMCP_STUB_LOG_CALLS", &calls_log)
+        .env("FMCP_STUB_LOG_ARGS", data_dir.join("stub-args.log"))
+        .env("FMCP_STUB_LOG_CONFIG", data_dir.join("stub-config.log"))
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "root entrypoint failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let calls = std::fs::read_to_string(&calls_log).unwrap();
+    let lines: Vec<&str> = calls.lines().collect();
+    // 1. The recursive migration chown runs first (before anything else
+    //    touches the volume), with symlink dereferencing disabled.
+    assert!(
+        lines.first().is_some_and(|l| l.starts_with("chown -R")),
+        "first call must be the recursive chown: {calls}"
+    );
+    assert!(
+        lines[0].contains("--no-dereference"),
+        "recursive chown must not follow symlinks: {calls}"
+    );
+    assert!(
+        lines[0].contains(&data_dir.display().to_string()),
+        "recursive chown must target the data dir: {calls}"
+    );
+    // 2. The config file itself is chowned after being written.
+    let config_chown = lines
+        .iter()
+        .position(|l| l.starts_with("chown") && l.contains("fmcp.toml"))
+        .expect("config chown must run");
+    assert!(config_chown > 0, "config chown must follow the -R chown");
+    // 3. Privilege drop via su is the LAST call, targeting fmcp, and the
+    //    server exec happens only through it.
+    let last = lines.last().expect("calls recorded");
+    assert!(last.starts_with("su fmcp"), "su must be last: {calls}");
+    assert!(last.contains("exec"), "su must exec the server: {calls}");
+
+    // Default config was written for the migrated volume.
+    let config = std::fs::read_to_string(data_dir.join("fmcp.toml")).unwrap();
+    assert!(config.contains("0.0.0.0:8080"), "config: {config}");
+    // The pre-existing root-owned secret survived untouched.
+    assert_eq!(
+        std::fs::read_to_string(data_dir.join("secret.key")).unwrap(),
+        "root-owned-secret"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn entrypoint_root_start_preserves_existing_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let config_path = data_dir.join("fmcp.toml");
+    let sentinel = "sentinel = \"operator-owned\"\n";
+    std::fs::write(&config_path, sentinel).unwrap();
+    let stub_dir = dir.path().join("bin");
+    std::fs::create_dir_all(&stub_dir).unwrap();
+    write_stub(&stub_dir);
+    write_root_stubs(&stub_dir);
+
+    let calls_log = data_dir.join("stub-calls.log");
+    let path = format!(
+        "{}:{}",
+        stub_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let stub_bin = stub_dir.join("fmcp").to_string_lossy().into_owned();
+    let out = Command::new("sh")
+        .arg(root().join("docker/entrypoint.sh"))
+        .args([&stub_bin, "serve"])
+        .env("FMCP_DATA_DIR", &data_dir)
+        .env("FMCP_STUB_LOG_CALLS", &calls_log)
+        .env("FMCP_STUB_LOG_ARGS", data_dir.join("stub-args.log"))
+        .env("FMCP_STUB_LOG_CONFIG", data_dir.join("stub-config.log"))
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "root entrypoint failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&config_path).unwrap(),
+        sentinel,
+        "operator config must never be overwritten, even on the root path"
+    );
+    let calls = std::fs::read_to_string(&calls_log).unwrap();
+    assert!(
+        calls
+            .lines()
+            .last()
+            .is_some_and(|l| l.starts_with("su fmcp")),
+        "privilege drop must still happen last: {calls}"
     );
 }

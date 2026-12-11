@@ -40,6 +40,7 @@ struct ConfigFile {
     cookie_secure: Option<bool>,
     secret_key: Option<SecretKeyValueFile>,
     upstream_allow_cidrs: Option<Vec<String>>,
+    trusted_hosts: Option<Vec<String>>,
 }
 
 /// `secret_key` in the file: either a path string or `{ file = "..." }`.
@@ -68,6 +69,12 @@ pub struct Config {
     /// upstream-URL SSRF rejection of non-global addresses (SEC-01).
     /// Parsed from `upstream_allow_cidrs` / `FMCP_UPSTREAM_ALLOW_CIDRS`.
     pub upstream_allow_cidrs: Vec<(IpAddr, u8)>,
+    /// Bare (port-stripped, lowercased) hostnames additionally accepted by
+    /// the Host/Origin guards, on top of loopback/listen-IP. The host of
+    /// `public_base_url` is always trusted (a TLS proxy passes it through
+    /// as `Host`); list extra public names here. Parsed from
+    /// `trusted_hosts` / `FMCP_TRUSTED_HOSTS`.
+    pub trusted_hosts: Vec<String>,
 }
 
 impl Config {
@@ -101,6 +108,7 @@ impl Config {
             cookie_secure: false,
             secret_key: None,
             upstream_allow_cidrs: Vec::new(),
+            trusted_hosts: Vec::new(),
         };
 
         let path = explicit_path.map_or_else(|| Path::new("fmcp.toml"), Path::new);
@@ -119,6 +127,9 @@ impl Config {
             cookie_secure = file.cookie_secure.or(cookie_secure);
             if let Some(list) = &file.upstream_allow_cidrs {
                 cfg.upstream_allow_cidrs = parse_cidrs(list)?;
+            }
+            if let Some(list) = &file.trusted_hosts {
+                cfg.trusted_hosts = parse_trusted_hosts(list);
             }
             if let Some(sk) = file.secret_key {
                 let file_path = match sk {
@@ -144,6 +155,10 @@ impl Config {
                     cfg.upstream_allow_cidrs =
                         parse_cidrs(&value.split(',').map(str::trim).collect::<Vec<_>>())?;
                 }
+                "FMCP_TRUSTED_HOSTS" => {
+                    cfg.trusted_hosts =
+                        parse_trusted_hosts(&value.split(',').map(str::trim).collect::<Vec<_>>());
+                }
                 _ => {}
             }
         }
@@ -159,8 +174,39 @@ impl Config {
         });
         Ok(cfg)
     }
+
+    /// Bare hosts the Host/Origin guards accept beyond loopback/listen-IP:
+    /// the explicitly trusted hosts plus the `public_base_url` host. The
+    /// public-base host is trusted automatically because the recommended
+    /// TLS-terminating proxy forwards it as the request `Host` — without
+    /// this, proxied deployments would 403 on every request.
+    pub fn trusted_host_allowlist(&self) -> Vec<String> {
+        let mut out = self.trusted_hosts.clone();
+        if let Some(host) = self
+            .public_base_url
+            .as_deref()
+            .and_then(crate::net::host_of_url)
+            && !out.contains(&host)
+        {
+            out.push(host);
+        }
+        out
+    }
 }
 
+/// Normalize configured trusted hosts to bare form (`bare_host`:
+/// port-stripped, lowercased) so guard comparisons are exact string
+/// equality on the same normalization the request side applies.
+fn parse_trusted_hosts(list: &[impl AsRef<str>]) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in list {
+        let bare = crate::net::bare_host(entry.as_ref().trim());
+        if !bare.is_empty() && !out.contains(&bare) {
+            out.push(bare);
+        }
+    }
+    out
+}
 fn parse_listen(value: &str) -> Result<SocketAddr, FmcpError> {
     value
         .parse::<SocketAddr>()
@@ -290,6 +336,47 @@ mod tests {
     fn secret_key_display_does_not_leak_value() {
         let sk = SecretKeyValue::EnvWithValue("supersecret".into());
         assert!(!sk.to_string().contains("supersecret"));
+    }
+
+    #[test]
+    fn trusted_hosts_parse_and_allowlist_includes_public_base_host() {
+        // Env: comma-separated, normalized to bare host (port stripped,
+        // lowercased); public_base_url host rides along automatically.
+        let cfg = Config::from_parts(
+            None,
+            &[
+                ("FMCP_PUBLIC_BASE_URL", "https://mcp.example.com:8443"),
+                ("FMCP_TRUSTED_HOSTS", "Alt.Example.com:443, mcp.example.com"),
+            ],
+        )
+        .unwrap();
+        let allow = cfg.trusted_host_allowlist();
+        assert!(allow.contains(&"alt.example.com".to_string()), "{allow:?}");
+        assert!(
+            allow.contains(&"mcp.example.com".to_string()),
+            "public_base_url host trusted exactly once: {allow:?}"
+        );
+        assert_eq!(
+            allow
+                .iter()
+                .filter(|h| h.as_str() == "mcp.example.com")
+                .count(),
+            1
+        );
+
+        // File form wins the same way env does.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fmcp.toml");
+        std::fs::write(&path, "trusted_hosts = [\"Files.Example.com\"]\n").unwrap();
+        let file_cfg = Config::from_parts(Some(&path), &[]).unwrap();
+        assert_eq!(
+            file_cfg.trusted_host_allowlist(),
+            vec!["files.example.com".to_string()]
+        );
+
+        // Nothing configured -> empty allowlist (loopback/listen-IP only).
+        let bare = Config::from_parts(None, &[]).unwrap();
+        assert!(bare.trusted_host_allowlist().is_empty());
     }
 
     #[test]

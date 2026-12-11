@@ -156,6 +156,18 @@ async fn workspace_serves_spa_shell() {
                 .unwrap(),
             "no-referrer"
         );
+        // HSTS on embedded UI responses too (router layer covers /api
+        // and /mcp, but embed routes are added after those layers, so
+        // the embed header set must carry it itself).
+        let hsts = headers
+            .get("strict-transport-security")
+            .expect("strict-transport-security")
+            .to_str()
+            .unwrap();
+        assert!(
+            hsts.contains("max-age=31536000"),
+            "HSTS must pin one year: {hsts}"
+        );
     }
 }
 

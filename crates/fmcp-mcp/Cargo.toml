@@ -34,12 +34,13 @@ time = { workspace = true }
 rand = { workspace = true }
 url = { workspace = true }
 # Used only by test-fixtures assets (echo fixture binary + fixture module).
+# Exact pin: the workspace `rmcp` also enables its `schemars` feature, and a
+# second schemars major/minor would silently dual-compile two schema crates.
 schemars = { version = "=1.2.3", optional = true }
 anyhow = { version = "=1.0.104", optional = true }
 futures-util = "=0.3.34"
 tokio-stream = "=0.1.19"
 uuid = { workspace = true }
-sha2 = { workspace = true }
 
 [[bench]]
 name = "proxy_overhead"

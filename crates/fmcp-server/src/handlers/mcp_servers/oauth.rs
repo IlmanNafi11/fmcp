@@ -93,6 +93,12 @@ pub async fn oauth_callback(
     if repo(&state).get(&id).await?.is_none() {
         return Err(forbidden());
     }
+    // Initiator enforcement is re-checked atomically inside
+    // `complete_code_flow` (take-if-admin-and-state-matches), so a flow
+    // replaced by another admin between this peek and completion can
+    // never be completed under the caller's authority. The peek here
+    // only preserves the generic-403 UX for the common wrong-admin case;
+    // failures below collapse to the same 403.
     let pending = state
         .oauth_flow()
         .pending_for(&id)
@@ -104,9 +110,9 @@ pub async fn oauth_callback(
     }
     state
         .oauth_flow()
-        .complete_code_flow(pending, &id, &code, &flow_state)
+        .complete_code_flow(&caller.id, &id, &code, &flow_state)
         .await
-        .map_err(FmcpError::from)?;
+        .map_err(|_| forbidden())?;
     // Back to the servers page; the UI refetches and sees the new status.
     Ok((
         StatusCode::FOUND,

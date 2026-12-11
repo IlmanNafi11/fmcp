@@ -6,6 +6,6 @@
   "scripts": {
     "check:fast": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && semgrep scan --config p/rust --error --quiet && gitleaks dir . --redact --no-banner",
     "check:task": "npm run check:fast && cargo test --workspace",
-    "check:full": "npm run check:task && cargo deny check && osv-scanner scan source -r ."
+    "check:full": "npm run check:task && cargo deny check && osv-scanner scan source -r . && sh scripts/check-arch.sh"
   }
 }

@@ -101,79 +101,30 @@ pub fn forbidden_host() -> ApiError {
     ApiError::new(StatusCode::FORBIDDEN, "forbidden", "Forbidden.")
 }
 
-/// True when `ip` is a globally routable unicast address (not loopback,
-/// private, link-local, multicast, broadcast, documentation, CGNAT, or
-/// unspecified). Std `is_global` (unstable) is avoided; the checks mirror
-/// the IANA special-purpose registries (SEC-01 SSRF guard).
-pub(crate) fn is_global_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            !(o[0] == 0
-                || o[0] == 10
-                || o[0] == 127
-                || (o[0] == 100 && (64..=127).contains(&o[1]))
-                || (o[0] == 169 && o[1] == 254)
-                || (o[0] == 172 && (16..=31).contains(&o[1]))
-                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
-                || (o[0] == 192 && o[1] == 0 && o[2] == 2)
-                || (o[0] == 192 && o[1] == 88 && o[2] == 99)
-                || (o[0] == 192 && o[1] == 168)
-                || (o[0] == 198 && (18..=19).contains(&o[1]))
-                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
-                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
-                || o[0] >= 224)
-        }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_global_ip(IpAddr::V4(v4));
-            }
-            let s = v6.segments();
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || (s[0] & 0xffc0) == 0xfe80
-                || (s[0] & 0xfe00) == 0xfc00
-                || (s[0] & 0xff0e) == 0xff00
-                || s[0] == 0x2001 && s[1] == 0x0db8)
-        }
-    }
-}
-
-/// True when `ip` falls inside any `(network, prefix-len)` CIDR allowlist
-/// entry of the same address family (SEC-01).
-pub(crate) fn ip_in_cidrs(ip: IpAddr, cidrs: &[(IpAddr, u8)]) -> bool {
-    cidrs.iter().any(|(net, prefix)| match (ip, net) {
-        (IpAddr::V4(a), IpAddr::V4(n)) => {
-            let bits = (*prefix).min(32) as u32;
-            if bits == 0 {
-                return true;
-            }
-            let shift = 32 - bits;
-            (a.to_bits() >> shift) == (n.to_bits() >> shift)
-        }
-        (IpAddr::V6(a), IpAddr::V6(n)) => {
-            let bits = (*prefix).min(128) as u32;
-            if bits == 0 {
-                return true;
-            }
-            let shift = 128 - bits;
-            (a.to_bits() >> shift) == (n.to_bits() >> shift)
-        }
-        _ => false,
-    })
-}
+/// SEC-01 IP classification lives in `fmcp_core::net` (shared with the
+/// connect-time DNS guard in fmcp-mcp); re-exported here for the
+/// server-side URL validation callers.
+pub(crate) use fmcp_core::net::{ip_in_cidrs, is_global_ip};
 
 /// Shared Host allowlist (DNS-rebinding guard, RUSTSEC-2026-0189 style):
-/// loopback names/IPs and the configured listen IP are accepted (any
-/// port). When the listener is unspecified (`0.0.0.0`/`::`, e.g. Docker)
-/// any IP-literal host is accepted (container-IP access) while DNS names
-/// stay rejected; front such deployments with a validating proxy.
-pub(crate) fn host_str_allowed(listen_ip: IpAddr, host: &str) -> bool {
+/// loopback names/IPs, the configured listen IP, and explicitly trusted
+/// bare hosts (the `public_base_url` host plus `trusted_hosts` config,
+/// see `Config::trusted_host_allowlist`) are accepted (any port). This is
+/// what makes the recommended TLS-proxy deployment work: the proxy
+/// forwards the public hostname as `Host`, and that name is trusted
+/// because the operator configured it as the public identity. When the
+/// listener is unspecified (`0.0.0.0`/`::`, e.g. Docker) any IP-literal
+/// host is additionally accepted (container-IP access); untrusted DNS
+/// names stay rejected.
+pub(crate) fn host_str_allowed(listen_ip: IpAddr, host: &str, trusted: &[String]) -> bool {
     let bare = bare_host(host);
     if bare.is_empty() {
         return false;
     }
     if bare == "localhost" || bare == "127.0.0.1" || bare == "[::1]" || bare == "::1" {
+        return true;
+    }
+    if trusted.iter().any(|t| t == &bare) {
         return true;
     }
     if listen_ip.is_unspecified() {
@@ -213,6 +164,7 @@ pub async fn admin_host_origin_guard(
         return Ok(next.run(req).await);
     }
     let listen_ip = state.cfg.http_listen.ip();
+    let trusted = state.cfg.trusted_host_allowlist();
     let request_host = req
         .headers()
         .get(HOST)
@@ -222,7 +174,7 @@ pub async fn admin_host_origin_guard(
     let Some(host) = request_host else {
         return Err(forbidden_host());
     };
-    if !host_str_allowed(listen_ip, host) {
+    if !host_str_allowed(listen_ip, host, &trusted) {
         return Err(forbidden_host());
     }
     let mutating = matches!(
@@ -236,7 +188,7 @@ pub async fn admin_host_origin_guard(
         let oh = origin_host(origin.trim());
         let ok = match (&oh, request_host) {
             (Some(o), Some(rh)) if bare_host(o) == bare_host(rh) => true,
-            (Some(o), _) => host_str_allowed(listen_ip, o),
+            (Some(o), _) => host_str_allowed(listen_ip, o, &trusted),
             (None, _) => false,
         };
         if !ok {
@@ -341,25 +293,46 @@ mod tests {
     #[test]
     fn host_str_allowed_loopback_and_listen_ip() {
         let loopback = listen("127.0.0.1");
-        assert!(host_str_allowed(loopback, "localhost"));
-        assert!(host_str_allowed(loopback, "localhost:4321"));
-        assert!(host_str_allowed(loopback, "127.0.0.1:8080"));
-        assert!(host_str_allowed(loopback, "[::1]:8080"));
-        assert!(!host_str_allowed(loopback, "evil.example.com"));
-        assert!(!host_str_allowed(loopback, "evil.example.com:8080"));
-        assert!(!host_str_allowed(loopback, ""));
+        assert!(host_str_allowed(loopback, "localhost", &[]));
+        assert!(host_str_allowed(loopback, "localhost:4321", &[]));
+        assert!(host_str_allowed(loopback, "127.0.0.1:8080", &[]));
+        assert!(host_str_allowed(loopback, "[::1]:8080", &[]));
+        assert!(!host_str_allowed(loopback, "evil.example.com", &[]));
+        assert!(!host_str_allowed(loopback, "evil.example.com:8080", &[]));
+        assert!(!host_str_allowed(loopback, "", &[]));
         // Configured listen IP is allowed on any port.
         let custom = listen("192.168.1.50");
-        assert!(host_str_allowed(custom, "192.168.1.50:9999"));
-        assert!(!host_str_allowed(custom, "192.168.1.51"));
+        assert!(host_str_allowed(custom, "192.168.1.50:9999", &[]));
+        assert!(!host_str_allowed(custom, "192.168.1.51", &[]));
+    }
+
+    #[test]
+    fn host_str_allowed_trusted_public_name_behind_proxy() {
+        // The recommended deployment: TLS proxy forwards the public
+        // hostname as Host; it is trusted via public_base_url/trusted_hosts.
+        let unspecified = listen("0.0.0.0");
+        let trusted = vec!["mcp.example.com".to_string()];
+        assert!(host_str_allowed(unspecified, "mcp.example.com", &trusted));
+        assert!(host_str_allowed(
+            unspecified,
+            "mcp.example.com:443",
+            &trusted
+        ));
+        assert!(host_str_allowed(
+            unspecified,
+            "MCP.Example.COM:443",
+            &trusted
+        ));
+        assert!(!host_str_allowed(unspecified, "evil.example.com", &trusted));
+        assert!(!host_str_allowed(unspecified, "mcp.example.com", &[]));
     }
 
     #[test]
     fn host_str_allowed_unspecified_listen_accepts_ip_literals_only() {
         let unspecified = listen("0.0.0.0");
-        assert!(host_str_allowed(unspecified, "172.18.0.5:8080"));
-        assert!(host_str_allowed(unspecified, "[fd00::1]:8080"));
-        assert!(!host_str_allowed(unspecified, "evil.example.com"));
+        assert!(host_str_allowed(unspecified, "172.18.0.5:8080", &[]));
+        assert!(host_str_allowed(unspecified, "[fd00::1]:8080", &[]));
+        assert!(!host_str_allowed(unspecified, "evil.example.com", &[]));
     }
 
     #[test]

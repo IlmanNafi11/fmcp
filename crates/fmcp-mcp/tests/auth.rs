@@ -299,7 +299,7 @@ async fn code_flow_persists_credentials_and_refreshes() {
         pending.authorize_url
     );
 
-    flow.complete_code_flow(pending.clone(), "srv-oauth", "mock-code", &state)
+    flow.complete_code_flow(&pending.admin_id, "srv-oauth", "mock-code", &state)
         .await
         .unwrap();
 
@@ -540,7 +540,7 @@ async fn complete_code_flow_without_pending_is_auth_required() {
         admin_id: "admin-1".into(),
     };
     let err = flow
-        .complete_code_flow(pending, "srv-oauth", "code", "state-1")
+        .complete_code_flow(&pending.admin_id, "srv-oauth", "code", "state-1")
         .await
         .unwrap_err();
     assert!(matches!(
@@ -560,7 +560,7 @@ async fn empty_state_never_completes_a_flow() {
         .unwrap();
 
     let err = flow
-        .complete_code_flow(pending, "srv-oauth", "mock-code", "")
+        .complete_code_flow(&pending.admin_id, "srv-oauth", "mock-code", "")
         .await
         .unwrap_err();
     assert!(
@@ -594,7 +594,7 @@ async fn wrong_state_keeps_pending_and_correct_retry_succeeds() {
 
     // Wrong state: rejected, pending survives.
     let err = flow
-        .complete_code_flow(pending.clone(), "srv-oauth", "mock-code", "wrong-state")
+        .complete_code_flow(&pending.admin_id, "srv-oauth", "mock-code", "wrong-state")
         .await
         .unwrap_err();
     assert!(matches!(
@@ -608,7 +608,7 @@ async fn wrong_state_keeps_pending_and_correct_retry_succeeds() {
 
     // Correct retry succeeds on the same pending flow.
     flow.complete_code_flow(
-        pending.clone(),
+        &pending.admin_id,
         "srv-oauth",
         "mock-code",
         &state_of(&pending.authorize_url),
@@ -661,4 +661,39 @@ async fn token_endpoint_redirect_is_never_followed() {
         repo.load("srv-oauth").await.unwrap().is_none(),
         "no credentials may be persisted from a redirected exchange"
     );
+}
+
+#[tokio::test]
+async fn complete_code_flow_rejects_wrong_admin_and_keeps_pending() {
+    // Atomic-admin regression: the initiator check now happens inside
+    // the take (same lock as the state-hash check). Completing admin-1's
+    // flow as admin-2 — even with the correct state — must fail and
+    // leave admin-1's pending flow untouched for its owner.
+    let (base, _refresh, _cc) = spawn_mock_oauth().await;
+    let (_dir, _repo, flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let rec = record(&base, AuthMode::OAuth2Code);
+    let pending = flow
+        .begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .unwrap();
+    let state = state_of(&pending.authorize_url);
+
+    let err = flow
+        .complete_code_flow("admin-2", "srv-oauth", "mock-code", &state)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, fmcp_mcp::error::UpstreamError::AuthRequired(_)),
+        "wrong admin must be AuthRequired, got {err:?}"
+    );
+    assert!(
+        flow.pending_for("srv-oauth").await.is_some(),
+        "pending must survive a wrong-admin completion attempt"
+    );
+
+    // The rightful initiator can still complete it afterwards.
+    flow.complete_code_flow("admin-1", "srv-oauth", "mock-code", &state)
+        .await
+        .unwrap();
+    assert!(flow.pending_for("srv-oauth").await.is_none());
 }

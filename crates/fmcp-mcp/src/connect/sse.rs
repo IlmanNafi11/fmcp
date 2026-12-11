@@ -16,7 +16,7 @@ pub async fn connect(
     secrets: &AuthSecrets,
     ct: CancellationToken,
 ) -> Result<UpstreamConnection, UpstreamError> {
-    connect_wrapped(rec, secrets, ct, RelayClient::new(), None).await
+    connect_wrapped(rec, secrets, ct, RelayClient::new(), None, &[]).await
 }
 
 pub async fn connect_wrapped(
@@ -25,6 +25,7 @@ pub async fn connect_wrapped(
     ct: CancellationToken,
     relay: RelayClient,
     shared_client: Option<reqwest::Client>,
+    allow_cidrs: &[(std::net::IpAddr, u8)],
 ) -> Result<UpstreamConnection, UpstreamError> {
     let url = rec
         .url
@@ -34,7 +35,7 @@ pub async fn connect_wrapped(
     let url = apply_query_api_key(rec, secrets, url);
     let client = match shared_client {
         Some(c) => c,
-        None => build_reqwest_client(rec, secrets)?,
+        None => build_reqwest_client(rec, secrets, allow_cidrs)?,
     };
     let config = SseClientConfig {
         sse_endpoint: url.into(),

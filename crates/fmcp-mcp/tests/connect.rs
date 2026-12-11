@@ -160,7 +160,7 @@ async fn streamable_http_lists_and_calls() {
     let url = spawn_streamable_upstream(ct.clone()).await;
 
     let rec = record(Transport::StreamableHttp, url);
-    let conn = Connector::connect(&rec, &AuthSecrets::default(), CancellationToken::new())
+    let conn = Connector::connect(&rec, &AuthSecrets::default(), CancellationToken::new(), &[])
         .await
         .expect("connect streamable http");
 
@@ -188,7 +188,7 @@ async fn sse_lists_and_calls() {
     let url = spawn_sse_upstream(ct.clone()).await;
 
     let rec = record(Transport::Sse, url);
-    let conn = Connector::connect(&rec, &AuthSecrets::default(), CancellationToken::new())
+    let conn = Connector::connect(&rec, &AuthSecrets::default(), CancellationToken::new(), &[])
         .await
         .expect("connect sse");
 
@@ -220,7 +220,7 @@ async fn stdio_child_death_is_unavailable() {
         command: Some(env!("CARGO_BIN_EXE_fmcp-test-echo-mcp").into()),
         ..record(Transport::Stdio, String::new())
     };
-    let conn = Connector::connect(&rec, &AuthSecrets::default(), CancellationToken::new())
+    let conn = Connector::connect(&rec, &AuthSecrets::default(), CancellationToken::new(), &[])
         .await
         .expect("connect stdio");
 
@@ -266,7 +266,7 @@ async fn relay_handle_surface_exists() {
     let url = spawn_streamable_upstream(ct.clone()).await;
 
     let rec = record(Transport::StreamableHttp, url);
-    let conn = Connector::connect(&rec, &AuthSecrets::default(), CancellationToken::new())
+    let conn = Connector::connect(&rec, &AuthSecrets::default(), CancellationToken::new(), &[])
         .await
         .expect("connect");
 
@@ -332,7 +332,7 @@ async fn upstream_death_mid_call_maps_to_unavailable_not_hang() {
         let _ = axum::serve(listener, router).await;
     });
     let rec = record(Transport::StreamableHttp, format!("http://{addr}/mcp"));
-    let conn = Connector::connect(&rec, &AuthSecrets::default(), CancellationToken::new())
+    let conn = Connector::connect(&rec, &AuthSecrets::default(), CancellationToken::new(), &[])
         .await
         .expect("connect");
 
@@ -436,7 +436,7 @@ async fn api_key_auth_maps_401_to_auth_required() {
         api_key: Some("sekret".into()),
         ..Default::default()
     };
-    let conn = Connector::connect(&rec, &secrets, CancellationToken::new())
+    let conn = Connector::connect(&rec, &secrets, CancellationToken::new(), &[])
         .await
         .expect("connect with api key");
     conn.close().await;
@@ -446,7 +446,7 @@ async fn api_key_auth_maps_401_to_auth_required() {
         api_key: Some("nope".into()),
         ..Default::default()
     };
-    let err = Connector::connect(&rec, &wrong, CancellationToken::new())
+    let err = Connector::connect(&rec, &wrong, CancellationToken::new(), &[])
         .await
         .expect_err("must fail with wrong key");
     assert!(
@@ -464,7 +464,7 @@ async fn image_content_survives_call_tool_outcome() {
     let ct = CancellationToken::new();
     let url = spawn_streamable_upstream(ct.clone()).await;
     let rec = record(Transport::StreamableHttp, url);
-    let conn = Connector::connect(&rec, &AuthSecrets::default(), CancellationToken::new())
+    let conn = Connector::connect(&rec, &AuthSecrets::default(), CancellationToken::new(), &[])
         .await
         .expect("connect");
     assert!(
@@ -492,5 +492,131 @@ async fn image_content_survives_call_tool_outcome() {
         out.content
     );
     conn.close().await;
+    ct.cancel();
+}
+
+/// Bind a server that answers every request with `status` + `Location:
+/// {target}` and counts hits. Used to prove redirects are never followed.
+async fn spawn_redirector(
+    ct: CancellationToken,
+    status: axum::http::StatusCode,
+    target: String,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let location: axum::http::HeaderValue = target.parse().unwrap();
+    let router = axum::Router::new().fallback(move |headers: axum::http::HeaderMap| {
+        let counter = counter.clone();
+        let location = location.clone();
+        async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let _ = headers;
+            (
+                status,
+                [(axum::http::header::LOCATION, location)],
+                "redirect",
+            )
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move { ct.cancelled_owned().await })
+            .await;
+    });
+    (format!("http://{addr}/mcp"), hits)
+}
+
+/// Guarded builders must never follow redirects: a 307 to a victim
+/// target is returned as-is (Policy::none), so the target sees zero
+/// connections. Following it would be an SSRF/open-redirect primitive
+/// (upstream-controlled Location honored on every tool call).
+#[tokio::test]
+async fn guarded_client_never_follows_upstream_redirect() {
+    use std::sync::atomic::Ordering;
+    let ct = CancellationToken::new();
+    let (target_url, target_hits) = spawn_redirector(
+        ct.clone(),
+        axum::http::StatusCode::OK,
+        "http://127.0.0.1:1/never".into(),
+    )
+    .await;
+    let (redir_url, _redir_hits) = spawn_redirector(
+        ct.clone(),
+        axum::http::StatusCode::TEMPORARY_REDIRECT,
+        target_url.clone(),
+    )
+    .await;
+
+    let client = fmcp_mcp::connect::guarded_client_builder(&[])
+        .build()
+        .expect("guarded client builds");
+    let resp = client
+        .get(&redir_url)
+        .send()
+        .await
+        .expect("request completes without following");
+    assert_eq!(
+        resp.status(),
+        axum::http::StatusCode::TEMPORARY_REDIRECT,
+        "307 must surface verbatim, not be followed"
+    );
+    assert_eq!(
+        target_hits.load(Ordering::SeqCst),
+        0,
+        "redirect target must never be contacted"
+    );
+    ct.cancel();
+}
+
+/// End-to-end: connecting to an upstream that always 307s must fail
+/// (the MCP initialize POST gets a redirect, not a session) and the
+/// redirect target must receive zero connections.
+#[tokio::test]
+async fn connector_fails_when_upstream_redirects() {
+    use std::sync::atomic::Ordering;
+    let ct = CancellationToken::new();
+    let (target_url, target_hits) = spawn_redirector(
+        ct.clone(),
+        axum::http::StatusCode::OK,
+        "http://127.0.0.1:1/never".into(),
+    )
+    .await;
+    let (redir_url, _hits) = spawn_redirector(
+        ct.clone(),
+        axum::http::StatusCode::TEMPORARY_REDIRECT,
+        target_url.clone(),
+    )
+    .await;
+
+    let rec = record(Transport::StreamableHttp, redir_url);
+    let started = std::time::Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        Connector::connect(&rec, &AuthSecrets::default(), CancellationToken::new(), &[]),
+    )
+    .await;
+    assert!(started.elapsed() < Duration::from_secs(10));
+    let err = match result {
+        Ok(Ok(_conn)) => panic!("connect via redirecting upstream must fail"),
+        Ok(Err(e)) => e,
+        Err(_) => panic!("connect must fail fast, not hang on redirects"),
+    };
+    assert!(
+        matches!(
+            err,
+            fmcp_mcp::error::UpstreamError::Unavailable(_)
+                | fmcp_mcp::error::UpstreamError::Config(_)
+                | fmcp_mcp::error::UpstreamError::AuthRequired(_)
+        ),
+        "redirect failure must be a clean upstream error, got {err:?}"
+    );
+    assert_eq!(
+        target_hits.load(Ordering::SeqCst),
+        0,
+        "redirect target must never be contacted"
+    );
     ct.cancel();
 }

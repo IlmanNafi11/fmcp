@@ -21,6 +21,10 @@ pub const INVALID_API_KEY: &str = "invalid_api_key";
 /// Minimum interval between `last_used_at` DB writes per key.
 pub const TOUCH_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Soft cap on tracked last-touch entries; past it, stale entries are
+/// evicted on the next claim (see `claim_touch`).
+const LAST_TOUCH_MAX: usize = 1024;
+
 fn invalid() -> FmcpError {
     FmcpError::Auth(INVALID_API_KEY.into())
 }
@@ -111,6 +115,13 @@ impl VirtualKeyAuth {
             return false;
         }
         last_touch.insert(key_id.to_owned(), now);
+        // Bound memory: entries for keys silent longer than the touch
+        // interval are useless (their next auth reclaims the slot
+        // anyway), so evict them opportunistically on insert. Without
+        // this the map grows one entry per distinct key forever.
+        if last_touch.len() > LAST_TOUCH_MAX {
+            last_touch.retain(|_, at| now.duration_since(*at) < TOUCH_INTERVAL);
+        }
         true
     }
 
