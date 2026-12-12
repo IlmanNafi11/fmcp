@@ -61,7 +61,7 @@ function KvEditor({
   return (
     <div className="space-y-2">
       {rows.map((row, i) => (
-        <div key={i} className="flex gap-2">
+        <div key={row.id ?? `row-${i}`} className="flex gap-2">
           <Input
             aria-label="key"
             data-testid={`${testId}-key`}
@@ -92,12 +92,17 @@ function KvEditor({
         variant="outline"
         size="sm"
         data-testid={`${testId}-add`}
-        onClick={() => onChange([...rows, { key: "", value: "" }])}
+        onClick={() => onChange([...rows, blankKvRow()])}
       >
         Add row
       </Button>
     </div>
   );
+}
+
+/** Fresh KV row with a stable client id for React keys. */
+function blankKvRow(key = ""): KvRow {
+  return { id: crypto.randomUUID(), key, value: "" };
 }
 
 /** FormState for a brand-new (or catalog-prefilled) server. */
@@ -135,7 +140,7 @@ export function formFromServer(server: ServerView): { form: FormState; existing:
       url: server.url ?? "",
       command: server.command ?? "",
       args: server.args.join(" "),
-      env: server.env_keys.map((key) => ({ key, value: "" })),
+      env: server.env_keys.map((key) => blankKvRow(key)),
       authMode: server.auth_mode,
       apiKeyLocation: server.auth.api_key_location ?? "header",
       apiKeyName: server.auth.api_key_header ?? "",
@@ -145,7 +150,7 @@ export function formFromServer(server: ServerView): { form: FormState; existing:
       oauthScopes: "",
       oauthAuthorizeUrl: "",
       oauthTokenUrl: "",
-      headers: server.auth.header_names.map((key) => ({ key, value: "" })),
+      headers: server.auth.header_names.map((key) => blankKvRow(key)),
       enabled: server.enabled,
     },
     existing: {

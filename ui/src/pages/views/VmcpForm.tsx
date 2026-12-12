@@ -68,14 +68,22 @@ export interface VmcpServerOption {
 interface VmcpGroupState extends VmcpGroup {
   /** Which pattern list the picker currently edits; both sides persist. */
   activeMode: VmcpRuleMode;
+  /** Stable React key (not serialized): index keys remount editors on removal. */
+  clientId: string;
 }
 
 function blankGroup(): VmcpGroupState {
-  return { serverId: "", include: [], exclude: [], activeMode: "include" };
+  return {
+    serverId: "",
+    include: [],
+    exclude: [],
+    activeMode: "include",
+    clientId: crypto.randomUUID(),
+  };
 }
 
 function toGroupState(group: VmcpGroup): VmcpGroupState {
-  return { ...group, activeMode: "include" };
+  return { ...group, activeMode: "include", clientId: crypto.randomUUID() };
 }
 
 /** FormState for a brand-new VMCP. */
@@ -170,6 +178,15 @@ function VmcpGroupEditor({
     }
   }
 
+  /** One state update for Select-all/Clear-visible (see ToolPicker). */
+  function toggleTools(names: string[], checked: boolean): void {
+    if (checked) {
+      setActivePatterns([...activePatterns, ...names.filter((n) => !activePatterns.includes(n))]);
+    } else {
+      setActivePatterns(activePatterns.filter((p) => !names.includes(p)));
+    }
+  }
+
   function setAllTools(checked: boolean): void {
     if (checked) {
       onChange({ include: [...new Set([...group.include.filter((p) => p !== "*"), "*"])] });
@@ -193,7 +210,11 @@ function VmcpGroupEditor({
           <Select
             value={group.serverId || undefined}
             disabled={disabled}
-            onValueChange={(value) => onChange({ serverId: value })}
+            onValueChange={(value) =>
+              // New server = new tool universe: reset picked patterns
+              // instead of silently re-targeting them to this server.
+              onChange({ serverId: value, include: [], exclude: [] })
+            }
           >
             <SelectTrigger
               id={`vmcp-group-${index}-server-input`}
@@ -283,6 +304,7 @@ function VmcpGroupEditor({
               tools={available}
               selected={selected}
               onToggle={toggleTool}
+              onToggleMany={toggleTools}
               chips={chips}
               onRemoveChip={(pattern) =>
                 setActivePatterns(activePatterns.filter((p) => p !== pattern))
@@ -399,7 +421,7 @@ export function VmcpForm({
         <div className="mt-2 space-y-3">
           {form.groups.map((group, index) => (
             <VmcpGroupEditor
-              key={index}
+              key={group.clientId}
               group={group}
               servers={servers}
               index={index}

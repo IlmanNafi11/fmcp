@@ -25,8 +25,10 @@ const lines = (s) => s.split("\n").map((l) => l.trim());
 const release = load(".github/workflows/release.yml");
 const docker = load(".github/workflows/docker.yml");
 const doc = load("docs/release.md");
+const ci = load(".github/workflows/ci.yml");
 const rl = lines(release);
 const dl = lines(docker);
+const cil = lines(ci);
 
 // No unpinned third-party actions in the new workflows (exact tags only).
 // dtolnay/rust-toolchain@stable is branch-pinned by design (see ci.yml).
@@ -34,6 +36,7 @@ const PIN_EXEMPT = new Set(["dtolnay/rust-toolchain@stable"]);
 for (const [name, ls] of [
   [".github/workflows/release.yml", rl],
   [".github/workflows/docker.yml", dl],
+  [".github/workflows/ci.yml", cil],
 ]) {
   for (const l of ls) {
     const m = l.match(/uses:\s*([^\s#]+)/);
@@ -89,6 +92,15 @@ check(docker.includes("type=semver,pattern={{version}}"),
 check(docker.includes("linux/amd64"), "docker.yml: must publish linux/amd64 (multi-arch manifest)");
 check(docker.includes("linux/arm64"), "docker.yml: must publish linux/arm64 (multi-arch manifest)");
 check(!docker.includes("Dockerfile targets musl x86_64"), "docker.yml: stale single-arch comment — remove the x86_64-only note");
+// PRs build-check the image (no push) so Dockerfile breakage fails
+// review, not the release pipeline; publish stays push/tag-only.
+check(dl.includes("pull_request:"), "docker.yml: must trigger a build-check on pull_request");
+check(docker.includes("build-check:"), "docker.yml: must define a build-check job for PRs");
+check(docker.includes("if: github.event_name == 'pull_request'"),
+  "docker.yml: build-check job must be gated to pull_request events");
+check(docker.includes("push: false"), "docker.yml: build-check must build without pushing");
+check(docker.includes("if: github.event_name != 'pull_request'"),
+  "docker.yml: publish job must be gated off pull_request events");
 
 // docs/release.md — the runbook T29 acceptance names.
 for (const needle of ["staging", "beta", "stable", "vX.Y.Z", "GHCR", "breaking"]) {

@@ -74,6 +74,8 @@ export interface PreviewTool {
   /** Originating upstream server id (D2) — group tools by this, never by slug. */
   server_id: string;
   tool: string;
+  /** Origin snapshot is stale (server not connected); drives the Stale badge. */
+  stale: boolean;
 }
 
 /** `GET /api/virtual-keys` element: never carries the plaintext token. */

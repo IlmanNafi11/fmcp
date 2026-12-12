@@ -106,6 +106,19 @@ describe("buildConnectSnippets", () => {
     assert.match(code, /bearer_token_env_var = "FMCP_TOKEN"/);
   });
 
+  test("Codex TOML escapes quotes/backslashes in a hostile base URL", () => {
+    // A base carrying `"` or `\` (hand-typed override) must not break
+    // out of the TOML basic string and inject extra keys.
+    const hostile = buildConnectSnippets('https://x.example.com/"\\', []);
+    const code = hostile.find((s) => s.id === "codex")!.code;
+    assert.match(code, /url = "https:\/\/x\.example\.com\/\\"\\\\\/mcp"/);
+    assert.equal(
+      (code.match(/bearer_token_env_var/g) ?? []).length,
+      1,
+      "injected key must not create a second bearer_token_env_var",
+    );
+  });
+
   test("every snippet contains the placeholder token shape and never a real-looking key", () => {
     for (const snippet of snippets) {
       assert.ok(snippet.code.includes("fmk_"), `${snippet.id} must carry the fmk_ placeholder`);

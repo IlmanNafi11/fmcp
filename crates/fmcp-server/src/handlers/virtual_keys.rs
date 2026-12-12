@@ -172,10 +172,28 @@ pub async fn set_grants(
         return Err(not_found("virtual key"));
     }
     let mut grants = Vec::with_capacity(input.grants.len());
+    // Existence/rule lookups are cached per request: a grant set often
+    // repeats the same target (one per tool pattern), and re-querying
+    // per grant was pure N+1 on the admin path. Lookups still happen
+    // at the same point in each iteration, so error precedence — and
+    // the first failing grant — is unchanged.
+    let servers = state.mcp_servers_repo();
+    let mut server_exists: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
+    let mut vmcp_exists: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
+    let mut vmcp_scope_ids: std::collections::HashMap<&str, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
     for g in &input.grants {
         let target = match (g.target_kind.as_str(), g.target_id.as_str()) {
             ("server", target_id) => {
-                if state.mcp_servers_repo().get(target_id).await?.is_none() {
+                let exists = match server_exists.get(target_id) {
+                    Some(&e) => e,
+                    None => {
+                        let e = servers.get(target_id).await?.is_some();
+                        server_exists.insert(target_id, e);
+                        e
+                    }
+                };
+                if !exists {
                     return Err(validation("target_id", "unknown server"));
                 }
                 // D2: a server target may only scope to itself.
@@ -190,7 +208,15 @@ pub async fn set_grants(
                 GrantTarget::Server(target_id.to_owned())
             }
             ("vmcp", target_id) => {
-                if vrepo.get_vmcp(target_id).await?.is_none() {
+                let exists = match vmcp_exists.get(target_id) {
+                    Some(&e) => e,
+                    None => {
+                        let e = vrepo.get_vmcp(target_id).await?.is_some();
+                        vmcp_exists.insert(target_id, e);
+                        e
+                    }
+                };
+                if !exists {
                     return Err(validation("target_id", "unknown virtual mcp"));
                 }
                 // D2: a scoped VMCP grant may only address a server that
@@ -198,8 +224,16 @@ pub async fn set_grants(
                 // include can never silently mean nothing — or another
                 // server's tool.
                 if let Some(scope) = &g.server_id {
-                    let rules = vrepo.tools_for_vmcp(target_id).await?;
-                    if !rules.iter().any(|r| &r.server_id == scope) {
+                    let scope_ids = match vmcp_scope_ids.get(target_id) {
+                        Some(ids) => ids,
+                        None => {
+                            let rules = vrepo.tools_for_vmcp(target_id).await?;
+                            let ids: std::collections::HashSet<String> =
+                                rules.into_iter().map(|r| r.server_id).collect();
+                            vmcp_scope_ids.entry(target_id).or_insert(ids)
+                        }
+                    };
+                    if !scope_ids.contains(scope) {
                         return Err(validation(
                             "server_id",
                             "server is not part of this virtual mcp",

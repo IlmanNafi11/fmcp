@@ -6,6 +6,7 @@ import { Eye, EyeOff } from "lucide-react";
 import { api, ApiClientError } from "../api/client";
 import { ME_QUERY_KEY, type Me } from "../lib/session";
 import { togglePasswordType, type PasswordInputType } from "../lib/password";
+import { safeNextTarget } from "../lib/share";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -26,7 +27,7 @@ export function Login() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [searchParams] = useSearchParams();
-  const next = searchParams.get("next") ?? "/";
+  const next = safeNextTarget(searchParams.get("next"));
 
   async function onSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
@@ -38,16 +39,10 @@ export function Login() {
         body: JSON.stringify({ email, password }),
       });
       await queryClient.invalidateQueries({ queryKey: ME_QUERY_KEY });
-      // `next` may be an absolute path like /workspace/servers; strip
-      // the router basename so react-router resolves it relatively.
-      // Targets pointing back at /login (stale bookmarks from the old
-      // bounce loop) normalize to home so login cannot re-enter itself.
-      const stripped = next.startsWith("/workspace")
-        ? next.slice("/workspace".length) || "/"
-        : next;
-      const target =
-        stripped === "/login" || stripped.startsWith("/login?") ? "/" : stripped;
-      navigate(target, { replace: true });
+      // `next` is URL-bar input: `safeNextTarget` keeps only
+      // same-app paths, strips the router basename, and normalizes
+      // /login targets home (see lib/share.ts).
+      navigate(next, { replace: true });
     } catch (err) {
       if (err instanceof ApiClientError) {
         setError(err.message);

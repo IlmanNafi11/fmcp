@@ -1,11 +1,24 @@
+import { lazy, Suspense } from "react";
 import { Link, Navigate, Route, Routes, useLocation } from "react-router";
 import { Login } from "./pages/Login";
 import { Layout } from "./pages/Layout";
-import { Servers } from "./pages/Servers";
-import { VirtualKeys } from "./pages/VirtualKeys";
-import { VirtualMcp } from "./pages/VirtualMcp";
-import { Logs } from "./pages/Logs";
-import { ConnectGuide } from "./pages/views/ConnectGuide";
+// Route-level code-split: each page (+ its Radix/dialog surface) loads
+// on first visit instead of bloating the initial /workspace bundle.
+// Home stays eager (landing); the chunk fallback is the shared
+// LoadingState so navigation never flashes blank.
+const Servers = lazy(() =>
+  import("./pages/Servers").then((m) => ({ default: m.Servers })),
+);
+const VirtualKeys = lazy(() =>
+  import("./pages/VirtualKeys").then((m) => ({ default: m.VirtualKeys })),
+);
+const VirtualMcp = lazy(() =>
+  import("./pages/VirtualMcp").then((m) => ({ default: m.VirtualMcp })),
+);
+const Logs = lazy(() => import("./pages/Logs").then((m) => ({ default: m.Logs })));
+const ConnectGuide = lazy(() =>
+  import("./pages/views/ConnectGuide").then((m) => ({ default: m.ConnectGuide })),
+);
 import { useMe } from "./lib/session";
 import { useServers } from "./api/servers";
 import { useVmcps, useVirtualKeys } from "./api/virtual";
@@ -126,14 +139,16 @@ export function App() {
 
   return (
     <Layout email={me.email}>
-      <Routes>
-        <Route path="/" element={<Home />} />
-        <Route path="/servers" element={<Servers />} />
-        <Route path="/virtual-mcp" element={<VirtualMcp />} />
-        <Route path="/virtual-keys" element={<VirtualKeys />} />
-        <Route path="/logs" element={<Logs />} />
-        <Route path="*" element={<Navigate to="/" replace />} />
-      </Routes>
+      <Suspense fallback={<LoadingState variant="table" rows={3} data-testid="route-loading" />}>
+        <Routes>
+          <Route path="/" element={<Home />} />
+          <Route path="/servers" element={<Servers />} />
+          <Route path="/virtual-mcp" element={<VirtualMcp />} />
+          <Route path="/virtual-keys" element={<VirtualKeys />} />
+          <Route path="/logs" element={<Logs />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
+      </Suspense>
     </Layout>
   );
 }

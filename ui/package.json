@@ -8,7 +8,8 @@
     "build": "tsc --noEmit -p tsconfig.json && vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "node --test src/api/*.test.ts src/components/*.test.ts src/lib/*.test.ts"
+    "test": "node --test src/api/*.test.ts src/components/*.test.ts src/lib/*.test.ts",
+    "test:components": "bun test src/components/ToolPicker.test.tsx src/components/ui/dialog.test.tsx"
   },
   "dependencies": {
     "@animate-ui/react": "2.5.1",

@@ -46,12 +46,14 @@ async fn test_state() -> (tempfile::TempDir, axum::Router) {
 /// Like `test_state`, but the deployment origin is set (with a trailing
 /// slash) so D6 normalization is observable end to end.
 async fn test_state_with_public_base_url() -> (tempfile::TempDir, axum::Router) {
+    test_state_with_base_url("https://hello-world.example.com/").await
+}
+
+/// Like `test_state`, but `FMCP_PUBLIC_BASE_URL` is set to `value`, so
+/// blank/odd values can be exercised end to end.
+async fn test_state_with_base_url(value: &str) -> (tempfile::TempDir, axum::Router) {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = Config::from_parts(
-        None,
-        &[("FMCP_PUBLIC_BASE_URL", "https://hello-world.example.com/")],
-    )
-    .unwrap();
+    let cfg = Config::from_parts(None, &[("FMCP_PUBLIC_BASE_URL", value)]).unwrap();
     let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());
     let store = Store::open(&dir.path().join("fmcp.sqlite")).await.unwrap();
     store
@@ -201,6 +203,31 @@ async fn me_and_login_carry_normalized_public_base_url() {
         me_body,
         json!({ "email": EMAIL, "public_base_url": "https://hello-world.example.com" })
     );
+}
+
+/// D6: a blank `public_base_url` (empty string, or whitespace only)
+/// normalizes to `None` exactly like unset — the UI falls back to
+/// `window.location.origin` instead of building guide URLs against
+/// an empty/`///` origin (`/ship` code-reviewer).
+#[tokio::test]
+async fn blank_public_base_url_normalizes_to_null() {
+    for blank in ["", "   "] {
+        let (_dir, router) = test_state_with_base_url(blank).await;
+        let (status, body, cookie) = login(router.clone(), EMAIL, PASSWORD).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["public_base_url"],
+            serde_json::Value::Null,
+            "blank {blank:?} must normalize to null on login"
+        );
+        let set_cookie = cookie.expect("login sets fmcp_session");
+        let (_s, me_body) = get_me(router.clone(), Some(&set_cookie)).await;
+        assert_eq!(
+            me_body["public_base_url"],
+            serde_json::Value::Null,
+            "blank {blank:?} must normalize to null on /api/me"
+        );
+    }
 }
 
 #[tokio::test]

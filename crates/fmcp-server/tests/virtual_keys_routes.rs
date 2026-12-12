@@ -766,6 +766,13 @@ async fn vmcp_crud_and_preview_tools() {
     // D2: preview carries the originating server id so the UI groups
     // tools by server instead of guessing from exposed names.
     assert_eq!(preview[0]["server_id"], json!(server_id));
+    // Snapshot honesty: the probe server may be disconnected, so the
+    // flag's exact value is environment-dependent — but the field must
+    // always be present as a bool for the grants editor's Stale badge.
+    assert!(
+        preview[0]["stale"].is_boolean(),
+        "preview stale flag present: {preview:?}",
+    );
 
     // Excluding the only tool empties the preview.
     let (status, _) = req_json(

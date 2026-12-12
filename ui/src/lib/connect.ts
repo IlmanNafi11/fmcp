@@ -88,11 +88,27 @@ function vscodeJson(name: string, url: string): string {
   );
 }
 
+/**
+ * TOML basic-string escaping for values interpolated into the Codex
+ * snippet. Slugs come from `is_valid_slug` (bare-key safe) and the
+ * base URL from the deployment origin, but a base carrying `"` or
+ * `\` (e.g. a hand-typed override) must not break out of the quoted
+ * string — escape the TOML basic-string specials.
+ */
+function tomlBasicString(value: string): string {
+  return value
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, "\\n")
+    .replace(/\r/g, "\\r")
+    .replace(/\t/g, "\\t");
+}
+
 function codexToml(name: string, url: string): string {
   return [
     `# Set FMCP_TOKEN to your virtual key first (export FMCP_TOKEN=fmk_…)`,
     `[mcp_servers.${name}]`,
-    `url = "${url}"`,
+    `url = "${tomlBasicString(url)}"`,
     `bearer_token_env_var = "FMCP_TOKEN"`,
   ].join("\n");
 }

@@ -1080,6 +1080,163 @@ mod tests {
         ct.cancel();
     }
 
+    /// Multi-record counting repo for the fingerprint pin test below:
+    /// `get` resolves by id from a fixed record set.
+    struct MultiCountingRepo {
+        recs: std::sync::Arc<std::collections::BTreeMap<String, McpServerRecord>>,
+        gets: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::manager::ServerRepo for MultiCountingRepo {
+        async fn get(
+            &self,
+            id: &str,
+        ) -> Result<Option<McpServerRecord>, fmcp_core::error::FmcpError> {
+            self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.recs.get(id).cloned())
+        }
+
+        async fn enabled(&self) -> Result<Vec<McpServerRecord>, fmcp_core::error::FmcpError> {
+            Ok(self.recs.values().cloned().collect())
+        }
+
+        async fn secrets(
+            &self,
+            _rec: &McpServerRecord,
+        ) -> Result<crate::connect::AuthSecrets, fmcp_core::error::FmcpError> {
+            Ok(crate::connect::AuthSecrets::default())
+        }
+    }
+
+    /// D2 fingerprint pin: changing ONLY a grant's `server_id` must
+    /// invalidate the cached view. Deleting the `g.server_id.hash`
+    /// line from the fingerprint (handler.rs /ship) would serve the
+    /// stale cross-server view forever — every fixture in the cache
+    /// tests used `server_id: None`, leaving that hash line unpinned.
+    #[tokio::test]
+    async fn visible_rebuilds_when_only_grant_server_id_changes() {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let ct = tokio_util::sync::CancellationToken::new();
+        let url =
+            crate::fixture::spawn_echo_http(tokio_util::sync::CancellationToken::clone(&ct), None)
+                .await;
+        let mk_rec = |id: &str, slug: &str| McpServerRecord {
+            id: id.into(),
+            slug: slug.into(),
+            name: slug.into(),
+            transport: crate::types::Transport::StreamableHttp,
+            url: Some(url.clone()),
+            command: None,
+            args: vec![],
+            env: BTreeMap::new(),
+            auth_mode: crate::types::AuthMode::None,
+            auth_config: crate::types::AuthConfig::default(),
+            enabled: true,
+            created_at: "2026-12-09T00:00:00Z".into(),
+            updated_at: "2026-12-09T00:00:00Z".into(),
+            verified_at: None,
+        };
+        let recs: BTreeMap<String, McpServerRecord> = [
+            ("srv-1", mk_rec("srv-1", "echo1")),
+            ("srv-2", mk_rec("srv-2", "echo2")),
+        ]
+        .into_iter()
+        .map(|(id, r)| (id.to_string(), r))
+        .collect();
+        let gets = Arc::new(AtomicUsize::new(0));
+        let manager = Arc::new(crate::manager::UpstreamManager::new(
+            MultiCountingRepo {
+                recs: Arc::new(recs),
+                gets: gets.clone(),
+            },
+            Arc::new(fmcp_core::crypto::Crypto::from_raw_key([5u8; 32])),
+            Arc::new(crate::auth::OAuthFlow::new(
+                crate::auth::InMemoryBackend::default(),
+                crate::auth::PendingAuthRegistry::new(),
+                None,
+            )),
+        ));
+        manager.start_all(ct.clone()).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while (manager.tools_stamp("srv-1").is_none() || manager.tools_stamp("srv-2").is_none())
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            manager.tools_stamp("srv-1").is_some() && manager.tools_stamp("srv-2").is_some(),
+            "both snapshots must arrive"
+        );
+
+        let scoped = |srv: &str| super::super::ResolvedScope::Union {
+            grants: vec![super::super::ResolvedGrant {
+                target: fmcp_core::grants::GrantTarget::Vmcp("v1".into()),
+                server_id: Some(srv.into()),
+                tool_pattern: Some("echo".into()),
+                mode: fmcp_core::grants::GrantMode::Include,
+            }],
+            rules: vec![
+                super::super::ResolvedVmcpRule {
+                    vmcp_id: "v1".into(),
+                    vmcp_slug: "vm1".into(),
+                    server_id: "srv-1".into(),
+                    tool_pattern: Some("*".into()),
+                    mode: fmcp_core::grants::GrantMode::Include,
+                },
+                super::super::ResolvedVmcpRule {
+                    vmcp_id: "v1".into(),
+                    vmcp_slug: "vm1".into(),
+                    server_id: "srv-2".into(),
+                    tool_pattern: Some("*".into()),
+                    mode: fmcp_core::grants::GrantMode::Include,
+                },
+            ],
+        };
+
+        let handler = InboundHandler::new(super::super::InboundDeps {
+            upstreams: manager,
+            grants: vec![],
+            vmcp_rules: vec![],
+            scope: scoped("srv-1"),
+            sessions_active: None,
+            slug: None,
+        });
+
+        let first = handler.visible().await.expect("first visible");
+        assert_eq!(first.len(), 1, "only srv-1's echo is granted: {first:?}");
+        assert_eq!(
+            first[0].source,
+            ToolSource::Vmcp("v1".into(), "srv-1".into(), "echo".into())
+        );
+        let second = handler.visible().await.expect("second visible");
+        assert!(Arc::ptr_eq(&first, &second), "unchanged scope hits cache");
+
+        let gets_before = gets.load(Ordering::SeqCst);
+        // Scope differs ONLY in the grant's server_id (same target,
+        // pattern, mode, rules, stamps) — the fingerprint hash of
+        // server_id is the sole invalidation trigger.
+        handler.relay().set_scope(scoped("srv-2")).await;
+        let third = handler.visible().await.expect("visible after scope flip");
+        assert!(
+            !Arc::ptr_eq(&first, &third),
+            "server_id-only change must rebuild, not serve the cached view"
+        );
+        assert!(
+            gets.load(Ordering::SeqCst) > gets_before,
+            "rebuild must re-read server records"
+        );
+        assert_eq!(third.len(), 1, "only srv-2's echo now: {third:?}");
+        assert_eq!(
+            third[0].source,
+            ToolSource::Vmcp("v1".into(), "srv-2".into(), "echo".into())
+        );
+        handler.close().await;
+        ct.cancel();
+    }
+
     /// Repo that parks inside `get()` when armed — the test then bumps
     /// the manager's tools version (a publish landing mid-build, B2)
     /// and releases it. Deterministic: no sleeps, no races.

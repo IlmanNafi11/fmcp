@@ -25,6 +25,14 @@ export interface ToolPickerProps {
   /** Exact tool names currently checked for the ACTIVE mode list. */
   selected: ReadonlySet<string>;
   onToggle: (name: string) => void;
+  /**
+   * Batched toggle for Select-all/Clear-visible: called ONCE with every
+   * visible name that needs flipping. Parents must apply these as one
+   * state update — looping `onToggle` per tool rebuilds each next list
+   * from the same render-time snapshot, so only the last toggle would
+   * survive (stale-closure overwrite).
+   */
+  onToggleMany: (names: string[], checked: boolean) => void;
   chips: PickerChip[];
   onRemoveChip: (pattern: string, mode: VmcpRuleMode) => void;
   disabled?: boolean;
@@ -46,6 +54,7 @@ export function ToolPicker({
   tools,
   selected,
   onToggle,
+  onToggleMany,
   chips,
   onRemoveChip,
   disabled = false,
@@ -65,9 +74,10 @@ export function ToolPicker({
   }, [tools, query]);
 
   function toggleVisible(checked: boolean): void {
-    for (const tool of visible) {
-      if (checked !== selected.has(tool.name)) onToggle(tool.name);
-    }
+    const names = visible
+      .filter((tool) => checked !== selected.has(tool.name))
+      .map((tool) => tool.name);
+    if (names.length > 0) onToggleMany(names, checked);
   }
 
   return (

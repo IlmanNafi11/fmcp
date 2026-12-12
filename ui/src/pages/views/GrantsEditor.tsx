@@ -33,6 +33,8 @@ import type { VmcpServerOption } from "./VmcpForm";
 interface GrantGroupState extends GrantGroup {
   /** Which pattern list the picker currently edits; both sides persist. */
   activeMode: Exclude<VmcpRuleMode, never>;
+  /** Stable React key (not serialized): index keys remount editors on removal. */
+  clientId: string;
 }
 
 function blankGroup(): GrantGroupState {
@@ -44,11 +46,12 @@ function blankGroup(): GrantGroupState {
     include: [],
     exclude: [],
     activeMode: "include",
+    clientId: crypto.randomUUID(),
   };
 }
 
 function toGroupState(group: GrantGroup): GrantGroupState {
-  return { ...group, activeMode: "include" };
+  return { ...group, activeMode: "include", clientId: crypto.randomUUID() };
 }
 
 function serverLabel(servers: VmcpServerOption[], id: string | null): string {
@@ -113,7 +116,14 @@ function VmcpTargetGroupEditor({
           value={group.serverId ?? "__unscoped__"}
           disabled={disabled}
           onValueChange={(value) =>
-            onChange({ serverId: value === "__unscoped__" ? null : value })
+            // Patterns were picked against the old scope's tools: reset
+            // so a same-named tool on the new scope never inherits them.
+            onChange({
+              serverId: value === "__unscoped__" ? null : value,
+              include: [],
+              exclude: [],
+              all: true,
+            })
           }
         >
           <SelectTrigger
@@ -146,7 +156,13 @@ function VmcpTargetGroupEditor({
         disabled={disabled}
         onChange={onChange}
         tools={tools}
-        stale={false}
+        stale={
+          group.serverId === null
+            ? (previewQuery.data ?? []).some((tool) => tool.stale)
+            : (previewQuery.data ?? []).some(
+                (tool) => tool.server_id === group.serverId && tool.stale,
+              )
+        }
         loading={previewQuery.isPending}
         error={previewQuery.isError}
       />
@@ -203,6 +219,15 @@ function GroupBody({
       setActivePatterns(activePatterns.filter((pattern) => pattern !== name));
     } else {
       setActivePatterns([...activePatterns, name]);
+    }
+  }
+
+  /** One state update for Select-all/Clear-visible (see ToolPicker). */
+  function toggleTools(names: string[], checked: boolean): void {
+    if (checked) {
+      setActivePatterns([...activePatterns, ...names.filter((n) => !activePatterns.includes(n))]);
+    } else {
+      setActivePatterns(activePatterns.filter((p) => !names.includes(p)));
     }
   }
 
@@ -296,6 +321,7 @@ function GroupBody({
               tools={tools}
               selected={selected}
               onToggle={toggleTool}
+              onToggleMany={toggleTools}
               chips={chips}
               onRemoveChip={(pattern) =>
                 setActivePatterns(activePatterns.filter((p) => p !== pattern))
@@ -376,7 +402,7 @@ export function GrantsEditor({
           const options = group.targetKind === "server" ? servers : vmcps;
           return (
             <div
-              key={index}
+              key={group.clientId}
               className="space-y-2 rounded-md border border-line p-3"
               data-testid="grant-row"
             >
@@ -418,9 +444,14 @@ export function GrantsEditor({
                     value={group.targetId || undefined}
                     disabled={pending}
                     onValueChange={(value) =>
+                      // New target = new tool universe: reset picked
+                      // patterns instead of silently re-targeting them.
                       setGroup(index, {
                         targetId: value,
                         ...(group.targetKind === "server" ? { serverId: value } : {}),
+                        include: [],
+                        exclude: [],
+                        all: true,
                       })
                     }
                   >

@@ -128,8 +128,14 @@ export interface ServerInput {
   enabled: boolean;
 }
 
-/** One key/value row in the form editors (env vars, custom headers). */
+/**
+ * One key/value row in the form editors (env vars, custom headers).
+ * `id` is a client-only stable React key assigned at row creation —
+ * index keys remount inputs on row removal. Optional so wire-shaped
+ * fixtures stay valid; `toServerInput` never reads it.
+ */
 export interface KvRow {
+  id?: string;
   key: string;
   value: string;
 }

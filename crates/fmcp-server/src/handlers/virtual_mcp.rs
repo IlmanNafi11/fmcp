@@ -70,13 +70,17 @@ pub struct VmcpToolsInput {
 }
 
 /// One entry of `preview-tools`:
-/// `{ exposed_name, server_slug, server_id, tool }`.
+/// `{ exposed_name, server_slug, server_id, tool, stale }`.
 #[derive(Debug, Serialize)]
 pub struct PreviewTool {
     pub exposed_name: String,
     pub server_slug: String,
     pub server_id: String,
     pub tool: String,
+    /// Originating server's Layer-1 snapshot freshness (same flag the
+    /// server-tools endpoint exposes), so the grants editor never
+    /// presents a disconnected server's cached tools as fresh.
+    pub stale: bool,
 }
 
 async fn view(state: &AppState, vmcp: &Vmcp) -> Result<VmcpView, ApiError> {
@@ -190,8 +194,19 @@ pub async fn set_tools(
         .await?
         .ok_or_else(|| not_found("virtual mcp"))?;
     let mut rules = Vec::with_capacity(input.tools.len());
+    // Per-request existence cache (same repeated-server N+1 as set_grants).
+    let servers = state.mcp_servers_repo();
+    let mut server_exists: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
     for r in &input.tools {
-        if state.mcp_servers_repo().get(&r.server_id).await?.is_none() {
+        let exists = match server_exists.get(r.server_id.as_str()) {
+            Some(&e) => e,
+            None => {
+                let e = servers.get(&r.server_id).await?.is_some();
+                server_exists.insert(r.server_id.as_str(), e);
+                e
+            }
+        };
+        if !exists {
             return Err(validation("server_id", "unknown server"));
         }
         Pattern::parse(&r.tool_pattern)
@@ -250,6 +265,8 @@ pub async fn preview_tools(
     // Gather upstream tools for every server named by a rule.
     let registry = state.mcp_servers_repo();
     let mut upstreams: Vec<UpstreamTools> = Vec::new();
+    let mut stale_by_server: std::collections::HashMap<String, bool> =
+        std::collections::HashMap::new();
     let mut seen: Vec<String> = Vec::new();
     for rule in &rules {
         if seen.contains(&rule.server_id) {
@@ -260,17 +277,24 @@ pub async fn preview_tools(
             continue;
         };
         let tools = match state.upstreams.tools(&rule.server_id) {
-            Some(snap) => snap
-                .tools
-                .into_iter()
-                .map(|t| CoreToolDef {
-                    name: t.name,
-                    title: t.title,
-                    description: t.description,
-                    input_schema: t.input_schema,
-                })
-                .collect(),
-            None => Vec::new(),
+            Some(snap) => {
+                stale_by_server.insert(rec.id.clone(), snap.stale);
+                snap.tools
+                    .into_iter()
+                    .map(|t| CoreToolDef {
+                        name: t.name,
+                        title: t.title,
+                        description: t.description,
+                        input_schema: t.input_schema,
+                    })
+                    .collect()
+            }
+            None => {
+                // No snapshot at all: nothing fresh to show (the tool
+                // list is empty anyway) — mark stale for honesty.
+                stale_by_server.insert(rec.id.clone(), true);
+                Vec::new()
+            }
         };
         upstreams.push(UpstreamTools {
             server_id: rec.id,
@@ -295,6 +319,10 @@ pub async fn preview_tools(
                     .to_owned(),
                 server_id: server_id.clone(),
                 tool: raw.clone(),
+                stale: stale_by_server
+                    .get(server_id.as_str())
+                    .copied()
+                    .unwrap_or(true),
             }),
             ToolSource::Server(_, _) => None,
         })
