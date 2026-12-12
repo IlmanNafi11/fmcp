@@ -10,7 +10,30 @@ tag (`vX.Y.Z`); unreleased work accumulates under **Unreleased**.
 
 ## [Unreleased]
 
+### Added
+- **Multi-arch Docker images**: release images now publish for both
+  `linux/amd64` and `linux/arm64` (matching the release binaries).
+  The arm64 image is built natively on an ARM runner.
+- **Connect guides use the configured public base URL**: snippets
+  resolve `public_base_url` from `/api/me` (set via
+  `FMCP_PUBLIC_BASE_URL` / `fmcp.toml`, trailing slash stripped)
+  before falling back to the page origin, so guides behind a TLS
+  proxy show the real public `https://…/mcp/<slug>` URL.
+- **Tool picker in VMCP/grants editors**: server tools are fetched
+  and selected by checkbox instead of typing glob patterns by hand;
+  legacy patterns still round-trip as removable chips.
+
 ### Changed (breaking)
+- **UI rebuilt on Animate UI primitives**: every page now uses the
+  shared component layer (Radix-based dialogs, tables, dropdowns,
+  skeletons/empty states). Server row actions live in a dropdown
+  menu with an Enable/Disable shortcut; the login form gains a
+  password-visibility toggle. Testids are preserved.
+- **Scoped grant patterns now match only their server's tools**: an
+  include pattern on a server-scoped grant (or an `exclude` on a
+  VMCP rule) previously hid/matched same-named tools on OTHER
+  servers; matchers now scope to the grant's target, so tools from
+  ungranted servers no longer disappear.
 - **Login throttling no longer hard-locks an email**: failures against one
   email from many IPs used to trip a shared budget that rejected every
   login for that email (including the legitimate admin's) for the rest of
