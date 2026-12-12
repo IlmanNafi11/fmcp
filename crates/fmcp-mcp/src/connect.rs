@@ -52,6 +52,14 @@ pub(crate) fn lock_recover<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<
 /// (rebind between resolve and connect) is bounded because reqwest dials
 /// the resolver's returned addresses itself — there is no second
 /// resolution to race.
+///
+/// Limitation: reqwest/hyper dial IP-literal hosts directly, bypassing
+/// this resolver (verified on reqwest 0.12.28), so the resolver gates
+/// DNS *names* only. IP-literal URLs are gated upstream of the dial:
+/// registration/discovery validation rejects non-global literals without
+/// an allowlist, and the single-origin stdio bridge validates its fixed
+/// origin pre-dial. Dial paths that skip registration validation must
+/// validate their URL the same way.
 #[derive(Clone, Debug)]
 pub struct GuardedResolver {
     allow_cidrs: Arc<Vec<(std::net::IpAddr, u8)>>,

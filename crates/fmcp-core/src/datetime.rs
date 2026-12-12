@@ -29,6 +29,9 @@ mod tests {
             1,
             "exactly one T separator: {now}"
         );
+        // `YYYY-MM-DDTHH:MM:SS` is 19 chars; a shorter string means the
+        // formatter contract already changed — fail here, not on a slice.
+        assert!(now.len() >= 20, "RFC3339 too short to slice: {now}");
         let frac = now[19..now.len() - 1].strip_prefix('.');
         match frac {
             None => assert_eq!(now.len(), 20, "second precision without fraction: {now}"),

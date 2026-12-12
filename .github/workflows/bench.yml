@@ -19,6 +19,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
       - name: Proxy overhead bench (proxy_overhead, criterion)
+        # pipefail: without it the pipeline exit status is tee's (0), so a
+        # criterion run failing above the spec line would report green —
+        # the measured-only contract in CONSTRAINTS.md.
+        shell: bash -o pipefail -e -c
         run: cargo bench -p fmcp-mcp --bench proxy_overhead 2>&1 | tee bench-output.txt
       - name: Publish summary
         if: always()

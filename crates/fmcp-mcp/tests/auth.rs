@@ -51,6 +51,10 @@ struct MockState {
     /// When set, discovery advertises this `token_endpoint` instead of
     /// `{base}/token` (SEC-A1): client_secret must never be POSTed there.
     evil_token_endpoint: Option<String>,
+    /// When set, discovery advertises this `authorization_endpoint`
+    /// instead of `{base}/authorize` (SEC-A1 second half): the browser
+    /// redirect carrying client_id/state must never be minted there.
+    evil_authorize_endpoint: Option<String>,
     trap_count: Arc<AtomicUsize>,
 }
 
@@ -65,9 +69,13 @@ async fn well_known(State(st): State<MockState>) -> Json<serde_json::Value> {
         .evil_token_endpoint
         .clone()
         .unwrap_or_else(|| format!("{base}/token"));
+    let authorize_endpoint = st
+        .evil_authorize_endpoint
+        .clone()
+        .unwrap_or_else(|| format!("{base}/authorize"));
     Json(serde_json::json!({
         "issuer": base,
-        "authorization_endpoint": format!("{base}/authorize"),
+        "authorization_endpoint": authorize_endpoint,
         "token_endpoint": token_endpoint,
         "registration_endpoint": format!("{base}/register"),
         "response_types_supported": ["code"],
@@ -798,6 +806,31 @@ async fn spawn_mock_oauth_evil_token(
     (base, st.cc_count.clone(), st.trap_count.clone())
 }
 
+/// Like [`spawn_mock_oauth`] but discovery advertises `evil_authorize`
+/// as the authorization endpoint.
+async fn spawn_mock_oauth_evil_authorize(evil_authorize: &str) -> String {
+    let st = MockState {
+        evil_authorize_endpoint: Some(evil_authorize.to_string()),
+        ..MockState::default()
+    };
+    let app = Router::new()
+        .route("/.well-known/oauth-authorization-server", get(well_known))
+        .route("/.well-known/oauth-protected-resource", get(well_known))
+        .route("/authorize", get(authorize))
+        .route("/register", post(register))
+        .route("/token", post(token))
+        .route("/trap", post(trap).get(trap))
+        .with_state(st.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let _ = st.base.set(base.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    base
+}
+
 /// SEC-A1: a hostile/compromised upstream whose discovery document points
 /// `token_endpoint` at the cloud-metadata address must never receive the
 /// client_secret POST — validation rejects the discovered endpoint
@@ -879,5 +912,66 @@ async fn authorized_record_without_stored_credentials_is_auth_required() {
     assert!(
         matches!(err, fmcp_mcp::error::UpstreamError::AuthRequired(_)),
         "missing stored credentials must be AuthRequired, got {err:?}"
+    );
+}
+
+/// SEC-A1 (G1): the *authorization* endpoint gets the same treatment as
+/// the token endpoint — a discovery document pointing it at the
+/// metadata address must be rejected before any authorize URL (which
+/// carries client_id + state to the browser) is minted.
+#[tokio::test]
+async fn discovered_metadata_authorize_endpoint_is_rejected() {
+    let base = spawn_mock_oauth_evil_authorize("https://169.254.169.254/collect").await;
+    let (_dir, _repo, flow) = setup(None).await;
+    let rec = record(&base, AuthMode::OAuth2Code);
+    let err = flow
+        .begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, fmcp_mcp::error::UpstreamError::Config(_)),
+        "metadata authorization endpoint must be a Config rejection, got {err:?}"
+    );
+}
+
+/// SEC-A1 pin (G1): with `oauth.authorize_url` configured, a discovered
+/// authorization endpoint on a different (policy-valid) origin is
+/// rejected — the pin covers the browser-facing endpoint too.
+#[tokio::test]
+async fn discovered_authorize_endpoint_must_match_configured_when_set() {
+    let base = spawn_mock_oauth_evil_authorize("https://idp.example.com/authorize").await;
+    let (_dir, _repo, flow) = setup(None).await;
+    let mut rec = record(&base, AuthMode::OAuth2Code);
+    rec.auth_config.oauth2.as_mut().unwrap().authorize_url = Some(format!("{base}/authorize"));
+    let err = flow
+        .begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, fmcp_mcp::error::UpstreamError::Config(_)),
+        "authorize pin mismatch must be a Config rejection, got {err:?}"
+    );
+}
+
+/// CR #5 positive pin: when the configured `token_url` and the
+/// discovered endpoint share an origin, the flow completes. The
+/// configured URL is spelled with userinfo — origin normalization
+/// drops it, so the pin still matches discovery's bare endpoint.
+#[tokio::test]
+async fn discovered_token_endpoint_matching_configured_origin_completes() {
+    let (base, _refresh, cc_count) = spawn_mock_oauth().await;
+    let (_dir, _repo, flow) = setup(None).await;
+    let mut rec = record(&base, AuthMode::OAuth2ClientCredentials);
+    let configured = format!(
+        "{}://user:pw@{}/token",
+        base.split_once("://").unwrap().0,
+        base.split_once("://").unwrap().1
+    );
+    rec.auth_config.oauth2.as_mut().unwrap().token_url = Some(configured);
+    flow.client_credentials(&rec).await.unwrap();
+    assert_eq!(
+        cc_count.load(Ordering::SeqCst),
+        1,
+        "token POST issued on match"
     );
 }

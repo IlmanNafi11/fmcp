@@ -31,7 +31,12 @@ async fn main() -> ExitCode {
     let result = match cli.command {
         Command::Serve { config } => serve(config.as_deref()).await,
         Command::Admin { command } => admin(command).await,
-        Command::Stdio { url, key, slug } => stdio_bridge(url, key, slug).await,
+        Command::Stdio {
+            url,
+            key,
+            slug,
+            allow_cidrs,
+        } => stdio_bridge(url, key, slug, allow_cidrs).await,
         Command::Health { url } => return health(&url).await,
     };
     if let Err(err) = result {
@@ -44,7 +49,12 @@ async fn main() -> ExitCode {
 /// `fmcp stdio`: local STDIO ↔ FMCP HTTP bridge for STDIO-only clients.
 /// stdout is the MCP channel, so this path must never print to it; all
 /// diagnostics go to stderr (tracing writer is stderr in `main`).
-async fn stdio_bridge(url: String, key: String, slug: Option<String>) -> Result<(), FmcpError> {
+async fn stdio_bridge(
+    url: String,
+    key: String,
+    slug: Option<String>,
+    allow_cidrs: Option<String>,
+) -> Result<(), FmcpError> {
     if let Some(s) = &slug
         && !fmcp_mcp::types::is_valid_slug(s)
     {
@@ -52,7 +62,14 @@ async fn stdio_bridge(url: String, key: String, slug: Option<String>) -> Result<
             "invalid --slug {s:?}: expected [a-z0-9-]{{1,40}} without leading/trailing/double hyphen"
         )));
     }
+    let parsed_cidrs = match &allow_cidrs {
+        Some(list) => {
+            fmcp_core::config::parse_cidrs(&list.split(',').map(str::trim).collect::<Vec<_>>())?
+        }
+        None => Vec::new(),
+    };
     fmcp_mcp::stdio_bridge::StdioBridge::new(&url, &key, slug.as_deref())?
+        .with_allow_cidrs(parsed_cidrs)
         .run()
         .await
 }

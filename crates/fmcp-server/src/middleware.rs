@@ -14,7 +14,7 @@ use axum::http::request::Parts;
 use axum::middleware::Next;
 use axum::response::Response;
 use fmcp_core::error::FmcpError;
-pub(crate) use fmcp_core::net::{bare_host, host_of_url};
+pub(crate) use fmcp_core::net::bare_host;
 
 use crate::api_error::ApiError;
 use crate::state::{AppState, SESSION_COOKIE};
@@ -100,11 +100,6 @@ pub fn invalid_api_key() -> ApiError {
 pub fn forbidden_host() -> ApiError {
     ApiError::new(StatusCode::FORBIDDEN, "forbidden", "Forbidden.")
 }
-
-/// SEC-01 IP classification lives in `fmcp_core::net` (shared with the
-/// connect-time DNS guard in fmcp-mcp); re-exported here for the
-/// server-side URL validation callers.
-pub(crate) use fmcp_core::net::{ip_in_cidrs, is_global_ip};
 
 /// Shared Host allowlist (DNS-rebinding guard, RUSTSEC-2026-0189 style):
 /// loopback names/IPs, the configured listen IP, and explicitly trusted

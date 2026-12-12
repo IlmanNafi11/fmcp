@@ -39,6 +39,14 @@ tag (`vX.Y.Z`); unreleased work accumulates under **Unreleased**.
   connect time on every upstream connection (including DNS names that
   resolve — or rebind — to private addresses); registration additionally
   rejects non-global IP literals immediately.
+- **`FMCP_UPSTREAM_ALLOW_CIDRS` is process-wide, and the stdio bridge
+  gained `--allow-cidrs`**: the allowlist is one list shared by every
+  upstream dial path (pooled, per-record, OAuth), not per-server — a LAN
+  CIDR admitted for one upstream is admitted for all. The `fmcp stdio`
+  bridge now accepts `--allow-cidrs` mirroring it, and validates its
+  fixed origin against the same policy before the first dial (reqwest
+  bypasses the connect-time resolver for IP-literal hosts; DNS names
+  remain gated by the resolver on every dial).
 - **`http://` upstreams require loopback for every auth mode**: plain
   `http://` to a non-loopback host is rejected even for `AuthMode::None`
   transports (tool-call traffic, including results, crossed the wire

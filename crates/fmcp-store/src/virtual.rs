@@ -692,11 +692,14 @@ mod tests {
     /// Pre-0009 upgrade path (B4): a database written by the old schema
     /// (with `token_prefix` holding a token-derived value) must migrate
     /// without losing rows, and every existing row's display_id must be
-    /// backfilled from its UUID — never keep the token-derived value.
+    /// backfilled from its UUID by 0010 — never keep the token-derived
+    /// value. 0009 stays byte-identical to what shipped because sqlx
+    /// verifies migration checksums; the backfill is its own migration.
     /// Migrations 0001–0008 are applied from the shipped files verbatim,
-    /// then a legacy row is inserted, then 0009 runs from its file.
+    /// legacy rows (incl. a revoked one) are inserted, then 0009 and
+    /// 0010 run from their files.
     #[tokio::test]
-    async fn migration_0009_backfills_display_id_on_existing_rows() {
+    async fn migration_0009_0010_backfills_display_id_on_existing_rows() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.db");
         let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=rwc", db.display()))
@@ -714,8 +717,12 @@ mod tests {
         ] {
             sqlx::raw_sql(sql).execute(&pool).await.unwrap();
         }
-        // A pre-upgrade row: token_prefix holds 4 chars of token secret.
+        // Pre-upgrade rows: token_prefix holds 4 chars of token secret.
+        // One live, one revoked — the backfill is row-independent and
+        // must rewrite both (a revoked key's prefix is still a leaked
+        // token fragment when shown in the admin list).
         let legacy_id = "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d";
+        let revoked_id = "3f5c2a10-7e8b-4c1d-9a2e-5b6d8f0a1c3d";
         sqlx::query(
             "INSERT INTO virtual_keys \
              (id, name, token_hash, token_prefix, created_at) \
@@ -725,19 +732,43 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        // The shipped 0009 migration, verbatim.
+        sqlx::query(
+            "INSERT INTO virtual_keys \
+             (id, name, token_hash, token_prefix, created_at, revoked_at) \
+             VALUES (?, 'revoked', 'hash-2', 'fmk_Zz9Q', '2026-01-02T00:00:00Z', \
+             '2026-02-01T00:00:00Z')",
+        )
+        .bind(revoked_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        // The shipped 0009 (rename only) and 0010 (backfill), verbatim.
         sqlx::raw_sql(include_str!(
             "../migrations/0009_virtual_key_display_id.sql"
         ))
         .execute(&pool)
         .await
         .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../migrations/0010_virtual_key_display_id_backfill.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
         let repo = VirtualRepo::new(pool);
         let keys = repo.list_keys().await.unwrap();
-        assert_eq!(keys.len(), 1, "existing row survives migration");
+        assert_eq!(keys.len(), 2, "existing rows survive migration");
+        let by_id: std::collections::BTreeMap<&str, &str> = keys
+            .iter()
+            .map(|k| (k.id.as_str(), k.display_id.as_str()))
+            .collect();
         assert_eq!(
-            keys[0].display_id, "fmk_…9b1d",
+            by_id[legacy_id], "fmk_…9b1d",
             "display_id backfilled from UUID, token-derived value gone"
+        );
+        assert_eq!(
+            by_id[revoked_id], "fmk_…3f5c",
+            "revoked rows are backfilled too"
         );
         let got = repo
             .get_key(legacy_id)
@@ -745,6 +776,18 @@ mod tests {
             .unwrap()
             .expect("row readable");
         assert_eq!(got.name, "legacy");
+
+        // A grant referencing a migrated key still resolves (the rename
+        // must not orphan virtual_key_grants rows).
+        sqlx::query(
+            "INSERT INTO virtual_key_grants \
+             (id, key_id, target_kind, target_id, tool_pattern, mode) \
+             VALUES ('grant-1', ?, 'server', 'srv-1', '', 'all')",
+        )
+        .bind(legacy_id)
+        .execute(repo.pool())
+        .await
+        .unwrap();
 
         // Fresh installs (all migrations via Store::open) agree with the
         // backfill derivation, and the repo still creates keys.

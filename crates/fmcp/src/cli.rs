@@ -37,6 +37,10 @@ pub enum Command {
         /// Virtual MCP slug; omit for the union endpoint.
         #[arg(long)]
         slug: Option<String>,
+        /// Comma-separated CIDRs (`10.0.0.0/8,192.168.0.0/16`) for a
+        /// non-loopback FMCP on a LAN; mirrors `FMCP_UPSTREAM_ALLOW_CIDRS`.
+        #[arg(long)]
+        allow_cidrs: Option<String>,
     },
     /// Probe `<url>/health` (appended when absent); exit 0 when healthy,
     /// 1 otherwise. Used by the Docker HEALTHCHECK.

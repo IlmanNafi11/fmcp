@@ -292,4 +292,24 @@ describe("Modal DOM wiring", () => {
     assert.match(panel.className, /\bmax-w-3xl\b/, "custom width class applied");
     assert.doesNotMatch(panel.className, /\bmax-w-2xl\b/, "default width class replaced");
   });
+
+  test("default panel width is max-w-2xl when panelClassName is omitted", () => {
+    act(() => {
+      root.render(
+        React.createElement(
+          Modal,
+          {
+            title: "T",
+            testId: "m",
+            onClose: () => {},
+            children: null,
+          },
+          React.createElement("button", { "data-testid": "inside" }, "Inside"),
+        ),
+      );
+    });
+    const panel = container.querySelector<HTMLElement>('[role="dialog"]');
+    assert.ok(panel, "panel must render");
+    assert.match(panel.className, /\bmax-w-2xl\b/, "default width class applied");
+  });
 });

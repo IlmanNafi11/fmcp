@@ -1077,6 +1077,162 @@ mod tests {
         handler.close().await;
         ct.cancel();
     }
+
+    /// Repo that parks inside `get()` when armed — the test then bumps
+    /// the manager's tools version (a publish landing mid-build, B2)
+    /// and releases it. Deterministic: no sleeps, no races.
+    struct FlippingRepo {
+        rec: std::sync::Arc<McpServerRecord>,
+        gets: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        gate_at_get: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        entered: std::sync::Arc<tokio::sync::Notify>,
+        release: std::sync::Arc<tokio::sync::Notify>,
+    }
+
+    impl crate::manager::ServerRepo for FlippingRepo {
+        async fn get(
+            &self,
+            id: &str,
+        ) -> Result<Option<McpServerRecord>, fmcp_core::error::FmcpError> {
+            use std::sync::atomic::Ordering;
+            let n = self.gets.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == self.gate_at_get.load(Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            Ok((self.rec.id == id).then(|| (*self.rec).clone()))
+        }
+
+        async fn enabled(&self) -> Result<Vec<McpServerRecord>, fmcp_core::error::FmcpError> {
+            Ok(vec![(*self.rec).clone()])
+        }
+
+        async fn secrets(
+            &self,
+            _rec: &McpServerRecord,
+        ) -> Result<crate::connect::AuthSecrets, fmcp_core::error::FmcpError> {
+            Ok(crate::connect::AuthSecrets::default())
+        }
+    }
+
+    /// B2 (G2): when the fingerprint changes while `visible()` is
+    /// building (a publish landed mid-build), the just-built view must
+    /// still be RETURNED for this request but must NOT be cached under
+    /// the new stamp — otherwise the next request would be served the
+    /// stale view as current. The following call rebuilds (DB read)
+    /// and only then caches.
+    #[tokio::test]
+    async fn visible_mid_build_publish_is_returned_but_not_cached() {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let url =
+            crate::fixture::spawn_echo_http(tokio_util::sync::CancellationToken::new(), None).await;
+        let rec = McpServerRecord {
+            id: "srv-1".into(),
+            slug: "echo".into(),
+            name: "Echo".into(),
+            transport: crate::types::Transport::StreamableHttp,
+            url: Some(url),
+            command: None,
+            args: vec![],
+            env: BTreeMap::new(),
+            auth_mode: crate::types::AuthMode::None,
+            auth_config: crate::types::AuthConfig::default(),
+            enabled: true,
+            created_at: "2026-12-09T00:00:00Z".into(),
+            updated_at: "2026-12-09T00:00:00Z".into(),
+            verified_at: None,
+        };
+        let gets = Arc::new(AtomicUsize::new(0));
+        // Never park (usize::MAX) until armed below.
+        let gate_at_get = Arc::new(AtomicUsize::new(usize::MAX));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let manager = Arc::new(crate::manager::UpstreamManager::new(
+            FlippingRepo {
+                rec: Arc::new(rec),
+                gets: gets.clone(),
+                gate_at_get: gate_at_get.clone(),
+                entered: entered.clone(),
+                release: release.clone(),
+            },
+            Arc::new(fmcp_core::crypto::Crypto::from_raw_key([5u8; 32])),
+            Arc::new(crate::auth::OAuthFlow::new(
+                crate::auth::InMemoryBackend::default(),
+                crate::auth::PendingAuthRegistry::new(),
+                None,
+            )),
+        ));
+        let ct = tokio_util::sync::CancellationToken::new();
+        manager.start_all(ct.clone()).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while manager.tools_stamp("srv-1").is_none() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            manager.tools_stamp("srv-1").is_some(),
+            "snapshot never arrived"
+        );
+
+        // Arm the gate on the next repo get (inside visible()'s slow
+        // path), keep a handle on the manager for the concurrent bump.
+        gate_at_get.store(gets.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
+        let manager2 = manager.clone();
+
+        let handler = InboundHandler::new(super::super::InboundDeps {
+            upstreams: manager,
+            grants: vec![],
+            vmcp_rules: vec![],
+            scope: super::super::ResolvedScope::Union {
+                grants: vec![super::super::ResolvedGrant {
+                    target: fmcp_core::grants::GrantTarget::Server("srv-1".into()),
+                    tool_pattern: None,
+                    mode: fmcp_core::grants::GrantMode::All,
+                }],
+                rules: vec![],
+            },
+            sessions_active: None,
+            slug: None,
+        });
+
+        // First call runs on a task: it parks inside the repo get while
+        // the slow path is mid-build. Bump the tools version (a publish
+        // landing mid-build) and release it — fingerprint_now must now
+        // differ from the pre-build fingerprint.
+        let handler_task = handler.clone();
+        let first_task =
+            tokio::spawn(async move { handler_task.visible().await.expect("first visible") });
+        entered.notified().await;
+        manager2.bump_tools_version_for_test("srv-1");
+        release.notify_one();
+        let first = first_task.await.expect("first visible task");
+        assert!(!first.is_empty(), "the built view is still returned");
+        let after_first = gets.load(Ordering::SeqCst);
+
+        let second = handler.visible().await.expect("second visible");
+        assert!(
+            !Arc::ptr_eq(&first, &second),
+            "mid-build-changed view must not be served from cache"
+        );
+        assert!(
+            gets.load(Ordering::SeqCst) > after_first,
+            "second call must rebuild from the DB (no cache entry)"
+        );
+        let after_second = gets.load(Ordering::SeqCst);
+
+        // Now stable: the rebuilt view caches and the third call hits.
+        let third = handler.visible().await.expect("third visible");
+        assert!(Arc::ptr_eq(&second, &third), "stable view must cache");
+        assert_eq!(
+            gets.load(Ordering::SeqCst),
+            after_second,
+            "cache-hit visible() must not read the DB"
+        );
+        handler.close().await;
+        ct.cancel();
+    }
     // Regression (/ship R2): _meta and annotations must survive the
     // connect->handler round-trip for EVERY variant that can carry
     // them. (Audio has no meta field in rmcp 0.9.1; annotations still

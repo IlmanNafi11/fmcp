@@ -68,6 +68,10 @@ pub struct Config {
     /// CIDR ranges (network, prefix-len) whose IPs are exempt from the
     /// upstream-URL SSRF rejection of non-global addresses (SEC-01).
     /// Parsed from `upstream_allow_cidrs` / `FMCP_UPSTREAM_ALLOW_CIDRS`.
+    /// Scope is process-wide: one list for every upstream (pooled,
+    /// per-record, and OAuth clients all share it), so admitting a LAN
+    /// CIDR admits it for all dial paths, not per-server. Loopback is
+    /// always implicit and cannot be removed.
     pub upstream_allow_cidrs: Vec<(IpAddr, u8)>,
     /// Bare (port-stripped, lowercased) hostnames additionally accepted by
     /// the Host/Origin guards, on top of loopback/listen-IP. The host of
@@ -223,7 +227,7 @@ fn parse_bool(value: &str) -> Result<bool, FmcpError> {
     }
 }
 /// Parse `a.b.c.d/prefix` (v4) or `ipv6/prefix` entries (SEC-01 allowlist).
-fn parse_cidrs(list: &[impl AsRef<str>]) -> Result<Vec<(IpAddr, u8)>, FmcpError> {
+pub fn parse_cidrs(list: &[impl AsRef<str>]) -> Result<Vec<(IpAddr, u8)>, FmcpError> {
     let mut out = Vec::new();
     for entry in list {
         let entry = entry.as_ref().trim();

@@ -37,20 +37,6 @@ pub(crate) fn now_rfc3339() -> Result<String, FmcpError> {
     Ok(fmcp_core::datetime::now_rfc3339())
 }
 
-use crate::middleware::{host_of_url, ip_in_cidrs, is_global_ip};
-
-/// True for loopback hosts (`localhost`, `127.0.0.0/8`, `::1`).
-pub(crate) fn is_loopback_host_of(url: &str) -> bool {
-    let Some(host) = host_of_url(url) else {
-        return false;
-    };
-    if host == "localhost" || host == "[::1]" || host == "::1" {
-        return true;
-    }
-    host.parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback())
-}
-
 /// Full upstream-URL policy (SEC-01 + SEC-02): scheme must be http(s);
 /// plain http only for loopback hosts; IP-literal hosts must be global
 /// or allowlisted. DNS names are NOT resolved here (TOCTOU-prone); the
@@ -85,59 +71,25 @@ fn validate_upstream_url_field(
     url: &str,
     allow_cidrs: &[(std::net::IpAddr, u8)],
 ) -> Result<(), ApiError> {
-    let url = url.trim();
-    if !(url_scheme_is_http(url) || url_scheme_is_https(url)) {
-        return Err(validation(field, "must use the http(s) scheme"));
-    }
-    if url_scheme_is_http(url) && !is_loopback_host_of(url) {
-        let ip_ok = host_of_url(url)
-            .and_then(|h| h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok())
-            .is_some_and(|ip| ip_in_cidrs(ip, allow_cidrs));
-        if !ip_ok {
-            return Err(validation(
-                field,
-                "must use https (http allowed only on loopback hosts)",
-            ));
-        }
-    }
-    check_host_global_field(field, url, allow_cidrs)
-}
-
-fn check_host_global_field(
-    field: &str,
-    url: &str,
-    allow_cidrs: &[(std::net::IpAddr, u8)],
-) -> Result<(), ApiError> {
-    let Some(host) = host_of_url(url) else {
-        return Err(validation(field, "missing host"));
-    };
-    let bare = host.trim_matches(['[', ']']);
-    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
-        if ip.is_loopback() || ip_in_cidrs(ip, allow_cidrs) {
-            return Ok(());
-        }
-        if !is_global_ip(ip) {
-            return Err(validation(
-                field,
-                "host must be a global address (private/link-local/metadata ranges rejected; use upstream_allow_cidrs for LAN upstreams)",
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// True when `url` carries the `http` scheme (any ASCII case).
-fn url_scheme_is_http(url: &str) -> bool {
-    url.get(..5)
-        .is_some_and(|s| s.eq_ignore_ascii_case("http:"))
-        && url.get(5..7).is_some_and(|s| s == "//")
-}
-
-/// True when `url` carries the `https` scheme (any ASCII case).
-fn url_scheme_is_https(url: &str) -> bool {
-    url.get(..6)
-        .is_some_and(|s| s.eq_ignore_ascii_case("https:"))
-        && url.get(6..8).is_some_and(|s| s == "//")
+    // Single canonical policy in fmcp-core (`validate_endpoint_url`):
+    // the same SEC-A1/SEC-A2 checks OAuth discovery endpoints get.
+    // Reasons are static strings from core; map the two API-facing ones
+    // to this module's historical wording, pass the rest through.
+    fmcp_core::net::validate_endpoint_url(url, allow_cidrs).map_err(|reason| {
+        let reason = match reason {
+            "endpoint must use the http(s) scheme" => "must use the http(s) scheme",
+            "endpoint must use https (http allowed only on loopback hosts \
+             or allowlisted IP literals)" => {
+                "must use https (http allowed only on loopback hosts)"
+            }
+            "endpoint host must be a global address (private/link-local/metadata ranges rejected)" => {
+                "host must be a global address (private/link-local/metadata ranges rejected; use upstream_allow_cidrs for LAN upstreams)"
+            }
+            "endpoint missing host" => "missing host",
+            other => other,
+        };
+        validation(field, reason)
+    })
 }
 
 /// Wire shape of `POST`/`PUT` bodies: `{ slug, name, transport, url?,
@@ -727,6 +679,7 @@ mod tests {
 
     #[test]
     fn loopback_host_detection() {
+        use fmcp_core::net::is_loopback_host_of;
         assert!(is_loopback_host_of("http://127.0.0.1:9/mcp"));
         assert!(is_loopback_host_of("http://127.1.2.3/mcp"));
         assert!(is_loopback_host_of("http://[::1]:8080/mcp"));

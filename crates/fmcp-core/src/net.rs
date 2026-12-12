@@ -29,7 +29,12 @@ pub fn host_of_url(url: &str) -> Option<String> {
     if hostport.is_empty() {
         return None;
     }
-    Some(bare_host(hostport))
+    let host = bare_host(hostport);
+    // `:8443` yields an empty bare host — that is no host at all.
+    if host.is_empty() || host == "[]" {
+        return None;
+    }
+    Some(host)
 }
 
 /// True when `url` carries the `http` scheme (any ASCII case).
@@ -76,7 +81,10 @@ pub fn validate_endpoint_url(url: &str, allow_cidrs: &[(IpAddr, u8)]) -> Result<
             .and_then(|h| h.trim_matches(['[', ']']).parse::<IpAddr>().ok())
             .is_some_and(|ip| ip_in_cidrs(ip, allow_cidrs));
         if !ip_ok {
-            return Err("endpoint must use https (http allowed only on loopback hosts)");
+            return Err(
+                "endpoint must use https (http allowed only on loopback hosts \
+                 or allowlisted IP literals)",
+            );
         }
     }
     let Some(host) = host_of_url(url) else {
@@ -96,22 +104,47 @@ pub fn validate_endpoint_url(url: &str, allow_cidrs: &[(IpAddr, u8)]) -> Result<
     Ok(())
 }
 
-/// Origin (`scheme://authority`, lowercased scheme+authority) of `url`,
-/// for pinning a discovered endpoint against an operator-configured
-/// endpoint. Returns `None` when the URL has no `://` authority.
+/// Origin (`scheme://host[:port]`, lowercased scheme+host) of `url`, for
+/// pinning a discovered endpoint against an operator-configured
+/// endpoint. Userinfo is dropped (it is not part of the origin), and an
+/// explicit default port (`:80` for http, `:443` for https) is removed,
+/// so `https://user:pw@idp.example.com:443/token` pins equal to
+/// `https://idp.example.com/token`. A non-default port is kept. Returns
+/// `None` when the URL has no `://` authority or an empty host.
 pub fn url_origin(url: &str) -> Option<String> {
     let url = url.trim();
     let (scheme, rest) = url.split_once("://")?;
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..end];
-    if authority.is_empty() {
+    let hostport = match authority.rfind('@') {
+        Some(at) => &authority[at + 1..],
+        None => authority,
+    };
+    if hostport.is_empty() {
         return None;
     }
-    Some(format!(
-        "{}://{}",
-        scheme.to_ascii_lowercase(),
-        authority.to_ascii_lowercase()
-    ))
+    let host = bare_host(hostport);
+    if host.is_empty() || host == "[]" {
+        return None;
+    }
+    let scheme = scheme.to_ascii_lowercase();
+    // Explicit port, if any: after the closing bracket for IPv6, or
+    // after the last colon otherwise.
+    let port = match hostport.rfind(']') {
+        Some(close) => hostport[close + 1..].strip_prefix(':'),
+        None => hostport.rsplit_once(':').map(|(_, p)| p),
+    };
+    let default_port = match scheme.as_str() {
+        "http" => Some("80"),
+        "https" => Some("443"),
+        _ => None,
+    };
+    match port {
+        Some(p) if Some(p) != default_port && !p.is_empty() => {
+            Some(format!("{scheme}://{host}:{p}"))
+        }
+        _ => Some(format!("{scheme}://{host}")),
+    }
 }
 
 /// Percent-decode one `application/x-www-form-urlencoded` value: `%XX`
@@ -192,7 +225,10 @@ pub fn is_global_ip(ip: IpAddr) -> bool {
             // could reach the embedded (possibly private) IPv4. Reject the
             // whole range regardless of the embedded address (SEC-A2).
             let embedded_v4_range = s[0] == 0x2002 // 6to4 2002::/16
-                || (s[0] == 0x0064 && s[1] == 0xff9b) // NAT64 well-known 64:ff9b::/96 (+ local-use 64:ff9b:1::/48)
+                // NAT64: the prefix test rejects the entire 64:ff9b::/32,
+                // broader than the well-known 64:ff9b::/96 (and covering
+                // local-use 64:ff9b:1::/48). Deliberate fail-closed slack.
+                || (s[0] == 0x0064 && s[1] == 0xff9b)
                 || (s[0] == 0x2001 && s[1] == 0x0000) // Teredo 2001::/32
                 || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0020); // ORCHIDv2 2001:20::/28
             !(embedded_v4_range
@@ -326,6 +362,15 @@ mod tests {
         // v6 /128 exact
         assert!(ip_in_cidrs(v4("fd00::1"), &[(v4("fd00::1"), 128)]));
         assert!(!ip_in_cidrs(v4("fd00::2"), &[(v4("fd00::1"), 128)]));
+        // v6 /0 matches every v6; intermediate prefixes compare by bits.
+        assert!(ip_in_cidrs(v4("fd00::1"), &[(v4("::"), 0)]));
+        assert!(ip_in_cidrs(v4("fd12:3456::1"), &[(v4("fd00::"), 8)]));
+        assert!(!ip_in_cidrs(v4("fe80::1"), &[(v4("fd00::"), 8)]));
+        assert!(ip_in_cidrs(v4("2001:db8::1"), &[(v4("2001:db8::"), 32)]));
+        assert!(!ip_in_cidrs(v4("2001:db9::1"), &[(v4("2001:db8::"), 32)]));
+        // Non-canonical network address: only the prefix bits compare.
+        assert!(ip_in_cidrs(v4("10.9.9.9"), &[(v4("10.1.2.3"), 8)]));
+        assert!(ip_in_cidrs(v4("fd12::9"), &[(v4("fd99::1"), 8)]));
     }
 
     #[test]
@@ -378,6 +423,20 @@ mod tests {
         assert!(validate_endpoint_url("Http://127.0.0.1/token", &[]).is_ok());
         // NAT64 literal embedding metadata: rejected via is_global_ip
         assert!(validate_endpoint_url("https://[64:ff9b::a9fe:a9fe]/token", &[]).is_err());
+        // Missing host after the scheme: rejected (fail closed).
+        assert!(validate_endpoint_url("https:///token", &[]).is_err());
+        assert!(validate_endpoint_url("http:///token", &[]).is_err());
+        assert!(validate_endpoint_url("https://:8443/token", &[]).is_err());
+        // IPv6 literals: loopback http ok, ULA rejected unless allowlisted.
+        assert!(validate_endpoint_url("http://[::1]:8080/token", &[]).is_ok());
+        assert!(validate_endpoint_url("https://[fd00::1]/token", &[]).is_err());
+        let v6lan: &[(IpAddr, u8)] = &[(v4("fd00::"), 8)];
+        assert!(validate_endpoint_url("https://[fd00::1]/token", v6lan).is_ok());
+        assert!(validate_endpoint_url("http://[fd00::1]/token", v6lan).is_ok());
+        // v4-mapped IPv6 literal normalizes inside is_global_ip only:
+        // a private mapped host is rejected even though the v4 prefix
+        // would be allowlisted (fail-closed, pinned behavior).
+        assert!(validate_endpoint_url("https://[::ffff:10.0.0.5]/token", &[]).is_err());
     }
 
     #[test]
@@ -392,6 +451,35 @@ mod tests {
         );
         assert!(url_origin("example.com/token").is_none());
         assert!(url_origin("https:///token").is_none());
+        // Userinfo is not part of the origin and must not break pinning.
+        assert_eq!(
+            url_origin("https://user:pw@idp.example.com/token").as_deref(),
+            Some("https://idp.example.com")
+        );
+        // Explicit default ports normalize away; non-default stay.
+        assert_eq!(
+            url_origin("https://idp.example.com:443/token").as_deref(),
+            Some("https://idp.example.com")
+        );
+        assert_eq!(
+            url_origin("http://idp.example.com:80/token").as_deref(),
+            Some("http://idp.example.com")
+        );
+        assert_eq!(
+            url_origin("http://idp.example.com:8080/token").as_deref(),
+            Some("http://idp.example.com:8080")
+        );
+        // IPv6 authority, with and without an explicit default port.
+        assert_eq!(
+            url_origin("http://[::1]:8080/token").as_deref(),
+            Some("http://[::1]:8080")
+        );
+        assert_eq!(
+            url_origin("https://user@[2001:db8::1]:443/token").as_deref(),
+            Some("https://[2001:db8::1]")
+        );
+        assert!(url_origin("https://:8443/token").is_none());
+        assert!(url_origin("https://user@/token").is_none());
     }
 
     #[test]

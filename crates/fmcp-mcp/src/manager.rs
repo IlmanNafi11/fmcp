@@ -98,7 +98,10 @@ pub struct UpstreamManager<R: ServerRepo> {
     /// secrets: two rotations inside the same `updated_at` second must
     /// still flip the stamp (updated_at has second precision), and a
     /// record touch that changes no secret must not rebuild the client.
-    clients: std::sync::Mutex<HashMap<String, (String, reqwest::Client)>>,
+    /// The `upstream_allow_cidrs` in effect when a client was built is
+    /// baked into it; `with_upstream_allow_cidrs` must run before
+    /// `start_all` (cached clients do not pick up a later allowlist).
+    clients: std::sync::Mutex<HashMap<String, (u64, reqwest::Client)>>,
     /// Serializes `apply_change` mutations (teardown + respawn) so two
     /// concurrent changes can never double-spawn a supervisor.
     apply_lock: tokio::sync::Mutex<()>,
@@ -176,6 +179,15 @@ impl<R: ServerRepo> UpstreamManager<R> {
         lock_recover(&self.tool_versions).get(server_id).copied()
     }
 
+    /// Test-only: simulate a snapshot publish landing (bumps the tools
+    /// version exactly like `publish_to` does) without a supervisor.
+    #[cfg(test)]
+    pub(crate) fn bump_tools_version_for_test(&self, server_id: &str) {
+        let mut guard = lock_recover(&self.tool_versions);
+        let v = guard.entry(server_id.to_owned()).or_insert(0);
+        *v += 1;
+    }
+
     /// Set the SEC-01 upstream CIDR allowlist used by every client this
     /// manager builds (pooled, per-record, and OAuth). Must be called
     /// before `start_all`/`session` so pooled clients pick it up.
@@ -237,7 +249,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
                 k.hash(&mut h);
                 v.hash(&mut h);
             }
-            format!("{:016x}", h.finish())
+            h.finish()
         };
         let mut cache = lock_recover(&self.clients);
         if let Some((cached_stamp, client)) = cache.get(&rec.id)
@@ -1101,11 +1113,7 @@ mod client_stamp_tests {
             headers: BTreeMap::new(),
         };
         m.client_for_static(&rec1, &s1).unwrap();
-        let stamp1 = lock_recover(&m.clients)
-            .get("srv-static")
-            .unwrap()
-            .0
-            .clone();
+        let stamp1 = lock_recover(&m.clients).get("srv-static").unwrap().0;
 
         // Same record timestamp, rotated secret value.
         let rec2 = rec_with_key("key-two");
@@ -1115,21 +1123,46 @@ mod client_stamp_tests {
             headers: BTreeMap::new(),
         };
         m.client_for_static(&rec2, &s2).unwrap();
-        let stamp2 = lock_recover(&m.clients)
-            .get("srv-static")
-            .unwrap()
-            .0
-            .clone();
+        let stamp2 = lock_recover(&m.clients).get("srv-static").unwrap().0;
         assert_ne!(stamp1, stamp2, "secret rotation must flip the cache stamp");
 
         // Unchanged secrets reuse the cached client (stamp stable).
         m.client_for_static(&rec2, &s2).unwrap();
-        let stamp3 = lock_recover(&m.clients)
-            .get("srv-static")
-            .unwrap()
-            .0
-            .clone();
+        let stamp3 = lock_recover(&m.clients).get("srv-static").unwrap().0;
         assert_eq!(stamp2, stamp3, "unchanged secrets keep the cached client");
+    }
+
+    /// G4: the header-hash loop is part of the stamp — rotating a
+    /// custom header value (same api key, same `updated_at`) must flip
+    /// the stamp, or the pooled client would keep sending the old
+    /// header until an unrelated change landed.
+    #[test]
+    fn static_client_stamp_flips_on_header_rotation() {
+        let m = manager();
+        let rec = rec_with_key("key-one");
+        let s1 = AuthSecrets {
+            api_key: Some("key-one".into()),
+            headers: BTreeMap::from([("x-tenant".to_owned(), "alpha".to_owned())]),
+        };
+        m.client_for_static(&rec, &s1).unwrap();
+        let stamp1 = lock_recover(&m.clients).get("srv-static").unwrap().0;
+
+        let s2 = AuthSecrets {
+            api_key: Some("key-one".into()),
+            headers: BTreeMap::from([("x-tenant".to_owned(), "beta".to_owned())]),
+        };
+        m.client_for_static(&rec, &s2).unwrap();
+        let stamp2 = lock_recover(&m.clients).get("srv-static").unwrap().0;
+        assert_ne!(stamp1, stamp2, "header rotation must flip the cache stamp");
+
+        // Removing the header flips it too (loop shorter, not just values).
+        let s3 = AuthSecrets {
+            api_key: Some("key-one".into()),
+            headers: BTreeMap::new(),
+        };
+        m.client_for_static(&rec, &s3).unwrap();
+        let stamp3 = lock_recover(&m.clients).get("srv-static").unwrap().0;
+        assert_ne!(stamp2, stamp3, "header removal must flip the cache stamp");
     }
 
     /// Q3: `status_stamp` folds discriminants only — a Failed message
@@ -1191,5 +1224,68 @@ mod client_stamp_tests {
             conn3,
             "tools-count change must flip the fingerprint"
         );
+    }
+
+    /// G3: every other `ServerStatus` variant must produce its own
+    /// distinct stamp — a transposed discriminant for an untested arm
+    /// would silently break view-cache invalidation for that state.
+    /// The discriminant literals themselves are pinned (None=0,
+    /// Disabled=1, Connecting=2, Reconnecting=4+attempt, NeedsReauth=5)
+    /// by re-hashing them the same way `status_stamp` does.
+    #[test]
+    fn status_stamp_distinguishes_every_variant() {
+        use std::hash::{Hash, Hasher};
+        fn hash1(d: u8) -> u64 {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            d.hash(&mut h);
+            h.finish()
+        }
+        fn hash2(d: u8, n: u32) -> u64 {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            d.hash(&mut h);
+            n.hash(&mut h);
+            h.finish()
+        }
+        let m = manager();
+        let (tx, rx) = tokio::sync::watch::channel(ServerStatus::Disabled);
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::channel(1);
+        {
+            let mut servers = lock_recover(&m.servers);
+            servers.insert(
+                "srv-static".into(),
+                ServerHandle {
+                    cmd_tx,
+                    status_tx: tx.clone(),
+                    status_rx: rx,
+                    ct: CancellationToken::new(),
+                },
+            );
+        }
+        assert_eq!(m.status_stamp("absent"), hash1(0), "None discriminant");
+        assert_eq!(m.status_stamp("srv-static"), hash1(1), "Disabled");
+        tx.send(ServerStatus::Connecting).unwrap();
+        assert_eq!(m.status_stamp("srv-static"), hash1(2), "Connecting");
+        tx.send(ServerStatus::Reconnecting {
+            attempt: 3,
+            last_error: "flap".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            m.status_stamp("srv-static"),
+            hash2(4, 3),
+            "Reconnecting folds attempt"
+        );
+        tx.send(ServerStatus::Reconnecting {
+            attempt: 4,
+            last_error: "flap".into(),
+        })
+        .unwrap();
+        assert_ne!(
+            m.status_stamp("srv-static"),
+            hash2(4, 3),
+            "attempt change must flip the stamp"
+        );
+        tx.send(ServerStatus::NeedsReauth).unwrap();
+        assert_eq!(m.status_stamp("srv-static"), hash1(5), "NeedsReauth");
     }
 }
