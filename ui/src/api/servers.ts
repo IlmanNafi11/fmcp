@@ -429,12 +429,19 @@ export function useTestServer() {
   });
 }
 
-/** Layer-1 tool cache snapshot (Tools action). */
+/** One tool in a server's snapshot (`ToolDef` on the wire; schema omitted, picker needs labels). */
+export interface ServerToolDef {
+  name: string;
+  title?: string | null;
+  description?: string | null;
+}
+
+/** Layer-1 tool cache snapshot (Tools action + picker source). */
 export function useServerTools(id: string | null) {
   return useQuery({
     queryKey: ["mcp-server-tools", id] as const,
     queryFn: () =>
-      api<{ server_id: string; tools: { name: string }[]; fetched_at: string; stale: boolean }>(
+      api<{ server_id: string; tools: ServerToolDef[]; fetched_at: string; stale: boolean }>(
         `/api/mcp-servers/${encodeURIComponent(id ?? "")}/tools`,
       ),
     enabled: id !== null,
