@@ -4,6 +4,11 @@ version.workspace = true
 license.workspace = true
 edition.workspace = true
 
+[features]
+# Gates test-only APIs (legacy v1 encrypt for migration fixtures). Enable
+# only from dependent crates' dev-dependencies, never in production builds.
+test-fixtures = []
+
 [dependencies]
 thiserror = { workspace = true }
 sqlx = { workspace = true }

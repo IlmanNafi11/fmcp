@@ -94,8 +94,10 @@ pub struct UpstreamManager<R: ServerRepo> {
     /// publish (see `tools_stamp`).
     tool_versions: Arc<std::sync::Mutex<HashMap<String, u64>>>,
     /// Pooled clients carrying a record's static auth headers, keyed by
-    /// `(server_id, updated_at)`. Static secrets only change when the record
-    /// does, so `updated_at` is the cache stamp.
+    /// server id with a stamp that is a hash of the decrypted static
+    /// secrets: two rotations inside the same `updated_at` second must
+    /// still flip the stamp (updated_at has second precision), and a
+    /// record touch that changes no secret must not rebuild the client.
     clients: std::sync::Mutex<HashMap<String, (String, reqwest::Client)>>,
     /// Serializes `apply_change` mutations (teardown + respawn) so two
     /// concurrent changes can never double-spawn a supervisor.
@@ -221,15 +223,31 @@ impl<R: ServerRepo> UpstreamManager<R> {
         {
             return Ok(self.http.clone());
         }
+        // Stamp = hash of the decrypted static secrets actually baked
+        // into the client, NOT `rec.updated_at`: that timestamp has
+        // second precision, so two secret rotations within one second
+        // would silently keep serving the stale api-key/headers client
+        // until an unrelated change landed. The hash is in-memory only
+        // (never persisted, never logged).
+        let stamp = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            secrets.api_key.hash(&mut h);
+            for (k, v) in &secrets.headers {
+                k.hash(&mut h);
+                v.hash(&mut h);
+            }
+            format!("{:016x}", h.finish())
+        };
         let mut cache = lock_recover(&self.clients);
-        if let Some((stamp, client)) = cache.get(&rec.id)
-            && stamp == &rec.updated_at
+        if let Some((cached_stamp, client)) = cache.get(&rec.id)
+            && cached_stamp == &stamp
         {
             return Ok(client.clone());
         }
         let client =
             crate::connect::build_reqwest_client(rec, secrets, &self.upstream_allow_cidrs)?;
-        cache.insert(rec.id.clone(), (rec.updated_at.clone(), client.clone()));
+        cache.insert(rec.id.clone(), (stamp, client.clone()));
         Ok(client)
     }
 
@@ -413,6 +431,36 @@ impl<R: ServerRepo> UpstreamManager<R> {
         let guard = lock_recover(&self.servers);
         let h = guard.get(server_id)?;
         Some(h.status_rx.borrow().clone())
+    }
+
+    /// Fingerprint-ready status stamp hashed under the lock, without
+    /// cloning the full `ServerStatus` (incl. `since`/`last_error`
+    /// strings) on the inbound hot path. Mirrors the handler's
+    /// `status_stamp` discriminants exactly: None=0, Disabled=1,
+    /// Connecting=2, Connected{tools}=3+tools, Reconnecting{attempt}
+    /// =4+attempt, NeedsReauth=5, Failed=6.
+    pub fn status_stamp(&self, server_id: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let guard = lock_recover(&self.servers);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        match guard.get(server_id).map(|h| h.status_rx.borrow()) {
+            None => 0u8.hash(&mut h),
+            Some(s) => match &*s {
+                ServerStatus::Disabled => 1u8.hash(&mut h),
+                ServerStatus::Connecting => 2u8.hash(&mut h),
+                ServerStatus::Connected { tools, .. } => {
+                    3u8.hash(&mut h);
+                    tools.hash(&mut h);
+                }
+                ServerStatus::Reconnecting { attempt, .. } => {
+                    4u8.hash(&mut h);
+                    attempt.hash(&mut h);
+                }
+                ServerStatus::NeedsReauth => 5u8.hash(&mut h),
+                ServerStatus::Failed { .. } => 6u8.hash(&mut h),
+            },
+        }
+        h.finish()
     }
 
     pub fn statuses(&self) -> Vec<(String, ServerStatus)> {

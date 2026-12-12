@@ -12,6 +12,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use fmcp_core::error::FmcpError;
+use fmcp_core::net::percent_decode_form;
 
 use super::repo;
 use crate::api_error::ApiError;
@@ -82,8 +83,8 @@ pub async fn oauth_callback(
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             match k {
-                "code" => code = Some(percent_decode(v)),
-                "state" => flow_state = Some(percent_decode(v)),
+                "code" => code = Some(percent_decode_form(v)),
+                "state" => flow_state = Some(percent_decode_form(v)),
                 _ => {}
             }
         }
@@ -127,52 +128,10 @@ pub async fn oauth_callback(
         .into_response())
 }
 
-/// Percent-decode one `application/x-www-form-urlencoded` query value:
-/// `%XX` bytes and `+` → space. Invalid escapes pass through literally;
-/// invalid UTF-8 is lossy-decoded (a malformed code/state then simply
-/// fails the downstream state check rather than panicking).
-fn percent_decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                let hex = |b: u8| -> Option<u8> {
-                    match b {
-                        b'0'..=b'9' => Some(b - b'0'),
-                        b'a'..=b'f' => Some(b - b'a' + 10),
-                        b'A'..=b'F' => Some(b - b'A' + 10),
-                        _ => None,
-                    }
-                };
-                match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                    (Some(hi), Some(lo)) => {
-                        out.push((hi << 4) | lo);
-                        i += 3;
-                    }
-                    _ => {
-                        out.push(bytes[i]);
-                        i += 1;
-                    }
-                }
-            }
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
 
 #[cfg(test)]
 mod tests {
-    use super::percent_decode;
+    use fmcp_core::net::percent_decode_form as percent_decode;
 
     #[test]
     fn decodes_percent_escapes_and_plus() {

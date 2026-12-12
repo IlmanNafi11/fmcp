@@ -391,32 +391,16 @@ where
         }
         // Fast fingerprint from in-memory state only (no DB read, no
         // snapshot clone): view stamp covers enabled+slug+updated_at,
-        // status folded by variant discriminant (free-form error text
-        // and timestamps do not shape the view; avoids the old
-        // per-call `format!("{status:?}")` allocation), snapshot folded
+        // status folded by variant discriminant via the manager's
+        // `status_stamp` (free-form error text and timestamps do not
+        // shape the view; avoids the old per-call `format!("{status:?}")`
+        // allocation and the full `ServerStatus` clone), snapshot folded
         // by the monotonic tools version. `fingerprint_now` is a closure
-        // so the slow path can recompute it after its awaits — the
-        // cached entry is keyed to the POST-read state, never the
-        // pre-read guess (/ship R1).
-        fn status_stamp(status: &Option<crate::types::ServerStatus>, h: &mut DefaultHasher) {
-            use crate::types::ServerStatus as S;
-            use std::hash::Hash as _;
-            match status {
-                None => 0u8.hash(h),
-                Some(S::Disabled) => 1u8.hash(h),
-                Some(S::Connecting) => 2u8.hash(h),
-                Some(S::Connected { tools, .. }) => {
-                    3u8.hash(h);
-                    tools.hash(h);
-                }
-                Some(S::Reconnecting { attempt, .. }) => {
-                    4u8.hash(h);
-                    attempt.hash(h);
-                }
-                Some(S::NeedsReauth) => 5u8.hash(h),
-                Some(S::Failed { .. }) => 6u8.hash(h),
-            }
-        }
+        // so the slow path can bracket its awaits with a before/after
+        // pair: the built view is cached only when the fingerprint did
+        // not change while it was being built — an entry always keys to
+        // the state the view was actually built from, never to a later
+        // state that would serve the stale view as fresh (/ship R1+B2).
         let fingerprint_scope = {
             // Hash the scope part once; per-server stamps are folded in
             // by `fingerprint_now` below.
@@ -429,7 +413,7 @@ where
             for id in ids {
                 id.hash(&mut h);
                 self.deps.upstreams.view_stamp(id).hash(&mut h);
-                status_stamp(&self.deps.upstreams.status(id), &mut h);
+                self.deps.upstreams.status_stamp(id).hash(&mut h);
                 self.deps.upstreams.tools_stamp(id).hash(&mut h);
             }
             h.finish()
@@ -493,11 +477,16 @@ where
             all
         };
         let shared = Arc::new(filtered);
-        // Recompute AFTER the slow path: inputs may have changed during
-        // the awaited DB reads, and the entry must key to the state the
-        // view was actually built from (/ship R1).
-        let fingerprint = fingerprint_now(&ids);
-        *self.relay.inner.view_cache.lock().await = Some((fingerprint, shared.clone()));
+        // Cache ONLY when nothing changed while the view was being
+        // built: the pre-read `fingerprint` is the state the snapshots
+        // were read from. If a publish landed mid-build, the recomputed
+        // fingerprint differs — the just-built view (possibly a mix of
+        // old/new snapshots) is still correct to RETURN for this
+        // request, but must not be stored under the new stamp, or the
+        // next request would be served this stale view as current (B2).
+        if fingerprint_now(&ids) == fingerprint {
+            *self.relay.inner.view_cache.lock().await = Some((fingerprint, shared.clone()));
+        }
         Ok(shared)
     }
 

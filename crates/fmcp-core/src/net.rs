@@ -32,6 +32,133 @@ pub fn host_of_url(url: &str) -> Option<String> {
     Some(bare_host(hostport))
 }
 
+/// True when `url` carries the `http` scheme (any ASCII case).
+pub fn url_scheme_is_http(url: &str) -> bool {
+    url.get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http:"))
+        && url.get(5..7).is_some_and(|s| s == "//")
+}
+
+/// True when `url` carries the `https` scheme (any ASCII case).
+pub fn url_scheme_is_https(url: &str) -> bool {
+    url.get(..6)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https:"))
+        && url.get(6..8).is_some_and(|s| s == "//")
+}
+
+/// True for loopback hosts (`localhost`, `127.0.0.0/8`, `::1`) in `url`.
+pub fn is_loopback_host_of(url: &str) -> bool {
+    let Some(host) = host_of_url(url) else {
+        return false;
+    };
+    if host == "localhost" || host == "[::1]" || host == "::1" {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Validate a discovered secret-bearing endpoint URL (SEC-01/SEC-02
+/// policy, same shape as the server-side registration validation):
+/// http(s) scheme only; plain http only on loopback hosts or IP-literal
+/// hosts inside `allow_cidrs`; IP-literal hosts must be loopback, global
+/// ([`is_global_ip`]), or allowlisted. DNS names are NOT resolved here —
+/// the connect-time guarded resolver re-checks every dialed address,
+/// so a name resolving private is refused at dial time. Returns `Err`
+/// with a static reason string (never echoing the URL, which may carry
+/// credentials in userinfo) on violation.
+pub fn validate_endpoint_url(url: &str, allow_cidrs: &[(IpAddr, u8)]) -> Result<(), &'static str> {
+    let url = url.trim();
+    if !(url_scheme_is_http(url) || url_scheme_is_https(url)) {
+        return Err("endpoint must use the http(s) scheme");
+    }
+    if url_scheme_is_http(url) && !is_loopback_host_of(url) {
+        let ip_ok = host_of_url(url)
+            .and_then(|h| h.trim_matches(['[', ']']).parse::<IpAddr>().ok())
+            .is_some_and(|ip| ip_in_cidrs(ip, allow_cidrs));
+        if !ip_ok {
+            return Err("endpoint must use https (http allowed only on loopback hosts)");
+        }
+    }
+    let Some(host) = host_of_url(url) else {
+        return Err("endpoint missing host");
+    };
+    let bare = host.trim_matches(['[', ']']);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        if ip.is_loopback() || ip_in_cidrs(ip, allow_cidrs) {
+            return Ok(());
+        }
+        if !is_global_ip(ip) {
+            return Err(
+                "endpoint host must be a global address (private/link-local/metadata ranges rejected)",
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Origin (`scheme://authority`, lowercased scheme+authority) of `url`,
+/// for pinning a discovered endpoint against an operator-configured
+/// endpoint. Returns `None` when the URL has no `://` authority.
+pub fn url_origin(url: &str) -> Option<String> {
+    let url = url.trim();
+    let (scheme, rest) = url.split_once("://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    if authority.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{}://{}",
+        scheme.to_ascii_lowercase(),
+        authority.to_ascii_lowercase()
+    ))
+}
+
+/// Percent-decode one `application/x-www-form-urlencoded` value: `%XX`
+/// bytes and `+` → space. Invalid escapes pass through literally;
+/// invalid UTF-8 is lossy-decoded (a malformed OAuth code/state then
+/// simply fails the downstream state check rather than panicking).
+/// Single implementation shared by the OAuth callback handler
+/// (fmcp-server) and the authorize-URL parser (fmcp-mcp).
+pub fn percent_decode_form(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = |b: u8| -> Option<u8> {
+                    match b {
+                        b'0'..=b'9' => Some(b - b'0'),
+                        b'a'..=b'f' => Some(b - b'a' + 10),
+                        b'A'..=b'F' => Some(b - b'A' + 10),
+                        _ => None,
+                    }
+                };
+                match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    (Some(hi), Some(lo)) => {
+                        out.push((hi << 4) | lo);
+                        i += 3;
+                    }
+                    _ => {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// True when `ip` is a globally routable unicast address (not loopback,
 /// private, link-local, multicast, broadcast, documentation, CGNAT, or
 /// unspecified). Std `is_global` (unstable) is avoided; the checks mirror
@@ -60,7 +187,16 @@ pub fn is_global_ip(ip: IpAddr) -> bool {
                 return is_global_ip(IpAddr::V4(v4));
             }
             let s = v6.segments();
-            !(v6.is_loopback()
+            // Transition ranges embedding an IPv4 target are not plain
+            // global unicast: a 6to4/NAT64/Teredo translator on the path
+            // could reach the embedded (possibly private) IPv4. Reject the
+            // whole range regardless of the embedded address (SEC-A2).
+            let embedded_v4_range = s[0] == 0x2002 // 6to4 2002::/16
+                || (s[0] == 0x0064 && s[1] == 0xff9b) // NAT64 well-known 64:ff9b::/96 (+ local-use 64:ff9b:1::/48)
+                || (s[0] == 0x2001 && s[1] == 0x0000) // Teredo 2001::/32
+                || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0020); // ORCHIDv2 2001:20::/28
+            !(embedded_v4_range
+                || v6.is_loopback()
                 || v6.is_unspecified()
                 || (s[0] & 0xffc0) == 0xfe80
                 || (s[0] & 0xfe00) == 0xfc00

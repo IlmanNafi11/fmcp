@@ -83,6 +83,25 @@ defense): only loopback names/IPs, the listen IP, IP literals, the
 `public_base_url` host and is therefore accepted automatically — list any
 additional public names in `trusted_hosts`.
 
+Upstream URLs are guarded at connect time (SSRF): a host must resolve only to
+global addresses, except that **loopback is always allowed implicitly** —
+`FMCP_UPSTREAM_ALLOW_CIDRS` never needs a `127.0.0.0/8` entry, and loopback
+cannot be removed from the allowlist. List the additional non-global CIDRs
+(e.g. `10.0.0.0/8`) that legitimate upstreams live on.
+
+When the listener is **unspecified** (`0.0.0.0`/`::`, as in the container
+default above), the Host guard necessarily accepts any IP-literal `Host`
+(the listen IP is every interface) and logs a warning per admission — the
+operator is responsible for keeping that listener behind a proxy or on a
+trusted network; DNS names are still rejected unless trusted.
+
+**Docker note (session cookie):** the container default listens on
+`0.0.0.0`, which is *not* a loopback-only listener, so the session cookie
+defaults to `Secure` — browsers will not send it over the published
+plaintext port, and admin login appears stuck until you front the container
+with the TLS proxy above (the expected setup). `FMCP_COOKIE_SECURE=false`
+disables that for throwaway local dev only; never on a shared host.
+
 ### Back up `/data` as a unit
 
 The data directory holds `fmcp.db`, `secret.key`, and `fmcp.toml`. **Back up

@@ -8,7 +8,8 @@ interface ModalProps {
   title: string;
   testId: string;
   onClose: () => void;
-  children: ReactNode;
+  /** Optional: a dialog may be empty (close button only); renderModal tests cover that case. */
+  children?: ReactNode;
   /** Width class for the panel; defaults match the widest legacy variant. */
   panelClassName?: string;
 }

@@ -203,7 +203,7 @@ export function VirtualKeys() {
                   <td className="py-2 pr-4 font-medium" data-testid="virtual-key-row-name">
                     {key.name}
                   </td>
-                  <td className="py-2 pr-4 font-mono text-xs">{key.display_id}…</td>
+                  <td className="py-2 pr-4 font-mono text-xs">{key.display_id}</td>
                   <td className="py-2 pr-4 text-muted">{key.created_at}</td>
                   <td className="py-2 pr-4 text-muted">{key.expires_at ?? "Never"}</td>
                   <td className="py-2 pr-4 text-muted">{key.last_used_at ?? "Never"}</td>

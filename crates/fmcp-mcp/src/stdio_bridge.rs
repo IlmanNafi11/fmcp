@@ -54,7 +54,15 @@ impl StdioBridge {
     /// Run the proxy until stdin EOF. Stdout is the MCP channel: diagnostics
     /// go to stderr only (via the caller's tracing), nothing else is written.
     pub async fn run(self) -> Result<(), FmcpError> {
-        let client = reqwest::Client::new();
+        // SEC-A5: same guarded client as every production path — redirects
+        // disabled (the bridge talks to FMCP directly; a redirect would
+        // only leak the dial elsewhere) and the SEC-01 resolver applied,
+        // so the bridge can never be pointed at a private/metadata
+        // address behind an operator-supplied name. Loopback FMCP stays
+        // reachable (resolver always permits loopback).
+        let client = crate::connect::guarded_client_builder(&[])
+            .build()
+            .map_err(|e| FmcpError::Config(format!("stdio bridge: client build failed: {e}")))?;
         let session: std::sync::Arc<tokio::sync::Mutex<Option<String>>> =
             std::sync::Arc::new(tokio::sync::Mutex::new(None));
         let stdout = std::sync::Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));

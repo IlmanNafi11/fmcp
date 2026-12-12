@@ -270,4 +270,26 @@ describe("Modal DOM wiring", () => {
     assert.equal(fwd.defaultPrevented, true, "inside is the last enabled");
     assert.equal(document.activeElement, close, "wraps past disabled to close");
   });
+
+  test("panelClassName overrides the default panel width class", () => {
+    act(() => {
+      root.render(
+        React.createElement(
+          Modal,
+          {
+            title: "T",
+            testId: "m",
+            onClose: () => {},
+            panelClassName: "max-w-3xl",
+            children: null,
+          },
+          React.createElement("button", { "data-testid": "inside" }, "Inside"),
+        ),
+      );
+    });
+    const panel = container.querySelector<HTMLElement>('[role="dialog"]');
+    assert.ok(panel, "panel must render");
+    assert.match(panel.className, /\bmax-w-3xl\b/, "custom width class applied");
+    assert.doesNotMatch(panel.className, /\bmax-w-2xl\b/, "default width class replaced");
+  });
 });

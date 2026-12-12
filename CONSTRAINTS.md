@@ -24,10 +24,10 @@ Commands are the de facto tools; scope each to the diff (changed files), not the
 | Secrets (code) | Zero semgrep findings at high or critical | `semgrep scan <files> --config p/rust --error --quiet` | edit loop (seconds) | semgrep is the de facto code scanner for this repo; `--error` makes any finding fatal |
 | Secrets (files) | Zero gitleaks findings | `gitleaks dir . --redact --no-banner` | edit loop (seconds) | `--redact` is required: never print matched secret values |
 | Dependencies | Nothing at high or above (cargo-deny) | `cargo deny check` | review/CI | Design bans vulnerable dependencies; threshold from sane defaults |
-| Architecture | Zero violations of `deny.toml` target rules (inbound `rmcp` from outside `fmcp-mcp` forbidden) | `cargo deny check` | review/CI | Design constraint: "test larangan rmcp:: di luar fmcp-mcp" |
+| Architecture | Zero `rmcp` use outside crate `fmcp-mcp` (production `src/` strictly; test/bench/example files scanned too, guard-test file excluded) | `sh scripts/check-arch.sh` (CI `check` job + `check:full`) | review/CI | Design constraint: "test larangan rmcp:: di luar fmcp-mcp"; the script is the enforcer — `deny.toml` target rules do not cover this boundary |
 | Coverage (changed lines) | Changed lines ≥ 80% covered | `cargo llvm-cov --workspace --lcov --output-path target/coverage.lcov` + intersect with `git diff` | task end | Skill default; 80% forces tests on new code without constraining config lines |
 | Tests | All tests pass | `cargo test --workspace` | task end | Existing plan 01 command |
-| Bench (perf) | Not enforced yet: spec says forward tool-call overhead < 5 ms p99; no benchmark target exists until code lands. Recorded as measured-only perf metric below. |
+| Bench (perf) | Not enforced: spec says forward tool-call overhead < 5 ms p99. A benchmark target exists (`crates/fmcp-mcp/benches/proxy_overhead.rs`) and fails loudly above the spec line when run, but it is **measured-only** — it runs via manual `workflow_dispatch` (`.github/workflows/bench.yml`), never as a CI gate, because criterion numbers are runner-noise-sensitive. Recorded as measured-only perf metric below. |
 
 Notes:
 - Semgrep must stay before `&&` so a failed scan stops the chain.

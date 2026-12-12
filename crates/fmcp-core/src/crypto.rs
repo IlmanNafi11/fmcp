@@ -67,6 +67,13 @@ impl Crypto {
 
     /// Encrypt UTF-8 plaintext to `v1:<nonce_b64>:<ct_b64>` with a fresh nonce
     /// and no additional authenticated data (legacy compatibility).
+    ///
+    /// Test-fixture construction only: production writes must use
+    /// [`Crypto::encrypt_ctx`] (v2, AAD-bound). This exists solely so tests
+    /// can fabricate pre-AAD rows for the legacy re-seal migration; it is
+    /// compiled out of production builds via the `test-fixtures` feature
+    /// (enabled by dependent crates' dev-dependencies).
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub fn encrypt(&self, plaintext: &str) -> Result<String, FmcpError> {
         self.encrypt_with_aad(plaintext, "", "v1")
     }
@@ -104,8 +111,8 @@ impl Crypto {
         ))
     }
 
-    /// Decrypt a token produced by [`Crypto::encrypt`] (`v1`, empty context) or
-    /// [`Crypto::decrypt_ctx`].
+    /// Decrypt a legacy v1 token (empty context) or a contextual
+    /// [`Crypto::decrypt_ctx`] token.
     pub fn decrypt(&self, token: &str) -> Result<String, FmcpError> {
         self.decrypt_ctx(token, "")
     }

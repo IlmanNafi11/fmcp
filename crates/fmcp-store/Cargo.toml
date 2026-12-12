@@ -16,5 +16,6 @@ async-trait = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+fmcp-core = { workspace = true, features = ["test-fixtures"] }
 tempfile = { workspace = true }
 tokio = { workspace = true }

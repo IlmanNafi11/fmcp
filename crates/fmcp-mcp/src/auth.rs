@@ -43,6 +43,8 @@ use tokio::sync::Mutex;
 
 use crate::error::UpstreamError;
 use crate::types::{McpServerRecord, OAuth2Auth, StoredCredentials};
+use fmcp_core::crypto::sha256_hex;
+use fmcp_core::net::percent_decode_form;
 
 /// Public handle for an in-flight code flow. The PKCE verifier stays
 /// server-side in [`PendingAuthRegistry`]; callers only see these.
@@ -77,12 +79,6 @@ impl std::fmt::Debug for PendingAuth {
     }
 }
 
-/// SHA-256 hex digest of `input` — delegates to the shared
-/// `fmcp_core::crypto::sha256_hex` so there is exactly one
-/// implementation of the digest encoding in the workspace.
-fn sha256_hex(input: &str) -> String {
-    fmcp_core::crypto::sha256_hex(input)
-}
 
 /// Constant-time byte equality (lengths are not secret here: both sides
 /// are sha256 hex digests).
@@ -540,6 +536,18 @@ impl OAuthFlow {
             }
         };
         let metadata = manager.discover_metadata().await.map_err(map_auth_error)?;
+        validate_discovered_endpoint(
+            &metadata.token_endpoint,
+            oauth.token_url.as_deref(),
+            &self.allow_cidrs,
+            "token",
+        )?;
+        validate_discovered_endpoint(
+            &metadata.authorization_endpoint,
+            oauth.authorize_url.as_deref(),
+            &self.allow_cidrs,
+            "authorize",
+        )?;
         manager
             .configure_client(rmcp::transport::auth::OAuthClientConfig {
                 client_id: oauth.client_id.clone(),
@@ -686,7 +694,7 @@ fn extract_query_param(url: &str, name: &str) -> Option<String> {
     for pair in query.split('&') {
         let (k, v) = pair.split_once('=')?;
         if k == name {
-            return Some(percent_decode(v));
+            return Some(percent_decode_form(v));
         }
     }
     None
@@ -705,10 +713,8 @@ fn percent_decode(s: &str) -> String {
                 continue;
             }
         }
-        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
-        i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    Ok(())
 }
 
 fn build_oauth_client(

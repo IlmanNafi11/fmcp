@@ -2,7 +2,9 @@
 // T29 (plan 04 Task 7) structure guard: the beta/stable release pipelines
 // and their runbook must keep the properties SPEC success criterion 7 and
 // plan 04 Task 7 require. Pure text checks (no YAML parser dep), scoped
-// to the properties that matter; `actionlint` gates full syntax in CI.
+// to the properties that matter. This script — not actionlint — is the
+// gate for these properties; it runs in CI (`check` job) and in
+// `check:full`. No workflow-syntax linter is wired.
 // Run: node scripts/check-release-workflows.mjs
 import { readFileSync } from "node:fs";
 

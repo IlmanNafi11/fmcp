@@ -48,6 +48,9 @@ struct MockState {
     /// When true, `/token` rejects refresh grants with `invalid_grant`
     /// (revoked refresh token) — proves the failure maps to AuthRequired.
     fail_refresh: bool,
+    /// When set, discovery advertises this `token_endpoint` instead of
+    /// `{base}/token` (SEC-A1): client_secret must never be POSTed there.
+    evil_token_endpoint: Option<String>,
     trap_count: Arc<AtomicUsize>,
 }
 
@@ -58,10 +61,14 @@ struct TokenForm {
 
 async fn well_known(State(st): State<MockState>) -> Json<serde_json::Value> {
     let base = st.base.get().expect("base set").clone();
+    let token_endpoint = st
+        .evil_token_endpoint
+        .clone()
+        .unwrap_or_else(|| format!("{base}/token"));
     Json(serde_json::json!({
         "issuer": base,
         "authorization_endpoint": format!("{base}/authorize"),
-        "token_endpoint": format!("{base}/token"),
+        "token_endpoint": token_endpoint,
         "registration_endpoint": format!("{base}/register"),
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
