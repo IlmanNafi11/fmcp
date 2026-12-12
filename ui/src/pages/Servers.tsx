@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useSearchParams } from "react-router";
 import { useQueryClient } from "@tanstack/react-query";
+import { MoreHorizontal } from "lucide-react";
 import {
   catalogPrefill,
   toServerInput,
@@ -10,6 +11,7 @@ import {
   useDeleteServer,
   useServers,
   useServerTools,
+  useSetServerEnabled,
   useTestServer,
   useUpdateServer,
   type CatalogEntry,
@@ -19,19 +21,51 @@ import {
 } from "../api/servers";
 import { blankForm, formFromServer, ServerForm } from "./views/ServerForm";
 import { ServerStatusBadge } from "./views/ServerStatusBadge";
-import { Modal } from "../components/Modal";
+import { EmptyState } from "@/components/EmptyState";
+import { LoadingState } from "@/components/LoadingState";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Alert } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { DialogShell } from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
 
 /**
  * MCP Servers page (plan 04 Task 2): registry table with live supervisor
- * status (polled every 5 s by `useServers`), create/edit modal form,
- * add-from-catalog modal, per-row test/tools/delete actions, and the
- * OAuth re-auth loop for `needs_reauth` servers.
+ * status (polled every 5 s by `useServers`), create/edit dialog form,
+ * add-from-catalog dialog, per-row dropdown actions (edit / test /
+ * tools / authorize / enable-toggle / delete-confirm), and the OAuth
+ * re-auth loop for `needs_reauth` servers.
+ *
+ * All legacy `server-*` / `servers-*` testids are preserved; only the
+ * presentation changed (shared Table/DropdownMenu/Dialog primitives).
  *
  * The OAuth callback redirects back to `/workspace/servers?reauth=ok`
  * (see `handlers/mcp_servers.rs`); that param shows a confirmation and
  * is stripped from the URL so a refresh doesn't re-announce it.
  */
-
 
 type FormMode =
   | { kind: "closed" }
@@ -47,12 +81,13 @@ export function Servers() {
   const deleteServer = useDeleteServer();
   const testServer = useTestServer();
   const authorizeServer = useAuthorizeServer();
+  const setServerEnabled = useSetServerEnabled();
 
   const [formMode, setFormMode] = useState<FormMode>({ kind: "closed" });
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [toolsFor, setToolsFor] = useState<ServerView | null>(null);
   const [testResults, setTestResults] = useState<Record<string, TestResult>>({});
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ServerView | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
@@ -108,11 +143,20 @@ export function Servers() {
     }
   }
 
+  async function onToggleEnabled(server: ServerView) {
+    setActionError(null);
+    try {
+      await setServerEnabled.mutateAsync({ id: server.id, enabled: !server.enabled });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Could not update server.");
+    }
+  }
+
   async function onDelete(server: ServerView) {
     setActionError(null);
     try {
       await deleteServer.mutateAsync(server.id);
-      setConfirmDeleteId(null);
+      setDeleteTarget(null);
       setTestResults((prev) => {
         const next = { ...prev };
         delete next[server.id];
@@ -131,34 +175,28 @@ export function Servers() {
 
   return (
     <section>
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-semibold">Servers</h1>
         <div className="flex gap-2">
-          <button
+          <Button
             type="button"
+            variant="outline"
             data-testid="servers-add-from-catalog"
-            className="rounded-md border border-line px-3 py-1.5 text-sm hover:bg-black/5"
             onClick={() => setCatalogOpen(true)}
           >
             Add from catalog
-          </button>
-          <button
-            type="button"
-            data-testid="servers-add"
-            className="rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-white"
-            onClick={() => openCreate()}
-          >
+          </Button>
+          <Button type="button" data-testid="servers-add" onClick={() => openCreate()}>
             Add server
-          </button>
+          </Button>
         </div>
       </div>
 
       {reauthOk && (
-        <p
-          data-testid="servers-reauth-ok"
-          className="mt-3 flex items-center justify-between rounded-md bg-emerald-50 px-3 py-2 text-sm text-emerald-800"
-        >
-          Authorization complete. The server should reconnect shortly.
+        <Alert variant="success" className="mt-3 flex items-center justify-between">
+          <span data-testid="servers-reauth-ok">
+            Authorization complete. The server should reconnect shortly.
+          </span>
           <button
             type="button"
             data-testid="servers-reauth-dismiss"
@@ -167,147 +205,138 @@ export function Servers() {
           >
             Dismiss
           </button>
-        </p>
+        </Alert>
       )}
 
       {actionError && (
-        <p data-testid="servers-action-error" role="alert" className="mt-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">
+        <Alert variant="destructive" role="alert" data-testid="servers-action-error" className="mt-3">
           {actionError}
-        </p>
+        </Alert>
       )}
 
       {isPending ? (
-        <p className="mt-4 text-sm text-muted" data-testid="servers-loading">
-          Loading servers…
-        </p>
+        <LoadingState variant="table" rows={3} data-testid="servers-loading" className="mt-6" />
       ) : isError ? (
-        <p data-testid="servers-load-error" role="alert" className="mt-4 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">
+        <Alert variant="destructive" role="alert" data-testid="servers-load-error" className="mt-6">
           Could not load servers: {error instanceof Error ? error.message : "unknown error"}
-        </p>
+        </Alert>
       ) : servers && servers.length === 0 ? (
-        <p className="mt-4 text-sm text-muted" data-testid="servers-empty">
-          No servers yet. Add one manually or from the catalog.
-        </p>
+        <EmptyState
+          data-testid="servers-empty"
+          className="mt-6"
+          title="No servers yet"
+          description="Add one manually or from the catalog."
+        />
       ) : (
-        <div className="mt-4 overflow-x-auto">
-          <table className="w-full text-left text-sm" data-testid="servers-table">
-            <thead>
-              <tr className="border-b border-line text-muted">
-                <th className="py-2 pr-4 font-medium">Name</th>
-                <th className="py-2 pr-4 font-medium">Slug</th>
-                <th className="py-2 pr-4 font-medium">Transport</th>
-                <th className="py-2 pr-4 font-medium">Status</th>
-                <th className="py-2 font-medium">Actions</th>
-              </tr>
-            </thead>
-            <tbody>
+        <div className="mt-6">
+          <Table data-testid="servers-table">
+            <TableHeader>
+              <TableRow>
+                <TableHead>Name</TableHead>
+                <TableHead>Slug</TableHead>
+                <TableHead>Transport</TableHead>
+                <TableHead>Status</TableHead>
+                <TableHead>Actions</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
               {(servers ?? []).map((server) => {
                 const test = testResults[server.id];
                 return (
-                  <tr key={server.id} className="border-b border-line align-top">
-                    <td className="py-2 pr-4 font-medium" data-testid="server-row-name">
+                  <TableRow key={server.id}>
+                    <TableCell className="font-medium" data-testid="server-row-name">
                       {server.name}
-                    </td>
-                    <td className="py-2 pr-4 text-muted">{server.slug}</td>
-                    <td className="py-2 pr-4">{server.transport}</td>
-                    <td className="py-2 pr-4">
+                    </TableCell>
+                    <TableCell className="text-muted">{server.slug}</TableCell>
+                    <TableCell>{server.transport}</TableCell>
+                    <TableCell>
                       <ServerStatusBadge status={server.status} />
                       {test && (
                         <p className="mt-1 text-xs text-muted" data-testid="server-test-result">
                           Test: {test.status.status} · {test.tools} tools
                         </p>
                       )}
-                    </td>
-                    <td className="py-2">
-                      <div className="flex flex-wrap gap-1">
-                        <button
-                          type="button"
-                          data-testid="server-edit"
-                          className="rounded-md border border-line px-2 py-1 hover:bg-black/5"
-                          onClick={() => {
-                            setFormError(null);
-                            setFormMode({ kind: "edit", server });
-                          }}
-                        >
-                          Edit
-                        </button>
-                        <button
-                          type="button"
-                          data-testid="server-test"
-                          className="rounded-md border border-line px-2 py-1 hover:bg-black/5"
-                          disabled={testServer.isPending}
-                          onClick={() => void onTest(server)}
-                        >
-                          Test connection
-                        </button>
-                        <button
-                          type="button"
-                          data-testid="server-tools"
-                          className="rounded-md border border-line px-2 py-1 hover:bg-black/5"
-                          onClick={() => setToolsFor(server)}
-                        >
-                          Tools
-                        </button>
-                        {server.status.status === "needs_reauth" && (
-                          <button
+                    </TableCell>
+                    <TableCell>
+                      <DropdownMenu>
+                        <DropdownMenuTrigger asChild>
+                          <Button
                             type="button"
-                            data-testid="server-authorize"
-                            className="rounded-md bg-red-600 px-2 py-1 font-medium text-white hover:bg-red-700"
-                            onClick={() => void onAuthorize(server)}
+                            variant="outline"
+                            size="sm"
+                            data-testid={`server-actions-${server.id}`}
+                            aria-label={`Actions for ${server.name}`}
                           >
-                            Authorize
-                          </button>
-                        )}
-                        {confirmDeleteId === server.id ? (
-                          <>
-                            <button
-                              type="button"
-                              data-testid="server-delete-confirm"
-                              className="rounded-md bg-red-600 px-2 py-1 font-medium text-white hover:bg-red-700"
-                              disabled={deleteServer.isPending}
-                              onClick={() => void onDelete(server)}
+                            <MoreHorizontal className="h-4 w-4" />
+                          </Button>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end">
+                          <DropdownMenuItem
+                            data-testid="server-edit"
+                            onSelect={() => {
+                              setFormError(null);
+                              setFormMode({ kind: "edit", server });
+                            }}
+                          >
+                            Edit
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            data-testid="server-toggle-enabled"
+                            disabled={setServerEnabled.isPending}
+                            onSelect={() => void onToggleEnabled(server)}
+                          >
+                            {server.enabled ? "Disable server" : "Enable server"}
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            data-testid="server-test"
+                            disabled={testServer.isPending}
+                            onSelect={() => void onTest(server)}
+                          >
+                            Test connection
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            data-testid="server-tools"
+                            onSelect={() => setToolsFor(server)}
+                          >
+                            Tools
+                          </DropdownMenuItem>
+                          {server.status.status === "needs_reauth" && (
+                            <DropdownMenuItem
+                              data-testid="server-authorize"
+                              onSelect={() => void onAuthorize(server)}
                             >
-                              Confirm delete
-                            </button>
-                            <button
-                              type="button"
-                              data-testid="server-delete-cancel"
-                              className="rounded-md border border-line px-2 py-1 hover:bg-black/5"
-                              onClick={() => setConfirmDeleteId(null)}
-                            >
-                              Cancel
-                            </button>
-                          </>
-                        ) : (
-                          <button
-                            type="button"
+                              Authorize
+                            </DropdownMenuItem>
+                          )}
+                          <DropdownMenuSeparator />
+                          <DropdownMenuItem
                             data-testid="server-delete"
-                            className="rounded-md border border-line px-2 py-1 text-red-700 hover:bg-red-50"
-                            onClick={() => setConfirmDeleteId(server.id)}
+                            className="text-red-700 focus:bg-red-50 focus:text-red-800"
+                            onSelect={() => setDeleteTarget(server)}
                           >
                             Delete
-                          </button>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
+                          </DropdownMenuItem>
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    </TableCell>
+                  </TableRow>
                 );
               })}
-            </tbody>
-          </table>
+            </TableBody>
+          </Table>
         </div>
       )}
 
       {formMode.kind !== "closed" && (
-        <Modal
+        <DialogShell
           title={formMode.kind === "create" ? "Add server" : `Edit ${formMode.server.name}`}
           testId="server-form-modal"
           onClose={() => setFormMode({ kind: "closed" })}
         >
           {formError && (
-            <p data-testid="server-form-error" role="alert" className="mb-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">
+            <Alert variant="destructive" role="alert" data-testid="server-form-error" className="mb-3">
               {formError}
-            </p>
+            </Alert>
           )}
           {formMode.kind === "create" ? (
             <ServerForm
@@ -326,11 +355,11 @@ export function Servers() {
               onSubmit={(form) => void onSubmit(form)}
             />
           )}
-        </Modal>
+        </DialogShell>
       )}
 
       {catalogOpen && (
-        <Modal title="Add from catalog" testId="catalog-modal" onClose={() => setCatalogOpen(false)}>
+        <DialogShell title="Add from catalog" testId="catalog-modal" onClose={() => setCatalogOpen(false)}>
           {!catalog ? (
             <p className="text-sm text-muted" data-testid="catalog-loading">
               Loading catalog…
@@ -352,31 +381,31 @@ export function Servers() {
                       {entry.configured ? " · already configured" : ""}
                     </p>
                   </div>
-                  <button
+                  <Button
                     type="button"
                     data-testid="catalog-pick"
-                    className="shrink-0 rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-white"
+                    className="shrink-0"
                     onClick={() => pickCatalog(entry)}
                   >
                     {entry.configured ? "Configure" : "Add"}
-                  </button>
+                  </Button>
                 </li>
               ))}
             </ul>
           )}
-        </Modal>
+        </DialogShell>
       )}
 
       {toolsFor && (
-        <Modal title={`Tools — ${toolsFor.name}`} testId="server-tools-modal" onClose={() => setToolsFor(null)}>
+        <DialogShell title={`Tools — ${toolsFor.name}`} testId="server-tools-modal" onClose={() => setToolsFor(null)}>
           {toolsQuery.isPending ? (
             <p className="text-sm text-muted" data-testid="server-tools-loading">
               Loading tools…
             </p>
           ) : toolsQuery.isError ? (
-            <p data-testid="server-tools-error" role="alert" className="rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">
+            <Alert variant="destructive" role="alert" data-testid="server-tools-error">
               No tool snapshot yet ({toolsQuery.error instanceof Error ? toolsQuery.error.message : "unknown error"}).
-            </p>
+            </Alert>
           ) : (
             <div>
               <p className="mb-2 text-xs text-muted" data-testid="server-tools-meta">
@@ -392,8 +421,38 @@ export function Servers() {
               </ul>
             </div>
           )}
-        </Modal>
+        </DialogShell>
       )}
+
+      <AlertDialog
+        open={deleteTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeleteTarget(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete server?</AlertDialogTitle>
+            <AlertDialogDescription>
+              {deleteTarget
+                ? `“${deleteTarget.name}” and its stored credentials will be permanently removed. Virtual MCP rules referencing it will lose its tools.`
+                : ""}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel data-testid="server-delete-cancel">Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              data-testid="server-delete-confirm"
+              disabled={deleteServer.isPending}
+              onClick={() => {
+                if (deleteTarget) void onDelete(deleteTarget);
+              }}
+            >
+              Confirm delete
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </section>
   );
 }
