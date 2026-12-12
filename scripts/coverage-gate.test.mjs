@@ -227,6 +227,24 @@ test("absent file with only declaration lines added is reported, not failed", ()
   assert.match(out, /no changed coverable Rust lines|without DA records/);
 });
 
+test("absent file with only struct-field declarations added is reported, not failed", () => {
+  // A clap-derived enum in its own file (e.g. cli.rs) gaining one field:
+  // the whole file has no DA records, but the added lines are
+  // declarations (comments, an attribute, the field) with no statement
+  // to cover.
+  const fx = fixtureFile("src/cli.rs", [
+    "/// Comma-separated CIDRs for a non-loopback FMCP.",
+    "#[arg(long)]",
+    "allow_cidrs: Option<String>,",
+  ]);
+  const lcov = writeLcov(fx.dir, [
+    { file: "src/other.rs", da: new Map([[1, 1]]) },
+  ]);
+  const { status, out } = runGate({ dir: fx.dir, lcov, env: { BASE_REF: fx.base } });
+  assert.equal(status, 0, out);
+  assert.match(out, /no changed coverable Rust lines|without DA records/);
+});
+
 test("changes under tests/ are excluded, not treated as absent", () => {
   // Test sources are never instrumented themselves; a changed test file
   // absent from the report must not fail the gate.

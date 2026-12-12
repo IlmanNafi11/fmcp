@@ -169,13 +169,15 @@ function isTestOrBenchFile(file) {
 
 /**
  * An added line with no executable content: blank, comment-only, a
- * module/use declaration, or an attribute. Such lines never get DA
- * records — in a file that is otherwise fully reported they already
- * land in `unresolved`; in a declaration-only file (`lib.rs` gaining a
- * `pub mod`) they must not turn the whole file into a missing-file
- * failure. Conservative by design: anything else counts as code.
+ * module/use declaration, an attribute, or a bare struct/enum field
+ * declaration (`allow_cidrs: Option<String>,` in a clap-derived enum —
+ * such declaration-only files produce no DA records at all, the same
+ * situation as `lib.rs` gaining a `pub mod`). In a file that is
+ * otherwise fully reported these lines already land in `unresolved`.
+ * Conservative by design: anything else counts as code.
  */
-const NON_CODE_LINE = /^\s*(?:\/\/|$|#\[|(?:pub\s+)?(?:mod|use)\b)/;
+const NON_CODE_LINE =
+  /^\s*(?:\/\/|$|#\[|(?:pub\s+)?(?:mod|use)\b|[A-Za-z_][A-Za-z0-9_]*\s*(?::[^=;{}]+)?(?:;|,)\s*$)/;
 
 function everyLineNonCode(addedLines) {
   return [...addedLines.values()].every((text) => NON_CODE_LINE.test(text));
