@@ -1,13 +1,19 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
+  grantWireToGroups,
+  groupsToGrantInputs,
+  groupsToVmcpInputs,
+  isExactToolName,
   isRevokedKey,
   keyStatusLabel,
+  rulesToGroups,
   toGrantInput,
   toGrantsInput,
   toVmcpInput,
   toVmcpToolsInput,
   type GrantRow,
+  type StoredGrant,
   type VmcpRuleRow,
 } from "./virtual.ts";
 
@@ -28,6 +34,17 @@ function vmcpRule(overrides: Partial<VmcpRuleRow> = {}): VmcpRuleRow {
     serverId: "srv-1",
     toolPattern: "echo_*",
     mode: "exclude",
+    ...overrides,
+  };
+}
+
+/** Stored-grant factory (D1 readback shape): scoped VMCP include by default. */
+function storedGrant(overrides: Partial<StoredGrant> = {}): StoredGrant {
+  return {
+    target: { Vmcp: "vm-1" },
+    server_id: "srv-a",
+    tool_pattern: "echo",
+    mode: "include",
     ...overrides,
   };
 }
@@ -121,6 +138,249 @@ describe("toVmcpInput", () => {
   test("edit omits blank slug/name so unchanged fields survive", () => {
     const body = toVmcpInput({ slug: "  ", name: "", description: "new desc" }, "edit");
     assert.deepEqual(body, { description: "new desc" });
+  });
+});
+
+describe("isExactToolName", () => {
+  test("plain name is exact", () => {
+    assert.equal(isExactToolName("get_users"), true);
+  });
+
+  test("wildcard, question mark, and bracket patterns are not exact", () => {
+    assert.equal(isExactToolName("get_*"), false);
+    assert.equal(isExactToolName("get_?sers"), false);
+    assert.equal(isExactToolName("a[b"), false);
+    assert.equal(isExactToolName("*"), false);
+  });
+
+  test("empty string is not an exact tool name", () => {
+    assert.equal(isExactToolName(""), false);
+    assert.equal(isExactToolName("  "), false);
+  });
+});
+
+describe("grant groups round-trip (wire -> groups -> inputs)", () => {
+  test("scoped VMCP grant with mixed include+exclude survives untouched", () => {
+    const stored: StoredGrant[] = [
+      { target: { Vmcp: "vm-1" }, server_id: "srv-a", tool_pattern: "get_users", mode: "include" },
+      { target: { Vmcp: "vm-1" }, server_id: "srv-a", tool_pattern: "delete_*", mode: "exclude" },
+      { target: { Vmcp: "vm-1" }, server_id: "srv-b", tool_pattern: "*", mode: "include" },
+    ];
+    const inputs = groupsToGrantInputs(grantWireToGroups(stored));
+    assert.deepEqual(inputs, [
+      {
+        target_kind: "vmcp",
+        target_id: "vm-1",
+        server_id: "srv-a",
+        tool_pattern: "get_users",
+        mode: "include",
+      },
+      {
+        target_kind: "vmcp",
+        target_id: "vm-1",
+        server_id: "srv-a",
+        tool_pattern: "delete_*",
+        mode: "exclude",
+      },
+      {
+        target_kind: "vmcp",
+        target_id: "vm-1",
+        server_id: "srv-b",
+        tool_pattern: "*",
+        mode: "include",
+      },
+    ]);
+  });
+
+  test("unscoped legacy grant stays unscoped (server_id omitted, not 'null' or '')", () => {
+    const stored: StoredGrant[] = [
+      { target: { Vmcp: "vm-1" }, tool_pattern: "get_*", mode: "include" },
+    ];
+    const inputs = groupsToGrantInputs(grantWireToGroups(stored));
+    assert.deepEqual(inputs, [
+      { target_kind: "vmcp", target_id: "vm-1", tool_pattern: "get_*", mode: "include" },
+    ]);
+    assert.equal("server_id" in inputs[0], false);
+  });
+
+  test("all-mode grant becomes an all group and emits no pattern/server_id", () => {
+    const stored: StoredGrant[] = [
+      { target: { Vmcp: "vm-1" }, tool_pattern: null, mode: "all" },
+    ];
+    const groups = grantWireToGroups(stored);
+    assert.deepEqual(groups, [
+      { targetKind: "vmcp", targetId: "vm-1", serverId: null, all: true, include: [], exclude: [] },
+    ]);
+    assert.deepEqual(groupsToGrantInputs(groups), [
+      { target_kind: "vmcp", target_id: "vm-1", mode: "all" },
+    ]);
+  });
+
+  test("server-target grant serializes server_id === targetId", () => {
+    const stored: StoredGrant[] = [
+      { target: { Server: "srv-9" }, server_id: "srv-9", tool_pattern: "echo", mode: "include" },
+    ];
+    const inputs = groupsToGrantInputs(grantWireToGroups(stored));
+    assert.deepEqual(inputs, [
+      {
+        target_kind: "server",
+        target_id: "srv-9",
+        server_id: "srv-9",
+        tool_pattern: "echo",
+        mode: "include",
+      },
+    ]);
+  });
+
+  test("same tool name on two servers stays in separate groups (never merged)", () => {
+    const stored: StoredGrant[] = [
+      storedGrant({ tool_pattern: "get_users" }),
+      storedGrant({ server_id: "srv-b", tool_pattern: "get_users" }),
+    ];
+    const groups = grantWireToGroups(stored);
+    assert.equal(groups.length, 2);
+    assert.deepEqual(
+      groups.map((g) => g.serverId),
+      ["srv-a", "srv-b"],
+    );
+    assert.equal(groupsToGrantInputs(groups).length, 2);
+  });
+
+  test("include-empty group emits no include rows; '*' include emits one '*' row", () => {
+    assert.deepEqual(
+      groupsToGrantInputs([
+        { targetKind: "vmcp", targetId: "vm-1", serverId: "srv-a", all: false, include: [], exclude: ["x"] },
+      ]),
+      [
+        {
+          target_kind: "vmcp",
+          target_id: "vm-1",
+          server_id: "srv-a",
+          tool_pattern: "x",
+          mode: "exclude",
+        },
+      ],
+    );
+    assert.deepEqual(
+      groupsToGrantInputs([
+        { targetKind: "vmcp", targetId: "vm-1", serverId: "srv-a", all: false, include: ["*"], exclude: [] },
+      ]),
+      [
+        {
+          target_kind: "vmcp",
+          target_id: "vm-1",
+          server_id: "srv-a",
+          tool_pattern: "*",
+          mode: "include",
+        },
+      ],
+    );
+  });
+
+  test("all group ignores stray patterns (defensive: emits exactly one all row)", () => {
+    assert.deepEqual(
+      groupsToGrantInputs([
+        {
+          targetKind: "server",
+          targetId: "srv-1",
+          serverId: "srv-1",
+          all: true,
+          include: ["stale"],
+          exclude: [],
+        },
+      ]),
+      [{ target_kind: "server", target_id: "srv-1", mode: "all" }],
+    );
+  });
+
+  test("duplicate patterns within a group are de-duplicated, order preserved", () => {
+    const stored: StoredGrant[] = [
+      storedGrant(),
+      storedGrant(),
+      storedGrant({ tool_pattern: "ping" }),
+    ];
+    assert.deepEqual(grantWireToGroups(stored)[0].include, ["echo", "ping"]);
+  });
+
+  test("blank pattern rows from the wire are dropped, never re-emitted as ''", () => {
+    const stored: StoredGrant[] = [
+      storedGrant({ tool_pattern: "" }),
+      storedGrant(),
+    ];
+    assert.deepEqual(groupsToGrantInputs(grantWireToGroups(stored)), [
+      {
+        target_kind: "vmcp",
+        target_id: "vm-1",
+        server_id: "srv-a",
+        tool_pattern: "echo",
+        mode: "include",
+      },
+    ]);
+  });
+});
+
+describe("grantWireToGroups grouping", () => {
+  test("groups are keyed by (target, server scope) and keep first-seen order", () => {
+    const stored: StoredGrant[] = [
+      { target: { Vmcp: "vm-1" }, server_id: "srv-b", tool_pattern: "b1", mode: "include" },
+      { target: { Vmcp: "vm-1" }, server_id: "srv-a", tool_pattern: "a1", mode: "include" },
+      { target: { Vmcp: "vm-1" }, server_id: "srv-b", tool_pattern: "b2", mode: "exclude" },
+    ];
+    const groups = grantWireToGroups(stored);
+    assert.deepEqual(
+      groups.map((g) => [g.serverId, g.include, g.exclude]),
+      [
+        ["srv-b", ["b1"], ["b2"]],
+        ["srv-a", ["a1"], []],
+      ],
+    );
+  });
+
+  test("pattern-less include/exclude rows (null) contribute no pattern", () => {
+    const stored: StoredGrant[] = [
+      { target: { Vmcp: "vm-1" }, server_id: "srv-a", tool_pattern: null, mode: "include" },
+    ];
+    const groups = grantWireToGroups(stored);
+    assert.equal(groups.length, 1);
+    assert.equal(groups[0].all, false);
+    assert.deepEqual(groups[0].include, []);
+  });
+});
+
+describe("VMCP rule groups round-trip", () => {
+  test("duplicate server rule rows merge into one group, globs preserved", () => {
+    const rules = [
+      { server_id: "srv-a", tool_pattern: "get_users", mode: "include" as const },
+      { server_id: "srv-a", tool_pattern: "delete_*", mode: "exclude" as const },
+      { server_id: "srv-b", tool_pattern: "*", mode: "include" as const },
+      { server_id: "srv-a", tool_pattern: "get_*", mode: "include" as const },
+    ];
+    const groups = rulesToGroups(rules);
+    assert.deepEqual(groups, [
+      { serverId: "srv-a", include: ["get_users", "get_*"], exclude: ["delete_*"] },
+      { serverId: "srv-b", include: ["*"], exclude: [] },
+    ]);
+    assert.deepEqual(groupsToVmcpInputs(groups), [
+      { server_id: "srv-a", tool_pattern: "get_users", mode: "include" },
+      { server_id: "srv-a", tool_pattern: "get_*", mode: "include" },
+      { server_id: "srv-a", tool_pattern: "delete_*", mode: "exclude" },
+      { server_id: "srv-b", tool_pattern: "*", mode: "include" },
+    ]);
+  });
+
+  test("empty rule set round-trips to empty", () => {
+    assert.deepEqual(rulesToGroups([]), []);
+    assert.deepEqual(groupsToVmcpInputs([]), []);
+  });
+
+  test("blank server or blank pattern rows are dropped on serialize", () => {
+    assert.deepEqual(
+      groupsToVmcpInputs([
+        { serverId: "  ", include: ["echo"], exclude: [] },
+        { serverId: "srv-a", include: ["", "  "], exclude: [] },
+      ]),
+      [],
+    );
   });
 });
 

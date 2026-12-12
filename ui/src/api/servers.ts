@@ -384,6 +384,31 @@ export function useUpdateServer(id: string) {
   });
 }
 
+/**
+ * Partial-PUT body for the enable/disable shortcut. Carries only
+ * `enabled`: every other `ServerInput` field is optional and the
+ * update handler keeps the stored value for absent fields, so
+ * toggling never needs the full edit dialog (or its secrets).
+ */
+export function toServerEnabledInput(enabled: boolean): { enabled: boolean } {
+  return { enabled };
+}
+
+/** Enable/disable a server in place (row action; no dialog round-trip). */
+export function useSetServerEnabled() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, enabled }: { id: string; enabled: boolean }) =>
+      api<ServerView>(`/api/mcp-servers/${encodeURIComponent(id)}`, {
+        method: "PUT",
+        body: JSON.stringify(toServerEnabledInput(enabled)),
+      }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: SERVERS_QUERY_KEY });
+    },
+  });
+}
+
 export function useDeleteServer() {
   const queryClient = useQueryClient();
   return useMutation({
