@@ -274,7 +274,14 @@ impl VirtualRepo {
         vmcp_id: &str,
         rules: &[VmcpToolRule],
     ) -> Result<(), FmcpError> {
-        let mut tx = self.pool.begin().await.map_err(FmcpError::Database)?;
+        // BEGIN IMMEDIATE: see set_grants (virtual_keys.rs) — a deferred
+        // BEGIN that reads before writing risks SQLITE_BUSY_SNAPSHOT
+        // (`database is locked`) when a concurrent writer commits first.
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(FmcpError::Database)?;
         let exists: Option<String> = sqlx::query_scalar("SELECT id FROM virtual_mcps WHERE id = ?")
             .bind(vmcp_id)
             .fetch_optional(&mut *tx)
@@ -660,6 +667,63 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, fmcp_core::error::FmcpError::Conflict(_)));
+    }
+
+    /// Regression (CI run 48959625461): a deferred BEGIN that reads before
+    /// writing fails with `database is locked` (SQLITE_BUSY_SNAPSHOT) when a
+    /// concurrent writer commits between the read and the write. set_grants
+    /// now opens with BEGIN IMMEDIATE, so its writes must succeed even while
+    /// an external writer keeps committing. A deferred BEGIN would still be
+    /// inside its read snapshot and fail here.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn set_grants_survives_concurrent_writer_commits() {
+        let (_d, repo) = open_repo().await;
+        let (key, _token) = repo
+            .create_key(&NewKey {
+                name: "k".into(),
+                expires_at: None,
+            })
+            .await
+            .unwrap();
+        let grant = Grant {
+            target: GrantTarget::Server("srv-1".into()),
+            tool_pattern: None,
+            mode: GrantMode::All,
+        };
+        let cancel = std::sync::Arc::new(tokio::sync::Notify::new());
+        let writer = {
+            let pool = repo.pool().clone();
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                let mut i = 0u64;
+                loop {
+                    tokio::select! {
+                        _ = cancel.notified() => break,
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(1)) => {}
+                    }
+                    let _ = sqlx::query(
+                        "INSERT INTO app_meta (key, value) VALUES (?, ?) \
+                         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                    )
+                    .bind(format!("hammer-{i}"))
+                    .bind("1")
+                    .execute(&pool)
+                    .await;
+                    i += 1;
+                }
+            })
+        };
+        let mut result = Ok(());
+        for _ in 0..30 {
+            if let Err(e) = repo.set_grants(&key.id, std::slice::from_ref(&grant)).await {
+                result = Err(e);
+                break;
+            }
+        }
+        cancel.notify_one();
+        let _ = writer.await;
+        result.unwrap();
+        assert_eq!(repo.grants_for_key(&key.id).await.unwrap().len(), 1);
     }
 
     #[tokio::test]

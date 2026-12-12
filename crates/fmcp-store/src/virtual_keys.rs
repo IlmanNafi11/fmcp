@@ -92,7 +92,16 @@ impl VirtualRepo {
 
     /// Replace the grant set of a key atomically; unknown key → NotFound.
     pub async fn set_grants(&self, key_id: &str, grants: &[Grant]) -> Result<(), FmcpError> {
-        let mut tx = self.pool.begin().await.map_err(FmcpError::Database)?;
+        // BEGIN IMMEDIATE takes the RESERVED lock up front. The deferred
+        // BEGIN sqlx issues by default lets this connection read first and
+        // upgrade to a write later; if another writer commits in between,
+        // SQLite returns SQLITE_BUSY_SNAPSHOT immediately (busy_timeout is
+        // NOT retried) and the caller sees `database is locked`.
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(FmcpError::Database)?;
         let exists: Option<String> = sqlx::query_scalar("SELECT id FROM virtual_keys WHERE id = ?")
             .bind(key_id)
             .fetch_optional(&mut *tx)
