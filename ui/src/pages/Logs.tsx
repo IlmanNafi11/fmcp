@@ -1,6 +1,26 @@
 import { useState } from "react";
 import { useEvents, type EventLevel, type EventView } from "../api/events";
 import { useServers } from "../api/servers";
+import { EmptyState } from "@/components/EmptyState";
+import { LoadingState } from "@/components/LoadingState";
+import { Alert } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
 
 /**
  * Logs page (plan 04 task 4 / T26): supervisor event log, newest first.
@@ -8,22 +28,23 @@ import { useServers } from "../api/servers";
  * Filters by server (registry id) and level; the list auto-refreshes
  * every 10 s via `useEvents`. Server names resolve from the registry
  * list; events for deleted servers show the raw id.
+ *
+ * Radix Select cannot hold an empty-string item value, so the
+ * "all" filters use the `__all__` sentinel and map back to "".
  */
+const ALL = "__all__";
 
-const LEVEL_BADGE: Record<EventLevel, string> = {
-  info: "bg-emerald-100 text-emerald-800",
-  warn: "bg-amber-100 text-amber-800",
-  error: "bg-red-100 text-red-800",
+const LEVEL_BADGE: Record<EventLevel, "success" | "warning" | "destructive"> = {
+  info: "success",
+  warn: "warning",
+  error: "destructive",
 };
 
 function LevelBadge({ level }: { level: EventLevel }) {
   return (
-    <span
-      className={`inline-block rounded px-2 py-0.5 text-xs font-medium ${LEVEL_BADGE[level]}`}
-      data-testid="log-row-level"
-    >
+    <Badge variant={LEVEL_BADGE[level]} data-testid="log-row-level">
       {level}
-    </span>
+    </Badge>
   );
 }
 
@@ -42,88 +63,89 @@ export function Logs() {
     <section>
       <h1 className="text-2xl font-semibold">Logs</h1>
 
-      <div className="mt-4 flex flex-wrap gap-2">
-        <label className="flex items-center gap-2 text-sm">
-          Server
-          <select
-            data-testid="logs-filter-server"
-            value={serverId}
-            onChange={(e) => setServerId(e.target.value)}
-            className="rounded-md border border-line px-2 py-1.5 text-sm"
+      <div className="mt-4 flex flex-wrap items-center gap-2">
+        <div className="flex items-center gap-2">
+          <Label htmlFor="logs-filter-server">Server</Label>
+          <Select
+            value={serverId === "" ? ALL : serverId}
+            onValueChange={(value) => setServerId(value === ALL ? "" : value)}
           >
-            <option value="">All servers</option>
-            {(servers ?? []).map((server) => (
-              <option key={server.id} value={server.id}>
-                {server.name}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="flex items-center gap-2 text-sm">
-          Level
-          <select
-            data-testid="logs-filter-level"
-            value={level}
-            onChange={(e) => setLevel(e.target.value)}
-            className="rounded-md border border-line px-2 py-1.5 text-sm"
+            <SelectTrigger id="logs-filter-server" data-testid="logs-filter-server" className="w-48">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value={ALL}>All servers</SelectItem>
+              {(servers ?? []).map((server) => (
+                <SelectItem key={server.id} value={server.id}>
+                  {server.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+        <div className="flex items-center gap-2">
+          <Label htmlFor="logs-filter-level">Level</Label>
+          <Select
+            value={level === "" ? ALL : level}
+            onValueChange={(value) => setLevel(value === ALL ? "" : value)}
           >
-            <option value="">All levels</option>
-            <option value="info">info</option>
-            <option value="warn">warn</option>
-            <option value="error">error</option>
-          </select>
-        </label>
+            <SelectTrigger id="logs-filter-level" data-testid="logs-filter-level" className="w-40">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value={ALL}>All levels</SelectItem>
+              <SelectItem value="info">info</SelectItem>
+              <SelectItem value="warn">warn</SelectItem>
+              <SelectItem value="error">error</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
       </div>
 
       {isPending ? (
-        <p className="mt-4 text-sm text-muted" data-testid="logs-loading">
-          Loading events…
-        </p>
+        <LoadingState variant="table" rows={4} data-testid="logs-loading" className="mt-6" />
       ) : isError ? (
-        <p
-          data-testid="logs-load-error"
-          role="alert"
-          className="mt-4 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700"
-        >
+        <Alert variant="destructive" role="alert" data-testid="logs-load-error" className="mt-6">
           Could not load events: {error instanceof Error ? error.message : "unknown error"}
-        </p>
+        </Alert>
       ) : events && events.length === 0 ? (
-        <p className="mt-4 text-sm text-muted" data-testid="logs-empty">
-          No events match the current filters.
-        </p>
+        <EmptyState
+          data-testid="logs-empty"
+          className="mt-6"
+          title="No events"
+          description="No events match the current filters."
+        />
       ) : (
-        <div className="mt-4 overflow-x-auto">
-          <table className="w-full text-left text-sm" data-testid="logs-table">
-            <thead>
-              <tr className="border-b border-line text-muted">
-                <th className="py-2 pr-4 font-medium">Time</th>
-                <th className="py-2 pr-4 font-medium">Level</th>
-                <th className="py-2 pr-4 font-medium">Server</th>
-                <th className="py-2 font-medium">Message</th>
-              </tr>
-            </thead>
-            <tbody>
+        <div className="mt-6">
+          <Table data-testid="logs-table">
+            <TableHeader>
+              <TableRow>
+                <TableHead>Time</TableHead>
+                <TableHead>Level</TableHead>
+                <TableHead>Server</TableHead>
+                <TableHead>Message</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
               {(events ?? []).map((event: EventView) => (
-                <tr key={event.id} className="border-b border-line align-top">
-                  <td className="whitespace-nowrap py-2 pr-4 text-muted">{event.at}</td>
-                  <td className="py-2 pr-4">
+                <TableRow key={event.id}>
+                  <TableCell className="whitespace-nowrap text-muted">{event.at}</TableCell>
+                  <TableCell>
                     <LevelBadge level={event.level} />
-                  </td>
-                  <td className="py-2 pr-4" data-testid="log-row-server">
-                    {serverName(event.server_id)}
-                  </td>
-                  <td className="py-2">
+                  </TableCell>
+                  <TableCell data-testid="log-row-server">{serverName(event.server_id)}</TableCell>
+                  <TableCell>
                     {event.message}
                     {event.detail && (
                       <span className="ml-2 text-xs text-muted" data-testid="log-row-detail">
                         {event.detail}
                       </span>
                     )}
-                  </td>
-                </tr>
+                  </TableCell>
+                </TableRow>
               ))}
-            </tbody>
-          </table>
+            </TableBody>
+          </Table>
         </div>
       )}
     </section>

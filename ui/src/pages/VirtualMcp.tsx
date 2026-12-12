@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { MoreHorizontal } from "lucide-react";
 import {
   toVmcpInput,
   toVmcpToolsInput,
@@ -13,22 +14,50 @@ import {
 } from "../api/virtual";
 import { useServers } from "../api/servers";
 import { blankVmcpForm, formFromVmcp, VmcpForm } from "./views/VmcpForm";
-import { Modal } from "../components/Modal";
+import { EmptyState } from "@/components/EmptyState";
+import { LoadingState } from "@/components/LoadingState";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Alert } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { DialogShell } from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
 
 /**
  * Virtual MCP page (plan 04 Task 3): table of VMCPs with their rule
- * counts, create/edit modal (slug, name, description + rules editor),
- * delete with inline confirm, and a tools preview modal fed by
- * `GET /api/virtual-mcp/:id/preview-tools` — the VMCP-only view through
- * the same matcher the inbound MCP path uses, so an `exclude` rule
- * visibly empties the preview.
+ * counts, create/edit dialog (slug, name, description + per-server
+ * tool-picker groups), delete via AlertDialog, and a tools preview
+ * dialog fed by `GET /api/virtual-mcp/:id/preview-tools` — the
+ * VMCP-only view through the same matcher the inbound MCP path uses,
+ * so an `exclude` rule visibly empties the preview.
  *
  * Rules save separately (`PUT /:id/tools`) after the VMCP exists:
  * create → POST then PUT tools; edit → PUT then PUT tools. A failed
  * tools save surfaces as a form error and leaves the VMCP in place
  * (retry by re-opening edit).
  */
-
 
 type FormMode =
   | { kind: "closed" }
@@ -44,7 +73,7 @@ export function VirtualMcp() {
 
   const [formMode, setFormMode] = useState<FormMode>({ kind: "closed" });
   const [previewFor, setPreviewFor] = useState<VmcpView | null>(null);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<VmcpView | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
@@ -90,7 +119,7 @@ export function VirtualMcp() {
     setActionError(null);
     try {
       await deleteVmcp.mutateAsync(vmcp.id);
-      setConfirmDeleteId(null);
+      setDeleteTarget(null);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Delete failed.");
     }
@@ -98,142 +127,118 @@ export function VirtualMcp() {
 
   return (
     <section>
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-semibold">Virtual MCP</h1>
-        <button
+        <Button
           type="button"
           data-testid="vmcps-add"
-          className="rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-white"
           onClick={() => {
             setFormError(null);
             setFormMode({ kind: "create" });
           }}
         >
           Add virtual MCP
-        </button>
+        </Button>
       </div>
 
       {actionError && (
-        <p
-          data-testid="vmcps-action-error"
-          role="alert"
-          className="mt-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700"
-        >
+        <Alert variant="destructive" role="alert" data-testid="vmcps-action-error" className="mt-3">
           {actionError}
-        </p>
+        </Alert>
       )}
 
       {isPending ? (
-        <p className="mt-4 text-sm text-muted" data-testid="vmcps-loading">
-          Loading virtual MCPs…
-        </p>
+        <LoadingState variant="table" rows={3} data-testid="vmcps-loading" className="mt-6" />
       ) : isError ? (
-        <p
-          data-testid="vmcps-load-error"
-          role="alert"
-          className="mt-4 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700"
-        >
+        <Alert variant="destructive" role="alert" data-testid="vmcps-load-error" className="mt-6">
           Could not load virtual MCPs: {error instanceof Error ? error.message : "unknown error"}
-        </p>
+        </Alert>
       ) : vmcps && vmcps.length === 0 ? (
-        <p className="mt-4 text-sm text-muted" data-testid="vmcps-empty">
-          No virtual MCPs yet. Create one to compose upstream tools under a single slug.
-        </p>
+        <EmptyState
+          data-testid="vmcps-empty"
+          className="mt-6"
+          title="No virtual MCPs yet"
+          description="Create one to compose upstream tools under a single slug."
+        />
       ) : (
-        <div className="mt-4 overflow-x-auto">
-          <table className="w-full text-left text-sm" data-testid="vmcps-table">
-            <thead>
-              <tr className="border-b border-line text-muted">
-                <th className="py-2 pr-4 font-medium">Name</th>
-                <th className="py-2 pr-4 font-medium">Slug</th>
-                <th className="py-2 pr-4 font-medium">Description</th>
-                <th className="py-2 pr-4 font-medium">Rules</th>
-                <th className="py-2 font-medium">Actions</th>
-              </tr>
-            </thead>
-            <tbody>
+        <div className="mt-6">
+          <Table data-testid="vmcps-table">
+            <TableHeader>
+              <TableRow>
+                <TableHead>Name</TableHead>
+                <TableHead>Slug</TableHead>
+                <TableHead>Description</TableHead>
+                <TableHead>Rules</TableHead>
+                <TableHead>Actions</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
               {(vmcps ?? []).map((vmcp) => (
-                <tr key={vmcp.id} className="border-b border-line align-top">
-                  <td className="py-2 pr-4 font-medium" data-testid="vmcp-row-name">
+                <TableRow key={vmcp.id}>
+                  <TableCell className="font-medium" data-testid="vmcp-row-name">
                     {vmcp.name}
-                  </td>
-                  <td className="py-2 pr-4 text-muted">{vmcp.slug}</td>
-                  <td className="py-2 pr-4 text-muted">{vmcp.description ?? "—"}</td>
-                  <td className="py-2 pr-4">{vmcp.tools.length}</td>
-                  <td className="py-2">
-                    <div className="flex flex-wrap gap-1">
-                      <button
-                        type="button"
-                        data-testid="vmcp-edit"
-                        className="rounded-md border border-line px-2 py-1 hover:bg-black/5"
-                        onClick={() => {
-                          setFormError(null);
-                          setFormMode({ kind: "edit", vmcp });
-                        }}
-                      >
-                        Edit
-                      </button>
-                      <button
-                        type="button"
-                        data-testid="vmcp-preview"
-                        className="rounded-md border border-line px-2 py-1 hover:bg-black/5"
-                        onClick={() => setPreviewFor(vmcp)}
-                      >
-                        Preview tools
-                      </button>
-                      {confirmDeleteId === vmcp.id ? (
-                        <>
-                          <button
-                            type="button"
-                            data-testid="vmcp-delete-confirm"
-                            className="rounded-md bg-red-600 px-2 py-1 font-medium text-white hover:bg-red-700"
-                            disabled={deleteVmcp.isPending}
-                            onClick={() => void onDelete(vmcp)}
-                          >
-                            Confirm delete
-                          </button>
-                          <button
-                            type="button"
-                            data-testid="vmcp-delete-cancel"
-                            className="rounded-md border border-line px-2 py-1 hover:bg-black/5"
-                            onClick={() => setConfirmDeleteId(null)}
-                          >
-                            Cancel
-                          </button>
-                        </>
-                      ) : (
-                        <button
+                  </TableCell>
+                  <TableCell className="text-muted">{vmcp.slug}</TableCell>
+                  <TableCell className="text-muted">{vmcp.description ?? "—"}</TableCell>
+                  <TableCell>{vmcp.tools.length}</TableCell>
+                  <TableCell>
+                    <DropdownMenu>
+                      <DropdownMenuTrigger asChild>
+                        <Button
                           type="button"
+                          variant="outline"
+                          size="sm"
+                          data-testid={`vmcp-actions-${vmcp.id}`}
+                          aria-label={`Actions for ${vmcp.name}`}
+                        >
+                          <MoreHorizontal className="h-4 w-4" />
+                        </Button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end">
+                        <DropdownMenuItem
+                          data-testid="vmcp-edit"
+                          onSelect={() => {
+                            setFormError(null);
+                            setFormMode({ kind: "edit", vmcp });
+                          }}
+                        >
+                          Edit
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          data-testid="vmcp-preview"
+                          onSelect={() => setPreviewFor(vmcp)}
+                        >
+                          Preview tools
+                        </DropdownMenuItem>
+                        <DropdownMenuSeparator />
+                        <DropdownMenuItem
                           data-testid="vmcp-delete"
-                          className="rounded-md border border-line px-2 py-1 text-red-700 hover:bg-red-50"
-                          onClick={() => setConfirmDeleteId(vmcp.id)}
+                          className="text-red-700 focus:bg-red-50 focus:text-red-800"
+                          onSelect={() => setDeleteTarget(vmcp)}
                         >
                           Delete
-                        </button>
-                      )}
-                    </div>
-                  </td>
-                </tr>
+                        </DropdownMenuItem>
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  </TableCell>
+                </TableRow>
               ))}
-            </tbody>
-          </table>
+            </TableBody>
+          </Table>
         </div>
       )}
 
       {formMode.kind !== "closed" && (
-        <Modal
+        <DialogShell
           title={formMode.kind === "create" ? "Add virtual MCP" : `Edit ${formMode.vmcp.name}`}
           testId="vmcp-form-modal"
           onClose={() => setFormMode({ kind: "closed" })}
+          panelClassName="max-w-3xl"
         >
           {formError && (
-            <p
-              data-testid="vmcp-form-error"
-              role="alert"
-              className="mb-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700"
-            >
+            <Alert variant="destructive" role="alert" data-testid="vmcp-form-error" className="mb-3">
               {formError}
-            </p>
+            </Alert>
           )}
           {formMode.kind === "create" ? (
             <VmcpForm
@@ -253,11 +258,11 @@ export function VirtualMcp() {
               onSubmit={(form) => void onSubmit(form)}
             />
           )}
-        </Modal>
+        </DialogShell>
       )}
 
       {previewFor && (
-        <Modal
+        <DialogShell
           title={`Preview — ${previewFor.name}`}
           testId="vmcp-preview-modal"
           onClose={() => setPreviewFor(null)}
@@ -267,14 +272,10 @@ export function VirtualMcp() {
               Loading preview…
             </p>
           ) : previewQuery.isError ? (
-            <p
-              data-testid="vmcp-preview-error"
-              role="alert"
-              className="rounded-md bg-red-50 px-3 py-2 text-sm text-red-700"
-            >
+            <Alert variant="destructive" role="alert" data-testid="vmcp-preview-error">
               Could not load preview:{" "}
               {previewQuery.error instanceof Error ? previewQuery.error.message : "unknown error"}
-            </p>
+            </Alert>
           ) : previewQuery.data.length === 0 ? (
             <p className="text-sm text-muted" data-testid="vmcp-preview-empty">
               No tools visible through this virtual MCP. Check its rules and that the referenced
@@ -295,8 +296,38 @@ export function VirtualMcp() {
               ))}
             </ul>
           )}
-        </Modal>
+        </DialogShell>
       )}
+
+      <AlertDialog
+        open={deleteTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeleteTarget(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete virtual MCP?</AlertDialogTitle>
+            <AlertDialogDescription>
+              {deleteTarget
+                ? `“${deleteTarget.name}” will be permanently removed. Keys granted to it will lose its tools.`
+                : ""}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel data-testid="vmcp-delete-cancel">Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              data-testid="vmcp-delete-confirm"
+              disabled={deleteVmcp.isPending}
+              onClick={() => {
+                if (deleteTarget) void onDelete(deleteTarget);
+              }}
+            >
+              Confirm delete
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </section>
   );
 }

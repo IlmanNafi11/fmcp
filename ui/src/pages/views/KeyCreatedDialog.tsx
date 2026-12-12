@@ -1,4 +1,14 @@
 import { useState } from "react";
+import { copyLabel } from "../../lib/clipboard";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 
 /**
  * One-time token reveal (plan 04 Task 3, review focus 1).
@@ -7,7 +17,11 @@ import { useState } from "react";
  * is the single place it is ever rendered. Copy button + the
  * "You won't see this again" warning are the acceptance surface:
  * closing (or reloading) destroys the only copy — there is no
- * endpoint to view the token again.
+ * endpoint to view the token again. On clipboard failure the token
+ * stays visible for manual copy and the button never claims success.
+ * The outer testids (`key-created-dialog`, `key-created-warning`,
+ * `key-created-token`, `key-created-copy`, `key-created-close`) are
+ * preserved from the hand-rolled version.
  */
 export function KeyCreatedDialog({
   token,
@@ -25,66 +39,53 @@ export function KeyCreatedDialog({
       await navigator.clipboard.writeText(token);
       setCopied(true);
     } catch {
-      // Clipboard API unavailable (permissions/insecure context): the
-      // token stays visible for manual copy; do not claim success.
       setCopied(false);
     }
   }
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/40 p-4"
-      data-testid="key-created-dialog"
-      onClick={onClose}
-    >
-      <div
-        role="dialog"
-        aria-label="Virtual key created"
-        className="w-full max-w-lg rounded-lg bg-white p-6 shadow-xl"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <h2 className="text-lg font-semibold">Virtual key created</h2>
-        <p className="mt-1 text-sm text-muted">
-          Key <span className="font-medium text-ink">{keyName}</span> is ready. Copy the token now
-          and store it somewhere safe.
-        </p>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent data-testid="key-created-dialog" aria-label="Virtual key created">
+        <DialogHeader>
+          <DialogTitle>Virtual key created</DialogTitle>
+          <DialogDescription>
+            Key <span className="font-medium text-ink">{keyName}</span> is ready. Copy the token
+            now and store it somewhere safe.
+          </DialogDescription>
+        </DialogHeader>
 
         <p
           data-testid="key-created-warning"
           role="alert"
-          className="mt-3 rounded-md bg-amber-50 px-3 py-2 text-sm text-amber-800"
+          className="rounded-md bg-amber-50 px-3 py-2 text-sm text-amber-800"
         >
           You won&apos;t see this again — this is the only time the full token is shown.
         </p>
 
-        <div className="mt-3 flex items-start gap-2">
+        <div className="flex items-start gap-2">
           <code
             data-testid="key-created-token"
             className="min-w-0 flex-1 break-all rounded-md bg-black/5 px-3 py-2 font-mono text-sm"
           >
             {token}
           </code>
-          <button
+          <Button
             type="button"
+            variant="outline"
             data-testid="key-created-copy"
-            className="shrink-0 rounded-md border border-line px-3 py-1.5 text-sm hover:bg-black/5"
+            className="shrink-0"
             onClick={() => void copy()}
           >
-            {copied ? "Copied" : "Copy"}
-          </button>
+            {copyLabel(copied)}
+          </Button>
         </div>
 
-        <div className="mt-4 flex justify-end">
-          <button
-            type="button"
-            data-testid="key-created-close"
-            className="rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-white"
-            onClick={onClose}
-          >
+        <DialogFooter>
+          <Button type="button" data-testid="key-created-close" onClick={onClose}>
             Done
-          </button>
-        </div>
-      </div>
-    </div>
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
