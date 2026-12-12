@@ -121,6 +121,11 @@ pub enum GrantMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedGrant {
     pub target: GrantTarget,
+    /// Originating upstream server this grant is scoped to (D2).
+    /// `None` = target-wide legacy grant: applies to every server of the
+    /// target. `Some(s)` applies only when evaluating server `s`'s tools,
+    /// so an include can never leak a same-named tool from another server.
+    pub server_id: Option<String>,
     pub tool_pattern: Option<String>,
     pub mode: GrantMode,
 }
@@ -184,14 +189,27 @@ fn pattern_matches(pattern: &CompiledPattern, name: &str) -> bool {
     }
 }
 
-/// Key-level visibility for one target's tool under a grant set:
-/// include beats exclude; `All` never narrows.
-fn key_grant_visible(grants: &[(&ResolvedGrant, &CompiledPattern)], tool: &str) -> bool {
+/// Key-level visibility for one target's tool under a grant set,
+/// evaluated for tools originating from `server_id` (D2):
+/// - `has_include` is computed per target, across every scope — an
+///   include anywhere makes the target fail-closed: tools not matched by
+///   any applicable include stay hidden.
+/// - Only grants applicable to `server_id` (unscoped, or scoped to this
+///   server) may *match* the tool: a scoped include/exclude for server A
+///   never applies to server B's same-named tool.
+/// - `All` never narrows.
+fn key_grant_visible(
+    grants: &[(&ResolvedGrant, &CompiledPattern)],
+    server_id: &str,
+    tool: &str,
+) -> bool {
+    let applicable =
+        |g: &ResolvedGrant| g.server_id.is_none() || g.server_id.as_deref() == Some(server_id);
     let mut has_include = false;
     for (g, compiled) in grants {
         if g.mode == GrantMode::Include {
             has_include = true;
-            if pattern_matches(compiled, tool) {
+            if applicable(g) && pattern_matches(compiled, tool) {
                 return true;
             }
         }
@@ -199,9 +217,9 @@ fn key_grant_visible(grants: &[(&ResolvedGrant, &CompiledPattern)], tool: &str) 
     if has_include {
         return false;
     }
-    !grants
-        .iter()
-        .any(|(g, compiled)| g.mode == GrantMode::Exclude && pattern_matches(compiled, tool))
+    !grants.iter().any(|(g, compiled)| {
+        g.mode == GrantMode::Exclude && applicable(g) && pattern_matches(compiled, tool)
+    })
 }
 
 /// VMCP rule visibility for one server's tool: include beats exclude.
@@ -272,7 +290,9 @@ pub fn visible_tools(
                 continue;
             }
             for tool in &upstream.tools {
-                if rules_visible(&rules, &tool.name) && key_grant_visible(&grants, &tool.name) {
+                if rules_visible(&rules, &tool.name)
+                    && key_grant_visible(&grants, &upstream.server_id, &tool.name)
+                {
                     let exposed_name =
                         format!("__{}__{}", escape_name(&vmcp_slug), escape_name(&tool.name));
                     by_name.entry(exposed_name.clone()).or_insert(ExposedTool {
@@ -300,7 +320,7 @@ pub fn visible_tools(
             continue;
         }
         for tool in &upstream.tools {
-            if key_grant_visible(&grants, &tool.name) {
+            if key_grant_visible(&grants, &upstream.server_id, &tool.name) {
                 let exposed_name = format!(
                     "__{}__{}",
                     escape_name(&upstream.slug),
@@ -347,6 +367,21 @@ mod tests {
     fn grant(target: GrantTarget, pattern: Option<&str>, mode: GrantMode) -> ResolvedGrant {
         ResolvedGrant {
             target,
+            server_id: None,
+            tool_pattern: pattern.map(str::to_owned),
+            mode,
+        }
+    }
+
+    fn grant_scoped(
+        target: GrantTarget,
+        server_id: &str,
+        pattern: Option<&str>,
+        mode: GrantMode,
+    ) -> ResolvedGrant {
+        ResolvedGrant {
+            target,
+            server_id: Some(server_id.to_owned()),
             tool_pattern: pattern.map(str::to_owned),
             mode,
         }
@@ -494,6 +529,108 @@ mod tests {
         assert_eq!(
             sorted(&visible_tools(&exclude, &rules, &upstreams)),
             ["__vm1__a1", "__vm1__a3"]
+        );
+    }
+
+    /// D2 regression: a server-scoped include must never expose the
+    /// same-named tool from another server inside the same VMCP. The
+    /// visible set is computed per (target, tool); the matching server's
+    /// `ToolSource` is asserted so a collision cannot hide behind equal
+    /// exposed names.
+    #[test]
+    fn scoped_include_does_not_leak_across_servers() {
+        let upstreams = [
+            upstream("s1", "svc1", &["get_users"]),
+            upstream("s2", "svc2", &["get_users"]),
+        ];
+        let rules = [
+            rule("v1", "vm1", "s1", Some("*"), Include),
+            rule("v1", "vm1", "s2", Some("*"), Include),
+        ];
+        let grants = [grant_scoped(
+            Vmcp("v1".to_owned()),
+            "s1",
+            Some("get_users"),
+            Include,
+        )];
+        let out = visible_tools(&grants, &rules, &upstreams);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].source,
+            ToolSource::Vmcp("v1".to_owned(), "s1".to_owned(), "get_users".to_owned())
+        );
+    }
+
+    /// D2 legacy compatibility: an unscoped (pre-D2) include still
+    /// applies VMCP-wide. Both servers' same-named tools match the
+    /// pattern, but they share one exposed name (`__vm1__get_u_users`),
+    /// so the VMCP-wins dedupe keeps exactly one — first server wins,
+    /// the pre-existing collision semantics outside D2's scope.
+    #[test]
+    fn unscoped_include_still_applies_vmcp_wide() {
+        let upstreams = [
+            upstream("s1", "svc1", &["get_users"]),
+            upstream("s2", "svc2", &["get_users"]),
+        ];
+        let rules = [
+            rule("v1", "vm1", "s1", Some("*"), Include),
+            rule("v1", "vm1", "s2", Some("*"), Include),
+        ];
+        let grants = [grant(Vmcp("v1".to_owned()), Some("get_users"), Include)];
+        let out = visible_tools(&grants, &rules, &upstreams);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].source,
+            ToolSource::Vmcp("v1".to_owned(), "s1".to_owned(), "get_users".to_owned())
+        );
+    }
+
+    /// D2: a server-scoped exclude removes only that server's matching
+    /// tool; the other server's same-named tool stays visible.
+    #[test]
+    fn scoped_exclude_does_not_cross_servers() {
+        let upstreams = [
+            upstream("s1", "svc1", &["get_users"]),
+            upstream("s2", "svc2", &["get_users"]),
+        ];
+        let rules = [
+            rule("v1", "vm1", "s1", Some("*"), Include),
+            rule("v1", "vm1", "s2", Some("*"), Include),
+        ];
+        let grants = [
+            grant(Vmcp("v1".to_owned()), None, All),
+            grant_scoped(Vmcp("v1".to_owned()), "s1", Some("get_users"), Exclude),
+        ];
+        let out = visible_tools(&grants, &rules, &upstreams);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].source,
+            ToolSource::Vmcp("v1".to_owned(), "s2".to_owned(), "get_users".to_owned())
+        );
+    }
+
+    /// D2: include wins inside its own server scope — a scoped include
+    /// plus an unscoped exclude leaves the included tool visible on the
+    /// scoped server and hidden on the other server.
+    #[test]
+    fn scoped_include_beats_unscoped_exclude_in_its_server() {
+        let upstreams = [
+            upstream("s1", "svc1", &["get_users"]),
+            upstream("s2", "svc2", &["get_users"]),
+        ];
+        let rules = [
+            rule("v1", "vm1", "s1", Some("*"), Include),
+            rule("v1", "vm1", "s2", Some("*"), Include),
+        ];
+        let grants = [
+            grant_scoped(Vmcp("v1".to_owned()), "s1", Some("get_users"), Include),
+            grant(Vmcp("v1".to_owned()), Some("get_users"), Exclude),
+        ];
+        let out = visible_tools(&grants, &rules, &upstreams);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].source,
+            ToolSource::Vmcp("v1".to_owned(), "s1".to_owned(), "get_users".to_owned())
         );
     }
 

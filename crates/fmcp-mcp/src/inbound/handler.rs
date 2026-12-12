@@ -365,6 +365,7 @@ where
                     id.hash(&mut hasher);
                 }
             }
+            g.server_id.hash(&mut hasher);
             g.tool_pattern.hash(&mut hasher);
             (g.mode as u8).hash(&mut hasher);
         }
@@ -1051,6 +1052,7 @@ mod tests {
             scope: super::super::ResolvedScope::Union {
                 grants: vec![super::super::ResolvedGrant {
                     target: fmcp_core::grants::GrantTarget::Server("srv-1".into()),
+                    server_id: None,
                     tool_pattern: None,
                     mode: fmcp_core::grants::GrantMode::All,
                 }],
@@ -1188,6 +1190,7 @@ mod tests {
             scope: super::super::ResolvedScope::Union {
                 grants: vec![super::super::ResolvedGrant {
                     target: fmcp_core::grants::GrantTarget::Server("srv-1".into()),
+                    server_id: None,
                     tool_pattern: None,
                     mode: fmcp_core::grants::GrantMode::All,
                 }],

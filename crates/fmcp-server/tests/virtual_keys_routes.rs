@@ -362,13 +362,16 @@ async fn grants_persist_and_read_back() {
 
     let stored = virtual_repo(&state).grants_for_key(&key_id).await.unwrap();
     assert_eq!(stored.len(), 2, "grants read back from store: {stored:?}");
+    // D2: server-target grants are stored scoped to their own server.
     assert!(stored.contains(&Grant {
         target: GrantTarget::Server("srv-grants-1".into()),
+        server_id: Some("srv-grants-1".into()),
         tool_pattern: None,
         mode: GrantMode::All,
     }));
     assert!(stored.contains(&Grant {
         target: GrantTarget::Server("srv-grants-1".into()),
+        server_id: Some("srv-grants-1".into()),
         tool_pattern: Some("get_*".into()),
         mode: GrantMode::Include,
     }));
@@ -419,6 +422,242 @@ async fn grants_persist_and_read_back() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// D1: `GET /api/virtual-keys/{id}/grants` returns the stored grant set
+/// in store wire shape (target object + `server_id` scope present only
+/// when scoped), so the editor seeds from reality; unknown key → 404.
+#[tokio::test]
+async fn get_grants_returns_stored_scoped_grants() {
+    let (_dir, state, admin, _probe) = test_state().await;
+    let cookie = login(&admin).await;
+
+    // Real VMCP + rule so a scoped grant validates. The rule's server
+    // must exist as a registry row first (FK on virtual_mcp_tools).
+    let vrepo = virtual_repo(&state);
+    state
+        .mcp_servers_repo()
+        .insert(&McpServerRecord {
+            id: "srv-grants-1".into(),
+            slug: "grantsvc".into(),
+            name: "Grant Svc".into(),
+            transport: Transport::StreamableHttp,
+            url: Some("https://example.invalid/mcp".into()),
+            command: None,
+            args: vec![],
+            env: Default::default(),
+            auth_mode: fmcp_mcp::types::AuthMode::None,
+            auth_config: AuthConfig::default(),
+            enabled: false,
+            created_at: "2026-12-09T00:00:00Z".into(),
+            updated_at: "2026-12-09T00:00:00Z".into(),
+            verified_at: None,
+        })
+        .await
+        .unwrap();
+    let vmcp = vrepo
+        .create_vmcp(&fmcp_store::r#virtual::NewVmcp {
+            slug: "d1scope".into(),
+            name: "D1 scope".into(),
+            description: None,
+        })
+        .await
+        .unwrap();
+    vrepo
+        .set_vmcp_tools(
+            &vmcp.id,
+            &[fmcp_store::r#virtual::VmcpToolRule {
+                server_id: "srv-grants-1".into(),
+                tool_pattern: "*".into(),
+                mode: fmcp_store::r#virtual::RuleMode::Include,
+            }],
+        )
+        .await
+        .unwrap();
+
+    let (status, created) = req_json(
+        &admin,
+        &cookie,
+        "POST",
+        "/api/virtual-keys",
+        Some(json!({ "name": "d1" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let key_id = created["id"].as_str().unwrap().to_owned();
+
+    let (status, body) = req_json(
+        &admin,
+        &cookie,
+        "PUT",
+        &format!("/api/virtual-keys/{key_id}/grants"),
+        Some(json!({
+            "grants": [
+                { "target_kind": "vmcp", "target_id": vmcp.id, "server_id": "srv-grants-1", "tool_pattern": "get_users", "mode": "include" },
+                { "target_kind": "vmcp", "target_id": vmcp.id, "tool_pattern": "legacy_*", "mode": "exclude" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+
+    let (status, grants) = req_json(
+        &admin,
+        &cookie,
+        "GET",
+        &format!("/api/virtual-keys/{key_id}/grants"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {grants}");
+    let grants = grants.as_array().expect("grants is an array");
+    assert_eq!(grants.len(), 2, "grants: {grants:?}");
+    let scoped = grants
+        .iter()
+        .find(|g| g["server_id"] == json!("srv-grants-1"))
+        .expect("scoped grant present");
+    assert_eq!(scoped["target"], json!({ "Vmcp": vmcp.id }));
+    assert_eq!(scoped["tool_pattern"], json!("get_users"));
+    assert_eq!(scoped["mode"], json!("include"));
+    let legacy = grants
+        .iter()
+        .find(|g| g.get("server_id").is_none())
+        .expect("unscoped legacy grant carries no server_id field");
+    assert_eq!(legacy["tool_pattern"], json!("legacy_*"));
+
+    let (status, _) = req_json(
+        &admin,
+        &cookie,
+        "GET",
+        "/api/virtual-keys/missing/grants",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// D2 validation: a VMCP grant scoped to a server that has no rules in
+/// that VMCP is a 400 on field `server_id`; a server-target grant
+/// scoped to a different server is likewise rejected.
+#[tokio::test]
+async fn scoped_grants_validate_against_targets() {
+    let (_dir, state, admin, _probe) = test_state().await;
+    let cookie = login(&admin).await;
+    let vrepo = virtual_repo(&state);
+    state
+        .mcp_servers_repo()
+        .insert(&McpServerRecord {
+            id: "srv-in".into(),
+            slug: "insvc".into(),
+            name: "In Svc".into(),
+            transport: Transport::StreamableHttp,
+            url: Some("https://example.invalid/mcp".into()),
+            command: None,
+            args: vec![],
+            env: Default::default(),
+            auth_mode: fmcp_mcp::types::AuthMode::None,
+            auth_config: AuthConfig::default(),
+            enabled: false,
+            created_at: "2026-12-09T00:00:00Z".into(),
+            updated_at: "2026-12-09T00:00:00Z".into(),
+            verified_at: None,
+        })
+        .await
+        .unwrap();
+    let vmcp = vrepo
+        .create_vmcp(&fmcp_store::r#virtual::NewVmcp {
+            slug: "d2scope".into(),
+            name: "D2 scope".into(),
+            description: None,
+        })
+        .await
+        .unwrap();
+    vrepo
+        .set_vmcp_tools(
+            &vmcp.id,
+            &[fmcp_store::r#virtual::VmcpToolRule {
+                server_id: "srv-in".into(),
+                tool_pattern: "*".into(),
+                mode: fmcp_store::r#virtual::RuleMode::Include,
+            }],
+        )
+        .await
+        .unwrap();
+
+    let (status, created) = req_json(
+        &admin,
+        &cookie,
+        "POST",
+        "/api/virtual-keys",
+        Some(json!({ "name": "d2" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let key_id = created["id"].as_str().unwrap().to_owned();
+
+    // VMCP scope naming a server outside this VMCP -> 400 server_id.
+    let (status, body) = req_json(
+        &admin,
+        &cookie,
+        "PUT",
+        &format!("/api/virtual-keys/{key_id}/grants"),
+        Some(json!({
+            "grants": [
+                { "target_kind": "vmcp", "target_id": vmcp.id, "server_id": "srv-out", "tool_pattern": "get_users", "mode": "include" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("server_id"),
+        "body: {body}"
+    );
+
+    // Server target scoped to a different server -> 400 server_id.
+    state
+        .mcp_servers_repo()
+        .insert(&McpServerRecord {
+            id: "srv-target".into(),
+            slug: "targetsvc".into(),
+            name: "Target Svc".into(),
+            transport: Transport::StreamableHttp,
+            url: Some("https://example.invalid/mcp".into()),
+            command: None,
+            args: vec![],
+            env: Default::default(),
+            auth_mode: fmcp_mcp::types::AuthMode::None,
+            auth_config: AuthConfig::default(),
+            enabled: false,
+            created_at: "2026-12-09T00:00:00Z".into(),
+            updated_at: "2026-12-09T00:00:00Z".into(),
+            verified_at: None,
+        })
+        .await
+        .unwrap();
+    let (status, body) = req_json(
+        &admin,
+        &cookie,
+        "PUT",
+        &format!("/api/virtual-keys/{key_id}/grants"),
+        Some(json!({
+            "grants": [
+                { "target_kind": "server", "target_id": "srv-target", "server_id": "srv-other", "mode": "all" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("server_id"),
+        "body: {body}"
+    );
 }
 
 /// Bind an in-process echo upstream (no required header); returns its URL.
@@ -524,6 +763,9 @@ async fn vmcp_crud_and_preview_tools() {
     assert_eq!(preview[0]["exposed_name"], "__writing__echo");
     assert_eq!(preview[0]["server_slug"], "echo1");
     assert_eq!(preview[0]["tool"], "echo");
+    // D2: preview carries the originating server id so the UI groups
+    // tools by server instead of guessing from exposed names.
+    assert_eq!(preview[0]["server_id"], json!(server_id));
 
     // Excluding the only tool empties the preview.
     let (status, _) = req_json(

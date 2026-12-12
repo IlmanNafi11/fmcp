@@ -128,9 +128,30 @@ pub async fn revoke(
 pub struct GrantInput {
     pub target_kind: String,
     pub target_id: String,
+    /// Originating upstream server scope (D2): for `server` targets it
+    /// must equal `target_id` when present; for `vmcp` targets it must
+    /// name a server that has rules in that VMCP. Omitted = target-wide
+    /// legacy grant.
+    #[serde(default)]
+    pub server_id: Option<String>,
     #[serde(default)]
     pub tool_pattern: Option<String>,
     pub mode: String,
+}
+
+/// `GET /api/virtual-keys/:id/grants` — the stored grant set, so the
+/// editor seeds from reality (scoped grants, legacy patterns) instead
+/// of starting blank (D1).
+pub async fn get_grants(
+    State(state): State<AppState>,
+    _admin: AuthedAdmin,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<Grant>>, ApiError> {
+    let vrepo = repo(&state);
+    if vrepo.get_key(&id).await?.is_none() {
+        return Err(not_found("virtual key"));
+    }
+    Ok(Json(vrepo.grants_for_key(&id).await?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -157,11 +178,33 @@ pub async fn set_grants(
                 if state.mcp_servers_repo().get(target_id).await?.is_none() {
                     return Err(validation("target_id", "unknown server"));
                 }
+                // D2: a server target may only scope to itself.
+                if let Some(scope) = &g.server_id
+                    && scope != target_id
+                {
+                    return Err(validation(
+                        "server_id",
+                        "server grant must scope to its own target server",
+                    ));
+                }
                 GrantTarget::Server(target_id.to_owned())
             }
             ("vmcp", target_id) => {
                 if vrepo.get_vmcp(target_id).await?.is_none() {
                     return Err(validation("target_id", "unknown virtual mcp"));
+                }
+                // D2: a scoped VMCP grant may only address a server that
+                // actually contributes rules to this VMCP, so a scoped
+                // include can never silently mean nothing — or another
+                // server's tool.
+                if let Some(scope) = &g.server_id {
+                    let rules = vrepo.tools_for_vmcp(target_id).await?;
+                    if !rules.iter().any(|r| &r.server_id == scope) {
+                        return Err(validation(
+                            "server_id",
+                            "server is not part of this virtual mcp",
+                        ));
+                    }
                 }
                 GrantTarget::Vmcp(target_id.to_owned())
             }
@@ -177,8 +220,15 @@ pub async fn set_grants(
             Pattern::parse(pattern)
                 .map_err(|_| validation("tool_pattern", "invalid glob pattern"))?;
         }
+        // Server-target grants are stored scoped to their own server
+        // (D2); VMCP targets keep the caller's scope (None = legacy).
+        let server_id = match &target {
+            GrantTarget::Server(id) => Some(id.clone()),
+            GrantTarget::Vmcp(_) => g.server_id.clone(),
+        };
         grants.push(Grant {
             target,
+            server_id,
             tool_pattern: g.tool_pattern.clone(),
             mode,
         });

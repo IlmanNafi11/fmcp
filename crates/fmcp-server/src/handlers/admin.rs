@@ -27,6 +27,23 @@ pub struct LoginRequest {
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct MeResponse {
     pub email: String,
+    /// Deployment origin for connect guides (D6), e.g.
+    /// `https://hello-world.example.com`. `None` when unset/blank;
+    /// the UI then falls back to `window.location.origin`.
+    pub public_base_url: Option<String>,
+}
+
+/// Normalized deployment origin (D6): trailing slashes trimmed, and a
+/// blank value reads as unset so the guide never builds `"/mcp"` URLs.
+fn normalized_public_base_url(state: &AppState) -> Option<String> {
+    state
+        .cfg
+        .public_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty())
 }
 
 /// `Set-Cookie` for `fmcp_session=<id>`: HttpOnly, SameSite=Lax, path-scoped.
@@ -117,6 +134,7 @@ pub async fn login(
         session_cookie_headers(&state, &session_id),
         Json(MeResponse {
             email: payload.email.to_lowercase(),
+            public_base_url: normalized_public_base_url(&state),
         }),
     )
         .into_response())
@@ -133,8 +151,11 @@ pub async fn logout(
     Ok((clear_session_cookie_headers(&state), StatusCode::NO_CONTENT).into_response())
 }
 
-pub async fn me(admin: AuthedAdmin) -> Json<MeResponse> {
-    Json(MeResponse { email: admin.email })
+pub async fn me(State(state): State<AppState>, admin: AuthedAdmin) -> Json<MeResponse> {
+    Json(MeResponse {
+        email: admin.email,
+        public_base_url: normalized_public_base_url(&state),
+    })
 }
 
 #[cfg(test)]

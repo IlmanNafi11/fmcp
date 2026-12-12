@@ -43,6 +43,32 @@ async fn test_state() -> (tempfile::TempDir, axum::Router) {
     (dir, router(state))
 }
 
+/// Like `test_state`, but the deployment origin is set (with a trailing
+/// slash) so D6 normalization is observable end to end.
+async fn test_state_with_public_base_url() -> (tempfile::TempDir, axum::Router) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config::from_parts(
+        None,
+        &[("FMCP_PUBLIC_BASE_URL", "https://hello-world.example.com/")],
+    )
+    .unwrap();
+    let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());
+    let store = Store::open(&dir.path().join("fmcp.sqlite")).await.unwrap();
+    store
+        .insert_admin(EMAIL, &fmcp_core::crypto::hash_password(PASSWORD).unwrap())
+        .await
+        .unwrap();
+    let auth = Arc::new(AuthService::new(store.clone(), Duration::from_secs(3600)));
+    let state = AppStateBuilder::new()
+        .config(Arc::new(cfg))
+        .crypto(crypto)
+        .store(store)
+        .auth(auth)
+        .build()
+        .unwrap();
+    (dir, router(state))
+}
+
 /// Like `test_state`, but with a `max_attempts=1` throttle so the
 /// old per-email budget (4 * max_attempts) is reached after only a
 /// handful of failures and the new backoff stays sub-second. Keeps the
@@ -141,7 +167,9 @@ async fn login_sets_cookie_and_me_reads_it() {
     let (_dir, router) = test_state().await;
     let (status, body, cookie) = login(router.clone(), EMAIL, PASSWORD).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, json!({ "email": EMAIL }));
+    // D6: no public_base_url configured -> explicit null, so the UI
+    // falls back to window.location.origin instead of guessing.
+    assert_eq!(body, json!({ "email": EMAIL, "public_base_url": null }));
     let set_cookie = cookie.expect("login sets fmcp_session");
     let session_id = session_value(&set_cookie);
     assert!(
@@ -151,8 +179,28 @@ async fn login_sets_cookie_and_me_reads_it() {
 
     let (me_status, me_body) = get_me(router.clone(), Some(&set_cookie)).await;
     assert_eq!(me_status, StatusCode::OK);
-    assert_eq!(me_body, json!({ "email": EMAIL }));
+    assert_eq!(me_body, json!({ "email": EMAIL, "public_base_url": null }));
     assert!(!session_id.is_empty());
+}
+
+/// D6: a configured `public_base_url` rides on both login and /api/me,
+/// trailing slash trimmed so guides build `<origin>/mcp/...` cleanly.
+#[tokio::test]
+async fn me_and_login_carry_normalized_public_base_url() {
+    let (_dir, router) = test_state_with_public_base_url().await;
+    let (status, body, cookie) = login(router.clone(), EMAIL, PASSWORD).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({ "email": EMAIL, "public_base_url": "https://hello-world.example.com" })
+    );
+    let set_cookie = cookie.expect("login sets fmcp_session");
+    let (me_status, me_body) = get_me(router.clone(), Some(&set_cookie)).await;
+    assert_eq!(me_status, StatusCode::OK);
+    assert_eq!(
+        me_body,
+        json!({ "email": EMAIL, "public_base_url": "https://hello-world.example.com" })
+    );
 }
 
 #[tokio::test]

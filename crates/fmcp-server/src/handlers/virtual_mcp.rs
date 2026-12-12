@@ -69,11 +69,13 @@ pub struct VmcpToolsInput {
     pub tools: Vec<VmcpToolInput>,
 }
 
-/// One entry of `preview-tools`: `{ exposed_name, server_slug, tool }`.
+/// One entry of `preview-tools`:
+/// `{ exposed_name, server_slug, server_id, tool }`.
 #[derive(Debug, Serialize)]
 pub struct PreviewTool {
     pub exposed_name: String,
     pub server_slug: String,
+    pub server_id: String,
     pub tool: String,
 }
 
@@ -241,6 +243,7 @@ pub async fn preview_tools(
         .collect();
     let self_grant = vec![ResolvedGrant {
         target: CoreTarget::Vmcp(vmcp.id.clone()),
+        server_id: None,
         tool_pattern: None,
         mode: CoreMode::All,
     }];
@@ -290,6 +293,7 @@ pub async fn preview_tools(
                     .copied()
                     .unwrap_or_default()
                     .to_owned(),
+                server_id: server_id.clone(),
                 tool: raw.clone(),
             }),
             ToolSource::Server(_, _) => None,

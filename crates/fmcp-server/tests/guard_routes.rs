@@ -157,7 +157,7 @@ async fn matching_origin_on_login_passes() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
-    assert_eq!(body, json!({ "email": EMAIL }));
+    assert_eq!(body, json!({ "email": EMAIL, "public_base_url": null }));
 }
 
 #[tokio::test]

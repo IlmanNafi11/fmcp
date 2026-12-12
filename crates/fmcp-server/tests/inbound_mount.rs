@@ -89,6 +89,7 @@ async fn fixture() -> Fx {
             &key.id,
             &[Grant {
                 target: GrantTarget::Server(rec.id.clone()),
+                server_id: None,
                 tool_pattern: None,
                 mode: GrantMode::All,
             }],
@@ -128,6 +129,7 @@ async fn fixture() -> Fx {
             &key2.id,
             &[Grant {
                 target: GrantTarget::Vmcp(vmcp.id.clone()),
+                server_id: None,
                 tool_pattern: None,
                 mode: GrantMode::All,
             }],

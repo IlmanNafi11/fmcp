@@ -79,6 +79,11 @@ pub enum GrantMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grant {
     pub target: GrantTarget,
+    /// Originating upstream server this grant is scoped to (D2).
+    /// `None` = target-wide legacy grant (stored as `''`); omitted from
+    /// the wire so pre-D2 consumers keep reading the same JSON shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_id: Option<String>,
     pub tool_pattern: Option<String>,
     pub mode: GrantMode,
 }
@@ -619,6 +624,7 @@ mod tests {
             &key.id,
             &[Grant {
                 target: GrantTarget::Server("srv-1".into()),
+                server_id: None,
                 tool_pattern: Some("*".into()),
                 mode: GrantMode::All,
             }],
@@ -645,6 +651,7 @@ mod tests {
             .unwrap();
         let include = Grant {
             target: GrantTarget::Server("srv-1".into()),
+            server_id: None,
             tool_pattern: Some("create_*".into()),
             mode: GrantMode::Include,
         };
@@ -659,11 +666,64 @@ mod tests {
         // treat NULL as '' (same pair twice → conflict, not silently distinct).
         let all = Grant {
             target: GrantTarget::Server("srv-1".into()),
+            server_id: None,
             tool_pattern: None,
             mode: GrantMode::All,
         };
         let err = repo
             .set_grants(&key.id, &[all.clone(), all])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, fmcp_core::error::FmcpError::Conflict(_)));
+    }
+
+    /// D2: `server_id` round-trips through set_grants/grants_for_key;
+    /// `None` (legacy unscoped) reads back as `None`, and the same exact
+    /// tool pattern scoped to two different servers inside one VMCP is
+    /// two distinct grants (the extended UNIQUE must not collide them).
+    #[tokio::test]
+    async fn scoped_grants_roundtrip_and_coexist() {
+        let (_d, repo) = open_repo().await;
+        let (key, _token) = repo
+            .create_key(&NewKey {
+                name: "k".into(),
+                expires_at: None,
+            })
+            .await
+            .unwrap();
+        let scoped_a = Grant {
+            target: GrantTarget::Vmcp("vmcp-1".into()),
+            server_id: Some("srv-a".into()),
+            tool_pattern: Some("get_users".into()),
+            mode: GrantMode::Include,
+        };
+        let scoped_b = Grant {
+            target: GrantTarget::Vmcp("vmcp-1".into()),
+            server_id: Some("srv-b".into()),
+            tool_pattern: Some("get_users".into()),
+            mode: GrantMode::Include,
+        };
+        let legacy = Grant {
+            target: GrantTarget::Vmcp("vmcp-1".into()),
+            server_id: None,
+            tool_pattern: Some("get_*".into()),
+            mode: GrantMode::Include,
+        };
+        repo.set_grants(
+            &key.id,
+            &[scoped_a.clone(), scoped_b.clone(), legacy.clone()],
+        )
+        .await
+        .unwrap();
+        let grants = repo.grants_for_key(&key.id).await.unwrap();
+        assert_eq!(grants.len(), 3);
+        assert!(grants.contains(&scoped_a));
+        assert!(grants.contains(&scoped_b));
+        assert!(grants.contains(&legacy));
+
+        // Exact duplicate of a scoped grant still conflicts.
+        let err = repo
+            .set_grants(&key.id, &[scoped_a.clone(), scoped_a])
             .await
             .unwrap_err();
         assert!(matches!(err, fmcp_core::error::FmcpError::Conflict(_)));
@@ -687,6 +747,7 @@ mod tests {
             .unwrap();
         let grant = Grant {
             target: GrantTarget::Server("srv-1".into()),
+            server_id: None,
             tool_pattern: None,
             mode: GrantMode::All,
         };

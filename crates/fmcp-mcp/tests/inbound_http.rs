@@ -108,6 +108,7 @@ async fn fixture() -> Fixture {
             &key.id,
             &[Grant {
                 target: GrantTarget::Server(rec1.id.clone()),
+                server_id: None,
                 tool_pattern: None,
                 mode: GrantMode::All,
             }],
@@ -190,6 +191,7 @@ fn core_grants(grants: Vec<fmcp_store::r#virtual::Grant>) -> Vec<ResolvedGrant> 
                 GrantTarget::Server(id) => CoreTarget::Server(id),
                 GrantTarget::Vmcp(id) => CoreTarget::Vmcp(id),
             },
+            server_id: g.server_id,
             tool_pattern: g.tool_pattern,
             mode: match g.mode {
                 GrantMode::All => CoreMode::All,
@@ -394,6 +396,7 @@ async fn per_slug_lists_vmcp_tools() {
                 .id,
             &[Grant {
                 target: GrantTarget::Vmcp(fx.vmcp_id.clone()),
+                server_id: None,
                 tool_pattern: None,
                 mode: GrantMode::All,
             }],
@@ -695,6 +698,7 @@ async fn tools_list_db_error_fails_closed_not_empty() {
     let scope = ResolvedScope::Union {
         grants: vec![ResolvedGrant {
             target: CoreTarget::Server("id-echo1".into()),
+            server_id: None,
             tool_pattern: None,
             mode: CoreMode::All,
         }],

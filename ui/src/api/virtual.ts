@@ -71,6 +71,8 @@ export interface VmcpToolInput {
 export interface PreviewTool {
   exposed_name: string;
   server_slug: string;
+  /** Originating upstream server id (D2) — group tools by this, never by slug. */
+  server_id: string;
   tool: string;
 }
 
