@@ -1,20 +1,93 @@
-import { Navigate, Route, Routes, useLocation } from "react-router";
+import { Link, Navigate, Route, Routes, useLocation } from "react-router";
 import { Login } from "./pages/Login";
 import { Layout } from "./pages/Layout";
 import { Servers } from "./pages/Servers";
 import { VirtualKeys } from "./pages/VirtualKeys";
 import { VirtualMcp } from "./pages/VirtualMcp";
 import { Logs } from "./pages/Logs";
+import { ConnectGuide } from "./pages/views/ConnectGuide";
 import { useMe } from "./lib/session";
+import { useServers } from "./api/servers";
+import { useVmcps, useVirtualKeys } from "./api/virtual";
+import { EmptyState } from "@/components/EmptyState";
+import { LoadingState } from "@/components/LoadingState";
+import { Card, CardContent } from "@/components/ui/card";
 
-/** Landing content for the authed shell (T23: placeholder home). */
+const STAT_CARDS = [
+  { to: "/servers", label: "MCP servers", testId: "dashboard-stat-servers" },
+  { to: "/virtual-mcp", label: "Virtual MCPs", testId: "dashboard-stat-vmcps" },
+  { to: "/virtual-keys", label: "Virtual keys", testId: "dashboard-stat-keys" },
+] as const;
+
+/**
+ * Landing dashboard: live counts for the three registries (cards
+ * link to their pages), an empty-install get-started state, the
+ * connect guide, then nothing else — every list lives on its page.
+ */
 function Home() {
+  const servers = useServers();
+  const vmcps = useVmcps();
+  const keys = useVirtualKeys();
+  const counts = [servers.data?.length, vmcps.data?.length, keys.data?.length];
+  const pending = servers.isPending || vmcps.isPending || keys.isPending;
+  const allEmpty =
+    !pending &&
+    counts.every((count) => count === 0) &&
+    !servers.isError &&
+    !vmcps.isError &&
+    !keys.isError;
+
   return (
     <section>
       <h1 className="text-2xl font-semibold">Dashboard</h1>
-      <p className="mt-2 text-sm text-muted">
-        Manage upstream MCP servers, virtual MCPs, and virtual keys from the sidebar.
-      </p>
+
+      {pending ? (
+        <LoadingState variant="cards" rows={3} data-testid="dashboard-loading" className="mt-6" />
+      ) : (
+        <>
+          <div className="mt-6 grid gap-4 sm:grid-cols-3">
+            {STAT_CARDS.map((card, index) => (
+              <Link
+                key={card.testId}
+                to={card.to}
+                data-testid={card.testId}
+                className="block rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+              >
+                <Card className="transition-colors hover:border-accent/50">
+                  <CardContent className="p-5">
+                    <p className="text-sm text-muted">{card.label}</p>
+                    <p className="mt-1 text-3xl font-semibold" data-testid={`${card.testId}-count`}>
+                      {counts[index] ?? "—"}
+                    </p>
+                  </CardContent>
+                </Card>
+              </Link>
+            ))}
+          </div>
+
+          {allEmpty ? (
+            <EmptyState
+              data-testid="dashboard-empty"
+              className="mt-6"
+              title="Nothing registered yet"
+              description="Add your first upstream MCP server, compose a virtual MCP from its tools, then mint a virtual key to connect clients."
+              action={
+                <Link
+                  to="/servers"
+                  data-testid="dashboard-empty-cta"
+                  className="inline-flex min-h-10 items-center rounded-md bg-accent px-4 py-2 text-sm font-medium text-white hover:bg-accent/90"
+                >
+                  Add a server
+                </Link>
+              }
+            />
+          ) : null}
+
+          <div className="mt-10">
+            <ConnectGuide />
+          </div>
+        </>
+      )}
     </section>
   );
 }

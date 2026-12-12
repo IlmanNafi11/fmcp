@@ -1,0 +1,164 @@
+/**
+ * Connect-guide snippet builders (pure).
+ *
+ * URLs mirror the inbound mounts in `fmcp-server::mount`: streamable
+ * HTTP at `{base}/mcp` (union) and `{base}/mcp/{slug}` (per VMCP),
+ * legacy SSE at `{base}/mcp/sse` and `{base}/mcp/{slug}/sse`.
+ *
+ * Snippet shapes are verified against current client docs:
+ * - Claude Code: `claude mcp add --transport http <name> <url>
+ *   --header "Authorization: Bearer …"` (code.claude.com/docs/en/mcp).
+ *   SSE servers use `--transport http` too — the `/sse` URL selects
+ *   the legacy endpoint server-side.
+ * - Cursor: `~/.cursor/mcp.json` `mcpServers` entry with `url` +
+ *   `headers` and no `type` field (cursor.com/docs/mcp).
+ * - VS Code: `.vscode/mcp.json` `servers` entry with `"type": "http"`
+ *   + `url` + `headers` (code.visualstudio.com/docs/agents/reference/mcp-configuration).
+ * - Codex: `~/.codex/config.toml` `[mcp_servers.<name>]` with `url`
+ *   and `bearer_token_env_var` (developers.openai.com Codex docs) —
+ *   the token travels via env var, never literally in the snippet.
+ *
+ * Only the placeholder token is ever emitted; a real key is created
+ * per-user and pasted in by hand.
+ */
+export const TOKEN_PLACEHOLDER = "fmk_<your-virtual-key>";
+
+export interface ConnectSnippet {
+  id: string;
+  title: string;
+  code: string;
+}
+
+function trimBase(base: string): string {
+  return base.trim().replace(/\/+$/, "");
+}
+
+/**
+ * Resolve the public origin guides are built on: explicit override
+ * (trimmed, trailing `/` stripped) → `public_base_url` from
+ * `/api/me` → the page origin. `public_base_url` is an origin only;
+ * locale paths are appended by the snippet builders.
+ */
+export function resolveBaseUrl(
+  me: { public_base_url: string | null },
+  override: string,
+  origin: string,
+): string {
+  const trimmedOverride = trimBase(override);
+  if (trimmedOverride.length > 0) return trimmedOverride;
+  if (me.public_base_url !== null) {
+    const trimmed = trimBase(me.public_base_url);
+    if (trimmed.length > 0) return trimmed;
+  }
+  return trimBase(origin);
+}
+
+function claudeCode(name: string, url: string): string {
+  return `claude mcp add --transport http ${name} ${url} --header "Authorization: Bearer ${TOKEN_PLACEHOLDER}"`;
+}
+
+function cursorJson(name: string, url: string): string {
+  return JSON.stringify(
+    {
+      mcpServers: {
+        [name]: {
+          url,
+          headers: { Authorization: `Bearer ${TOKEN_PLACEHOLDER}` },
+        },
+      },
+    },
+    null,
+    2,
+  );
+}
+
+function vscodeJson(name: string, url: string): string {
+  return JSON.stringify(
+    {
+      servers: {
+        [name]: {
+          type: "http",
+          url,
+          headers: { Authorization: `Bearer ${TOKEN_PLACEHOLDER}` },
+        },
+      },
+    },
+    null,
+    2,
+  );
+}
+
+function codexToml(name: string, url: string): string {
+  return [
+    `# Set FMCP_TOKEN to your virtual key first (export FMCP_TOKEN=fmk_…)`,
+    `[mcp_servers.${name}]`,
+    `url = "${url}"`,
+    `bearer_token_env_var = "FMCP_TOKEN"`,
+  ].join("\n");
+}
+
+/**
+ * All connect snippets for `base` + one set per VMCP slug. Union
+ * (all servers the key is granted) first, then per-VMCP endpoints.
+ * SSE variants are Claude-Code-only: the other clients speak
+ * streamable HTTP natively, and their SSE entries would just repeat
+ * the URL shape with a different transport key.
+ */
+export function buildConnectSnippets(base: string, vmcpSlugs: string[]): ConnectSnippet[] {
+  const root = trimBase(base);
+  const snippets: ConnectSnippet[] = [
+    {
+      id: "claude-code",
+      title: "Claude Code — all granted servers",
+      code: claudeCode("fmcp", `${root}/mcp`),
+    },
+    {
+      id: "claude-code-sse",
+      title: "Claude Code — legacy SSE transport",
+      code: claudeCode("fmcp-sse", `${root}/mcp/sse`),
+    },
+    {
+      id: "cursor",
+      title: "Cursor — ~/.cursor/mcp.json",
+      code: cursorJson("fmcp", `${root}/mcp`),
+    },
+    {
+      id: "vscode",
+      title: "VS Code — .vscode/mcp.json",
+      code: vscodeJson("fmcp", `${root}/mcp`),
+    },
+    {
+      id: "codex",
+      title: "Codex — ~/.codex/config.toml",
+      code: codexToml("fmcp", `${root}/mcp`),
+    },
+  ];
+
+  for (const slug of vmcpSlugs) {
+    const name = `fmcp-${slug}`;
+    snippets.push(
+      {
+        id: `claude-code-${slug}`,
+        title: `Claude Code — virtual MCP “${slug}”`,
+        code: claudeCode(name, `${root}/mcp/${slug}`),
+      },
+      {
+        id: `claude-code-${slug}-sse`,
+        title: `Claude Code — virtual MCP “${slug}” (SSE)`,
+        code: claudeCode(`${name}-sse`, `${root}/mcp/${slug}/sse`),
+      },
+      {
+        id: `cursor-${slug}`,
+        title: `Cursor — virtual MCP “${slug}”`,
+        code: cursorJson(name, `${root}/mcp/${slug}`),
+      },
+      {
+        id: `codex-${slug}`,
+        title: `Codex — virtual MCP “${slug}”`,
+        code: codexToml(name, `${root}/mcp/${slug}`),
+      },
+    );
+  }
+
+  return snippets;
+}
