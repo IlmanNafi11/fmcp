@@ -79,7 +79,6 @@ impl std::fmt::Debug for PendingAuth {
     }
 }
 
-
 /// Constant-time byte equality (lengths are not secret here: both sides
 /// are sha256 hex digests).
 fn ct_eq(a: &str, b: &str) -> bool {
@@ -700,18 +699,35 @@ fn extract_query_param(url: &str, name: &str) -> Option<String> {
     None
 }
 
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
-            if let Ok(v) = u8::from_str_radix(hex, 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
+/// SEC-A1: validate a discovery-minted endpoint against the same policy
+/// registration validation enforces for configured URLs, and pin it to
+/// the operator-configured endpoint when one is set. Discovery runs
+/// inside rmcp from the (admin-configured, hence trusted-to-register)
+/// server URL, but the discovered `token_endpoint` /
+/// `authorization_endpoint` are server-controlled strings: without this
+/// check a malicious/compromised upstream could redirect the
+/// client_secret POST to an arbitrary global host. The connect-time
+/// guarded resolver still bounds every dialed address; this is the
+/// pre-secret policy + pin layer. Error strings are static (never echo
+/// the URL or any credential).
+fn validate_discovered_endpoint(
+    discovered: &str,
+    configured: Option<&str>,
+    allow_cidrs: &[(std::net::IpAddr, u8)],
+    what: &str,
+) -> Result<(), UpstreamError> {
+    fmcp_core::net::validate_endpoint_url(discovered, allow_cidrs).map_err(|reason| {
+        UpstreamError::Config(format!(
+            "oauth: discovered {what} endpoint rejected: {reason}"
+        ))
+    })?;
+    if let Some(cfg) = configured.map(str::trim).filter(|u| !u.is_empty()) {
+        let pinned = fmcp_core::net::url_origin(cfg);
+        let found = fmcp_core::net::url_origin(discovered);
+        if pinned != found {
+            return Err(UpstreamError::Config(format!(
+                "oauth: discovered {what} endpoint does not match configured endpoint"
+            )));
         }
     }
     Ok(())

@@ -128,7 +128,6 @@ pub async fn oauth_callback(
         .into_response())
 }
 
-
 #[cfg(test)]
 mod tests {
     use fmcp_core::net::percent_decode_form as percent_decode;

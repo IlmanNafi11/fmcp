@@ -688,4 +688,74 @@ mod tests {
             Some("2026-12-10T00:00:00Z".into())
         );
     }
+
+    /// Pre-0009 upgrade path (B4): a database written by the old schema
+    /// (with `token_prefix` holding a token-derived value) must migrate
+    /// without losing rows, and every existing row's display_id must be
+    /// backfilled from its UUID — never keep the token-derived value.
+    /// Migrations 0001–0008 are applied from the shipped files verbatim,
+    /// then a legacy row is inserted, then 0009 runs from its file.
+    #[tokio::test]
+    async fn migration_0009_backfills_display_id_on_existing_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.db");
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=rwc", db.display()))
+            .await
+            .unwrap();
+        for sql in [
+            include_str!("../migrations/0001_init.sql"),
+            include_str!("../migrations/0002_session_indexes.sql"),
+            include_str!("../migrations/0003_mcp_servers.sql"),
+            include_str!("../migrations/0004_oauth_credentials.sql"),
+            include_str!("../migrations/0005_catalog.sql"),
+            include_str!("../migrations/0006_virtual_mcp.sql"),
+            include_str!("../migrations/0007_virtual_keys.sql"),
+            include_str!("../migrations/0008_event_log.sql"),
+        ] {
+            sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+        }
+        // A pre-upgrade row: token_prefix holds 4 chars of token secret.
+        let legacy_id = "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d";
+        sqlx::query(
+            "INSERT INTO virtual_keys \
+             (id, name, token_hash, token_prefix, created_at) \
+             VALUES (?, 'legacy', 'hash-1', 'fmk_AbCd', '2026-01-01T00:00:00Z')",
+        )
+        .bind(legacy_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        // The shipped 0009 migration, verbatim.
+        sqlx::raw_sql(include_str!(
+            "../migrations/0009_virtual_key_display_id.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let repo = VirtualRepo::new(pool);
+        let keys = repo.list_keys().await.unwrap();
+        assert_eq!(keys.len(), 1, "existing row survives migration");
+        assert_eq!(
+            keys[0].display_id, "fmk_…9b1d",
+            "display_id backfilled from UUID, token-derived value gone"
+        );
+        let got = repo
+            .get_key(legacy_id)
+            .await
+            .unwrap()
+            .expect("row readable");
+        assert_eq!(got.name, "legacy");
+
+        // Fresh installs (all migrations via Store::open) agree with the
+        // backfill derivation, and the repo still creates keys.
+        let (_d2, repo2) = open_repo().await;
+        let (fresh, _token) = repo2
+            .create_key(&NewKey {
+                name: "fresh".into(),
+                expires_at: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(fresh.display_id, format!("fmk_…{}", &fresh.id[..4]));
+    }
 }

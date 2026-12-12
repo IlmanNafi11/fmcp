@@ -293,7 +293,15 @@ mod tests {
             ("2001:db8::1", false), // documentation
             ("2001:db9::1", true),
             ("2606:4700:4700::1111", true),
-            ("::ffff:10.0.0.5", false), // v4-mapped private
+            ("2002:a9fe:a9fe::1", false), // 6to4 embedding 169.254.169.254
+            ("2002:0801:0203::1", false), // 6to4 (any embedded v4 rejects)
+            ("64:ff9b::a9fe:a9fe", false), // NAT64 well-known embedding link-local
+            ("64:ff9b:1::a00:1", false),  // NAT64 local-use embedding 10.0.0.1
+            ("2001::1", false),           // Teredo 2001::/32
+            ("2001:20::1", false),        // ORCHIDv2 low edge
+            ("2001:2f:ffff::1", false),   // ORCHIDv2 high edge (/28)
+            ("2001:30::1", true),         // just above ORCHIDv2 /28
+            ("::ffff:10.0.0.5", false),   // v4-mapped private
             ("::ffff:93.184.216.34", true),
         ];
         for (ip, want) in cases {
@@ -342,5 +350,63 @@ mod tests {
         assert!(host_of_url("").is_none());
         assert!(host_of_url("https://").is_none());
         assert!(host_of_url("no-scheme").is_none());
+    }
+
+    #[test]
+    fn validate_endpoint_url_policy() {
+        let v4 = |s: &str| s.parse::<IpAddr>().unwrap();
+        let lan: &[(IpAddr, u8)] = &[(v4("192.168.0.0"), 16)];
+        // https + global host: ok
+        assert!(validate_endpoint_url("https://idp.example.com/token", &[]).is_ok());
+        // https + private literal: rejected (metadata included)
+        assert!(validate_endpoint_url("https://169.254.169.254/token", &[]).is_err());
+        assert!(validate_endpoint_url("https://10.0.0.5/token", &[]).is_err());
+        // https + private literal inside allowlist: ok
+        assert!(validate_endpoint_url("https://192.168.1.9/token", lan).is_ok());
+        // plain http non-loopback global name: rejected (needs https)
+        assert!(validate_endpoint_url("http://idp.example.com/token", &[]).is_err());
+        // plain http loopback (name and literal): ok
+        assert!(validate_endpoint_url("http://localhost:9999/token", &[]).is_ok());
+        assert!(validate_endpoint_url("http://127.0.0.1:9999/token", &[]).is_ok());
+        // plain http to allowlisted literal: ok
+        assert!(validate_endpoint_url("http://192.168.1.9/token", lan).is_ok());
+        // non-http(s) scheme: rejected
+        assert!(validate_endpoint_url("ftp://idp.example.com/token", &[]).is_err());
+        assert!(validate_endpoint_url("idp.example.com/token", &[]).is_err());
+        // whitespace/case tricks do not bypass the scheme check
+        assert!(validate_endpoint_url("  HTTP://idp.example.com/token", &[]).is_err());
+        assert!(validate_endpoint_url("Http://127.0.0.1/token", &[]).is_ok());
+        // NAT64 literal embedding metadata: rejected via is_global_ip
+        assert!(validate_endpoint_url("https://[64:ff9b::a9fe:a9fe]/token", &[]).is_err());
+    }
+
+    #[test]
+    fn url_origin_normalizes_scheme_and_authority() {
+        assert_eq!(
+            url_origin("HTTPS://IdP.Example.COM:8443/token?x=1").as_deref(),
+            Some("https://idp.example.com:8443")
+        );
+        assert_eq!(
+            url_origin("https://example.com").as_deref(),
+            Some("https://example.com")
+        );
+        assert!(url_origin("example.com/token").is_none());
+        assert!(url_origin("https:///token").is_none());
+    }
+
+    #[test]
+    fn percent_decode_form_handles_escapes_edge_cases() {
+        assert_eq!(percent_decode_form("a%2Fb%3Dc%2Bd+e"), "a/b=c+d e");
+        assert_eq!(percent_decode_form("%20spaced%20"), " spaced ");
+        assert_eq!(percent_decode_form("plain"), "plain");
+        assert_eq!(percent_decode_form(""), "");
+        // Trailing/invalid escapes pass through literally.
+        assert_eq!(percent_decode_form("100%"), "100%");
+        assert_eq!(percent_decode_form("%zz"), "%zz");
+        assert_eq!(percent_decode_form("%2"), "%2");
+        assert_eq!(percent_decode_form("a%"), "a%");
+        // Multi-byte UTF-8 sequence decodes; invalid bytes are lossy.
+        assert_eq!(percent_decode_form("%C3%A9"), "é");
+        assert_eq!(percent_decode_form("%FF"), "\u{FFFD}");
     }
 }

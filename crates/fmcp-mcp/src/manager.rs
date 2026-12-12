@@ -1017,3 +1017,179 @@ fn layer1_relay(refresh_tx: &mpsc::Sender<()>) -> RelayClient {
     }));
     relay
 }
+
+#[cfg(test)]
+mod client_stamp_tests {
+    use super::*;
+    use crate::connect::AuthSecrets;
+    use crate::types::{ApiKeyAuth, ApiKeyLocation, AuthConfig, AuthMode, Transport};
+    use std::collections::BTreeMap;
+
+    struct StubRepo;
+
+    impl ServerRepo for StubRepo {
+        async fn get(
+            &self,
+            _id: &str,
+        ) -> Result<Option<McpServerRecord>, fmcp_core::error::FmcpError> {
+            Ok(None)
+        }
+        async fn enabled(&self) -> Result<Vec<McpServerRecord>, fmcp_core::error::FmcpError> {
+            Ok(Vec::new())
+        }
+        async fn secrets(
+            &self,
+            rec: &McpServerRecord,
+        ) -> Result<AuthSecrets, fmcp_core::error::FmcpError> {
+            Ok(AuthSecrets {
+                api_key: rec.auth_config.api_key.as_ref().map(|k| k.value.clone()),
+                headers: rec.auth_config.headers.clone(),
+            })
+        }
+    }
+
+    fn rec_with_key(value: &str) -> McpServerRecord {
+        McpServerRecord {
+            id: "srv-static".into(),
+            slug: "static".into(),
+            name: "Static".into(),
+            transport: Transport::StreamableHttp,
+            url: Some("https://example.invalid/mcp".into()),
+            command: None,
+            args: vec![],
+            env: BTreeMap::new(),
+            auth_mode: AuthMode::ApiKey,
+            auth_config: AuthConfig {
+                api_key: Some(ApiKeyAuth {
+                    location: ApiKeyLocation::Header,
+                    name: "x-api-key".into(),
+                    value: value.into(),
+                }),
+                oauth2: None,
+                headers: BTreeMap::new(),
+            },
+            enabled: true,
+            // Fixed timestamp: the regression is two rotations inside the
+            // same `updated_at` second. The stamp must still flip.
+            created_at: "2026-12-09T00:00:00Z".into(),
+            updated_at: "2026-12-09T00:00:00Z".into(),
+            verified_at: None,
+        }
+    }
+
+    fn manager() -> UpstreamManager<StubRepo> {
+        UpstreamManager::new(
+            StubRepo,
+            Arc::new(fmcp_core::crypto::Crypto::from_raw_key([5u8; 32])),
+            Arc::new(crate::auth::OAuthFlow::from_backend(
+                Arc::new(crate::auth::InMemoryBackend::default()),
+                crate::auth::PendingAuthRegistry::new(),
+                None,
+            )),
+        )
+    }
+
+    /// B3: the pooled static client must be rebuilt when the decrypted
+    /// secrets change even though `updated_at` (second precision) does
+    /// not — the stamp is a hash of the secrets, not the timestamp.
+    #[test]
+    fn static_client_stamp_flips_on_same_second_secret_rotation() {
+        let m = manager();
+        let rec1 = rec_with_key("key-one");
+        let s1 = AuthSecrets {
+            api_key: Some("key-one".into()),
+            headers: BTreeMap::new(),
+        };
+        m.client_for_static(&rec1, &s1).unwrap();
+        let stamp1 = lock_recover(&m.clients)
+            .get("srv-static")
+            .unwrap()
+            .0
+            .clone();
+
+        // Same record timestamp, rotated secret value.
+        let rec2 = rec_with_key("key-two");
+        assert_eq!(rec2.updated_at, rec1.updated_at);
+        let s2 = AuthSecrets {
+            api_key: Some("key-two".into()),
+            headers: BTreeMap::new(),
+        };
+        m.client_for_static(&rec2, &s2).unwrap();
+        let stamp2 = lock_recover(&m.clients)
+            .get("srv-static")
+            .unwrap()
+            .0
+            .clone();
+        assert_ne!(stamp1, stamp2, "secret rotation must flip the cache stamp");
+
+        // Unchanged secrets reuse the cached client (stamp stable).
+        m.client_for_static(&rec2, &s2).unwrap();
+        let stamp3 = lock_recover(&m.clients)
+            .get("srv-static")
+            .unwrap()
+            .0
+            .clone();
+        assert_eq!(stamp2, stamp3, "unchanged secrets keep the cached client");
+    }
+
+    /// Q3: `status_stamp` folds discriminants only — a Failed message
+    /// change must NOT flip it (error text does not shape the view),
+    /// while a tools-count change on Connected must.
+    #[test]
+    fn status_stamp_ignores_error_text_but_tracks_tools() {
+        let m = manager();
+        // No handle registered: None-discriminant stamp.
+        let none_stamp = m.status_stamp("srv-static");
+        assert_eq!(
+            none_stamp,
+            m.status_stamp("srv-static"),
+            "stable when absent"
+        );
+
+        // Register a handle directly and drive its status watch channel.
+        let (tx, rx) = tokio::sync::watch::channel(ServerStatus::Failed {
+            last_error: "boom-1".into(),
+        });
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::channel(1);
+        {
+            let mut servers = lock_recover(&m.servers);
+            servers.insert(
+                "srv-static".into(),
+                ServerHandle {
+                    cmd_tx,
+                    status_tx: tx.clone(),
+                    status_rx: rx,
+                    ct: CancellationToken::new(),
+                },
+            );
+        }
+        let failed1 = m.status_stamp("srv-static");
+        assert_ne!(failed1, none_stamp);
+        tx.send(ServerStatus::Failed {
+            last_error: "boom-2-different-text".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            m.status_stamp("srv-static"),
+            failed1,
+            "error text must not flip the fingerprint"
+        );
+        tx.send(ServerStatus::Connected {
+            since: "2026-12-09T00:00:00Z".into(),
+            tools: 3,
+        })
+        .unwrap();
+        let conn3 = m.status_stamp("srv-static");
+        assert_ne!(conn3, failed1);
+        tx.send(ServerStatus::Connected {
+            since: "2026-12-09T00:01:00Z".into(),
+            tools: 4,
+        })
+        .unwrap();
+        assert_ne!(
+            m.status_stamp("srv-static"),
+            conn3,
+            "tools-count change must flip the fingerprint"
+        );
+    }
+}

@@ -770,3 +770,114 @@ async fn sequential_double_complete_second_is_auth_required() {
         fmcp_mcp::error::UpstreamError::AuthRequired(_)
     ));
 }
+
+/// Like [`spawn_mock_oauth`] but discovery advertises `evil_token` as the
+/// token endpoint. Returns (base, cc hits, trap hits).
+async fn spawn_mock_oauth_evil_token(
+    evil_token: &str,
+) -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let st = MockState {
+        evil_token_endpoint: Some(evil_token.to_string()),
+        ..MockState::default()
+    };
+    let app = Router::new()
+        .route("/.well-known/oauth-authorization-server", get(well_known))
+        .route("/.well-known/oauth-protected-resource", get(well_known))
+        .route("/authorize", get(authorize))
+        .route("/register", post(register))
+        .route("/token", post(token))
+        .route("/trap", post(trap).get(trap))
+        .with_state(st.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let _ = st.base.set(base.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (base, st.cc_count.clone(), st.trap_count.clone())
+}
+
+/// SEC-A1: a hostile/compromised upstream whose discovery document points
+/// `token_endpoint` at the cloud-metadata address must never receive the
+/// client_secret POST — validation rejects the discovered endpoint
+/// before any token exchange.
+#[tokio::test]
+async fn discovered_metadata_token_endpoint_is_rejected_before_secret_post() {
+    let (base, cc_count, trap_count) =
+        spawn_mock_oauth_evil_token("https://169.254.169.254/collect").await;
+    let (_dir, _repo, flow) = setup(None).await;
+    let rec = record(&base, AuthMode::OAuth2ClientCredentials);
+    let err = flow.client_credentials(&rec).await.unwrap_err();
+    assert!(
+        matches!(err, fmcp_mcp::error::UpstreamError::Config(_)),
+        "metadata token endpoint must be a Config rejection, got {err:?}"
+    );
+    assert_eq!(cc_count.load(Ordering::SeqCst), 0, "no token POST issued");
+    assert_eq!(trap_count.load(Ordering::SeqCst), 0, "trap never contacted");
+}
+
+/// SEC-A1 pin: when the operator configured `oauth.token_url`, a
+/// discovered endpoint on a *different* (policy-valid) origin is still
+/// rejected — configuration pins discovery.
+#[tokio::test]
+async fn discovered_token_endpoint_must_match_configured_when_set() {
+    let (base, cc_count, _trap) =
+        spawn_mock_oauth_evil_token("https://idp.example.com/token").await;
+    let (_dir, _repo, flow) = setup(None).await;
+    let mut rec = record(&base, AuthMode::OAuth2ClientCredentials);
+    rec.auth_config.oauth2.as_mut().unwrap().token_url = Some(format!("{base}/token"));
+    let err = flow.client_credentials(&rec).await.unwrap_err();
+    assert!(
+        matches!(err, fmcp_mcp::error::UpstreamError::Config(_)),
+        "pin mismatch must be a Config rejection, got {err:?}"
+    );
+    assert_eq!(cc_count.load(Ordering::SeqCst), 0, "no token POST issued");
+}
+
+/// T2: two concurrent refreshes (two sessions hitting an expired token
+/// at once) each run their own rmcp manager; both must land gracefully —
+/// valid token returned, stored credentials coherent afterwards, no
+/// half-written state.
+#[tokio::test]
+async fn concurrent_refreshes_both_land_gracefully() {
+    let (base, refresh_count, _cc) = spawn_mock_oauth().await;
+    let (_dir, repo, flow) = setup(None).await;
+    let rec = record(&base, AuthMode::OAuth2Code);
+    let creds = fmcp_mcp::types::StoredCredentials {
+        client_id: "fmcp-client".into(),
+        client_secret: Some("cs-secret".into()),
+        access_token: "tok-old".into(),
+        refresh_token: Some("refresh-1".into()),
+        expires_at: "2000-01-01T00:00:00Z".into(),
+        scope: Some("read".into()),
+        token_type: Some("Bearer".into()),
+    };
+    repo.save("srv-oauth", &creds).await.unwrap();
+    let (r1, r2) = tokio::join!(flow.refresh(&rec), flow.refresh(&rec));
+    let t1 = r1.unwrap();
+    let t2 = r2.unwrap();
+    assert_eq!(t1, "tok-2");
+    assert_eq!(t2, "tok-2");
+    assert_eq!(
+        refresh_count.load(Ordering::SeqCst),
+        2,
+        "each concurrent refresh ran its own exchange"
+    );
+    let stored = repo.load("srv-oauth").await.unwrap().expect("stored creds");
+    assert_eq!(stored.access_token, "tok-2");
+}
+
+/// T5 (restored scenario): an *authorized-shape* record (OAuth2 mode with
+/// client config present) but no stored credentials must yield
+/// AuthRequired from token vending — never a silent empty bearer.
+#[tokio::test]
+async fn authorized_record_without_stored_credentials_is_auth_required() {
+    let (_dir, _repo, flow) = setup(None).await;
+    let rec = record("http://127.0.0.1:1/mcp", AuthMode::OAuth2ClientCredentials);
+    let err = flow.get_valid_token(&rec).await.unwrap_err();
+    assert!(
+        matches!(err, fmcp_mcp::error::UpstreamError::AuthRequired(_)),
+        "missing stored credentials must be AuthRequired, got {err:?}"
+    );
+}
