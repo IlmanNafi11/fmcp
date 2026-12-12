@@ -41,8 +41,14 @@ export function App() {
   if (isPending) return null;
 
   if (isError || !me) {
-    const next = encodeURIComponent(location.pathname + location.search);
-    return <Navigate to={`/login?next=${next}`} replace />;
+    // A stale `next` pointing back at /login (older builds bounced from
+    // the login page) must not round-trip: normalize it to home.
+    const here = location.pathname + location.search;
+    const next =
+      location.pathname === "/login" || here.startsWith("/login?")
+        ? "/"
+        : here;
+    return <Navigate to={`/login?next=${encodeURIComponent(next)}`} replace />;
   }
 
   return (

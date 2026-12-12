@@ -32,7 +32,13 @@ export function Login() {
       await queryClient.invalidateQueries({ queryKey: ME_QUERY_KEY });
       // `next` may be an absolute path like /workspace/servers; strip
       // the router basename so react-router resolves it relatively.
-      const target = next.startsWith("/workspace") ? next.slice("/workspace".length) || "/" : next;
+      // Targets pointing back at /login (stale bookmarks from the old
+      // bounce loop) normalize to home so login cannot re-enter itself.
+      const stripped = next.startsWith("/workspace")
+        ? next.slice("/workspace".length) || "/"
+        : next;
+      const target =
+        stripped === "/login" || stripped.startsWith("/login?") ? "/" : stripped;
       navigate(target, { replace: true });
     } catch (err) {
       if (err instanceof ApiClientError) {
