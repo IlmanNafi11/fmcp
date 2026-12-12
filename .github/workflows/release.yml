@@ -86,18 +86,13 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: ui/package-lock.json
-      - name: Install cross linker (aarch64)
-        if: matrix.target == 'aarch64-unknown-linux-musl'
-        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: Install musl C toolchain (ring/cc-rs)
+        run: sudo apt-get update && sudo apt-get install -y musl-dev musl-tools
       - name: Build UI (embedded into the binary)
         working-directory: ui
         run: npm ci && npm run build
       - name: Build release binary (musl, embedded UI)
-        run: |
-          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
-            echo 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc' >> "$GITHUB_ENV"
-          fi
-          cargo build --release -p fmcp --features embed-ui --target ${{ matrix.target }}
+        run: cargo build --release -p fmcp --features embed-ui --target ${{ matrix.target }}
       - name: Stage artifact (<100 MB, checksums attached)
         run: |
           mkdir -p dist

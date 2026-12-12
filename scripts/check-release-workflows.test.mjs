@@ -33,6 +33,7 @@ const GOOD = {
     "      - uses: actions/setup-node@v4.2.0",
     "      - run: npm ci",
     "      - run: cargo build --features embed-ui",
+    "      - run: sudo apt-get install -y musl-dev musl-tools",
     "      - run: sha256sum binaries-x86_64-unknown-linux-musl",
     "      - run: echo binaries-${{ matrix.target }} x86_64-unknown-linux-musl aarch64-unknown-linux-musl",
     "      - name: Publish release",
@@ -131,4 +132,16 @@ test("fails loudly when a required file is missing", () => {
   });
   assert.equal(status, 1);
   assert.match(out, /missing file: docker\/entrypoint\.sh/);
+});
+
+test("fails when the musl C toolchain is removed from release.yml", () => {
+  const { status, out } = runGuard((f) => {
+    f[".github/workflows/release.yml"] = f[".github/workflows/release.yml"].replace(
+      "musl-dev musl-tools",
+      "gcc-aarch64-linux-gnu",
+    );
+  });
+  assert.equal(status, 1);
+  assert.match(out, /must install the musl C toolchain/);
+  assert.match(out, /must not use the glibc aarch64 cross gcc/);
 });

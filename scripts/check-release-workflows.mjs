@@ -66,6 +66,12 @@ for (const gate of ["npm run check:fast", "npm run check:task"]) {
 check(release.includes("embed-ui"), "release.yml: binaries must embed the UI (--features embed-ui)");
 check(release.includes("setup-node") && release.includes("npm ci"),
   "release.yml: must build the UI with npm ci before embedding");
+// C dependencies (ring via cc-rs) need the native musl compiler on the
+// per-arch runner; a glibc cross gcc does not satisfy cc-rs's lookup.
+check(release.includes("musl-dev") && release.includes("musl-tools"),
+  "release.yml: must install the musl C toolchain (musl-dev/musl-tools) for ring/cc-rs");
+check(!release.includes("gcc-aarch64-linux-gnu"),
+  "release.yml: must not use the glibc aarch64 cross gcc for musl targets");
 
 // docker.yml — GHCR publish: beta from staging; stable + version from main/tag.
 check(dl.includes("branches: [staging, main]"), "docker.yml: must trigger on push to staging (beta) and main (stable)");

@@ -480,8 +480,11 @@ async fn tools_served_from_cache_while_down() {
 
     up.stop();
     mgr.reconnect_now("srv-1").await.expect("reconnect request");
+    // One connect attempt against the dead upstream can spend the
+    // transport's 10 s timeout; the wait must span more than one
+    // attempt or loaded CI runners flake here.
     assert!(
-        wait_for(Duration::from_secs(10), || {
+        wait_for(Duration::from_secs(25), || {
             matches!(mgr.status("srv-1"), Some(ServerStatus::Reconnecting { .. }))
         })
         .await
