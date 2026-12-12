@@ -44,12 +44,12 @@ jobs:
             type=raw,value=beta,enable=${{ github.ref_name == 'staging' }}
             type=raw,value=stable,enable=${{ github.ref_type == 'tag' || github.ref_name == 'main' }}
             type=semver,pattern={{version}}
-      - name: Build and push (x86_64; Dockerfile targets musl x86_64)
+      - name: "Build and push (multi-arch manifest: linux/amd64 + linux/arm64)"
         uses: docker/build-push-action@67a2d409c0a876cbe6b11854e3e25193efe4e62d # v6.12.0
         with:
           context: .
           file: ./Dockerfile
-          platforms: linux/amd64
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

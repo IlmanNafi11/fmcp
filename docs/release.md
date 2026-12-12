@@ -12,6 +12,14 @@ Pipelines: `.github/workflows/release.yml` (binaries + GitHub Release) and
 `npm run check:fast` and `npm run check:task` before packaging; binaries embed
 the UI (`--features embed-ui`, built with `npm ci`).
 
+Docker tags (`:beta`, `:stable`, `:vX.Y.Z`) are **multi-arch manifests**
+(`linux/amd64` + `linux/arm64`): `docker pull`/`docker run` resolve the
+right image for the host architecture automatically — no per-arch tag to
+pick. The Dockerfile derives its musl target from BuildKit's `TARGETARCH`
+(amd64 → `x86_64-unknown-linux-musl`, arm64 → `aarch64-unknown-linux-musl`);
+local single-arch builds can pin it with
+`--build-arg FMCP_TARGET=<target-triple>`.
+
 ## Cutting a stable release
 
 1. Merge `staging` into `main` (or push the release commit to `main`).

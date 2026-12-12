@@ -85,6 +85,10 @@ check(docker.includes("type=raw,value=stable,enable=${{ github.ref_type == 'tag'
   "docker.yml: main push / v* tag must tag image 'stable'");
 check(docker.includes("type=semver,pattern={{version}}"),
   "docker.yml: v* tag must also tag the image with the version");
+// Multi-arch manifest: beta/stable tags must resolve on amd64 AND arm64 hosts.
+check(docker.includes("linux/amd64"), "docker.yml: must publish linux/amd64 (multi-arch manifest)");
+check(docker.includes("linux/arm64"), "docker.yml: must publish linux/arm64 (multi-arch manifest)");
+check(!docker.includes("Dockerfile targets musl x86_64"), "docker.yml: stale single-arch comment — remove the x86_64-only note");
 
 // docs/release.md — the runbook T29 acceptance names.
 for (const needle of ["staging", "beta", "stable", "vX.Y.Z", "GHCR", "breaking"]) {
@@ -104,6 +108,8 @@ check(dfl.includes("USER fmcp"), "Dockerfile: must run as the unprivileged fmcp 
 check(dockerfile.includes("HEALTHCHECK"), "Dockerfile: must define a HEALTHCHECK");
 check(dockerfile.includes("/fmcp health --url http://127.0.0.1:8080"), "Dockerfile: HEALTHCHECK must probe the service health command on 8080");
 check(dockerfile.includes("embed-ui"), "Dockerfile: image binary must embed the UI (--features embed-ui)");
+check(dockerfile.includes("TARGETARCH"), "Dockerfile: must derive musl target from TARGETARCH (multi-arch)");
+check(!dfl.some((l) => l.includes("--target x86_64-unknown-linux-musl")), "Dockerfile: must not hardcode the x86_64 musl target");
 check(entrypoint.includes("chown -R --no-dereference fmcp:fmcp"), "docker/entrypoint.sh: upgrade chown must stay --no-dereference (symlink-safe)");
 check(entrypoint.includes('exec su fmcp'), "docker/entrypoint.sh: root start must drop privileges via su before exec");
 check(entrypoint.includes('exec "$@"'), "docker/entrypoint.sh: non-root start must exec the CMD directly");
