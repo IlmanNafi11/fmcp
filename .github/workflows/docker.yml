@@ -84,8 +84,10 @@ jobs:
       matrix:
         include:
           - platform: linux/amd64
+            arch: amd64
             runner: ubuntu-latest
           - platform: linux/arm64
+            arch: arm64
             runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -120,9 +122,11 @@ jobs:
         run: |
           mkdir -p "${{ runner.temp }}/digests"
           touch "${{ runner.temp }}/digests/${{ steps.build.outputs.digest }}"
+      # matrix.arch, not matrix.platform: artifact names reject '/' (and a
+      # platform value would name this digests-linux/amd64 and fail).
       - uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
         with:
-          name: digests-${{ matrix.platform }}
+          name: digests-${{ matrix.arch }}
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
           retention-days: 1

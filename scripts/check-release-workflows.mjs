@@ -117,6 +117,10 @@ check(!code(docker).includes("setup-qemu-action"), "docker.yml: must not use QEM
 check(docker.includes("push-by-digest=true"), "docker.yml: per-arch builds must push by digest; only the merge moves tags");
 check(docker.includes("imagetools create"), "docker.yml: must merge with 'docker buildx imagetools create' (keeps provenance/SBOM)");
 check(!code(docker).includes("docker manifest"), "docker.yml: must not use 'docker manifest create' (drops attestations)");
+// Artifact names reject '/': naming the digest artifact from
+// matrix.platform (linux/arm64) fails the upload after a green build.
+check(!code(docker).includes("digests-${{ matrix.platform }}"),
+  "docker.yml: digest artifact name must not use matrix.platform (contains '/')");
 check(/\btimeout-minutes:/.test(docker), "docker.yml: jobs must bound wall-clock time with timeout-minutes");
 
 // docs/release.md — the runbook T29 acceptance names.
