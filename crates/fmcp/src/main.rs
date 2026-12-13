@@ -91,6 +91,14 @@ async fn serve(config_path: Option<&std::path::Path>) -> Result<(), FmcpError> {
     );
     fmcp_server::boot::run_boot(&state).await?;
 
+    // Supervisors were spawned by `run_boot` under the manager's own
+    // root token; `serve` owns the process lifecycle, so on shutdown
+    // signal we cancel that root via the manager handle below BEFORE
+    // returning — otherwise supervisor tasks (and their stdio child
+    // processes) would outlive `main` and be SIGKILLed mid-write by
+    // whoever stops the process.
+    let shutdown_ct = state.upstreams.root_token();
+
     let listener = tokio::net::TcpListener::bind(cfg.http_listen)
         .await
         .map_err(|e| FmcpError::Config(format!("cannot bind {}: {e}", cfg.http_listen)))?;
@@ -111,6 +119,7 @@ async fn serve(config_path: Option<&std::path::Path>) -> Result<(), FmcpError> {
     .with_graceful_shutdown(shutdown_signal())
     .await
     .map_err(|e| FmcpError::Internal(format!("http server failed: {e}")))?;
+    shutdown_ct.cancel();
     tracing::info!("server stopped");
     Ok(())
 }

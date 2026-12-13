@@ -1197,3 +1197,131 @@ async fn oauth_401_connect_refreshes_once_and_retries() {
         "exactly one refresh on the 401 path"
     );
 }
+
+// --- issue 2 regressions ---------------------------------------------------
+
+/// Sink whose `append` blocks for a long time (wedged SQLite / hung pool).
+/// Before the fix, `emit` awaited it unboundedly inside the supervisor's
+/// `select!` arms, freezing the loop: health pings, reconnect commands
+/// and cancellation were all starved behind event writes.
+struct SlowSink {
+    calls: Arc<AtomicUsize>,
+    entered: Arc<AtomicUsize>,
+}
+
+impl EventSink for SlowSink {
+    fn append(
+        &self,
+        _event: NewEvent,
+    ) -> Pin<Box<dyn Future<Output = Result<(), fmcp_core::error::FmcpError>> + Send + '_>> {
+        let calls = self.calls.clone();
+        let entered = self.entered.clone();
+        Box::pin(async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            entered.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn slow_event_sink_does_not_freeze_supervisor() {
+    let up = ToggleUpstream::start().await;
+    let sink = SlowSink {
+        calls: Arc::new(AtomicUsize::new(0)),
+        entered: Arc::new(AtomicUsize::new(0)),
+    };
+    let calls = sink.calls.clone();
+    let mgr = Arc::new(
+        UpstreamManager::new(MemRepo::with(record(up.url.clone())), crypto(), oauth())
+            .with_event_sink(Arc::new(sink))
+            .with_health_interval(Duration::from_millis(200)),
+    );
+    let ct = CancellationToken::new();
+    mgr.start_all(ct).await;
+
+    // The connected event blocks in the sink; the 5 s emit bound drops it
+    // and the loop must still reach Connected well within budget. Without
+    // the bound this waits the full 30 s sink sleep (and times out here).
+    assert!(
+        wait_for(Duration::from_secs(15), || {
+            matches!(mgr.status("srv-1"), Some(ServerStatus::Connected { .. }))
+        })
+        .await,
+        "supervisor froze behind slow sink: status={:?} sink_calls={}",
+        mgr.status("srv-1"),
+        calls.load(Ordering::SeqCst)
+    );
+
+    // And the loop keeps answering: reconnect_now must complete (it waits
+    // on the watch loop's command arm, starved by a frozen emit).
+    up.stop();
+    let reconnect = tokio::spawn(async move { mgr.reconnect_now("srv-1").await });
+    match tokio::time::timeout(Duration::from_secs(10), reconnect).await {
+        Ok(Ok(Ok(()))) => {}
+        other => panic!("reconnect_now starved/frozen behind sink: {other:?}"),
+    }
+}
+
+/// Cancelling the manager root token (the binary's shutdown path) must
+/// stop the supervisor loop: its status stops being Connected and the
+/// task exits (observable via the retained JoinHandle → Failed).
+#[tokio::test]
+async fn root_token_cancel_stops_supervisor_and_reports_failed() {
+    let up = ToggleUpstream::start().await;
+    let mgr = UpstreamManager::new(MemRepo::with(record(up.url.clone())), crypto(), oauth());
+    // Production shape: boot spawns under the manager root token (see
+    // fmcp-server::boot) and `serve` cancels that root on shutdown.
+    mgr.start_all(mgr.root_token()).await;
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            matches!(mgr.status("srv-1"), Some(ServerStatus::Connected { .. }))
+        })
+        .await,
+        "never connected: {:?}",
+        mgr.status("srv-1")
+    );
+
+    mgr.root_token().cancel();
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            matches!(mgr.status("srv-1"), Some(ServerStatus::Failed { .. }))
+        })
+        .await,
+        "dead supervisor must read Failed, not frozen Connected: {:?}",
+        mgr.status("srv-1")
+    );
+}
+
+/// `apply_change(Disabled)` must stop the supervisor: after teardown the
+/// server reports Disabled (not a frozen Connected), and its stdio/
+/// transport children are cancelled via the supervisor token.
+#[tokio::test]
+async fn disable_teardown_reports_disabled_not_frozen() {
+    let up = ToggleUpstream::start().await;
+    let mut rec = record(up.url.clone());
+    let repo = MemRepo::with(rec.clone());
+    let mgr = UpstreamManager::new(repo.clone(), crypto(), oauth());
+    let ct = CancellationToken::new();
+    mgr.start_all(ct).await;
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            matches!(mgr.status("srv-1"), Some(ServerStatus::Connected { .. }))
+        })
+        .await,
+        "never connected: {:?}",
+        mgr.status("srv-1")
+    );
+
+    // Persist the disabled record, then notify (the REST handler contract).
+    rec.enabled = false;
+    *repo.rec.lock().expect("repo lock") = Some(rec);
+    mgr.apply_change("srv-1", Change::Disabled).await.unwrap();
+
+    assert_eq!(
+        mgr.status("srv-1"),
+        None,
+        "disabled server has no live handle (read model falls back to Disabled)"
+    );
+}
