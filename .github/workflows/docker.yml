@@ -34,8 +34,11 @@ concurrency:
   # next release behind it.
   cancel-in-progress: true
 
+# Hard-coded lowercase on purpose: github.repository preserves the owner's
+# casing (IlmanNafi11), and OCI image references must be lowercase — the
+# by-digest push otherwise fails to parse the ref after a full build.
 env:
-  REGISTRY_IMAGE: ghcr.io/${{ github.repository }}
+  REGISTRY_IMAGE: ghcr.io/ilmannafi11/fmcp
 
 jobs:
   # PRs get a build-only check (no GHCR login, no push) so a broken
