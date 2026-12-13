@@ -106,6 +106,25 @@ describe("buildConnectSnippets", () => {
     assert.match(code, /bearer_token_env_var = "FMCP_TOKEN"/);
   });
 
+  test("Claude Code snippet shell-quotes name and URL (hostile base cannot inject)", () => {
+    // /ship Low: `claude mcp add` interpolates into a shell command an
+    // admin copy-pastes — a base with spaces/`;`/`$()` must stay one
+    // single-quoted word, embedded `'` escaped as '\''.
+    const hostile = buildConnectSnippets("https://x.example.com/a b;$(touch pwn)", []);
+    const code = hostile.find((s) => s.id === "claude-code")!.code;
+    assert.ok(
+      code.includes("'https://x.example.com/a b;$(touch pwn)/mcp'"),
+      `url must be one shell-quoted word: ${code}`,
+    );
+    assert.ok(code.includes("'fmcp'"), `name must be shell-quoted: ${code}`);
+    const quote = buildConnectSnippets("https://x.example.com/it's", []);
+    const quoted = quote.find((s) => s.id === "claude-code")!.code;
+    assert.ok(
+      quoted.includes("'https://x.example.com/it'\\''s/mcp'"),
+      `embedded quote must use the '\\'' idiom: ${quoted}`,
+    );
+  });
+
   test("Codex TOML escapes quotes/backslashes in a hostile base URL", () => {
     // A base carrying `"` or `\` (hand-typed override) must not break
     // out of the TOML basic string and inject extra keys.

@@ -32,6 +32,14 @@ describe("safeNextTarget", () => {
     assert.equal(safeNextTarget("\\\\evil.com"), "/");
   });
 
+  test("protocol-relative AFTER the basename strip falls home", () => {
+    // /ship Low: the raw pre-check sees "/workspace//evil.com" (passes),
+    // the strip then yields "//evil.com" — re-validation must catch it.
+    assert.equal(safeNextTarget("/workspace//evil.com"), "/");
+    assert.equal(safeNextTarget("/workspace/\\evil.com"), "/");
+    assert.equal(safeNextTarget("/workspace/servers"), "/servers");
+  });
+
   test("scheme and relative values fall home", () => {
     assert.equal(safeNextTarget("javascript:alert(1)"), "/");
     assert.equal(safeNextTarget("https://evil.com"), "/");

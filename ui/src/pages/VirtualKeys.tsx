@@ -119,6 +119,11 @@ export function VirtualKeys() {
     id: vmcp.id,
     slug: vmcp.slug,
     name: vmcp.name,
+    // Member servers from the VMCP's stored rules: the grants scope
+    // dropdown must offer a member even when its tools are all
+    // rule-excluded (preview empty), where preview-derived options
+    // would silently drop it.
+    memberServerIds: [...new Set(vmcp.tools.map((rule) => rule.server_id))],
   }));
 
   async function onCreate(e: React.FormEvent) {

@@ -5,38 +5,11 @@ import {
   groupsToGrantInputs,
   groupsToVmcpInputs,
   isExactToolName,
-  isRevokedKey,
   keyStatusLabel,
   rulesToGroups,
-  toGrantInput,
-  toGrantsInput,
   toVmcpInput,
-  toVmcpToolsInput,
-  type GrantRow,
   type StoredGrant,
-  type VmcpRuleRow,
 } from "./virtual.ts";
-
-/** Shared fixtures: one server row + one vmcp rule row factory. */
-
-function grantRow(overrides: Partial<GrantRow> = {}): GrantRow {
-  return {
-    targetKind: "server",
-    targetId: "srv-1",
-    toolPattern: "",
-    mode: "all",
-    ...overrides,
-  };
-}
-
-function vmcpRule(overrides: Partial<VmcpRuleRow> = {}): VmcpRuleRow {
-  return {
-    serverId: "srv-1",
-    toolPattern: "echo_*",
-    mode: "exclude",
-    ...overrides,
-  };
-}
 
 /** Stored-grant factory (D1 readback shape): scoped VMCP include by default. */
 function storedGrant(overrides: Partial<StoredGrant> = {}): StoredGrant {
@@ -48,80 +21,6 @@ function storedGrant(overrides: Partial<StoredGrant> = {}): StoredGrant {
     ...overrides,
   };
 }
-
-describe("toGrantInput", () => {
-  test("all mode omits the pattern even when a stale value is present", () => {
-    const input = toGrantInput(grantRow({ mode: "all", toolPattern: "get_*" }));
-    assert.deepEqual(input, { target_kind: "server", target_id: "srv-1", mode: "all" });
-    assert.equal("tool_pattern" in input, false);
-  });
-
-  test("include mode sends the trimmed pattern", () => {
-    const input = toGrantInput(
-      grantRow({ targetKind: "vmcp", targetId: "vm-1", mode: "include", toolPattern: "  get_*  " }),
-    );
-    assert.deepEqual(input, {
-      target_kind: "vmcp",
-      target_id: "vm-1",
-      tool_pattern: "get_*",
-      mode: "include",
-    });
-  });
-
-  test("exclude mode sends the pattern", () => {
-    const input = toGrantInput(grantRow({ mode: "exclude", toolPattern: "delete_*" }));
-    assert.equal(input.tool_pattern, "delete_*");
-    assert.equal(input.mode, "exclude");
-  });
-
-  test("blank pattern is omitted for include/exclude (never empty string)", () => {
-    const input = toGrantInput(grantRow({ mode: "include", toolPattern: "   " }));
-    assert.equal("tool_pattern" in input, false);
-  });
-});
-
-describe("toGrantsInput", () => {
-  test("drops rows with a blank target id", () => {
-    const body = toGrantsInput([
-      grantRow({ targetId: "srv-1" }),
-      grantRow({ targetId: "  " }),
-      grantRow({ targetKind: "vmcp", targetId: "vm-1", mode: "include", toolPattern: "*" }),
-    ]);
-    assert.deepEqual(body, {
-      grants: [
-        { target_kind: "server", target_id: "srv-1", mode: "all" },
-        { target_kind: "vmcp", target_id: "vm-1", tool_pattern: "*", mode: "include" },
-      ],
-    });
-  });
-
-  test("empty rows produce an empty grants array (revokes all grants)", () => {
-    assert.deepEqual(toGrantsInput([]), { grants: [] });
-    assert.deepEqual(toGrantsInput([grantRow({ targetId: "" })]), { grants: [] });
-  });
-});
-
-describe("toVmcpToolsInput", () => {
-  test("drops rows with a blank server id or blank pattern", () => {
-    const body = toVmcpToolsInput([
-      vmcpRule(),
-      vmcpRule({ serverId: "" }),
-      vmcpRule({ toolPattern: "   " }),
-      vmcpRule({ serverId: "srv-2", toolPattern: "get_*", mode: "include" }),
-    ]);
-    assert.deepEqual(body, {
-      tools: [
-        { server_id: "srv-1", tool_pattern: "echo_*", mode: "exclude" },
-        { server_id: "srv-2", tool_pattern: "get_*", mode: "include" },
-      ],
-    });
-  });
-
-  test("trims the pattern", () => {
-    const body = toVmcpToolsInput([vmcpRule({ toolPattern: "  echo_*  " })]);
-    assert.equal(body.tools[0].tool_pattern, "echo_*");
-  });
-});
 
 describe("toVmcpInput", () => {
   test("create sends trimmed slug/name and omits blank description", () => {
@@ -216,6 +115,31 @@ describe("grant groups round-trip (wire -> groups -> inputs)", () => {
     ]);
   });
 
+  // /ship Critical regression: a scoped VMCP `all` grant must keep its
+  // server_id through the editor round-trip — dropping it silently
+  // widens the grant to every server in the VMCP.
+  test("scoped VMCP all grant round-trips its server_id", () => {
+    const stored: StoredGrant[] = [
+      { target: { Vmcp: "vm-1" }, server_id: "srv-a", tool_pattern: null, mode: "all" },
+    ];
+    const groups = grantWireToGroups(stored);
+    assert.deepEqual(groups, [
+      { targetKind: "vmcp", targetId: "vm-1", serverId: "srv-a", all: true, include: [], exclude: [] },
+    ]);
+    assert.deepEqual(groupsToGrantInputs(groups), [
+      { target_kind: "vmcp", target_id: "vm-1", server_id: "srv-a", mode: "all" },
+    ]);
+  });
+
+  test("server-target all grant serializes server_id === targetId", () => {
+    const stored: StoredGrant[] = [
+      { target: { Server: "srv-9" }, server_id: "srv-9", tool_pattern: null, mode: "all" },
+    ];
+    assert.deepEqual(groupsToGrantInputs(grantWireToGroups(stored)), [
+      { target_kind: "server", target_id: "srv-9", server_id: "srv-9", mode: "all" },
+    ]);
+  });
+
   test("server-target grant serializes server_id === targetId", () => {
     const stored: StoredGrant[] = [
       { target: { Server: "srv-9" }, server_id: "srv-9", tool_pattern: "echo", mode: "include" },
@@ -244,6 +168,40 @@ describe("grant groups round-trip (wire -> groups -> inputs)", () => {
       ["srv-a", "srv-b"],
     );
     assert.equal(groupsToGrantInputs(groups).length, 2);
+  });
+
+  // Equivalence pins for the retired per-row mappers (`toGrantInput` /
+  // `toGrantsInput`): the group mapper must keep their contract —
+  // `all` omits the pattern, patterns are trimmed, blank target ids
+  // are dropped, and an empty group list serializes to [] (revoke-all).
+  test("all group ignores stray patterns and trims; blank target dropped; empty list revokes all", () => {
+    assert.deepEqual(
+      groupsToGrantInputs([
+        {
+          targetKind: "vmcp",
+          targetId: " vm-1 ",
+          serverId: null,
+          all: false,
+          include: ["  get_*  "],
+          exclude: [],
+        },
+      ]),
+      [{ target_kind: "vmcp", target_id: "vm-1", tool_pattern: "get_*", mode: "include" }],
+    );
+    assert.deepEqual(
+      groupsToGrantInputs([
+        { targetKind: "server", targetId: "srv-1", serverId: "srv-1", all: true, include: ["get_*"], exclude: [] },
+        { targetKind: "server", targetId: "  ", serverId: null, all: false, include: ["*"], exclude: [] },
+      ]),
+      [{ target_kind: "server", target_id: "srv-1", server_id: "srv-1", mode: "all" }],
+    );
+    assert.deepEqual(groupsToGrantInputs([]), []);
+    assert.deepEqual(
+      groupsToGrantInputs([
+        { targetKind: "server", targetId: "", serverId: null, all: false, include: ["*"], exclude: [] },
+      ]),
+      [],
+    );
   });
 
   test("include-empty group emits no include rows; '*' include emits one '*' row", () => {
@@ -289,7 +247,9 @@ describe("grant groups round-trip (wire -> groups -> inputs)", () => {
           exclude: [],
         },
       ]),
-      [{ target_kind: "server", target_id: "srv-1", mode: "all" }],
+      // Server targets always serialize server_id === targetId (the
+      // /ship Critical fix attaches scope before the all-branch).
+      [{ target_kind: "server", target_id: "srv-1", server_id: "srv-1", mode: "all" }],
     );
   });
 
@@ -382,9 +342,18 @@ describe("VMCP rule groups round-trip", () => {
       [],
     );
   });
+
+  // Equivalence pins for the retired `toVmcpToolsInput`: blank server
+  // ids / blank patterns are dropped, patterns are trimmed.
+  test("patterns are trimmed on serialize", () => {
+    assert.deepEqual(
+      groupsToVmcpInputs([{ serverId: "srv-1", include: ["  echo_*  "], exclude: [] }]),
+      [{ server_id: "srv-1", tool_pattern: "echo_*", mode: "include" }],
+    );
+  });
 });
 
-describe("keyStatusLabel / isRevokedKey", () => {
+describe("keyStatusLabel", () => {
   const base = {
     id: "k1",
     name: "scoped",
@@ -395,20 +364,17 @@ describe("keyStatusLabel / isRevokedKey", () => {
     last_used_at: null,
   };
 
-  test("active key is not revoked", () => {
-    assert.equal(isRevokedKey(base), false);
+  test("active key shows active badge", () => {
     assert.equal(keyStatusLabel(base), "Active");
   });
 
   test("revoked key shows revoked badge", () => {
     const revoked = { ...base, revoked_at: "2026-12-10T00:00:00Z" };
-    assert.equal(isRevokedKey(revoked), true);
     assert.equal(keyStatusLabel(revoked), "Revoked");
   });
 
   test("expired key shows expired badge", () => {
     const expired = { ...base, expires_at: "2020-01-01T00:00:00Z" };
-    assert.equal(isRevokedKey(expired), true);
     assert.equal(keyStatusLabel(expired), "Expired");
   });
 

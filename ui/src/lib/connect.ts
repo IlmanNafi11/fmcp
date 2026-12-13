@@ -53,8 +53,19 @@ export function resolveBaseUrl(
   return trimBase(origin);
 }
 
+/**
+ * POSIX shell single-quoting for values interpolated into the Claude
+ * Code snippet. Single quotes preserve everything literally except
+ * `'` itself, which closes/reopens around an escaped quote
+ * (`'\''`) — the standard idiom. Name is a validated slug in
+ * practice; URL comes from config/override and must not break out.
+ */
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
 function claudeCode(name: string, url: string): string {
-  return `claude mcp add --transport http ${name} ${url} --header "Authorization: Bearer ${TOKEN_PLACEHOLDER}"`;
+  return `claude mcp add --transport http ${shellQuote(name)} ${shellQuote(url)} --header "Authorization: Bearer ${TOKEN_PLACEHOLDER}"`;
 }
 
 function cursorJson(name: string, url: string): string {

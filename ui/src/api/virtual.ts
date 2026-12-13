@@ -20,8 +20,8 @@ import { api } from "./client.ts";
  *   `[{ exposed_name, server_slug, tool }]`, resolved server-side through
  *   the same matcher the inbound MCP path uses.
  *
- * Pure mapping helpers (`toGrantInput`, `toGrantsInput`, `toVmcpInput`,
- * `toVmcpToolsInput`, `keyStatusLabel`) are exported for unit tests
+ * Pure mapping helpers (`toVmcpInput`, `keyStatusLabel`, and the
+ * grant/rule group mappers) are exported for unit tests
  * (`virtual.test.ts`, run with `node --test` like `servers.test.ts`).
  * They follow the servers.ts omission rule: blank/irrelevant fields are
  * omitted, never sent as empty strings — the server validates patterns
@@ -160,63 +160,11 @@ export interface VmcpGroup {
   exclude: string[];
 }
 
-/** Editor row for one grant: pattern is a free-text input ("" = none). */
-export interface GrantRow {
-  targetKind: GrantTargetKind;
-  targetId: string;
-  toolPattern: string;
-  mode: GrantMode;
-}
-
-/** Editor row for one VMCP rule. */
-export interface VmcpRuleRow {
-  serverId: string;
-  toolPattern: string;
-  mode: VmcpRuleMode;
-}
-
-/** A key is unusable when revoked or past its expiry. */
-export function isRevokedKey(key: Pick<VirtualKeyView, "revoked_at" | "expires_at">): boolean {
-  if (key.revoked_at !== null) return true;
-  return key.expires_at !== null && Date.parse(key.expires_at) < Date.now();
-}
-
 /** Badge label for a key row; revoked wins over expired. */
 export function keyStatusLabel(key: Pick<VirtualKeyView, "revoked_at" | "expires_at">): string {
   if (key.revoked_at !== null) return "Revoked";
   if (key.expires_at !== null && Date.parse(key.expires_at) < Date.now()) return "Expired";
   return "Active";
-}
-
-/**
- * One editor grant row → wire input. `tool_pattern` is omitted for
- * `all` mode (a pattern on an `all` grant would narrow it) and whenever
- * the trimmed pattern is empty.
- */
-export function toGrantInput(row: GrantRow): GrantInput {
-  const pattern = row.toolPattern.trim();
-  const input: GrantInput = {
-    target_kind: row.targetKind,
-    target_id: row.targetId.trim(),
-    mode: row.mode,
-  };
-  if (row.mode !== "all" && pattern.length > 0) {
-    input.tool_pattern = pattern;
-  }
-  return input;
-}
-
-/**
- * Editor rows → PUT body. Rows without a target are dropped (the server
- * would reject a blank `target_id` as unknown); an all-dropped set is a
- * valid empty grants list (the key then sees nothing).
- */
-export function toGrantsInput(rows: GrantRow[]): { grants: GrantInput[] } {
-  return {
-    grants: rows
-      .filter((row) => row.targetId.trim().length > 0)
-      .map((row) => toGrantInput(row)),
-  };
 }
 
 /**
@@ -239,23 +187,6 @@ export function toVmcpInput(
   if (description.length > 0) input.description = description;
   void mode;
   return input;
-}
-
-/**
- * Editor rule rows → PUT body. Rows with a blank server or blank
- * pattern are dropped: the server rejects an unknown `server_id` and an
- * invalid (empty) glob, so both would fail the whole replace.
- */
-export function toVmcpToolsInput(rows: VmcpRuleRow[]): { tools: VmcpToolInput[] } {
-  return {
-    tools: rows
-      .filter((row) => row.serverId.trim().length > 0 && row.toolPattern.trim().length > 0)
-      .map((row) => ({
-        server_id: row.serverId.trim(),
-        tool_pattern: row.toolPattern.trim(),
-        mode: row.mode,
-      })),
-  };
 }
 
 /**
@@ -343,14 +274,17 @@ export function groupsToGrantInputs(groups: GrantGroup[]): GrantInput[] {
       target_id: targetId,
       mode: "all",
     };
-    if (group.all) {
-      inputs.push(base);
-      continue;
-    }
+    // Scope attaches BEFORE the all-branch: a scoped `all` group must
+    // re-emit its server_id, or saving silently widens it to a
+    // target-wide grant (/ship Critical).
     if (group.targetKind === "server") {
       base.server_id = targetId;
     } else if (group.serverId !== null && group.serverId.trim().length > 0) {
       base.server_id = group.serverId.trim();
+    }
+    if (group.all) {
+      inputs.push(base);
+      continue;
     }
     const seen = new Set<string>();
     const emit = (patterns: string[], mode: "include" | "exclude"): void => {

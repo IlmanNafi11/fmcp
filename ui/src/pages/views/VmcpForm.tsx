@@ -2,10 +2,10 @@ import { useState, type ReactNode } from "react";
 import type {
   VmcpGroup,
   VmcpRuleMode,
-  VmcpRuleRow,
+  VmcpToolInput,
   VmcpView,
 } from "../../api/virtual";
-import { groupsToVmcpInputs, isExactToolName } from "../../api/virtual";
+import { groupsToVmcpInputs, isExactToolName, rulesToGroups } from "../../api/virtual";
 import { useServerTools } from "../../api/servers";
 import { LoadingState } from "@/components/LoadingState";
 import { ToolPicker, type PickerChip } from "@/components/ToolPicker";
@@ -34,9 +34,9 @@ import {
  * separately (`PUT /:id/tools`) after the VMCP itself exists, so the
  * form reports both pieces and the page persists them in order.
  *
- * The page-facing `onSubmit` shape is unchanged (`rules: VmcpRuleRow[]`)
- * — derived from the groups via the same mapper the save uses, so a
- * group-less page never needs to know about picker state.
+ * The page-facing `onSubmit` carries the wire-shaped tool inputs
+ * (`rules: VmcpToolInput[]`) produced by the same mapper the save
+ * uses, so the page never needs to know about picker state.
  */
 const hintClass = "mt-1 text-xs text-muted";
 
@@ -63,6 +63,8 @@ export interface VmcpServerOption {
   id: string;
   slug: string;
   name: string;
+  /** VMCP options only: member server ids from the VMCP's rules. */
+  memberServerIds?: string[];
 }
 
 interface VmcpGroupState extends VmcpGroup {
@@ -103,31 +105,13 @@ export function formFromVmcp(vmcp: VmcpView): {
   description: string;
   groups: VmcpGroup[];
 } {
-  const byServer = new Map<string, VmcpGroup>();
-  for (const rule of vmcp.tools) {
-    let group = byServer.get(rule.server_id);
-    if (group === undefined) {
-      group = { serverId: rule.server_id, include: [], exclude: [] };
-      byServer.set(rule.server_id, group);
-    }
-    if (rule.mode === "include") group.include.push(rule.tool_pattern);
-    else group.exclude.push(rule.tool_pattern);
-  }
+  const groups = rulesToGroups(vmcp.tools);
   return {
     slug: vmcp.slug,
     name: vmcp.name,
     description: vmcp.description ?? "",
-    groups: byServer.size > 0 ? [...byServer.values()] : [blankGroup()],
+    groups: groups.length > 0 ? groups : [blankGroup()],
   };
-}
-
-/** Groups → legacy rule rows for the page contract (same mapper as save). */
-function groupsToRows(groups: VmcpGroupState[]): VmcpRuleRow[] {
-  return groupsToVmcpInputs(groups).map((input) => ({
-    serverId: input.server_id,
-    toolPattern: input.tool_pattern,
-    mode: input.mode,
-  }));
 }
 
 function VmcpGroupEditor({
@@ -346,7 +330,7 @@ export function VmcpForm({
     slug: string;
     name: string;
     description: string;
-    rules: VmcpRuleRow[];
+    rules: VmcpToolInput[];
   }) => void;
 }) {
   const [form, setForm] = useState(() => ({
@@ -378,7 +362,7 @@ export function VmcpForm({
           slug: form.slug,
           name: form.name,
           description: form.description,
-          rules: groupsToRows(form.groups),
+          rules: groupsToVmcpInputs(form.groups),
         });
       }}
     >

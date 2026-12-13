@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { X } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -62,6 +62,15 @@ export function ToolPicker({
   emptyHint,
 }: ToolPickerProps) {
   const [query, setQuery] = useState("");
+  // Reset the filter when the tool universe changes (new server /
+  // target): a stale query would hide the new server's tools behind
+  // a no-match empty state. Identity-based (the memoized array from
+  // the caller changes exactly when the source server changes).
+  const prevToolsRef = useRef(tools);
+  if (prevToolsRef.current !== tools) {
+    prevToolsRef.current = tools;
+    if (query.length > 0) setQuery("");
+  }
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (q.length === 0) return tools;

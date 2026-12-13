@@ -27,6 +27,11 @@ export function safeNextTarget(raw: string | null | undefined): string {
       : raw.startsWith("/workspace/")
         ? raw.slice("/workspace".length) || "/"
         : raw;
+  // Re-validate AFTER the strip: "/workspace//evil.com" passes the raw
+  // pre-checks above but strips to a protocol-relative path.
+  if (stripped.startsWith("//") || stripped.startsWith("/\\")) {
+    return "/";
+  }
   if (
     stripped === "/login" ||
     stripped.startsWith("/login?") ||

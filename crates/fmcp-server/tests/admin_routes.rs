@@ -205,6 +205,43 @@ async fn me_and_login_carry_normalized_public_base_url() {
     );
 }
 
+/// /ship Minor: normalization edges — multi-slash and padded origins
+/// trim cleanly; a value of ONLY slashes reads as unset, never as an
+/// empty origin the UI would join into `"/mcp"` URLs.
+#[tokio::test]
+async fn public_base_url_normalization_edges() {
+    for (raw, expected) in [
+        ("https://host.example.com///", "https://host.example.com"),
+        ("  https://host.example.com/  ", "https://host.example.com"),
+    ] {
+        let (_dir, router) = test_state_with_base_url(raw).await;
+        let (status, body, cookie) = login(router.clone(), EMAIL, PASSWORD).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["public_base_url"],
+            serde_json::json!(expected),
+            "raw {raw:?}"
+        );
+        let set_cookie = cookie.expect("login sets fmcp_session");
+        let (_s, me_body) = get_me(router.clone(), Some(&set_cookie)).await;
+        assert_eq!(
+            me_body["public_base_url"],
+            serde_json::json!(expected),
+            "raw {raw:?}"
+        );
+    }
+    for raw in ["/", "///", "  ///  "] {
+        let (_dir, router) = test_state_with_base_url(raw).await;
+        let (status, body, _cookie) = login(router.clone(), EMAIL, PASSWORD).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["public_base_url"],
+            serde_json::Value::Null,
+            "slash-only {raw:?} must normalize to null"
+        );
+    }
+}
+
 /// D6: a blank `public_base_url` (empty string, or whitespace only)
 /// normalizes to `None` exactly like unset — the UI falls back to
 /// `window.location.origin` instead of building guide URLs against

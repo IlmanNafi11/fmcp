@@ -1,0 +1,211 @@
+// Interaction tests for CodeBlock / KeyCreatedDialog clipboard paths,
+// the Login password-visibility wiring, and the ToolPicker parent
+// batch handlers (the stale-closure fix lives in the parents).
+// bun + happy-dom harness (see dom-harness.tsx). Components are
+// imported dynamically AFTER the DOM is installed; only type
+// imports are static.
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router";
+
+import {
+  act,
+  installDom,
+  mount,
+  render,
+  uninstallDom,
+  unmount,
+  type Mounted,
+} from "./dom-harness";
+
+let mounted: Mounted;
+
+beforeEach(() => {
+  installDom();
+  mounted = mount();
+});
+
+afterEach(() => {
+  unmount(mounted);
+  uninstallDom();
+});
+
+function byTestId(id: string): HTMLElement {
+  const el = document.querySelector(`[data-testid="${id}"]`) as HTMLElement | null;
+  expect(el).not.toBeNull();
+  return el as HTMLElement;
+}
+
+async function settle(): Promise<void> {
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 10));
+  });
+}
+
+/** Stub the clipboard write; returns the written values. */
+function stubClipboard(impl: (text: string) => Promise<void>): string[] {
+  const written: string[] = [];
+  Object.defineProperty(window.navigator, "clipboard", {
+    value: {
+      writeText: async (text: string) => {
+        written.push(text);
+        await impl(text);
+      },
+    },
+    configurable: true,
+  });
+  return written;
+}
+
+describe("CodeBlock clipboard", () => {
+  test("clipboard resolves: label flips to Copied and code was written", async () => {
+    const { CodeBlock } = await import("./CodeBlock.tsx");
+    const written = stubClipboard(async () => {});
+    await render(mounted, <CodeBlock code="hello code" testId="code" />);
+    expect(byTestId("code-copy").textContent).toContain("Copy");
+    byTestId("code-copy").click();
+    await settle();
+    expect(written).toEqual(["hello code"]);
+    expect(byTestId("code-copy").textContent).toContain("Copied");
+  });
+
+  test("clipboard rejects: label stays Copy, code remains visible", async () => {
+    const { CodeBlock } = await import("./CodeBlock.tsx");
+    stubClipboard(async () => {
+      throw new Error("denied");
+    });
+    await render(mounted, <CodeBlock code="hello code" testId="code" />);
+    byTestId("code-copy").click();
+    await settle();
+    expect(byTestId("code-copy").textContent).not.toContain("Copied");
+    expect(byTestId("code-code").textContent).toBe("hello code");
+  });
+});
+
+describe("KeyCreatedDialog clipboard", () => {
+  test("clipboard resolves: Copy claims Copied, token stays visible", async () => {
+    const { KeyCreatedDialog } = await import("../pages/views/KeyCreatedDialog.tsx");
+    const written = stubClipboard(async () => {});
+    await render(
+      mounted,
+      <KeyCreatedDialog token="demo-token-value" keyName="demo" onClose={() => {}} />,
+    );
+    await settle();
+    byTestId("key-created-copy").click();
+    await settle();
+    expect(written).toEqual(["demo-token-value"]);
+    expect(byTestId("key-created-copy").textContent).toContain("Copied");
+    expect(byTestId("key-created-token").textContent).toBe("demo-token-value");
+  });
+
+  test("clipboard rejects: never claims Copied, token stays visible", async () => {
+    const { KeyCreatedDialog } = await import("../pages/views/KeyCreatedDialog.tsx");
+    stubClipboard(async () => {
+      throw new Error("denied");
+    });
+    await render(
+      mounted,
+      <KeyCreatedDialog token="demo-token-value" keyName="demo" onClose={() => {}} />,
+    );
+    await settle();
+    byTestId("key-created-copy").click();
+    await settle();
+    expect(byTestId("key-created-copy").textContent).not.toContain("Copied");
+    expect(byTestId("key-created-token").textContent).toBe("demo-token-value");
+  });
+
+  test("close button calls onClose", async () => {
+    const { KeyCreatedDialog } = await import("../pages/views/KeyCreatedDialog.tsx");
+    stubClipboard(async () => {});
+    let closed = 0;
+    await render(
+      mounted,
+      <KeyCreatedDialog
+        token="demo-token-value"
+        keyName="demo"
+        onClose={() => {
+          closed += 1;
+        }}
+      />,
+    );
+    await settle();
+    byTestId("key-created-close").click();
+    await settle();
+    expect(closed).toBe(1);
+  });
+});
+
+describe("ToolPicker parent batch handlers (stale-closure regression)", () => {
+  // Mirrors the parent-side toggleTools in GrantsEditor/VmcpForm:
+  // one batched state update per select-all/clear. The pre-fix shape
+  // looped single toggles over the render-time snapshot, so under
+  // React 19 batching only the last toggle survived.
+  test("select-all through a parent accumulates every visible tool", async () => {
+    const { useState } = await import("react");
+    const { ToolPicker } = await import("./ToolPicker.tsx");
+    const seen: string[][] = [];
+    function Harness() {
+      const [active, setActive] = useState<string[]>(["existing"]);
+      seen.push([...active]);
+      const toggleTool = (name: string) =>
+        setActive(active.includes(name) ? active.filter((p) => p !== name) : [...active, name]);
+      const toggleTools = (names: string[], checked: boolean) =>
+        setActive(
+          checked
+            ? [...active, ...names.filter((n) => !active.includes(n))]
+            : active.filter((p) => !names.includes(p)),
+        );
+      return (
+        <div>
+          <ToolPicker
+            tools={[{ name: "alpha" }, { name: "beta" }, { name: "gamma" }]}
+            selected={new Set(active)}
+            onToggle={toggleTool}
+            onToggleMany={toggleTools}
+            chips={[]}
+            onRemoveChip={() => {}}
+            testId="parent-picker"
+          />
+          <span data-testid="parent-active">{active.join(",")}</span>
+        </div>
+      );
+    }
+    await render(mounted, <Harness />);
+    (document.querySelector('[data-testid="parent-picker-select-all"]') as HTMLElement).click();
+    await settle();
+    expect(byTestId("parent-active").textContent).toBe("existing,alpha,beta,gamma");
+    (document.querySelector('[data-testid="parent-picker-clear"]') as HTMLElement).click();
+    await settle();
+    expect(byTestId("parent-active").textContent).toBe("existing");
+  });
+});
+
+describe("Login password visibility wiring", () => {
+  test("toggle flips input type and aria-pressed together", async () => {
+    const { Login } = await import("../pages/Login.tsx");
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await render(
+      mounted,
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/login"]}>
+          <Login />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    await settle();
+    const input = byTestId("login-password-input") as HTMLInputElement;
+    const toggle = byTestId("login-password-toggle");
+    expect(input.type).toBe("password");
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    expect(toggle.getAttribute("aria-label")).toBe("Show password");
+    toggle.click();
+    await settle();
+    expect(input.type).toBe("text");
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    expect(toggle.getAttribute("aria-label")).toBe("Hide password");
+    toggle.click();
+    await settle();
+    expect(input.type).toBe("password");
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+  });
+});

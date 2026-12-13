@@ -684,6 +684,169 @@ async fn wait_for_echo_tool(admin: &axum::Router, cookie: &str, server_id: &str)
     panic!("echo tools never appeared for server {server_id}");
 }
 
+/// /ship R1: preview `stale` is pinned deterministically, per server.
+/// Server A is a real echo upstream: the supervisor publishes its
+/// Connected status BEFORE the snapshot, and `tools()` derives `stale`
+/// from that status — once the snapshot is visible the flag is
+/// deterministically `false` (an always-true/inverted mapping would
+/// fail). Killing A's listener + requesting an immediate reconnect
+/// flips it to `true` while the snapshot keeps serving (the same
+/// mechanism `tools_served_from_cache_while_down` pins at the manager
+/// layer), which pins the other direction without any test-only
+/// status hook. Server B (registered, never connected) has no
+/// snapshot and contributes no preview rows.
+#[tokio::test]
+async fn preview_stale_flag_tracks_snapshot_presence() {
+    let (_dir, state, admin, _probe) = test_state().await;
+    let cookie = login(&admin).await;
+
+    // Server A: real echo upstream with a published snapshot. The
+    // listener token is kept so the test can kill the upstream later.
+    let upstream_ct = CancellationToken::new();
+    let url = fmcp_mcp::fixture::spawn_echo_http(upstream_ct.clone(), None).await;
+    let (status, created_a) = req_json(
+        &admin,
+        &cookie,
+        "POST",
+        "/api/mcp-servers",
+        Some(json!({
+            "slug": "echo-a",
+            "name": "Echo A",
+            "transport": "streamable_http",
+            "url": url,
+            "enabled": true,
+            "auth_mode": "none",
+            "auth": {}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created_a}");
+    let server_a = created_a["id"].as_str().unwrap().to_owned();
+    wait_for_echo_tool(&admin, &cookie, &server_a).await;
+
+    // Server B: registered but never connected — no snapshot at all.
+    let (status, created_b) = req_json(
+        &admin,
+        &cookie,
+        "POST",
+        "/api/mcp-servers",
+        Some(json!({
+            "slug": "echo-b",
+            "name": "Echo B",
+            "transport": "streamable_http",
+            "url": "http://127.0.0.1:1/unused",
+            "enabled": false,
+            "auth_mode": "none",
+            "auth": {}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created_b}");
+    let server_b = created_b["id"].as_str().unwrap().to_owned();
+
+    let (status, vmcp) = req_json(
+        &admin,
+        &cookie,
+        "POST",
+        "/api/virtual-mcp",
+        Some(json!({ "slug": "stalevm", "name": "Stale VM" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {vmcp}");
+    let vmcp_id = vmcp["id"].as_str().unwrap().to_owned();
+
+    let (status, _) = req_json(
+        &admin,
+        &cookie,
+        "PUT",
+        &format!("/api/virtual-mcp/{vmcp_id}/tools"),
+        Some(json!({
+            "tools": [
+                { "server_id": server_a, "tool_pattern": "echo", "mode": "include" },
+                { "server_id": server_b, "tool_pattern": "echo", "mode": "include" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, preview) = req_json(
+        &admin,
+        &cookie,
+        "GET",
+        &format!("/api/virtual-mcp/{vmcp_id}/preview-tools"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {preview}");
+    let preview = preview.as_array().expect("preview-tools is an array");
+    // Only server A's tool surfaces (B has no snapshot to serve).
+    assert_eq!(preview.len(), 1, "preview: {preview:?}");
+    assert_eq!(preview[0]["server_id"], json!(server_a));
+    // Deterministic: Connected is published before the snapshot, so a
+    // visible snapshot in this harness always reads stale=false. An
+    // always-true (or inverted) mapping fails this assertion.
+    assert_eq!(preview[0]["stale"], json!(false), "preview: {preview:?}");
+    assert!(
+        matches!(
+            state.upstreams.status(&server_a),
+            Some(fmcp_mcp::types::ServerStatus::Connected { .. })
+        ),
+        "server A must be Connected for the stale=false pin"
+    );
+
+    // Kill the upstream and force an immediate reconnect cycle: the
+    // supervisor leaves Connected (Reconnecting against the dead
+    // listener) while the layer-1 snapshot keeps serving — the same
+    // row must now read stale=true. Poll the manager status (not the
+    // preview) so the flip is observed deterministically; the wait
+    // spans a dead-connect attempt, which can spend the transport's
+    // 10 s timeout (same bound as the manager-layer pin).
+    upstream_ct.cancel();
+    state
+        .upstreams
+        .reconnect_now(&server_a)
+        .await
+        .expect("reconnect request accepted");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+    loop {
+        let status = state.upstreams.status(&server_a);
+        if !matches!(
+            status,
+            Some(fmcp_mcp::types::ServerStatus::Connected { .. })
+        ) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "server A never left Connected after upstream kill; status: {status:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let (status, preview) = req_json(
+        &admin,
+        &cookie,
+        "GET",
+        &format!("/api/virtual-mcp/{vmcp_id}/preview-tools"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {preview}");
+    let preview = preview.as_array().expect("preview-tools is an array");
+    assert_eq!(
+        preview.len(),
+        1,
+        "cached snapshot still serves: {preview:?}"
+    );
+    assert_eq!(preview[0]["server_id"], json!(server_a));
+    assert_eq!(
+        preview[0]["stale"],
+        json!(true),
+        "disconnected snapshot must read stale=true: {preview:?}"
+    );
+}
+
 /// Acceptance: VMCP CRUD works and preview-tools resolves through the same
 /// `visible_tools` matcher the MCP path will use (VMCP rules only).
 #[tokio::test]
@@ -766,9 +929,10 @@ async fn vmcp_crud_and_preview_tools() {
     // D2: preview carries the originating server id so the UI groups
     // tools by server instead of guessing from exposed names.
     assert_eq!(preview[0]["server_id"], json!(server_id));
-    // Snapshot honesty: the probe server may be disconnected, so the
-    // flag's exact value is environment-dependent — but the field must
-    // always be present as a bool for the grants editor's Stale badge.
+    // Snapshot honesty (/ship R1): the flag's exact value depends on
+    // connection state, pinned deterministically by
+    // `preview_stale_flag_tracks_snapshot_presence` below. Here the
+    // field must at least always be present as a bool.
     assert!(
         preview[0]["stale"].is_boolean(),
         "preview stale flag present: {preview:?}",

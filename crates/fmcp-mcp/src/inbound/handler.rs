@@ -28,6 +28,19 @@ use crate::connect::{RelayClient, RelaySink, UpstreamConnection};
 use crate::error::UpstreamError;
 use crate::manager::ServerRepo;
 
+/// Per-request scope carried by the streamable-HTTP transport: rmcp
+/// inserts the full HTTP `Parts` (extensions included) into each
+/// request's extensions, and the mount middleware stamps a freshly
+/// resolved `ResolvedScope` there on every request. Reading it here
+/// (instead of only at `initialize`) lets a long-lived session track
+/// handler-side grant changes. SSE transports never stamp `Parts`, so
+/// they keep the initialize-time session scope.
+fn request_scope(extensions: &rmcp::model::Extensions) -> Option<ResolvedScope> {
+    extensions
+        .get::<axum::http::request::Parts>()
+        .and_then(|p| p.extensions.get::<ResolvedScope>().cloned())
+}
+
 /// Shared per-session state: lazy layer-2 upstream sessions, the inbound
 /// client peer, and request routing for cancelled/progress forwarding.
 #[derive(Clone)]
@@ -335,15 +348,31 @@ where
     /// A DB error propagates (mapped via `client_rpc_error` by callers)
     /// instead of silently degrading to an empty/-32601 view; an unknown
     /// server (`Ok(None)`) contributes nothing.
+    #[cfg(test)]
     async fn visible(&self) -> Result<Arc<Vec<ExposedTool>>, UpstreamError> {
-        // Session scope (resolved at initialize) wins; static deps scope
-        // is the fallback for direct-construction tests.
-        let session_scope = self.relay.scope().await;
+        self.visible_for(None).await
+    }
+
+    /// Visible tools under an explicit scope when one is supplied
+    /// (per-request transport scope), falling back to the session
+    /// scope resolved at `initialize`, then the static deps scope.
+    async fn visible_for(
+        &self,
+        request_scope: Option<ResolvedScope>,
+    ) -> Result<Arc<Vec<ExposedTool>>, UpstreamError> {
+        // Session scope (resolved at initialize) is the fallback when
+        // the transport stamps no per-request scope (SSE).
+        let session_scope = if request_scope.is_none() {
+            self.relay.scope().await
+        } else {
+            None
+        };
         // By-reference scope: the hot path hashes and iterates without
         // cloning grants/rules per call (/ship perf).
-        let scope: &ResolvedScope = match (&session_scope, &self.deps.scope) {
-            (Some(s), _) => s,
-            (None, s) => s,
+        let scope: &ResolvedScope = match (&request_scope, &session_scope, &self.deps.scope) {
+            (Some(s), _, _) => s,
+            (None, Some(s), _) => s,
+            (None, None, s) => s,
         };
         let grants: &[ResolvedGrant] = scope.grants();
         let rules: &[ResolvedVmcpRule] = scope.rules();
@@ -583,10 +612,14 @@ where
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParam>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        // Per-request scope when the transport carries one (streamable
+        // HTTP stamps it per request; SSE/systemd does not) — a
+        // long-lived session then tracks handler-side grant changes
+        // instead of freezing its initialize-time scope (/ship Medium).
         let tools: Vec<Tool> = self
-            .visible()
+            .visible_for(request_scope(&context.extensions))
             .await
             .map_err(|e| client_rpc_error(&e))?
             .iter()
@@ -616,7 +649,10 @@ where
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let exposed = request.name.as_ref();
-        let visible_tools_list = self.visible().await.map_err(|e| client_rpc_error(&e))?;
+        let visible_tools_list = self
+            .visible_for(request_scope(&context.extensions))
+            .await
+            .map_err(|e| client_rpc_error(&e))?;
         let Some(tool) = visible_tools_list
             .iter()
             .find(|t| t.exposed_name == exposed)
@@ -994,6 +1030,48 @@ mod tests {
         ) -> Result<crate::connect::AuthSecrets, fmcp_core::error::FmcpError> {
             Ok(crate::connect::AuthSecrets::default())
         }
+    }
+
+    fn scope_with_grants(grants: Vec<super::super::ResolvedGrant>) -> super::super::ResolvedScope {
+        super::super::ResolvedScope::Union {
+            grants,
+            rules: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn request_scope_reads_parts_nested_scope() {
+        // Streamable shape: outer extensions hold the HTTP Parts; the
+        // mount middleware's ResolvedScope lives inside Parts.
+        let parts_req = axum::http::Request::builder()
+            .extension(scope_with_grants(vec![super::super::ResolvedGrant {
+                target: fmcp_core::grants::GrantTarget::Server("srv-1".into()),
+                server_id: None,
+                tool_pattern: None,
+                mode: fmcp_core::grants::GrantMode::All,
+            }]))
+            .body(())
+            .expect("request builds");
+        let mut outer = rmcp::model::Extensions::new();
+        outer.insert(parts_req.into_parts().0);
+        let got = request_scope(&outer).expect("nested scope must resolve");
+        assert_eq!(got.grants().len(), 1);
+        assert!(matches!(
+            &got.grants()[0].target,
+            fmcp_core::grants::GrantTarget::Server(id) if id == "srv-1"
+        ));
+    }
+
+    #[test]
+    fn request_scope_absent_without_parts() {
+        // SSE shape: no Parts stamped -> caller falls back to the
+        // initialize-time session scope.
+        let outer = rmcp::model::Extensions::new();
+        assert!(request_scope(&outer).is_none());
+        let mut parts_only = rmcp::model::Extensions::new();
+        let req = axum::http::Request::builder().body(()).expect("builds");
+        parts_only.insert(req.into_parts().0);
+        assert!(request_scope(&parts_only).is_none());
     }
 
     #[tokio::test]

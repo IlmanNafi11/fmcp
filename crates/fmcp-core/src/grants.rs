@@ -611,6 +611,88 @@ mod tests {
         );
     }
 
+    /// /ship I3 regression: a scoped EXCLUDE alone must not put the
+    /// other server in scoped mode. The existing cross-server exclude
+    /// test also carries an unscoped `All`, whose `has_all` masks the
+    /// scoped-grant-elsewhere branch — pin that branch directly:
+    /// counting excludes there would hide s2 behind s1's exclude.
+    #[test]
+    fn scoped_exclude_alone_does_not_hide_other_server() {
+        let upstreams = [
+            upstream("s1", "svc1", &["get_users", "ping"]),
+            upstream("s2", "svc2", &["get_users", "ping"]),
+        ];
+        let rules = [
+            rule("v1", "vm1", "s1", Some("*"), Include),
+            rule("v1", "vm1", "s2", Some("*"), Include),
+        ];
+        let grants = [grant_scoped(
+            Vmcp("v1".to_owned()),
+            "s1",
+            Some("get_users"),
+            Exclude,
+        )];
+        let out = visible_tools(&grants, &rules, &upstreams);
+        // VMCP exposed names carry no server slug (both servers'
+        // get_users share one), so assert on ToolSource instead.
+        assert!(
+            out.iter().any(|t| t.source
+                == ToolSource::Vmcp("v1".to_owned(), "s2".to_owned(), "get_users".to_owned())),
+            "s2 same-named tool must stay visible: {out:?}"
+        );
+        assert!(
+            !out.iter().any(|t| t.source
+                == ToolSource::Vmcp("v1".to_owned(), "s1".to_owned(), "get_users".to_owned())),
+            "s1 excluded tool must hide: {out:?}"
+        );
+    }
+
+    /// /ship Minor: malformed globs in SCOPED grants stay fail-closed
+    /// per (target, server) — an invalid scoped include hides its own
+    /// server's tools and must not leak/visible the other server's
+    /// same-named tool; an invalid scoped exclude hides nothing.
+    #[test]
+    fn invalid_glob_scoped_grants_stay_fail_closed() {
+        let upstreams = [
+            upstream("s1", "svc1", &["get_users"]),
+            upstream("s2", "svc2", &["get_users"]),
+        ];
+        let rules = [
+            rule("v1", "vm1", "s1", Some("*"), Include),
+            rule("v1", "vm1", "s2", Some("*"), Include),
+        ];
+        // Invalid scoped include on s1: s1 hidden; s2 must not leak in
+        // under s1's (unmatched) grant either — scoped mode hides it.
+        let grants = [grant_scoped(
+            Vmcp("v1".to_owned()),
+            "s1",
+            Some("a["),
+            Include,
+        )];
+        assert!(
+            visible_tools(&grants, &rules, &upstreams).is_empty(),
+            "invalid scoped include must expose nothing on any server"
+        );
+        // Invalid scoped exclude on s1 with unscoped All: hides nothing.
+        let grants = [
+            grant(Vmcp("v1".to_owned()), None, All),
+            grant_scoped(Vmcp("v1".to_owned()), "s1", Some("["), Exclude),
+        ];
+        let out = visible_tools(&grants, &rules, &upstreams);
+        // VMCP exposed names dedupe on the shared `__vm1__` prefix, so
+        // two servers' same-named tool collapses to ONE entry — the
+        // invalid exclude hides neither source (s1 wins the slot).
+        assert_eq!(
+            out.len(),
+            1,
+            "invalid scoped exclude must hide nothing: {out:?}"
+        );
+        assert_eq!(
+            out[0].source,
+            ToolSource::Vmcp("v1".to_owned(), "s1".to_owned(), "get_users".to_owned())
+        );
+    }
+
     /// D2: a server-scoped exclude removes only that server's matching
     /// tool; the other server's same-named tool stays visible.
     #[test]

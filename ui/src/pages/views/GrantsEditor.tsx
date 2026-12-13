@@ -88,12 +88,15 @@ function ServerTargetGroupEditor({
 function VmcpTargetGroupEditor({
   group,
   servers,
+  scopeOptions,
   index,
   disabled,
   onChange,
 }: {
   group: GrantGroupState;
   servers: VmcpServerOption[];
+  /** Member server ids of the selected VMCP, from its stored rules. */
+  scopeOptions: ReadonlySet<string>;
   index: number;
   disabled: boolean;
   onChange: (patch: Partial<GrantGroupState>) => void;
@@ -136,9 +139,7 @@ function VmcpTargetGroupEditor({
           <SelectContent>
             <SelectItem value="__unscoped__">All servers in VMCP (legacy-wide)</SelectItem>
             {servers
-              .filter((server) =>
-                (previewQuery.data ?? []).some((tool) => tool.server_id === server.id),
-              )
+              .filter((server) => scopeOptions.has(server.id))
               .map((server) => (
                 <SelectItem key={server.id} value={server.id}>
                   {server.name} ({server.slug})
@@ -448,7 +449,10 @@ export function GrantsEditor({
                       // patterns instead of silently re-targeting them.
                       setGroup(index, {
                         targetId: value,
-                        ...(group.targetKind === "server" ? { serverId: value } : {}),
+                        // VMCP switch clears the scope too: carrying the
+                        // previous VMCP's server scope would silently
+                        // re-target it (/ship Important).
+                        serverId: group.targetKind === "server" ? value : null,
                         include: [],
                         exclude: [],
                         all: true,
@@ -503,6 +507,11 @@ export function GrantsEditor({
                 <VmcpTargetGroupEditor
                   group={group}
                   servers={servers}
+                  scopeOptions={
+                    new Set(
+                      vmcps.find((vmcp) => vmcp.id === group.targetId)?.memberServerIds ?? [],
+                    )
+                  }
                   index={index}
                   disabled={pending}
                   onChange={(patch) => setGroup(index, patch)}

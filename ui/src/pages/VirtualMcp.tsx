@@ -3,7 +3,6 @@ import { useQueryClient } from "@tanstack/react-query";
 import { MoreHorizontal } from "lucide-react";
 import {
   toVmcpInput,
-  toVmcpToolsInput,
   useCreateVmcp,
   useDeleteVmcp,
   useSetVmcpTools,
@@ -91,7 +90,7 @@ export function VirtualMcp() {
     slug: string;
     name: string;
     description: string;
-    rules: { serverId: string; toolPattern: string; mode: "include" | "exclude" }[];
+    rules: { server_id: string; tool_pattern: string; mode: "include" | "exclude" }[];
   }) {
     setFormError(null);
     try {
@@ -106,8 +105,7 @@ export function VirtualMcp() {
       } else {
         return;
       }
-      const toolsInput = toVmcpToolsInput(form.rules);
-      await setTools.mutateAsync({ id: vmcpId, input: toolsInput });
+      await setTools.mutateAsync({ id: vmcpId, input: { tools: form.rules } });
       setFormMode({ kind: "closed" });
       void queryClient.invalidateQueries({ queryKey: ["virtual-mcp"] });
     } catch (err) {
