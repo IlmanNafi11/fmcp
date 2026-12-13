@@ -59,7 +59,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/virtual-keys/{id}/grants",
-            axum::routing::put(handlers::virtual_keys::set_grants),
+            axum::routing::get(handlers::virtual_keys::get_grants)
+                .put(handlers::virtual_keys::set_grants),
         )
         .route(
             "/api/virtual-mcp",

@@ -4,6 +4,7 @@ import {
   badgeVariant,
   catalogPrefill,
   statusLabel,
+  toServerEnabledInput,
   toServerInput,
   type CatalogEntry,
   type EditServerForms,
@@ -63,6 +64,16 @@ function form(overrides: Partial<FormState> = {}): FormState {
     ...overrides,
   };
 }
+
+describe("toServerEnabledInput", () => {
+  test("disable sends only { enabled: false } (partial PUT keeps the rest)", () => {
+    assert.deepEqual(toServerEnabledInput(false), { enabled: false });
+  });
+
+  test("enable sends only { enabled: true }", () => {
+    assert.deepEqual(toServerEnabledInput(true), { enabled: true });
+  });
+});
 
 describe("badgeVariant", () => {
   test("maps every scaffolded status to its plan-04 colour", () => {

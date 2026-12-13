@@ -46,14 +46,30 @@ const GOOD = {
     "  push:",
     "    branches: [staging, main]",
     "    tags: ['v*']",
+    "  pull_request:",
+    "    branches: [staging, main]",
     "jobs:",
-    "  docker:",
+    "  build-check:",
+    "    if: github.event_name == 'pull_request'",
+    "    steps:",
+    "      - run: echo push: false",
+    "  publish:",
+    "    if: github.event_name != 'pull_request'",
     "    steps:",
     "      - uses: docker/login-action@v3.3.0",
     "      - run: echo ghcr.io/example/fmcp",
     "      - run: echo type=raw,value=beta,enable=${{ github.ref_name == 'staging' }}",
     "      - run: echo type=raw,value=stable,enable=${{ github.ref_type == 'tag' || github.ref_name == 'main' }}",
     "      - run: echo type=semver,pattern={{version}}",
+    "      - run: echo platforms linux/amd64,linux/arm64",
+  ].join("\n"),
+  ".github/workflows/ci.yml": [
+    "jobs:",
+    "  check:",
+    "    steps:",
+    "      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2",
+    "      - uses: jdx/mise-action@v2.0.0",
+    "",
   ].join("\n"),
   "docs/release.md": "# Release\nstaging beta stable vX.Y.Z GHCR breaking\n",
   Dockerfile: [
@@ -62,6 +78,8 @@ const GOOD = {
     "USER fmcp",
     "HEALTHCHECK CMD /fmcp health --url http://127.0.0.1:8080",
     "# embed-ui",
+    "ARG TARGETARCH",
+    "RUN rustup target add ${FMCP_TARGET}",
     "",
   ].join("\n"),
   "docker/entrypoint.sh": [
@@ -132,6 +150,50 @@ test("fails loudly when a required file is missing", () => {
   });
   assert.equal(status, 1);
   assert.match(out, /missing file: docker\/entrypoint\.sh/);
+});
+
+test("fails when docker.yml drops the linux/arm64 platform", () => {
+  const { status, out } = runGuard((f) => {
+    f[".github/workflows/docker.yml"] = f[".github/workflows/docker.yml"].replace(
+      "linux/amd64,linux/arm64",
+      "linux/amd64",
+    );
+  });
+  assert.equal(status, 1);
+  assert.match(out, /must publish linux\/arm64 \(multi-arch manifest\)/);
+});
+
+test("fails when the Dockerfile hardcodes the x86_64 musl target", () => {
+  const { status, out } = runGuard((f) => {
+    f["Dockerfile"] = f["Dockerfile"].replace(
+      "rustup target add ${FMCP_TARGET}",
+      "rustup target add x86_64-unknown-linux-musl --target x86_64-unknown-linux-musl",
+    );
+  });
+  assert.equal(status, 1);
+  assert.match(out, /must not hardcode the x86_64 musl target/);
+});
+
+test("fails when docker.yml loses its PR build-check gate", () => {
+  const { status, out } = runGuard((f) => {
+    f[".github/workflows/docker.yml"] = f[".github/workflows/docker.yml"].replace(
+      "if: github.event_name == 'pull_request'",
+      "# gate removed",
+    );
+  });
+  assert.equal(status, 1);
+  assert.match(out, /build-check job must be gated to pull_request events/);
+});
+
+test("fails when an action is unpinned in ci.yml", () => {
+  const { status, out } = runGuard((f) => {
+    f[".github/workflows/ci.yml"] = f[".github/workflows/ci.yml"].replace(
+      "jdx/mise-action@v2.0.0",
+      "jdx/mise-action@main",
+    );
+  });
+  assert.equal(status, 1);
+  assert.match(out, /unpinned action 'jdx\/mise-action@main'/);
 });
 
 test("fails when the musl C toolchain is removed from release.yml", () => {

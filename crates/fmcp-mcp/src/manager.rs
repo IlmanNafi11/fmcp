@@ -160,12 +160,18 @@ impl<R: ServerRepo> UpstreamManager<R> {
     }
 
     /// Refresh the view stamp from a freshly loaded record.
+    ///
+    /// Hashes only the fields the inbound view actually reads
+    /// (`enabled`, `slug`): `updated_at` is deliberately NOT hashed —
+    /// an unrelated record write (e.g. a secret rotation, which the
+    /// client cache stamps by secret content, not this stamp) must
+    /// not force a full view rebuild on the hot path. Same-second
+    /// renames still flip the stamp because `slug` is hashed directly.
     fn refresh_view_stamp(&self, rec: &McpServerRecord) {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         rec.enabled.hash(&mut h);
         rec.slug.hash(&mut h);
-        rec.updated_at.hash(&mut h);
         lock_recover(&self.view_stamps).insert(rec.id.clone(), h.finish());
     }
 

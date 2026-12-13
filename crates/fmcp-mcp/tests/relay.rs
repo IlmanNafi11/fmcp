@@ -466,6 +466,7 @@ async fn wait_for_tools<R: ServerRepo>(manager: &UpstreamManager<R>, server_id: 
 fn grant_all(server_id: &str) -> ResolvedGrant {
     ResolvedGrant {
         target: CoreTarget::Server(server_id.into()),
+        server_id: None,
         tool_pattern: None,
         mode: CoreMode::All,
     }

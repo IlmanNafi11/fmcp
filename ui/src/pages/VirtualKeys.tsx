@@ -1,41 +1,72 @@
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { MoreHorizontal } from "lucide-react";
 import {
+  grantWireToGroups,
+  groupsToGrantInputs,
   keyStatusLabel,
-  toGrantsInput,
   useCreateVirtualKey,
+  useKeyGrants,
   useRevokeVirtualKey,
   useSetGrants,
   useVirtualKeys,
   useVmcps,
   type CreatedKey,
+  type GrantGroup,
 } from "../api/virtual";
 import { useServers } from "../api/servers";
 import { GrantsEditor } from "./views/GrantsEditor";
 import { KeyCreatedDialog } from "./views/KeyCreatedDialog";
-import { Modal } from "../components/Modal";
+import { EmptyState } from "@/components/EmptyState";
+import { LoadingState } from "@/components/LoadingState";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Alert } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { DialogShell } from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
 
 /**
  * Virtual Keys page (plan 04 Task 3): key table (name, token prefix,
  * created/expires/last-used, status badge), create form (name +
  * optional expiry) whose success opens the one-time `KeyCreatedDialog`,
- * per-key grants editor modal, and revoke with inline confirm.
+ * per-key grants editor dialog, and revoke via AlertDialog.
  *
  * The badge comes from `keyStatusLabel` (active / revoked / expired).
  * Revoked keys stay in the table for audit; the Revoke action is hidden
  * once a key is revoked. Expired-but-not-revoked keys keep the action
  * (revoking an expired key is harmless and completes the audit trail).
  *
- * Grants: there is no GET grants endpoint, so the editor starts from a
- * fresh in-session row set and saving replaces the key's whole grant
- * set (see `GrantsEditor` hint). This is surfaced in the modal copy so
- * the replace semantics are never a surprise.
+ * Grants seed from `GET /api/virtual-keys/:id/grants` (`useKeyGrants`
+ * + `grantWireToGroups`, D1) so scoped and legacy patterns open as
+ * stored; saving replaces the whole set — surfaced in the editor copy
+ * so the replace semantics are never a surprise.
  */
-
-const inputClass = "w-full rounded-md border border-line px-2 py-1.5 text-sm";
-const labelClass = "block text-sm font-medium";
-const hintClass = "mt-1 text-xs text-muted";
-
 
 function KeyStatusBadge({
   revokedAt,
@@ -47,17 +78,14 @@ function KeyStatusBadge({
   const label = keyStatusLabel({ revoked_at: revokedAt, expires_at: expiresAt });
   const variant =
     label === "Revoked"
-      ? "bg-red-100 text-red-800"
+      ? "destructive"
       : label === "Expired"
-        ? "bg-amber-100 text-amber-800"
-        : "bg-emerald-100 text-emerald-800";
+        ? "warning"
+        : "success";
   return (
-    <span
-      data-testid="virtual-key-status-badge"
-      className={`inline-block rounded-full px-2 py-0.5 text-xs font-medium ${variant}`}
-    >
+    <Badge variant={variant} data-testid="virtual-key-status-badge">
       {label}
-    </span>
+    </Badge>
   );
 }
 
@@ -73,12 +101,14 @@ export function VirtualKeys() {
   const [createOpen, setCreateOpen] = useState(false);
   const [created, setCreated] = useState<CreatedKey | null>(null);
   const [grantsFor, setGrantsFor] = useState<string | null>(null);
-  const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
+  const [revokeTargetId, setRevokeTargetId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [grantsError, setGrantsError] = useState<string | null>(null);
   const [grantsSavedFor, setGrantsSavedFor] = useState<string | null>(null);
   const [newName, setNewName] = useState("");
   const [newExpires, setNewExpires] = useState("");
+
+  const grantsQuery = useKeyGrants(grantsFor);
 
   const serverOptions = (servers ?? []).map((server) => ({
     id: server.id,
@@ -89,6 +119,11 @@ export function VirtualKeys() {
     id: vmcp.id,
     slug: vmcp.slug,
     name: vmcp.name,
+    // Member servers from the VMCP's stored rules: the grants scope
+    // dropdown must offer a member even when its tools are all
+    // rule-excluded (preview empty), where preview-derived options
+    // would silently drop it.
+    memberServerIds: [...new Set(vmcp.tools.map((rule) => rule.server_id))],
   }));
 
   async function onCreate(e: React.FormEvent) {
@@ -116,229 +151,254 @@ export function VirtualKeys() {
     setActionError(null);
     try {
       await revokeKey.mutateAsync(id);
-      setConfirmRevokeId(null);
+      setRevokeTargetId(null);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Revoke failed.");
     }
   }
 
-  async function onSaveGrants(
-    keyId: string,
-    rows: { targetKind: "server" | "vmcp"; targetId: string; toolPattern: string; mode: "all" | "include" | "exclude" }[],
-  ) {
+  async function onSaveGrants(keyId: string, groups: GrantGroup[]) {
     setGrantsError(null);
     setGrantsSavedFor(null);
     try {
-      await setGrants.mutateAsync({ id: keyId, input: toGrantsInput(rows) });
+      await setGrants.mutateAsync({
+        id: keyId,
+        input: { grants: groupsToGrantInputs(groups) },
+      });
       setGrantsSavedFor(keyId);
+      void queryClient.invalidateQueries({ queryKey: ["virtual-key-grants", keyId] });
       void queryClient.invalidateQueries({ queryKey: ["virtual-keys"] });
     } catch (err) {
       setGrantsError(err instanceof Error ? err.message : "Save grants failed.");
     }
   }
 
-  const grantsKeyName = keys?.find((key) => key.id === grantsFor)?.name ?? "";
+  const grantsKey = keys?.find((key) => key.id === grantsFor) ?? null;
+  const revokeKeyName = keys?.find((key) => key.id === revokeTargetId)?.name ?? "";
 
   return (
     <section>
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-semibold">Virtual Keys</h1>
-        <button
+        <Button
           type="button"
           data-testid="virtual-keys-add"
-          className="rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-white"
           onClick={() => {
             setActionError(null);
             setCreateOpen(true);
           }}
         >
           New key
-        </button>
+        </Button>
       </div>
 
       {actionError && (
-        <p
-          data-testid="virtual-keys-action-error"
-          role="alert"
-          className="mt-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700"
-        >
+        <Alert variant="destructive" role="alert" data-testid="virtual-keys-action-error" className="mt-3">
           {actionError}
-        </p>
+        </Alert>
       )}
 
       {isPending ? (
-        <p className="mt-4 text-sm text-muted" data-testid="virtual-keys-loading">
-          Loading virtual keys…
-        </p>
+        <LoadingState variant="table" rows={3} data-testid="virtual-keys-loading" className="mt-6" />
       ) : isError ? (
-        <p
-          data-testid="virtual-keys-load-error"
-          role="alert"
-          className="mt-4 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700"
-        >
-          Could not load virtual keys:{" "}
-          {error instanceof Error ? error.message : "unknown error"}
-        </p>
+        <Alert variant="destructive" role="alert" data-testid="virtual-keys-load-error" className="mt-6">
+          Could not load virtual keys: {error instanceof Error ? error.message : "unknown error"}
+        </Alert>
       ) : keys && keys.length === 0 ? (
-        <p className="mt-4 text-sm text-muted" data-testid="virtual-keys-empty">
-          No virtual keys yet. Create one and grant it access to servers or virtual MCPs.
-        </p>
+        <EmptyState
+          data-testid="virtual-keys-empty"
+          className="mt-6"
+          title="No virtual keys yet"
+          description="Create one and grant it access to servers or virtual MCPs."
+        />
       ) : (
-        <div className="mt-4 overflow-x-auto">
-          <table className="w-full text-left text-sm" data-testid="virtual-keys-table">
-            <thead>
-              <tr className="border-b border-line text-muted">
-                <th className="py-2 pr-4 font-medium">Name</th>
-                <th className="py-2 pr-4 font-medium">Token prefix</th>
-                <th className="py-2 pr-4 font-medium">Created</th>
-                <th className="py-2 pr-4 font-medium">Expires</th>
-                <th className="py-2 pr-4 font-medium">Last used</th>
-                <th className="py-2 pr-4 font-medium">Status</th>
-                <th className="py-2 font-medium">Actions</th>
-              </tr>
-            </thead>
-            <tbody>
+        <div className="mt-6">
+          <Table data-testid="virtual-keys-table">
+            <TableHeader>
+              <TableRow>
+                <TableHead>Name</TableHead>
+                <TableHead>Token prefix</TableHead>
+                <TableHead>Created</TableHead>
+                <TableHead>Expires</TableHead>
+                <TableHead>Last used</TableHead>
+                <TableHead>Status</TableHead>
+                <TableHead>Actions</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
               {(keys ?? []).map((key) => (
-                <tr key={key.id} className="border-b border-line align-top">
-                  <td className="py-2 pr-4 font-medium" data-testid="virtual-key-row-name">
+                <TableRow key={key.id}>
+                  <TableCell className="font-medium" data-testid="virtual-key-row-name">
                     {key.name}
-                  </td>
-                  <td className="py-2 pr-4 font-mono text-xs">{key.display_id}</td>
-                  <td className="py-2 pr-4 text-muted">{key.created_at}</td>
-                  <td className="py-2 pr-4 text-muted">{key.expires_at ?? "Never"}</td>
-                  <td className="py-2 pr-4 text-muted">{key.last_used_at ?? "Never"}</td>
-                  <td className="py-2 pr-4">
+                  </TableCell>
+                  <TableCell className="font-mono text-xs">{key.display_id}</TableCell>
+                  <TableCell className="text-muted">{key.created_at}</TableCell>
+                  <TableCell className="text-muted">{key.expires_at ?? "Never"}</TableCell>
+                  <TableCell className="text-muted">{key.last_used_at ?? "Never"}</TableCell>
+                  <TableCell>
                     <KeyStatusBadge revokedAt={key.revoked_at} expiresAt={key.expires_at} />
-                  </td>
-                  <td className="py-2">
-                    <div className="flex flex-wrap gap-1">
-                      <button
-                        type="button"
-                        data-testid="virtual-key-grants"
-                        className="rounded-md border border-line px-2 py-1 hover:bg-black/5"
-                        disabled={key.revoked_at !== null}
-                        onClick={() => {
-                          setGrantsError(null);
-                          setGrantsSavedFor(null);
-                          setGrantsFor(key.id);
-                        }}
-                      >
-                        Grants
-                      </button>
-                      {key.revoked_at === null &&
-                        (confirmRevokeId === key.id ? (
+                  </TableCell>
+                  <TableCell>
+                    <DropdownMenu>
+                      <DropdownMenuTrigger asChild>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          data-testid={`virtual-key-actions-${key.id}`}
+                          aria-label={`Actions for ${key.name}`}
+                        >
+                          <MoreHorizontal className="h-4 w-4" />
+                        </Button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end">
+                        <DropdownMenuItem
+                          data-testid="virtual-key-grants"
+                          disabled={key.revoked_at !== null}
+                          onSelect={() => {
+                            setGrantsError(null);
+                            setGrantsSavedFor(null);
+                            setGrantsFor(key.id);
+                          }}
+                        >
+                          Grants
+                        </DropdownMenuItem>
+                        {key.revoked_at === null ? (
                           <>
-                            <button
-                              type="button"
-                              data-testid="virtual-key-revoke-confirm"
-                              className="rounded-md bg-red-600 px-2 py-1 font-medium text-white hover:bg-red-700"
-                              disabled={revokeKey.isPending}
-                              onClick={() => void onRevoke(key.id)}
+                            <DropdownMenuSeparator />
+                            <DropdownMenuItem
+                              data-testid="virtual-key-revoke"
+                              className="text-red-700 focus:bg-red-50 focus:text-red-800"
+                              onSelect={() => setRevokeTargetId(key.id)}
                             >
-                              Confirm revoke
-                            </button>
-                            <button
-                              type="button"
-                              data-testid="virtual-key-revoke-cancel"
-                              className="rounded-md border border-line px-2 py-1 hover:bg-black/5"
-                              onClick={() => setConfirmRevokeId(null)}
-                            >
-                              Cancel
-                            </button>
+                              Revoke
+                            </DropdownMenuItem>
                           </>
-                        ) : (
-                          <button
-                            type="button"
-                            data-testid="virtual-key-revoke"
-                            className="rounded-md border border-line px-2 py-1 text-red-700 hover:bg-red-50"
-                            onClick={() => setConfirmRevokeId(key.id)}
-                          >
-                            Revoke
-                          </button>
-                        ))}
-                    </div>
-                  </td>
-                </tr>
+                        ) : null}
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  </TableCell>
+                </TableRow>
               ))}
-            </tbody>
-          </table>
+            </TableBody>
+          </Table>
         </div>
       )}
 
       {createOpen && (
-        <Modal title="New virtual key" testId="virtual-key-create-modal" onClose={() => setCreateOpen(false)} panelClassName="max-w-3xl">
+        <DialogShell
+          title="New virtual key"
+          testId="virtual-key-create-modal"
+          onClose={() => setCreateOpen(false)}
+          panelClassName="max-w-3xl"
+        >
           <form className="space-y-4" onSubmit={(e) => void onCreate(e)}>
-            <label className={labelClass}>
-              Name
-              <input
+            <div>
+              <Label htmlFor="virtual-key-create-name">Name</Label>
+              <Input
+                id="virtual-key-create-name"
                 data-testid="virtual-key-create-name"
-                className={`${inputClass} mt-1`}
+                className="mt-1"
                 placeholder="claude-code-laptop"
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
                 required
               />
-            </label>
-            <label className={labelClass}>
-              Expires (optional)
-              <input
+            </div>
+            <div>
+              <Label htmlFor="virtual-key-create-expires">Expires (optional)</Label>
+              <Input
+                id="virtual-key-create-expires"
                 data-testid="virtual-key-create-expires"
                 type="date"
-                className={`${inputClass} mt-1`}
+                className="mt-1"
                 value={newExpires}
                 onChange={(e) => setNewExpires(e.target.value)}
               />
-              <span className={hintClass}>Leave blank for a key that never expires.</span>
-            </label>
-            <button
-              type="submit"
-              data-testid="virtual-key-create-submit"
-              disabled={createKey.isPending}
-              className="rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50"
-            >
+              <p className="mt-1 text-xs text-muted">Leave blank for a key that never expires.</p>
+            </div>
+            <Button type="submit" data-testid="virtual-key-create-submit" disabled={createKey.isPending}>
               {createKey.isPending ? "Creating…" : "Create key"}
-            </button>
+            </Button>
           </form>
-        </Modal>
+        </DialogShell>
       )}
 
       {created && (
         <KeyCreatedDialog token={created.token} keyName={created.name} onClose={() => setCreated(null)} />
       )}
 
-      {grantsFor && (
-        <Modal
-          title={`Grants — ${grantsKeyName}`}
+      {grantsFor !== null && (
+        <DialogShell
+          title={`Grants — ${grantsKey?.name ?? ""}`}
           testId="virtual-key-grants-modal"
           onClose={() => setGrantsFor(null)}
           panelClassName="max-w-3xl"
         >
           {grantsError && (
-            <p
-              data-testid="virtual-key-grants-error"
-              role="alert"
-              className="mb-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700"
-            >
+            <Alert variant="destructive" role="alert" data-testid="virtual-key-grants-error" className="mb-3">
               {grantsError}
-            </p>
+            </Alert>
           )}
           {grantsSavedFor === grantsFor && (
-            <p
-              data-testid="virtual-key-grants-saved"
-              className="mb-3 rounded-md bg-emerald-50 px-3 py-2 text-sm text-emerald-800"
-            >
+            <Alert variant="success" data-testid="virtual-key-grants-saved" className="mb-3">
               Grants saved.
-            </p>
+            </Alert>
           )}
-          <GrantsEditor
-            key={grantsFor}
-            servers={serverOptions}
-            vmcps={vmcpOptions}
-            pending={setGrants.isPending}
-            onSave={(rows) => void onSaveGrants(grantsFor, rows)}
-          />
-        </Modal>
+          {grantsQuery.isPending ? (
+            <LoadingState
+              variant="form"
+              rows={2}
+              data-testid="virtual-key-grants-loading"
+              aria-label="Loading stored grants"
+            />
+          ) : grantsQuery.isError ? (
+            <Alert variant="destructive" role="alert" data-testid="virtual-key-grants-load-error">
+              Could not load stored grants:{" "}
+              {grantsQuery.error instanceof Error ? grantsQuery.error.message : "unknown error"}
+            </Alert>
+          ) : (
+            <GrantsEditor
+              key={grantsFor}
+              servers={serverOptions}
+              vmcps={vmcpOptions}
+              initialGroups={grantWireToGroups(grantsQuery.data ?? [])}
+              pending={setGrants.isPending}
+              onSave={(groups) => void onSaveGrants(grantsFor, groups)}
+            />
+          )}
+        </DialogShell>
       )}
+
+      <AlertDialog
+        open={revokeTargetId !== null}
+        onOpenChange={(open) => {
+          if (!open) setRevokeTargetId(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Revoke virtual key?</AlertDialogTitle>
+            <AlertDialogDescription>
+              {revokeKeyName
+                ? `“${revokeKeyName}” will stop working immediately. The record stays for audit.`
+                : ""}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel data-testid="virtual-key-revoke-cancel">Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              data-testid="virtual-key-revoke-confirm"
+              disabled={revokeKey.isPending}
+              onClick={() => {
+                if (revokeTargetId !== null) void onRevoke(revokeTargetId);
+              }}
+            >
+              Confirm revoke
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </section>
   );
 }

@@ -128,8 +128,14 @@ export interface ServerInput {
   enabled: boolean;
 }
 
-/** One key/value row in the form editors (env vars, custom headers). */
+/**
+ * One key/value row in the form editors (env vars, custom headers).
+ * `id` is a client-only stable React key assigned at row creation —
+ * index keys remount inputs on row removal. Optional so wire-shaped
+ * fixtures stay valid; `toServerInput` never reads it.
+ */
 export interface KvRow {
+  id?: string;
   key: string;
   value: string;
 }
@@ -384,6 +390,31 @@ export function useUpdateServer(id: string) {
   });
 }
 
+/**
+ * Partial-PUT body for the enable/disable shortcut. Carries only
+ * `enabled`: every other `ServerInput` field is optional and the
+ * update handler keeps the stored value for absent fields, so
+ * toggling never needs the full edit dialog (or its secrets).
+ */
+export function toServerEnabledInput(enabled: boolean): { enabled: boolean } {
+  return { enabled };
+}
+
+/** Enable/disable a server in place (row action; no dialog round-trip). */
+export function useSetServerEnabled() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, enabled }: { id: string; enabled: boolean }) =>
+      api<ServerView>(`/api/mcp-servers/${encodeURIComponent(id)}`, {
+        method: "PUT",
+        body: JSON.stringify(toServerEnabledInput(enabled)),
+      }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: SERVERS_QUERY_KEY });
+    },
+  });
+}
+
 export function useDeleteServer() {
   const queryClient = useQueryClient();
   return useMutation({
@@ -404,12 +435,19 @@ export function useTestServer() {
   });
 }
 
-/** Layer-1 tool cache snapshot (Tools action). */
+/** One tool in a server's snapshot (`ToolDef` on the wire; schema omitted, picker needs labels). */
+export interface ServerToolDef {
+  name: string;
+  title?: string | null;
+  description?: string | null;
+}
+
+/** Layer-1 tool cache snapshot (Tools action + picker source). */
 export function useServerTools(id: string | null) {
   return useQuery({
     queryKey: ["mcp-server-tools", id] as const,
     queryFn: () =>
-      api<{ server_id: string; tools: { name: string }[]; fetched_at: string; stale: boolean }>(
+      api<{ server_id: string; tools: ServerToolDef[]; fetched_at: string; stale: boolean }>(
         `/api/mcp-servers/${encodeURIComponent(id ?? "")}/tools`,
       ),
     enabled: id !== null,

@@ -89,6 +89,7 @@ async fn fixture() -> Fx {
             &key.id,
             &[Grant {
                 target: GrantTarget::Server(rec.id.clone()),
+                server_id: None,
                 tool_pattern: None,
                 mode: GrantMode::All,
             }],
@@ -128,6 +129,7 @@ async fn fixture() -> Fx {
             &key2.id,
             &[Grant {
                 target: GrantTarget::Vmcp(vmcp.id.clone()),
+                server_id: None,
                 tool_pattern: None,
                 mode: GrantMode::All,
             }],
@@ -497,6 +499,235 @@ async fn session_owner_binding_rejects_other_keys_on_both_transports() {
         own.status().as_u16(),
         202,
         "SSE POST by owner must be accepted"
+    );
+}
+
+/// R1 (/ship): a long-lived STREAMABLE session must track grant
+/// changes made handler-side after `initialize` — the per-request
+/// `ResolvedScope` (visible_for precedence: request > session >
+/// deps) is the mechanism. Narrowing the key's grants to an
+/// exclude-everything set mid-session must empty the next
+/// `tools/list` on the SAME session and make `tools/call` on the
+/// just-revoked tool fail method-not-found. Reverting list/call to
+/// read only the session scope would keep the tool visible and
+/// callable — this test dies on that mutation.
+#[tokio::test]
+async fn streamable_session_tracks_grant_narrowing_mid_session() {
+    let fx = fixture().await;
+    let client = reqwest::Client::new();
+    let url = format!("{}/mcp", fx.base);
+
+    let (status, sid, _, _) = post_rpc(&client, &url, Some(&fx.token), &init_body(1), None).await;
+    assert_eq!(status, 200, "init");
+    let sid = sid.expect("session id");
+    let (status, _, _, _) = post_rpc(
+        &client,
+        &url,
+        Some(&fx.token),
+        &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        Some(&sid),
+    )
+    .await;
+    assert_eq!(status, 202);
+
+    let list_names = |datas: &Vec<Value>| -> Vec<String> {
+        datas[0]["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let (_, _, datas, _) = post_rpc(
+        &client,
+        &url,
+        Some(&fx.token),
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+        Some(&sid),
+    )
+    .await;
+    assert_eq!(
+        list_names(&datas),
+        vec!["__echo1__echo"],
+        "pre-narrow: {datas:?}"
+    );
+
+    // Narrow handler-side: replace the key's grants with an exclude
+    // of the only tool. The live session must see it on the NEXT
+    // request without reconnecting.
+    let vrepo = VirtualRepo::new(fx.state.store.pool().clone());
+    let keys = vrepo.list_keys().await.unwrap();
+    let direct = keys
+        .iter()
+        .find(|k| k.name == "direct")
+        .expect("direct key fixture");
+    let server_id = vrepo
+        .grants_for_key(&direct.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|g| match g.target {
+            GrantTarget::Server(id) => Some(id),
+            GrantTarget::Vmcp(_) => None,
+        })
+        .expect("direct server grant");
+    vrepo
+        .set_grants(
+            &direct.id,
+            &[Grant {
+                target: GrantTarget::Server(server_id),
+                server_id: None,
+                tool_pattern: Some("echo".into()),
+                mode: GrantMode::Exclude,
+            }],
+        )
+        .await
+        .unwrap();
+
+    let (_, _, datas, _) = post_rpc(
+        &client,
+        &url,
+        Some(&fx.token),
+        &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}),
+        Some(&sid),
+    )
+    .await;
+    assert!(
+        list_names(&datas).is_empty(),
+        "post-narrow list on same session must be empty: {datas:?}"
+    );
+
+    let (_, _, datas, _) = post_rpc(
+        &client,
+        &url,
+        Some(&fx.token),
+        &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {"name": "__echo1__echo", "arguments": {"text": "yo"}}}),
+        Some(&sid),
+    )
+    .await;
+    assert_eq!(
+        datas[0]["error"]["code"], -32601,
+        "call on just-narrowed tool must be method-not-found: {datas:?}"
+    );
+    assert!(
+        datas[0]["result"].is_null(),
+        "no result may leak through: {datas:?}"
+    );
+}
+
+/// SSE scope (/ship Medium): an open legacy-SSE session must track
+/// grant narrowing too — `sse_post` refreshes the relay scope from
+/// the mount middleware's per-request extension BEFORE dispatch.
+/// After narrowing, a `tools/call` for the removed tool over the
+/// same SSE session must fail method-not-found (not execute).
+#[tokio::test]
+async fn sse_session_tracks_grant_narrowing_mid_session() {
+    let fx = fixture().await;
+    let client = reqwest::Client::new();
+    let sse_url = format!("{}/mcp/sse", fx.base);
+
+    let resp = client
+        .get(&sse_url)
+        .header("accept", "text/event-stream")
+        .header("authorization", format!("Bearer {}", fx.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let mut stream = Box::pin(resp.bytes_stream());
+    let mut buf = String::new();
+    let endpoint = read_until(&mut stream, &mut buf, "endpoint")
+        .await
+        .trim()
+        .to_owned();
+
+    let base = fx.base.clone();
+    let token = fx.token.clone();
+    let post_msg = move |client: reqwest::Client, endpoint: String, body: Value| {
+        let base = base.clone();
+        let token = token.clone();
+        async move {
+            client
+                .post(format!("{base}{endpoint}"))
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(body.to_string())
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    // initialize + list over SSE: tool visible.
+    let r = post_msg(client.clone(), endpoint.clone(), init_body(1)).await;
+    assert_eq!(r.status().as_u16(), 202, "init POST");
+    let _ = read_until(&mut stream, &mut buf, "protocolVersion").await;
+    let r = post_msg(
+        client.clone(),
+        endpoint.clone(),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    )
+    .await;
+    assert_eq!(r.status().as_u16(), 202);
+    let r = post_msg(
+        client.clone(),
+        endpoint.clone(),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+    )
+    .await;
+    assert_eq!(r.status().as_u16(), 202, "list POST");
+    let data = read_until(&mut stream, &mut buf, "__echo1__echo").await;
+    assert!(
+        data.contains("__echo1__echo"),
+        "pre-narrow SSE list: {data}"
+    );
+
+    // Narrow handler-side, exactly as the streamable test does.
+    let vrepo = VirtualRepo::new(fx.state.store.pool().clone());
+    let keys = vrepo.list_keys().await.unwrap();
+    let direct = keys.iter().find(|k| k.name == "direct").unwrap();
+    let server_id = vrepo
+        .grants_for_key(&direct.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|g| match g.target {
+            GrantTarget::Server(id) => Some(id),
+            GrantTarget::Vmcp(_) => None,
+        })
+        .unwrap();
+    vrepo
+        .set_grants(
+            &direct.id,
+            &[Grant {
+                target: GrantTarget::Server(server_id),
+                server_id: None,
+                tool_pattern: Some("echo".into()),
+                mode: GrantMode::Exclude,
+            }],
+        )
+        .await
+        .unwrap();
+
+    // Call the removed tool over the SAME SSE session: the refreshed
+    // scope must deny it (JSON-RPC method-not-found on the stream).
+    let r = post_msg(
+        client.clone(),
+        endpoint.clone(),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+               "params": {"name": "__echo1__echo", "arguments": {"text": "yo"}}}),
+    )
+    .await;
+    assert_eq!(r.status().as_u16(), 202, "call POST accepted for dispatch");
+    let data = read_until(&mut stream, &mut buf, "-32601").await;
+    assert!(
+        data.contains("-32601"),
+        "post-narrow SSE call must be method-not-found: {data}"
+    );
+    assert!(
+        !data.contains("\"yo\"") && !data.contains("content"),
+        "removed tool must not execute: {data}"
     );
 }
 

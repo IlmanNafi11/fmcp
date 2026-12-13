@@ -10,7 +10,49 @@ tag (`vX.Y.Z`); unreleased work accumulates under **Unreleased**.
 
 ## [Unreleased]
 
+### Fixed
+- **Per-server grant scoping hardened (D2)**: a key grant scoped to one
+  upstream server no longer leaks visibility to same-named tools on
+  other servers — evaluating a tool now fails closed per
+  (target, server): a scoped include/`All` for server A hides server
+  B's same-named tool unless B has its own applicable grant. An
+  unscoped `All` still exposes every server (legacy behavior
+  preserved). Databases upgraded from before migration 0011 keep
+  their legacy target-wide grants verbatim.
+- **Blank `FMCP_PUBLIC_BASE_URL` treated as unset**: an empty or
+  whitespace-only value normalizes to no override (the UI falls back
+  to the page origin) instead of building guide URLs against an
+  empty origin.
+- **Post-login redirect hardened**: the `?next=` target is validated
+  before navigation — only same-app paths are honored;
+  protocol-relative, backslash, scheme, and login-loop targets fall
+  back home. Codex connect snippets now TOML-escape the base URL so a
+  quoted override cannot inject keys.
+
+### Added
+- **Multi-arch Docker images**: release images now publish for both
+  `linux/amd64` and `linux/arm64` (matching the release binaries).
+  The arm64 image is built natively on an ARM runner.
+- **Connect guides use the configured public base URL**: snippets
+  resolve `public_base_url` from `/api/me` (set via
+  `FMCP_PUBLIC_BASE_URL` / `fmcp.toml`, trailing slash stripped)
+  before falling back to the page origin, so guides behind a TLS
+  proxy show the real public `https://…/mcp/<slug>` URL.
+- **Tool picker in VMCP/grants editors**: server tools are fetched
+  and selected by checkbox instead of typing glob patterns by hand;
+  legacy patterns still round-trip as removable chips.
+
 ### Changed (breaking)
+- **UI rebuilt on Animate UI primitives**: every page now uses the
+  shared component layer (Radix-based dialogs, tables, dropdowns,
+  skeletons/empty states). Server row actions live in a dropdown
+  menu with an Enable/Disable shortcut; the login form gains a
+  password-visibility toggle. Testids are preserved.
+- **Scoped grant patterns now match only their server's tools**: an
+  include pattern on a server-scoped grant (or an `exclude` on a
+  VMCP rule) previously hid/matched same-named tools on OTHER
+  servers; matchers now scope to the grant's target, so tools from
+  ungranted servers no longer disappear.
 - **Login throttling no longer hard-locks an email**: failures against one
   email from many IPs used to trip a shared budget that rejected every
   login for that email (including the legitimate admin's) for the rest of

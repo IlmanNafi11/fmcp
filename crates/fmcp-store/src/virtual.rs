@@ -79,6 +79,11 @@ pub enum GrantMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grant {
     pub target: GrantTarget,
+    /// Originating upstream server this grant is scoped to (D2).
+    /// `None` = target-wide legacy grant (stored as `''`); omitted from
+    /// the wire so pre-D2 consumers keep reading the same JSON shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_id: Option<String>,
     pub tool_pattern: Option<String>,
     pub mode: GrantMode,
 }
@@ -619,6 +624,7 @@ mod tests {
             &key.id,
             &[Grant {
                 target: GrantTarget::Server("srv-1".into()),
+                server_id: None,
                 tool_pattern: Some("*".into()),
                 mode: GrantMode::All,
             }],
@@ -645,6 +651,7 @@ mod tests {
             .unwrap();
         let include = Grant {
             target: GrantTarget::Server("srv-1".into()),
+            server_id: None,
             tool_pattern: Some("create_*".into()),
             mode: GrantMode::Include,
         };
@@ -659,11 +666,64 @@ mod tests {
         // treat NULL as '' (same pair twice → conflict, not silently distinct).
         let all = Grant {
             target: GrantTarget::Server("srv-1".into()),
+            server_id: None,
             tool_pattern: None,
             mode: GrantMode::All,
         };
         let err = repo
             .set_grants(&key.id, &[all.clone(), all])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, fmcp_core::error::FmcpError::Conflict(_)));
+    }
+
+    /// D2: `server_id` round-trips through set_grants/grants_for_key;
+    /// `None` (legacy unscoped) reads back as `None`, and the same exact
+    /// tool pattern scoped to two different servers inside one VMCP is
+    /// two distinct grants (the extended UNIQUE must not collide them).
+    #[tokio::test]
+    async fn scoped_grants_roundtrip_and_coexist() {
+        let (_d, repo) = open_repo().await;
+        let (key, _token) = repo
+            .create_key(&NewKey {
+                name: "k".into(),
+                expires_at: None,
+            })
+            .await
+            .unwrap();
+        let scoped_a = Grant {
+            target: GrantTarget::Vmcp("vmcp-1".into()),
+            server_id: Some("srv-a".into()),
+            tool_pattern: Some("get_users".into()),
+            mode: GrantMode::Include,
+        };
+        let scoped_b = Grant {
+            target: GrantTarget::Vmcp("vmcp-1".into()),
+            server_id: Some("srv-b".into()),
+            tool_pattern: Some("get_users".into()),
+            mode: GrantMode::Include,
+        };
+        let legacy = Grant {
+            target: GrantTarget::Vmcp("vmcp-1".into()),
+            server_id: None,
+            tool_pattern: Some("get_*".into()),
+            mode: GrantMode::Include,
+        };
+        repo.set_grants(
+            &key.id,
+            &[scoped_a.clone(), scoped_b.clone(), legacy.clone()],
+        )
+        .await
+        .unwrap();
+        let grants = repo.grants_for_key(&key.id).await.unwrap();
+        assert_eq!(grants.len(), 3);
+        assert!(grants.contains(&scoped_a));
+        assert!(grants.contains(&scoped_b));
+        assert!(grants.contains(&legacy));
+
+        // Exact duplicate of a scoped grant still conflicts.
+        let err = repo
+            .set_grants(&key.id, &[scoped_a.clone(), scoped_a])
             .await
             .unwrap_err();
         assert!(matches!(err, fmcp_core::error::FmcpError::Conflict(_)));
@@ -687,6 +747,7 @@ mod tests {
             .unwrap();
         let grant = Grant {
             target: GrantTarget::Server("srv-1".into()),
+            server_id: None,
             tool_pattern: None,
             mode: GrantMode::All,
         };
@@ -864,5 +925,149 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fresh.display_id, format!("fmk_…{}", &fresh.id[..4]));
+    }
+
+    /// D2 upgrade path: a 0010 database with live legacy grants,
+    /// migrated by 0011 verbatim, keeps every row (all with
+    /// `server_id = None`, i.e. target-wide as before — never narrowed
+    /// or widened), and the extended UNIQUE then admits the same
+    /// pattern scoped to two different servers while an exact
+    /// duplicate still conflicts. Fresh installs agree via Store::open.
+    #[tokio::test]
+    async fn migration_0010_0011_preserves_legacy_grants_and_extends_unique() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.db");
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=rwc", db.display()))
+            .await
+            .unwrap();
+        for sql in [
+            include_str!("../migrations/0001_init.sql"),
+            include_str!("../migrations/0002_session_indexes.sql"),
+            include_str!("../migrations/0003_mcp_servers.sql"),
+            include_str!("../migrations/0004_oauth_credentials.sql"),
+            include_str!("../migrations/0005_catalog.sql"),
+            include_str!("../migrations/0006_virtual_mcp.sql"),
+            include_str!("../migrations/0007_virtual_keys.sql"),
+            include_str!("../migrations/0008_event_log.sql"),
+            include_str!("../migrations/0009_virtual_key_display_id.sql"),
+            include_str!("../migrations/0010_virtual_key_display_id_backfill.sql"),
+        ] {
+            sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+        }
+        let key_id = "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d";
+        let revoked_id = "3f5c2a10-7e8b-4c1d-9a2e-5b6d8f0a1c3d";
+        for (id, name, hash, _revoked) in [
+            (key_id, "legacy", "hash-1", false),
+            (revoked_id, "revoked", "hash-2", true),
+        ] {
+            sqlx::query(
+                "INSERT INTO virtual_keys \
+                 (id, name, token_hash, display_id, created_at, revoked_at) \
+                 VALUES (?, ?, ?, ?, '2026-01-01T00:00:00Z', ?)",
+            )
+            .bind(id)
+            .bind(name)
+            .bind(hash)
+            .bind(format!("fmk_…{}", &id[..4]))
+            .bind(if _revoked {
+                Some("2026-02-01T00:00:00Z")
+            } else {
+                None
+            })
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        // Legacy grants in the pre-0011 shape (no server_id column):
+        // an `all` grant, a pattern include, a pattern exclude, and
+        // one on a revoked key — the rebuild must preserve all four.
+        for (gid, kid, pattern, mode) in [
+            ("g-all", key_id, "", "all"),
+            ("g-inc", key_id, "get_*", "include"),
+            ("g-exc", key_id, "delete_*", "exclude"),
+            ("g-rev", revoked_id, "get_*", "include"),
+        ] {
+            sqlx::query(
+                "INSERT INTO virtual_key_grants \
+                 (id, key_id, target_kind, target_id, tool_pattern, mode) \
+                 VALUES (?, ?, 'vmcp', 'vmcp-1', ?, ?)",
+            )
+            .bind(gid)
+            .bind(kid)
+            .bind(pattern)
+            .bind(mode)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        sqlx::raw_sql(include_str!("../migrations/0011_grant_server_scope.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let repo = VirtualRepo::new(pool);
+        let migrated = repo.grants_for_key(key_id).await.unwrap();
+        assert_eq!(migrated.len(), 3, "all legacy grants survive: {migrated:?}");
+        assert!(
+            migrated.iter().all(|g| g.server_id.is_none()),
+            "legacy rows stay target-wide (None), never silently scoped: {migrated:?}"
+        );
+        assert!(migrated.contains(&Grant {
+            target: GrantTarget::Vmcp("vmcp-1".into()),
+            server_id: None,
+            tool_pattern: None,
+            mode: GrantMode::All,
+        }));
+        assert!(migrated.contains(&Grant {
+            target: GrantTarget::Vmcp("vmcp-1".into()),
+            server_id: None,
+            tool_pattern: Some("get_*".into()),
+            mode: GrantMode::Include,
+        }));
+        assert_eq!(
+            repo.grants_for_key(revoked_id).await.unwrap().len(),
+            1,
+            "revoked key's grant survives the rebuild too"
+        );
+
+        // The extended UNIQUE admits the same pattern on two servers…
+        let scoped = |srv: &str| Grant {
+            target: GrantTarget::Vmcp("vmcp-1".into()),
+            server_id: Some(srv.into()),
+            tool_pattern: Some("get_users".into()),
+            mode: GrantMode::Include,
+        };
+        repo.set_grants(key_id, &[scoped("srv-a"), scoped("srv-b")])
+            .await
+            .unwrap();
+        let after = repo.grants_for_key(key_id).await.unwrap();
+        assert_eq!(after.len(), 2);
+        assert!(after.contains(&scoped("srv-a")));
+        assert!(after.contains(&scoped("srv-b")));
+
+        // …while an exact duplicate still conflicts.
+        let err = repo
+            .set_grants(key_id, &[scoped("srv-a"), scoped("srv-a")])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, fmcp_core::error::FmcpError::Conflict(_)));
+
+        // Fresh installs run the same 0011 and agree.
+        let (_d2, repo2) = open_repo().await;
+        let (fresh_key, _token) = repo2
+            .create_key(&NewKey {
+                name: "fresh".into(),
+                expires_at: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            repo2
+                .grants_for_key(&fresh_key.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

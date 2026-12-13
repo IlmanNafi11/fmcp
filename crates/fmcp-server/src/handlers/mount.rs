@@ -46,6 +46,7 @@ fn core_grants(grants: Vec<fmcp_store::r#virtual::Grant>) -> Vec<ResolvedGrant> 
                 StoreTarget::Server(id) => CoreTarget::Server(id),
                 StoreTarget::Vmcp(id) => CoreTarget::Vmcp(id),
             },
+            server_id: g.server_id,
             tool_pattern: g.tool_pattern,
             mode: match g.mode {
                 fmcp_store::r#virtual::GrantMode::All => CoreMode::All,

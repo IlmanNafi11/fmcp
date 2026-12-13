@@ -28,6 +28,19 @@ use crate::connect::{RelayClient, RelaySink, UpstreamConnection};
 use crate::error::UpstreamError;
 use crate::manager::ServerRepo;
 
+/// Per-request scope carried by the streamable-HTTP transport: rmcp
+/// inserts the full HTTP `Parts` (extensions included) into each
+/// request's extensions, and the mount middleware stamps a freshly
+/// resolved `ResolvedScope` there on every request. Reading it here
+/// (instead of only at `initialize`) lets a long-lived session track
+/// handler-side grant changes. SSE transports never stamp `Parts`, so
+/// they keep the initialize-time session scope.
+fn request_scope(extensions: &rmcp::model::Extensions) -> Option<ResolvedScope> {
+    extensions
+        .get::<axum::http::request::Parts>()
+        .and_then(|p| p.extensions.get::<ResolvedScope>().cloned())
+}
+
 /// Shared per-session state: lazy layer-2 upstream sessions, the inbound
 /// client peer, and request routing for cancelled/progress forwarding.
 #[derive(Clone)]
@@ -335,15 +348,31 @@ where
     /// A DB error propagates (mapped via `client_rpc_error` by callers)
     /// instead of silently degrading to an empty/-32601 view; an unknown
     /// server (`Ok(None)`) contributes nothing.
+    #[cfg(test)]
     async fn visible(&self) -> Result<Arc<Vec<ExposedTool>>, UpstreamError> {
-        // Session scope (resolved at initialize) wins; static deps scope
-        // is the fallback for direct-construction tests.
-        let session_scope = self.relay.scope().await;
+        self.visible_for(None).await
+    }
+
+    /// Visible tools under an explicit scope when one is supplied
+    /// (per-request transport scope), falling back to the session
+    /// scope resolved at `initialize`, then the static deps scope.
+    async fn visible_for(
+        &self,
+        request_scope: Option<ResolvedScope>,
+    ) -> Result<Arc<Vec<ExposedTool>>, UpstreamError> {
+        // Session scope (resolved at initialize) is the fallback when
+        // the transport stamps no per-request scope (SSE).
+        let session_scope = if request_scope.is_none() {
+            self.relay.scope().await
+        } else {
+            None
+        };
         // By-reference scope: the hot path hashes and iterates without
         // cloning grants/rules per call (/ship perf).
-        let scope: &ResolvedScope = match (&session_scope, &self.deps.scope) {
-            (Some(s), _) => s,
-            (None, s) => s,
+        let scope: &ResolvedScope = match (&request_scope, &session_scope, &self.deps.scope) {
+            (Some(s), _, _) => s,
+            (None, Some(s), _) => s,
+            (None, None, s) => s,
         };
         let grants: &[ResolvedGrant] = scope.grants();
         let rules: &[ResolvedVmcpRule] = scope.rules();
@@ -365,6 +394,7 @@ where
                     id.hash(&mut hasher);
                 }
             }
+            g.server_id.hash(&mut hasher);
             g.tool_pattern.hash(&mut hasher);
             (g.mode as u8).hash(&mut hasher);
         }
@@ -582,10 +612,14 @@ where
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParam>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        // Per-request scope when the transport carries one (streamable
+        // HTTP stamps it per request; SSE/systemd does not) — a
+        // long-lived session then tracks handler-side grant changes
+        // instead of freezing its initialize-time scope (/ship Medium).
         let tools: Vec<Tool> = self
-            .visible()
+            .visible_for(request_scope(&context.extensions))
             .await
             .map_err(|e| client_rpc_error(&e))?
             .iter()
@@ -615,7 +649,10 @@ where
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let exposed = request.name.as_ref();
-        let visible_tools_list = self.visible().await.map_err(|e| client_rpc_error(&e))?;
+        let visible_tools_list = self
+            .visible_for(request_scope(&context.extensions))
+            .await
+            .map_err(|e| client_rpc_error(&e))?;
         let Some(tool) = visible_tools_list
             .iter()
             .find(|t| t.exposed_name == exposed)
@@ -995,6 +1032,48 @@ mod tests {
         }
     }
 
+    fn scope_with_grants(grants: Vec<super::super::ResolvedGrant>) -> super::super::ResolvedScope {
+        super::super::ResolvedScope::Union {
+            grants,
+            rules: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn request_scope_reads_parts_nested_scope() {
+        // Streamable shape: outer extensions hold the HTTP Parts; the
+        // mount middleware's ResolvedScope lives inside Parts.
+        let parts_req = axum::http::Request::builder()
+            .extension(scope_with_grants(vec![super::super::ResolvedGrant {
+                target: fmcp_core::grants::GrantTarget::Server("srv-1".into()),
+                server_id: None,
+                tool_pattern: None,
+                mode: fmcp_core::grants::GrantMode::All,
+            }]))
+            .body(())
+            .expect("request builds");
+        let mut outer = rmcp::model::Extensions::new();
+        outer.insert(parts_req.into_parts().0);
+        let got = request_scope(&outer).expect("nested scope must resolve");
+        assert_eq!(got.grants().len(), 1);
+        assert!(matches!(
+            &got.grants()[0].target,
+            fmcp_core::grants::GrantTarget::Server(id) if id == "srv-1"
+        ));
+    }
+
+    #[test]
+    fn request_scope_absent_without_parts() {
+        // SSE shape: no Parts stamped -> caller falls back to the
+        // initialize-time session scope.
+        let outer = rmcp::model::Extensions::new();
+        assert!(request_scope(&outer).is_none());
+        let mut parts_only = rmcp::model::Extensions::new();
+        let req = axum::http::Request::builder().body(()).expect("builds");
+        parts_only.insert(req.into_parts().0);
+        assert!(request_scope(&parts_only).is_none());
+    }
+
     #[tokio::test]
     async fn visible_second_call_hits_cache_without_db_read() {
         use std::collections::BTreeMap;
@@ -1051,6 +1130,7 @@ mod tests {
             scope: super::super::ResolvedScope::Union {
                 grants: vec![super::super::ResolvedGrant {
                     target: fmcp_core::grants::GrantTarget::Server("srv-1".into()),
+                    server_id: None,
                     tool_pattern: None,
                     mode: fmcp_core::grants::GrantMode::All,
                 }],
@@ -1073,6 +1153,163 @@ mod tests {
             gets.load(Ordering::SeqCst),
             after_first,
             "cache-hit visible() must not read the DB"
+        );
+        handler.close().await;
+        ct.cancel();
+    }
+
+    /// Multi-record counting repo for the fingerprint pin test below:
+    /// `get` resolves by id from a fixed record set.
+    struct MultiCountingRepo {
+        recs: std::sync::Arc<std::collections::BTreeMap<String, McpServerRecord>>,
+        gets: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::manager::ServerRepo for MultiCountingRepo {
+        async fn get(
+            &self,
+            id: &str,
+        ) -> Result<Option<McpServerRecord>, fmcp_core::error::FmcpError> {
+            self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.recs.get(id).cloned())
+        }
+
+        async fn enabled(&self) -> Result<Vec<McpServerRecord>, fmcp_core::error::FmcpError> {
+            Ok(self.recs.values().cloned().collect())
+        }
+
+        async fn secrets(
+            &self,
+            _rec: &McpServerRecord,
+        ) -> Result<crate::connect::AuthSecrets, fmcp_core::error::FmcpError> {
+            Ok(crate::connect::AuthSecrets::default())
+        }
+    }
+
+    /// D2 fingerprint pin: changing ONLY a grant's `server_id` must
+    /// invalidate the cached view. Deleting the `g.server_id.hash`
+    /// line from the fingerprint (handler.rs /ship) would serve the
+    /// stale cross-server view forever — every fixture in the cache
+    /// tests used `server_id: None`, leaving that hash line unpinned.
+    #[tokio::test]
+    async fn visible_rebuilds_when_only_grant_server_id_changes() {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let ct = tokio_util::sync::CancellationToken::new();
+        let url =
+            crate::fixture::spawn_echo_http(tokio_util::sync::CancellationToken::clone(&ct), None)
+                .await;
+        let mk_rec = |id: &str, slug: &str| McpServerRecord {
+            id: id.into(),
+            slug: slug.into(),
+            name: slug.into(),
+            transport: crate::types::Transport::StreamableHttp,
+            url: Some(url.clone()),
+            command: None,
+            args: vec![],
+            env: BTreeMap::new(),
+            auth_mode: crate::types::AuthMode::None,
+            auth_config: crate::types::AuthConfig::default(),
+            enabled: true,
+            created_at: "2026-12-09T00:00:00Z".into(),
+            updated_at: "2026-12-09T00:00:00Z".into(),
+            verified_at: None,
+        };
+        let recs: BTreeMap<String, McpServerRecord> = [
+            ("srv-1", mk_rec("srv-1", "echo1")),
+            ("srv-2", mk_rec("srv-2", "echo2")),
+        ]
+        .into_iter()
+        .map(|(id, r)| (id.to_string(), r))
+        .collect();
+        let gets = Arc::new(AtomicUsize::new(0));
+        let manager = Arc::new(crate::manager::UpstreamManager::new(
+            MultiCountingRepo {
+                recs: Arc::new(recs),
+                gets: gets.clone(),
+            },
+            Arc::new(fmcp_core::crypto::Crypto::from_raw_key([5u8; 32])),
+            Arc::new(crate::auth::OAuthFlow::new(
+                crate::auth::InMemoryBackend::default(),
+                crate::auth::PendingAuthRegistry::new(),
+                None,
+            )),
+        ));
+        manager.start_all(ct.clone()).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while (manager.tools_stamp("srv-1").is_none() || manager.tools_stamp("srv-2").is_none())
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            manager.tools_stamp("srv-1").is_some() && manager.tools_stamp("srv-2").is_some(),
+            "both snapshots must arrive"
+        );
+
+        let scoped = |srv: &str| super::super::ResolvedScope::Union {
+            grants: vec![super::super::ResolvedGrant {
+                target: fmcp_core::grants::GrantTarget::Vmcp("v1".into()),
+                server_id: Some(srv.into()),
+                tool_pattern: Some("echo".into()),
+                mode: fmcp_core::grants::GrantMode::Include,
+            }],
+            rules: vec![
+                super::super::ResolvedVmcpRule {
+                    vmcp_id: "v1".into(),
+                    vmcp_slug: "vm1".into(),
+                    server_id: "srv-1".into(),
+                    tool_pattern: Some("*".into()),
+                    mode: fmcp_core::grants::GrantMode::Include,
+                },
+                super::super::ResolvedVmcpRule {
+                    vmcp_id: "v1".into(),
+                    vmcp_slug: "vm1".into(),
+                    server_id: "srv-2".into(),
+                    tool_pattern: Some("*".into()),
+                    mode: fmcp_core::grants::GrantMode::Include,
+                },
+            ],
+        };
+
+        let handler = InboundHandler::new(super::super::InboundDeps {
+            upstreams: manager,
+            grants: vec![],
+            vmcp_rules: vec![],
+            scope: scoped("srv-1"),
+            sessions_active: None,
+            slug: None,
+        });
+
+        let first = handler.visible().await.expect("first visible");
+        assert_eq!(first.len(), 1, "only srv-1's echo is granted: {first:?}");
+        assert_eq!(
+            first[0].source,
+            ToolSource::Vmcp("v1".into(), "srv-1".into(), "echo".into())
+        );
+        let second = handler.visible().await.expect("second visible");
+        assert!(Arc::ptr_eq(&first, &second), "unchanged scope hits cache");
+
+        let gets_before = gets.load(Ordering::SeqCst);
+        // Scope differs ONLY in the grant's server_id (same target,
+        // pattern, mode, rules, stamps) — the fingerprint hash of
+        // server_id is the sole invalidation trigger.
+        handler.relay().set_scope(scoped("srv-2")).await;
+        let third = handler.visible().await.expect("visible after scope flip");
+        assert!(
+            !Arc::ptr_eq(&first, &third),
+            "server_id-only change must rebuild, not serve the cached view"
+        );
+        assert!(
+            gets.load(Ordering::SeqCst) > gets_before,
+            "rebuild must re-read server records"
+        );
+        assert_eq!(third.len(), 1, "only srv-2's echo now: {third:?}");
+        assert_eq!(
+            third[0].source,
+            ToolSource::Vmcp("v1".into(), "srv-2".into(), "echo".into())
         );
         handler.close().await;
         ct.cancel();
@@ -1188,6 +1425,7 @@ mod tests {
             scope: super::super::ResolvedScope::Union {
                 grants: vec![super::super::ResolvedGrant {
                     target: fmcp_core::grants::GrantTarget::Server("srv-1".into()),
+                    server_id: None,
                     tool_pattern: None,
                     mode: fmcp_core::grants::GrantMode::All,
                 }],

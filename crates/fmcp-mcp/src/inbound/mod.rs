@@ -30,7 +30,24 @@ use crate::manager::{ServerRepo, UpstreamManager};
 pub use handler::InboundHandler;
 pub use sse::{SessionOwnerKey, SseInbound, SseInboundDeps};
 
-/// Per-session visibility scope, resolved by the caller.
+/// Per-session visibility scope, resolved by the caller
+/// (`fmcp-server`, which owns the store + key auth) at `initialize`
+/// and carried on the session relay for the handler's whole life.
+///
+/// - `Union` — the key's full grant set: direct server grants plus
+///   its granted VMCP views. `tools/list` is the union of both;
+///   `rules` covers every granted VMCP.
+/// - `Slug` — one per-slug endpoint (e.g. `/mcp/{slug}`): the same
+///   key grants, but `rules` is narrowed to that VMCP and the
+///   matcher is told (`is_slug`) so VMCP-target grants for OTHER
+///   VMCPs contribute nothing there. The caller guarantees the key
+///   is granted for the slug (it 403s otherwise) — the handler never
+///   re-checks membership.
+///
+/// The handler holds a static `deps.scope` fallback (direct-
+/// construction tests); a session-installed scope always wins over
+/// it. Scope data is core matcher types only — this crate never sees
+/// store rows (see module docs).
 #[derive(Debug, Clone)]
 pub enum ResolvedScope {
     /// `tools/list` = union of the key's direct server grants and its

@@ -119,13 +119,14 @@ impl VirtualRepo {
             let (kind, target_id) = grant.target.to_wire();
             sqlx::query(
                 "INSERT INTO virtual_key_grants \
-                 (id, key_id, target_kind, target_id, tool_pattern, mode) \
-                 VALUES (?, ?, ?, ?, ?, ?)",
+                 (id, key_id, target_kind, target_id, server_id, tool_pattern, mode) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(uuid::Uuid::new_v4().to_string())
             .bind(key_id)
             .bind(kind)
             .bind(target_id)
+            .bind(grant.server_id.as_deref().unwrap_or(""))
             .bind(grant.tool_pattern.as_deref().unwrap_or(""))
             .bind(grant.mode_to_wire())
             .execute(&mut *tx)
@@ -137,18 +138,20 @@ impl VirtualRepo {
     }
 
     pub async fn grants_for_key(&self, key_id: &str) -> Result<Vec<Grant>, FmcpError> {
-        let rows: Vec<(String, String, Option<String>, String)> = sqlx::query_as(
-            "SELECT target_kind, target_id, tool_pattern, mode \
-             FROM virtual_key_grants WHERE key_id = ? ORDER BY target_kind, target_id, mode",
+        let rows: Vec<(String, String, String, Option<String>, String)> = sqlx::query_as(
+            "SELECT target_kind, target_id, server_id, tool_pattern, mode \
+             FROM virtual_key_grants WHERE key_id = ? \
+             ORDER BY target_kind, target_id, server_id, mode",
         )
         .bind(key_id)
         .fetch_all(&self.pool)
         .await
         .map_err(FmcpError::Database)?;
         rows.into_iter()
-            .map(|(kind, target_id, pattern, mode)| {
+            .map(|(kind, target_id, server_id, pattern, mode)| {
                 Ok(Grant {
                     target: GrantTarget::from_wire(&kind, &target_id)?,
+                    server_id: Some(server_id).filter(|s| !s.is_empty()),
                     tool_pattern: pattern.filter(|p| !p.is_empty()),
                     mode: GrantMode::from_wire(&mode)?,
                 })
