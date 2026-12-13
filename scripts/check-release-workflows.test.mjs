@@ -68,6 +68,7 @@ const GOOD = {
     "      - uses: docker/login-action@v3.3.0",
     "      - run: echo ghcr.io/example/fmcp",
     "      - run: echo outputs: type=image,push-by-digest=true",
+    "      - run: touch ${{ runner.temp }}/digests/${digest#sha256:}",
     "  merge:",
     "    needs: build",
     "    if: github.event_name != 'pull_request'",
@@ -76,6 +77,7 @@ const GOOD = {
     "      - run: echo type=raw,value=beta,enable=${{ github.ref_name == 'staging' }}",
     "      - run: echo type=raw,value=stable,enable=${{ github.ref_type == 'tag' || github.ref_name == 'main' }}",
     "      - run: echo type=semver,pattern={{version}}",
+    "      - run: echo sources $REGISTRY_IMAGE@sha256:$hex",
     "      - run: docker buildx imagetools create -t example $sources",
   ].join("\n"),
   ".github/workflows/ci.yml": [
@@ -255,6 +257,28 @@ test("fails when an action is unpinned in ci.yml", () => {
   });
   assert.equal(status, 1);
   assert.match(out, /unpinned action 'jdx\/mise-action@main'/);
+});
+
+test("fails when the digest file keeps the sha256: prefix (colon in path)", () => {
+  const { status, out } = runGuard((f) => {
+    f[".github/workflows/docker.yml"] = f[".github/workflows/docker.yml"].replace(
+      "${digest#sha256:}",
+      "${{ steps.build.outputs.digest }}",
+    );
+  });
+  assert.equal(status, 1);
+  assert.match(out, /digest file must be named by hex only/);
+});
+
+test("fails when the merge job stops restoring the sha256: prefix", () => {
+  const { status, out } = runGuard((f) => {
+    f[".github/workflows/docker.yml"] = f[".github/workflows/docker.yml"].replace(
+      "@sha256:$hex",
+      "@$hex",
+    );
+  });
+  assert.equal(status, 1);
+  assert.match(out, /merge job must restore the sha256: prefix/);
 });
 
 test("fails when the musl C toolchain is removed from release.yml", () => {

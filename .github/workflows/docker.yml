@@ -119,9 +119,13 @@ jobs:
           provenance: true
           sbom: true
       - name: Export digest
+        # File named by hex only: the full digest form (sha256:…) contains
+        # ':' which upload-artifact rejects as an invalid path character.
+        # The merge job adds the sha256: prefix back.
         run: |
           mkdir -p "${{ runner.temp }}/digests"
-          touch "${{ runner.temp }}/digests/${{ steps.build.outputs.digest }}"
+          digest="${{ steps.build.outputs.digest }}"
+          touch "${{ runner.temp }}/digests/${digest#sha256:}"
       # matrix.arch, not matrix.platform: artifact names reject '/' (and a
       # platform value would name this digests-linux/amd64 and fail).
       - uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
@@ -173,7 +177,7 @@ jobs:
           shopt -s nullglob
           tags=$(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$METADATA")
           sources=()
-          for digest in sha256:*; do sources+=("${{ env.REGISTRY_IMAGE }}@$digest"); done
+          for hex in *; do sources+=("${{ env.REGISTRY_IMAGE }}@sha256:$hex"); done
           if [ "${#sources[@]}" -ne 2 ]; then
             echo "expected 2 per-arch digests, found ${#sources[@]}: ${sources[*]}" >&2
             exit 1
