@@ -21,6 +21,9 @@ const load = (p) => {
   }
 };
 const lines = (s) => s.split("\n").map((l) => l.trim());
+// Comment-free text, for negative checks: a comment may name the thing a
+// check forbids (pointing out why it is forbidden) without using it.
+const code = (s) => s.split("\n").filter((l) => !l.trim().startsWith("#")).join("\n");
 
 const release = load(".github/workflows/release.yml");
 const docker = load(".github/workflows/docker.yml");
@@ -101,6 +104,16 @@ check(docker.includes("if: github.event_name == 'pull_request'"),
 check(docker.includes("push: false"), "docker.yml: build-check must build without pushing");
 check(docker.includes("if: github.event_name != 'pull_request'"),
   "docker.yml: publish job must be gated off pull_request events");
+// Multi-arch is built natively, one architecture per runner, then merged:
+// the first multi-arch publish compiled arm64 under QEMU in a single job and
+// did not finish in 2h40m, while the same arm64 build takes ~2 min natively.
+// Tags may only move in the merge job, and the merge must keep attestations.
+check(docker.includes("ubuntu-24.04-arm"), "docker.yml: must build arm64 on a native ARM runner");
+check(!code(docker).includes("setup-qemu-action"), "docker.yml: must not use QEMU emulation (native per-arch runners)");
+check(docker.includes("push-by-digest=true"), "docker.yml: per-arch builds must push by digest; only the merge moves tags");
+check(docker.includes("imagetools create"), "docker.yml: must merge with 'docker buildx imagetools create' (keeps provenance/SBOM)");
+check(!code(docker).includes("docker manifest"), "docker.yml: must not use 'docker manifest create' (drops attestations)");
+check(/\btimeout-minutes:/.test(docker), "docker.yml: jobs must bound wall-clock time with timeout-minutes");
 
 // docs/release.md — the runbook T29 acceptance names.
 for (const needle of ["staging", "beta", "stable", "vX.Y.Z", "GHCR", "breaking"]) {

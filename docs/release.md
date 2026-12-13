@@ -20,6 +20,16 @@ pick. The Dockerfile derives its musl target from BuildKit's `TARGETARCH`
 local single-arch builds can pin it with
 `--build-arg FMCP_TARGET=<target-triple>`.
 
+Each architecture is built **natively**, on a runner of that architecture:
+`linux/amd64` on `ubuntu-latest`, `linux/arm64` on `ubuntu-24.04-arm` (the
+same runner `release.yml` uses for the arm64 binary). The per-arch jobs push
+an untagged image by digest; a single `merge` job assembles the index with
+`docker buildx imagetools create`, so provenance and SBOM attestations stay
+attached. No QEMU emulation is used anywhere: the first multi-arch publish
+built both platforms in one emulated job and did not finish within 2h40m.
+`merge` is the only job that moves `:beta` / `:stable` / `:vX.Y.Z`, so a
+failed per-arch build leaves the previous tag intact.
+
 ## Cutting a stable release
 
 1. Merge `staging` into `main` (or push the release commit to `main`).

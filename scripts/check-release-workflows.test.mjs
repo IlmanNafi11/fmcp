@@ -51,17 +51,32 @@ const GOOD = {
     "jobs:",
     "  build-check:",
     "    if: github.event_name == 'pull_request'",
+    "    timeout-minutes: 30",
     "    steps:",
     "      - run: echo push: false",
-    "  publish:",
+    "  build:",
     "    if: github.event_name != 'pull_request'",
+    "    timeout-minutes: 45",
+    "    strategy:",
+    "      matrix:",
+    "        include:",
+    "          - platform: linux/amd64",
+    "            runner: ubuntu-latest",
+    "          - platform: linux/arm64",
+    "            runner: ubuntu-24.04-arm",
     "    steps:",
     "      - uses: docker/login-action@v3.3.0",
     "      - run: echo ghcr.io/example/fmcp",
+    "      - run: echo outputs: type=image,push-by-digest=true",
+    "  merge:",
+    "    needs: build",
+    "    if: github.event_name != 'pull_request'",
+    "    timeout-minutes: 15",
+    "    steps:",
     "      - run: echo type=raw,value=beta,enable=${{ github.ref_name == 'staging' }}",
     "      - run: echo type=raw,value=stable,enable=${{ github.ref_type == 'tag' || github.ref_name == 'main' }}",
     "      - run: echo type=semver,pattern={{version}}",
-    "      - run: echo platforms linux/amd64,linux/arm64",
+    "      - run: docker buildx imagetools create -t example $sources",
   ].join("\n"),
   ".github/workflows/ci.yml": [
     "jobs:",
@@ -155,12 +170,58 @@ test("fails loudly when a required file is missing", () => {
 test("fails when docker.yml drops the linux/arm64 platform", () => {
   const { status, out } = runGuard((f) => {
     f[".github/workflows/docker.yml"] = f[".github/workflows/docker.yml"].replace(
-      "linux/amd64,linux/arm64",
-      "linux/amd64",
+      "          - platform: linux/arm64\n            runner: ubuntu-24.04-arm\n",
+      "",
     );
   });
   assert.equal(status, 1);
   assert.match(out, /must publish linux\/arm64 \(multi-arch manifest\)/);
+  assert.match(out, /must build arm64 on a native ARM runner/);
+});
+
+test("fails when docker.yml builds arm64 under QEMU emulation", () => {
+  const { status, out } = runGuard((f) => {
+    f[".github/workflows/docker.yml"] = f[".github/workflows/docker.yml"].replace(
+      "    steps:\n      - uses: docker/login-action@v3.3.0",
+      "    steps:\n      - uses: docker/setup-qemu-action@v3.4.0\n      - uses: docker/login-action@v3.3.0",
+    );
+  });
+  assert.equal(status, 1);
+  assert.match(out, /must not use QEMU emulation/);
+});
+
+test("fails when per-arch builds stop pushing by digest", () => {
+  const { status, out } = runGuard((f) => {
+    f[".github/workflows/docker.yml"] = f[".github/workflows/docker.yml"].replace(
+      "outputs: type=image,push-by-digest=true",
+      "push: true",
+    );
+  });
+  assert.equal(status, 1);
+  assert.match(out, /must push by digest/);
+});
+
+test("fails when the merge drops imagetools for docker manifest create", () => {
+  const { status, out } = runGuard((f) => {
+    f[".github/workflows/docker.yml"] = f[".github/workflows/docker.yml"].replace(
+      "docker buildx imagetools create -t example $sources",
+      "docker manifest create example $sources",
+    );
+  });
+  assert.equal(status, 1);
+  assert.match(out, /must merge with 'docker buildx imagetools create'/);
+  assert.match(out, /must not use 'docker manifest create'/);
+});
+
+test("fails when docker.yml jobs drop their timeout", () => {
+  const { status, out } = runGuard((f) => {
+    f[".github/workflows/docker.yml"] = f[".github/workflows/docker.yml"].replace(
+      / +timeout-minutes: \d+\n/g,
+      "",
+    );
+  });
+  assert.equal(status, 1);
+  assert.match(out, /must bound wall-clock time with timeout-minutes/);
 });
 
 test("fails when the Dockerfile hardcodes the x86_64 musl target", () => {
