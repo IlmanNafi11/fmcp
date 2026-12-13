@@ -20,7 +20,9 @@ on:
     branches: [staging, main]
     tags: ['v*']
   pull_request:
-    branches: [staging, main]
+    # dev included so a Dockerfile change is proven on the PR that makes it,
+    # not only once it reaches staging/main.
+    branches: [dev, staging, main]
 
 permissions:
   contents: read
