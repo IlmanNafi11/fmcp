@@ -10,6 +10,7 @@ embed-ui = ["dep:rust-embed"]
 
 [dependencies]
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 fmcp-mcp = { workspace = true }
 axum = { workspace = true }
 fmcp-auth = { path = "../fmcp-auth" }

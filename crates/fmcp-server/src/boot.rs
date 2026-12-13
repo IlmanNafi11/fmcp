@@ -11,8 +11,12 @@ use fmcp_core::error::FmcpError;
 
 /// Runtime boot sequence: re-seal legacy v1 secrets to v2 (hard error —
 /// serving unreadable secrets is never acceptable), delete expired
-/// sessions, then seed the first admin from `FMCP_ADMIN_EMAIL` +
-/// `FMCP_ADMIN_PASSWORD` when the store has none.
+/// sessions, prune the event log, seed the catalog and first admin, and
+/// finally start one supervisor per enabled upstream. The supervisor
+/// spawn is deliberately last and best-effort: a store that fails to
+/// list enabled servers logs an error and the HTTP surface still comes
+/// up (the operator can still toggle servers from the UI), rather than
+/// taking down a healthy process over upstream connectivity.
 pub async fn run_boot(state: &AppState) -> Result<(), FmcpError> {
     migrate_legacy_secrets(state).await?;
     let now = fmcp_core::datetime::now_rfc3339();
@@ -20,7 +24,25 @@ pub async fn run_boot(state: &AppState) -> Result<(), FmcpError> {
     prune_events(state).await;
     seed_catalog(state).await;
     seed_first_admin(state).await;
+    start_supervisors(state).await;
     Ok(())
+}
+
+/// Spawn a layer-1 supervisor for every enabled upstream (restart
+/// regression: without this, a server that was connected before the
+/// process stopped had no supervisor after restart and its read model
+/// fell back to `Connecting` forever until a manual disable/enable).
+/// Best-effort: `start_all` already logs per-server spawn failures, so
+/// this only needs to keep boot from failing on the store read.
+async fn start_supervisors(state: &AppState) {
+    // Spawn under the manager's ROOT token, not a throwaway: the
+    // binary cancels `root_token()` on shutdown signal, and a fresh
+    // token here would leave boot-spawned supervisors unreachable by
+    // that cancel (they would outlive `main` and be SIGKILLed).
+    state
+        .upstreams
+        .start_all(state.upstreams.root_token())
+        .await;
 }
 
 /// Re-seal legacy `v1:` secrets (upstreams + OAuth credentials) to the

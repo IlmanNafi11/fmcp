@@ -10,8 +10,10 @@ use fmcp_auth::AuthService;
 use fmcp_core::config::Config;
 use fmcp_core::crypto::Crypto;
 use fmcp_core::events::{EventLevel, NewEvent};
+use fmcp_mcp::types::{AuthConfig, AuthMode, McpServerRecord, ServerStatus, Transport};
 use fmcp_server::{AppStateBuilder, boot::run_boot};
 use fmcp_store::{Session, Store};
+use tokio_util::sync::CancellationToken;
 
 const EMAIL: &str = "a@b.c";
 const PASSWORD: &str = "password1234";
@@ -27,6 +29,58 @@ async fn fresh_state(dir: &tempfile::TempDir) -> (Store, fmcp_server::AppState) 
         .build()
         .unwrap();
     (store, state)
+}
+
+// --- enabled upstreams get a live supervisor at boot (restart regression) ---
+
+/// Regression (issue: stuck `connecting` after restart): a server that was
+/// enabled+connected before the process stopped must be supervised again
+/// after `run_boot` — auto-connected, with no manual disable/enable cycle.
+/// Before the fix, `run_boot` never called `start_all`, so no supervisor
+/// existed and the read model fell back to `Connecting` forever.
+#[tokio::test]
+async fn boot_starts_supervisors_for_enabled_servers() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_store, state) = fresh_state(&dir).await;
+    let url = fmcp_mcp::fixture::spawn_echo_http(CancellationToken::new(), None).await;
+    let rec = McpServerRecord {
+        id: "srv-boot-1".into(),
+        slug: "boot-echo".into(),
+        name: "Boot Echo".into(),
+        transport: Transport::StreamableHttp,
+        url: Some(url),
+        command: None,
+        args: vec![],
+        env: Default::default(),
+        auth_mode: AuthMode::None,
+        auth_config: AuthConfig::default(),
+        enabled: true,
+        created_at: "2026-12-09T00:00:00Z".into(),
+        updated_at: "2026-12-09T00:00:00Z".into(),
+        verified_at: None,
+    };
+    state.mcp_servers_repo().insert(&rec).await.unwrap();
+
+    run_boot(&state).await.unwrap();
+
+    // Poll briefly: connect/discovery is async, but must settle on Connected
+    // without any apply_change / disable-enable cycle.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match state.upstreams.status("srv-boot-1") {
+            Some(ServerStatus::Connected { tools, .. }) => {
+                assert!(tools >= 1, "echo upstream exposes its tools");
+                break;
+            }
+            other => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "enabled server never connected after boot: {other:?}"
+                );
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 // --- expired sessions are pruned at boot, live ones survive ---

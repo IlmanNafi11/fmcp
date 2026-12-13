@@ -81,6 +81,40 @@ struct ServerHandle {
     status_tx: watch::Sender<ServerStatus>,
     status_rx: watch::Receiver<ServerStatus>,
     ct: CancellationToken,
+    /// Last time the supervisor task proved liveness (see
+    /// [`SUPERVISOR_STALE_AFTER`]): bumped by a per-supervisor
+    /// watchdog task so `status` can distinguish a live (if slow)
+    /// loop from a dead/frozen one. The supervisor `JoinHandle` is
+    /// retained in `task`, so a panicked/aborted task is observable
+    /// here instead of silently freezing the last published status.
+    last_seen: Arc<std::sync::Mutex<std::time::Instant>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ServerHandle {
+    /// Status to report: the last published value while the
+    /// supervisor is alive and ticking, `Failed` once its task has
+    /// exited or it has been silent past [`SUPERVISOR_STALE_AFTER`].
+    /// `Disabled`/`NeedsReauth` are intentional terminal parks of a
+    /// live loop — they never go stale.
+    fn effective_status(&self) -> ServerStatus {
+        let current = self.status_rx.borrow().clone();
+        if matches!(current, ServerStatus::Disabled | ServerStatus::NeedsReauth) {
+            return current;
+        }
+        if self.task.is_finished() {
+            return ServerStatus::Failed {
+                last_error: "supervisor exited".into(),
+            };
+        }
+        let stale = lock_recover(&self.last_seen).elapsed();
+        if stale > SUPERVISOR_STALE_AFTER {
+            return ServerStatus::Failed {
+                last_error: "supervisor stale".into(),
+            };
+        }
+        current
+    }
 }
 
 pub struct UpstreamManager<R: ServerRepo> {
@@ -150,6 +184,16 @@ impl<R: ServerRepo> UpstreamManager<R> {
             upstream_allow_cidrs: Vec::new(),
             view_stamps: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The manager's root cancellation token: cancelling it stops
+    /// every supervisor spawned through `apply_change` (boot-spawned
+    /// supervisors share this root — see `fmcp-server::boot`). The
+    /// binary's `serve` cancels it on shutdown signal so supervisor
+    /// tasks and their stdio children terminate with the process
+    /// instead of being SIGKILLed mid-write.
+    pub fn root_token(&self) -> CancellationToken {
+        self.root_ct.clone()
     }
 
     /// Current view stamp for `server_id`, if the manager has loaded its
@@ -346,16 +390,17 @@ impl<R: ServerRepo> UpstreamManager<R> {
         let (status_tx, status_rx) = watch::channel(ServerStatus::Connecting);
         let (cmd_tx, cmd_rx) = mpsc::channel(8);
         let (refresh_tx, refresh_rx) = mpsc::channel::<()>(4);
-        lock_recover(&self.servers).insert(
-            fresh.id.clone(),
-            ServerHandle {
-                cmd_tx,
-                status_tx: status_tx.clone(),
-                status_rx,
-                ct: ct.child_token(),
-            },
-        );
-        tokio::spawn(supervisor_loop(
+        // Liveness: the supervisor's JoinHandle is retained (a dropped
+        // handle made a panicked/aborted task invisible — status froze
+        // at its last published value forever) and a watchdog task
+        // bumps `last_seen` every health interval so `effective_status`
+        // can report `Failed` for a dead or frozen loop instead of
+        // lying with the stale value. The watchdog exits on teardown
+        // (token cancel) or when the supervisor drops `status_tx`.
+        let last_seen = Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
+        let supervisor_ct = ct.child_token();
+        let server_id = fresh.id.clone();
+        let task = tokio::spawn(supervisor_loop(
             fresh,
             secrets,
             self.oauth.clone(),
@@ -363,7 +408,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
             SupervisorArgs {
                 snapshots,
                 tool_versions,
-                status_tx,
+                status_tx: status_tx.clone(),
                 cmd_rx,
                 refresh_tx,
                 refresh_rx,
@@ -371,8 +416,49 @@ impl<R: ServerRepo> UpstreamManager<R> {
                 health_interval: self.health_interval,
                 upstream_allow_cidrs: self.upstream_allow_cidrs.clone(),
             },
-            ct.child_token(),
+            supervisor_ct.clone(),
         ));
+        {
+            // The watchdog must NOT keep bumping `last_seen` after the
+            // supervisor task ends (panic/abort/teardown): that would
+            // mask exactly the frozen/dead case it exists to detect.
+            // It stops on token cancel (teardown) or when the status
+            // channel closes (the loop returned/panicked and dropped
+            // its sender clones; the handle's clone keeps `changed()`
+            // from erroring spuriously only while the handle lives —
+            // handles are replaced atomically on respawn, so a stale
+            // watchdog exits with the old loop).
+            let watchdog_seen = last_seen.clone();
+            let watchdog_ct = supervisor_ct.clone();
+            let mut watchdog_rx = status_rx.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(5));
+                loop {
+                    tokio::select! {
+                        _ = watchdog_ct.cancelled() => break,
+                        _ = tick.tick() => {
+                            *lock_recover(&watchdog_seen) = std::time::Instant::now();
+                        }
+                        changed = watchdog_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        lock_recover(&self.servers).insert(
+            server_id,
+            ServerHandle {
+                cmd_tx,
+                status_tx,
+                status_rx,
+                ct: supervisor_ct,
+                last_seen,
+                task,
+            },
+        );
         Ok(())
     }
 
@@ -448,7 +534,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
     pub fn status(&self, server_id: &str) -> Option<ServerStatus> {
         let guard = lock_recover(&self.servers);
         let h = guard.get(server_id)?;
-        Some(h.status_rx.borrow().clone())
+        Some(h.effective_status())
     }
 
     /// Fingerprint-ready status stamp hashed under the lock, without
@@ -485,7 +571,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
         let guard = lock_recover(&self.servers);
         guard
             .iter()
-            .map(|(id, h)| (id.clone(), h.status_rx.borrow().clone()))
+            .map(|(id, h)| (id.clone(), h.effective_status()))
             .collect()
     }
 
@@ -520,6 +606,12 @@ impl<R: ServerRepo> UpstreamManager<R> {
         let client = self
             .client_for_static(&rec, &secrets)
             .map_err(|e| UpstreamError::Config(e.to_string()))?;
+        // The registered token IS the connection token (a child of
+        // the supervisor's token is not reachable from here, so the
+        // session registers the very token the transport was served
+        // with): `deregister_session`/`close_sessions` cancelling it
+        // now really tears the session down.
+        let session_ct = CancellationToken::new();
         let conn = connect_with_oauth(
             &rec,
             &secrets,
@@ -527,12 +619,13 @@ impl<R: ServerRepo> UpstreamManager<R> {
             relay,
             client,
             &self.upstream_allow_cidrs,
+            session_ct.clone(),
         )
         .await?;
         lock_recover(&self.sessions)
             .entry(server_id.to_string())
             .or_default()
-            .insert(inbound_id.to_string(), conn.session_ct());
+            .insert(inbound_id.to_string(), session_ct);
         Ok(conn)
     }
 
@@ -560,6 +653,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
             self.client_for_static(&rec, &secrets)
                 .map_err(|e| UpstreamError::Config(e.to_string()))?,
             &self.upstream_allow_cidrs,
+            CancellationToken::new(),
         )
         .await?;
         let outcome = tokio::time::timeout(Duration::from_millis(450), conn.call_tool(tool, args))
@@ -605,6 +699,15 @@ fn upstream_of(e: FmcpError) -> UpstreamError {
 
 /// Connect a record, injecting OAuth bearer tokens when the record is
 /// OAuth2. The shared pooled client keeps layer-2 sessions cheap.
+///
+/// `ct` is the connection's cancellation token: the supervisor passes
+/// a child of its own token, layer-2 sessions pass the token their
+/// caller registered for teardown. A fresh standalone token here
+/// (the old behaviour) meant `UpstreamConnection::close` cancelled
+/// nothing (the rmcp serve loop kept its own token alive) and
+/// `apply_change` teardown could not reach the connection — child
+/// processes and transports leaked past every reconnect, piling up
+/// until the host OOM-killed the whole FMCP process.
 async fn connect_with_oauth(
     rec: &McpServerRecord,
     secrets: &AuthSecrets,
@@ -612,6 +715,7 @@ async fn connect_with_oauth(
     relay: RelayClient,
     shared_client: reqwest::Client,
     allow_cidrs: &[(std::net::IpAddr, u8)],
+    ct: CancellationToken,
 ) -> Result<UpstreamConnection, UpstreamError> {
     match rec.auth_mode {
         crate::types::AuthMode::OAuth2ClientCredentials | crate::types::AuthMode::OAuth2Code => {
@@ -634,7 +738,7 @@ async fn connect_with_oauth(
             match Connector::connect_with(
                 rec,
                 &attempt(token),
-                CancellationToken::new(),
+                ct.clone(),
                 relay.clone(),
                 None,
                 allow_cidrs,
@@ -653,7 +757,7 @@ async fn connect_with_oauth(
                     Connector::connect_with(
                         rec,
                         &attempt(fresh),
-                        CancellationToken::new(),
+                        ct.clone(),
                         relay,
                         None,
                         allow_cidrs,
@@ -664,15 +768,7 @@ async fn connect_with_oauth(
             }
         }
         _ => {
-            Connector::connect_with(
-                rec,
-                secrets,
-                CancellationToken::new(),
-                relay,
-                Some(shared_client),
-                allow_cidrs,
-            )
-            .await
+            Connector::connect_with(rec, secrets, ct, relay, Some(shared_client), allow_cidrs).await
         }
     }
 }
@@ -680,6 +776,12 @@ async fn connect_with_oauth(
 /// Emit one lifecycle event. Sink failures are logged, never propagated:
 /// the event log must not take down supervision. `detail` carries only
 /// stable client codes (see `UpstreamError::client_code`).
+///
+/// The append is hard-bounded (5 s): the production sink writes SQLite,
+/// and a wedged store (locked DB, hung pool acquisition) must never
+/// stall the supervisor loop on a cosmetic event — an unbounded await
+/// here froze the loop inside `select!` so the health ping, reconnect
+/// commands, and cancellation were all starved behind event writes.
 async fn emit(
     sink: &Arc<dyn EventSink>,
     level: EventLevel,
@@ -693,10 +795,23 @@ async fn emit(
         message: message.to_owned(),
         detail,
     };
-    if let Err(e) = sink.append(event).await {
-        tracing::warn!(server_id, error = %e, "event sink append failed");
+    match tokio::time::timeout(Duration::from_secs(5), sink.append(event)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::warn!(server_id, error = %e, "event sink append failed");
+        }
+        Err(_) => {
+            tracing::warn!(server_id, "event sink append timed out; dropping event");
+        }
     }
 }
+
+/// How long a supervisor task may stay silent before `status` reports
+/// it as `Failed` instead of the last value it managed to publish.
+/// The loop publishes at least every health interval (30 s by default)
+/// plus on every transition, so 3× the interval bounds detection
+/// without flapping on a slow-but-live loop.
+const SUPERVISOR_STALE_AFTER: Duration = Duration::from_secs(90);
 
 /// Layer-1 supervisor loop: connect → discover → publish → watch.
 ///
@@ -750,6 +865,7 @@ async fn supervisor_loop(
             layer1_relay(&refresh_tx),
             http.clone(),
             &upstream_allow_cidrs,
+            ct.child_token(),
         )
         .await
         {
@@ -1174,6 +1290,20 @@ mod client_stamp_tests {
     /// Q3: `status_stamp` folds discriminants only — a Failed message
     /// change must NOT flip it (error text does not shape the view),
     /// while a tools-count change on Connected must.
+    /// Dead-task fixture: a `JoinHandle` that is already finished.
+    /// `tokio::spawn` needs a reactor, so these stamp tests build the
+    /// handle on a current-thread runtime and leak it — `status_stamp`
+    /// only reads discriminants, never task liveness.
+    fn finished_task() -> tokio::task::JoinHandle<()> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let h = rt.spawn(async {});
+        std::mem::forget(rt);
+        h
+    }
+
     #[test]
     fn status_stamp_ignores_error_text_but_tracks_tools() {
         let m = manager();
@@ -1199,6 +1329,8 @@ mod client_stamp_tests {
                     status_tx: tx.clone(),
                     status_rx: rx,
                     ct: CancellationToken::new(),
+                    last_seen: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
+                    task: finished_task(),
                 },
             );
         }
@@ -1264,6 +1396,8 @@ mod client_stamp_tests {
                     status_tx: tx.clone(),
                     status_rx: rx,
                     ct: CancellationToken::new(),
+                    last_seen: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
+                    task: finished_task(),
                 },
             );
         }

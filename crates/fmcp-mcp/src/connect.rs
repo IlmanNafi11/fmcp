@@ -16,6 +16,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use rmcp::{
     ClientHandler, ErrorData as McpError, Peer, RoleClient, ServiceError,
@@ -785,7 +786,20 @@ impl UpstreamConnection {
 
     pub async fn close(self) {
         self.ct.cancel();
-        let _ = self.service.cancel().await;
+        // Bound the join: `RunningService::cancel` cancels the serve
+        // loop's token and then awaits its JoinHandle. A transport wedged
+        // mid-send (dead streamable session, hung stdio child) can keep
+        // that task alive indefinitely, which froze the supervisor loop
+        // on its teardown path — the loop never returned, never
+        // reconnected, and (handle dropped) reported its last status
+        // forever. Dropping the service after the bound aborts the join
+        // by detachment instead of blocking supervision.
+        match tokio::time::timeout(Duration::from_secs(5), self.service.cancel()).await {
+            Ok(_) => {}
+            Err(_) => {
+                tracing::warn!(server_id = %self.server_id, "upstream service cancel timed out; detaching");
+            }
+        }
     }
 
     /// Per-session cancellation token (supervisor invalidation on
