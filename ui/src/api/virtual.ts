@@ -17,7 +17,9 @@ import { api } from "./client.ts";
  *   grants endpoint, so an editor session starts from rows the user
  *   builds in-session rather than re-reading the store).
  * - Preview: `GET /api/virtual-mcp/:id/preview-tools` →
- *   `[{ exposed_name, server_slug, tool }]`, resolved server-side through
+ *   `{ tools: [...], stale_by_server: { server_id: bool } }`; the map
+ *   covers member servers that contribute zero rows (no snapshot), whose
+ *   staleness no per-tool flag could carry. Resolved server-side through
  *   the same matcher the inbound MCP path uses.
  *
  * Pure mapping helpers (`toVmcpInput`, `keyStatusLabel`, and the
@@ -67,7 +69,7 @@ export interface VmcpToolInput {
   mode: VmcpRuleMode;
 }
 
-/** `GET /api/virtual-mcp/:id/preview-tools` element. */
+/** One `GET /api/virtual-mcp/:id/preview-tools` tool row. */
 export interface PreviewTool {
   exposed_name: string;
   server_slug: string;
@@ -76,6 +78,17 @@ export interface PreviewTool {
   tool: string;
   /** Origin snapshot is stale (server not connected); drives the Stale badge. */
   stale: boolean;
+}
+
+/**
+ * `GET /api/virtual-mcp/:id/preview-tools` envelope: visible tools plus
+ * per-server staleness for EVERY member server named by a rule —
+ * including servers contributing zero rows, which the per-tool flag
+ * cannot represent.
+ */
+export interface PreviewResponse {
+  tools: PreviewTool[];
+  stale_by_server: Record<string, boolean>;
 }
 
 /** `GET /api/virtual-keys` element: never carries the plaintext token. */
@@ -367,10 +380,10 @@ export function useVmcps() {
 
 /** VMCP-only tool preview (same matcher as the inbound MCP path). */
 export function useVmcpPreview(id: string | null) {
-  return useQuery<PreviewTool[]>({
+  return useQuery<PreviewResponse>({
     queryKey: ["virtual-mcp-preview", id] as const,
     queryFn: () =>
-      api<PreviewTool[]>(`/api/virtual-mcp/${encodeURIComponent(id ?? "")}/preview-tools`),
+      api<PreviewResponse>(`/api/virtual-mcp/${encodeURIComponent(id ?? "")}/preview-tools`),
     enabled: id !== null,
   });
 }

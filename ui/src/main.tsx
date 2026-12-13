@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter } from "react-router";
 import { AnimateUIProvider } from "@animate-ui/react/provider";
+import { APP_BASENAME } from "./lib/share";
 import { App } from "./App";
 import "./styles.css";
 
@@ -22,7 +23,7 @@ createRoot(rootEl).render(
   <StrictMode>
     <AnimateUIProvider>
       <QueryClientProvider client={queryClient}>
-        <BrowserRouter basename="/workspace">
+        <BrowserRouter basename={APP_BASENAME}>
           <App />
         </BrowserRouter>
       </QueryClientProvider>

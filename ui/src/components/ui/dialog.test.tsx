@@ -83,7 +83,7 @@ describe("DialogShell", () => {
     expect(closes).toBeGreaterThan(0);
   });
 
-  test("content is focusable/accessible: dialog role present", async () => {
+  test("panel carries dialog semantics: role + aria-modal + focus inside", async () => {
     const { DialogShell } = await import("./dialog.tsx");
     await render(
       mounted,
@@ -95,6 +95,78 @@ describe("DialogShell", () => {
     const panel = inDocument('[data-testid="a11y-modal-panel"]');
     expect(panel).not.toBeNull();
     expect(panel?.getAttribute("role")).toBe("dialog");
+    // AT must treat the page behind the modal as inert.
+    expect(panel?.getAttribute("aria-modal")).toBe("true");
+    // And focus actually lands inside (focusable surface, not just role).
+    expect(panel?.contains(document.activeElement)).toBe(true);
+  });
+
+  // /ship R4: Shift+Tab from the first focusable wraps to the last;
+  // disabled controls are excluded from the trap edges.
+  test("Shift+Tab wraps from first to last focusable inside the panel", async () => {
+    const { DialogShell } = await import("./dialog.tsx");
+    await render(
+      mounted,
+      <DialogShell title="Wrap" testId="wrap-modal" onClose={() => {}}>
+        <button type="button" data-testid="wrap-first">First</button>
+        <button type="button" data-testid="wrap-mid">Mid</button>
+        <button type="button" data-testid="wrap-last">Last</button>
+        <button type="button" data-testid="wrap-disabled" disabled>Disabled</button>
+      </DialogShell>,
+    );
+    await settle();
+    const first = inDocument('[data-testid="wrap-first"]') as HTMLElement;
+    first.focus();
+    first.dispatchEvent(
+      new window.KeyboardEvent("keydown", { key: "Tab", code: "Tab", shiftKey: true, bubbles: true, cancelable: true }),
+    );
+    await settle();
+    // Wrap target is the last tabbable in DOM order — the shell's
+    // own Close button follows the children, so assert against the
+    // panel's actual focusable list rather than one hard-coded id.
+    const panel = inDocument('[data-testid="wrap-modal-panel"]') as HTMLElement;
+    const tabbables = Array.from(
+      panel.querySelectorAll<HTMLElement>("button:not([disabled])"),
+    );
+    expect(document.activeElement).toBe(tabbables[tabbables.length - 1]);
+    expect(panel.contains(document.activeElement)).toBe(true);
+  });
+
+  // /ship R4: closing returns focus to the opener exactly once.
+  // Radix's own restore never lands in this harness (probed: focus
+  // stays on body ≥300ms after Escape-close), so DialogShell
+  // restores itself on unmount — and this test pins that wiring.
+  test("focus returns to the opener on close, exactly once", async () => {
+    const { DialogShell } = await import("./dialog.tsx");
+    let setOpenFn: (v: boolean) => void = () => {};
+    function Harness() {
+      const [open, setOpen] = useState(false);
+      setOpenFn = setOpen;
+      return (
+        <div>
+          <button type="button" data-testid="restore-opener">Open</button>
+          {open ? (
+            <DialogShell title="Restore" testId="restore-modal" onClose={() => setOpen(false)}>
+              <button type="button" data-testid="restore-inside">Inside</button>
+            </DialogShell>
+          ) : null}
+        </div>
+      );
+    }
+    await render(mounted, <Harness />);
+    await settle();
+    const opener = inDocument('[data-testid="restore-opener"]') as HTMLElement;
+    opener.focus();
+    await act(async () => {
+      setOpenFn(true);
+    });
+    await settle();
+    expect(document.activeElement?.getAttribute("data-testid")).toBe("restore-inside");
+    document.activeElement?.dispatchEvent(
+      new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+    );
+    await settle();
+    expect(document.activeElement?.getAttribute("data-testid")).toBe("restore-opener");
   });
 
   // /ship R2: the retired hand-rolled Modal pinned focus-in, trap
@@ -150,11 +222,9 @@ describe("DialogShell", () => {
     await settle();
     expect(panel.contains(document.activeElement)).toBe(true);
     expect(document.activeElement?.getAttribute("data-testid")).not.toBe("outside-btn");
-    // NOTE (/ship R2 residual): Radix's focus-RESTORE on close is
-    // rAF-scheduled and happy-dom does not fire rAF in this harness
-    // (probed: activeElement stays body ≥300ms after close, while
-    // focus-in works). Restore is pinned by Radix's own suite; the
-    // wall here pins focus-in and the trap for our shell wiring.
+    // NOTE: Radix's own focus-restore never lands in this harness
+    // (probed) — DialogShell restores focus itself on unmount;
+    // that behaviour is pinned by the restore test above.
   });
 
   test("backdrop click closes; panel click does not", async () => {

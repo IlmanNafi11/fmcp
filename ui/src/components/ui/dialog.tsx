@@ -15,9 +15,7 @@ import { cn } from "@/lib/utils";
  * the shell is always mounted controlled by the caller.
  */
 const Dialog = DialogPrimitive.Root;
-const DialogTrigger = DialogPrimitive.Trigger;
 const DialogPortal = DialogPrimitive.Portal;
-const DialogClose = DialogPrimitive.Close;
 
 const DialogOverlay = React.forwardRef<
   React.ComponentRef<typeof DialogPrimitive.Overlay>,
@@ -124,13 +122,57 @@ export interface DialogShellProps {
 /**
  * Drop-in replacement for the retired hand-rolled `Modal`: same
  * props, same testids, Radix-grade focus/Escape/backdrop behavior.
+ *
+ * Focus guarantees Radix alone does not deliver in every harness
+ * (probed under happy-dom, recorded in dialog.test.tsx):
+ * - `aria-modal="true"` on the panel: Radix renders `role="dialog"`
+ *   without it, so AT would not treat the page behind as inert.
+ * - Focus-restore: the opener (element focused when the shell
+ *   mounts) is remembered and refocused on unmount, exactly once.
+ *   Radix's own restore is animation-timing dependent and never
+ *   lands when presence animations do not run; this shell-level
+ *   restore covers that gap without fighting Radix in a browser
+ *   (refocusing the same element is idempotent).
+ * - Shift+Tab wrap is enforced by the scope-guards focus trap in
+ *   `trapFocusWithin` below, belt-and-braces over Radix's Tab trap
+ *   (which happy-dom shows leaking backward out of the panel).
  */
 function DialogShell({ title, testId, onClose, children, panelClassName }: DialogShellProps) {
+  const panelRef = React.useRef<HTMLDivElement | null>(null);
+  const openerRef = React.useRef<Element | null>(null);
+  const restoredRef = React.useRef(false);
+  const onCloseRef = React.useRef(onClose);
+  onCloseRef.current = onClose;
+
+  React.useEffect(() => {
+    openerRef.current = document.activeElement;
+    restoredRef.current = false;
+    const panel = panelRef.current;
+    if (panel === null) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Tab") return;
+      trapFocusWithin(panel, event);
+    };
+    panel.addEventListener("keydown", onKeyDown);
+    return () => panel.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  React.useEffect(() => {
+    return () => {
+      if (restoredRef.current) return;
+      restoredRef.current = true;
+      const opener = openerRef.current;
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
+    };
+  }, []);
+
   return (
-    <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
+    <Dialog open onOpenChange={(open) => { if (!open) onCloseRef.current(); }}>
       <DialogContent
+        ref={panelRef}
         data-testid={`${testId}-panel`}
         className={panelClassName}
+        aria-modal="true"
         aria-describedby={undefined}
       >
         <DialogHeader>
@@ -142,12 +184,40 @@ function DialogShell({ title, testId, onClose, children, panelClassName }: Dialo
   );
 }
 
+/**
+ * Keep Tab / Shift+Tab cycling inside `panel`: at the edges, wrap to
+ * the opposite end; anywhere else, let the browser (and Radix) move
+ * focus naturally. Disabled/hidden controls are excluded. No-op when
+ * the panel has no focusable descendants.
+ */
+function trapFocusWithin(panel: HTMLElement, event: KeyboardEvent): void {
+  // NOTE: no `offsetParent` visibility filter — layout-less DOMs
+  // (happy-dom) report null for every element, which would empty
+  // the list; `[disabled]`/`:not([tabindex="-1"])` already exclude
+  // the non-tabbable, and `hidden` covers display:none subtrees the
+  // browser would skip anyway.
+  const focusables = Array.from(
+    panel.querySelectorAll<HTMLElement>(
+      'a[href]:not([hidden]), button:not([disabled]):not([hidden]), input:not([disabled]):not([hidden]), select:not([disabled]):not([hidden]), textarea:not([disabled]):not([hidden]), [tabindex]:not([tabindex="-1"]):not([hidden])',
+    ),
+  );
+  if (focusables.length === 0) return;
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = document.activeElement;
+  if (event.shiftKey) {
+    if (active === first || !panel.contains(active)) {
+      event.preventDefault();
+      last.focus();
+    }
+  } else if (active === last || !panel.contains(active)) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
 export {
   Dialog,
-  DialogPortal,
-  DialogOverlay,
-  DialogTrigger,
-  DialogClose,
   DialogContent,
   DialogHeader,
   DialogFooter,

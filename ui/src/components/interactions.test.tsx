@@ -135,6 +135,126 @@ describe("KeyCreatedDialog clipboard", () => {
   });
 });
 
+/** Network stub for the API hooks the forms under test call. */
+function stubApiFetch(routes: Record<string, unknown>): void {
+  const fetchStub = async (input: unknown, _init?: unknown) => {
+    const url =
+      typeof input === "string"
+        ? input
+        : input !== null && typeof input === "object" && "url" in input && typeof input.url === "string"
+          ? input.url
+          : "";
+    for (const [prefix, body] of Object.entries(routes)) {
+      if (url.startsWith(prefix)) {
+        return {
+          status: 200,
+          ok: true,
+          text: async () => JSON.stringify(body),
+        };
+      }
+    }
+    return { status: 404, ok: false, text: async () => JSON.stringify({ error: { code: "not_found", message: "no stub" } }) };
+  };
+  Object.defineProperty(globalThis, "fetch", { value: fetchStub, configurable: true, writable: true });
+}
+
+describe("production toggleTools (VmcpForm / GrantsEditor)", () => {
+  // R2 (/ship): the stale-closure regression lived in the PARENT
+  // batch handlers, so pin the real VmcpForm/GrantsEditor
+  // toggleTools — not a mirror harness — through their own
+  // Select-all/Clear-visible buttons and their submit mappers.
+  test("VmcpForm select-all/clear-visible lands every visible tool via groupsToVmcpInputs", async () => {
+    const { VmcpForm } = await import("../pages/views/VmcpForm.tsx");
+    const { groupsToVmcpInputs } = await import("../api/virtual.ts");
+    stubApiFetch({
+      "/api/mcp-servers/srv-a/tools": {
+        server_id: "srv-a",
+        tools: [{ name: "alpha" }, { name: "beta" }, { name: "gamma" }],
+        fetched_at: "2026-01-01T00:00:00Z",
+        stale: false,
+      },
+    });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const submitted: { rules: { server_id: string; tool_pattern: string; mode: "include" | "exclude" }[] }[] = [];
+    await render(
+      mounted,
+      <QueryClientProvider client={qc}>
+        <VmcpForm
+          initial={{ slug: "demo", name: "Demo", description: "", groups: [{ serverId: "srv-a", include: ["existing"], exclude: [] }] }}
+          servers={[{ id: "srv-a", slug: "a", name: "A" }]}
+          submitLabel="Create"
+          pending={false}
+          onSubmit={(form) => { submitted.push({ rules: form.rules }); }}
+        />
+      </QueryClientProvider>,
+    );
+    await settle();
+    await act(async () => { await new Promise((r) => setTimeout(r, 60)); });
+    const selectAll = document.querySelector('[data-testid="vmcp-group-0-picker-select-all"]') as HTMLElement | null;
+    expect(selectAll).not.toBeNull();
+    selectAll!.click();
+    await settle();
+    const clear = document.querySelector('[data-testid="vmcp-group-0-picker-clear"]') as HTMLElement | null;
+    expect(clear).not.toBeNull();
+    clear!.click();
+    await settle();
+    selectAll!.click();
+    await settle();
+    const submit = document.querySelector('[data-testid="vmcp-form-submit"]') as HTMLButtonElement | null;
+    expect(submit).not.toBeNull();
+    submit!.click();
+    await settle();
+    expect(submitted.length).toBe(1);
+    expect(groupsToVmcpInputs([{ serverId: "srv-a", include: ["existing", "alpha", "beta", "gamma"], exclude: [] }])).toEqual(submitted[0].rules.filter((r) => r.mode === "include"));
+    expect(submitted[0].rules.map((r) => r.tool_pattern)).toEqual(["existing", "alpha", "beta", "gamma"]);
+  });
+
+  test("GrantsEditor select-all/clear-visible lands every visible tool", async () => {
+    const { GrantsEditor } = await import("../pages/views/GrantsEditor.tsx");
+    stubApiFetch({
+      "/api/mcp-servers/srv-a/tools": {
+        server_id: "srv-a",
+        tools: [{ name: "alpha" }, { name: "beta" }, { name: "gamma" }],
+        fetched_at: "2026-01-01T00:00:00Z",
+        stale: false,
+      },
+    });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const saved: { include: string[] }[] = [];
+    await render(
+      mounted,
+      <QueryClientProvider client={qc}>
+        <GrantsEditor
+          servers={[{ id: "srv-a", slug: "a", name: "A" }]}
+          vmcps={[]}
+          initialGroups={[{ targetKind: "server", targetId: "srv-a", serverId: "srv-a", all: false, include: ["existing"], exclude: [] }]}
+          pending={false}
+          onSave={(groups) => { saved.push({ include: groups[0]?.include ?? [] }); }}
+        />
+      </QueryClientProvider>,
+    );
+    await settle();
+    await act(async () => { await new Promise((r) => setTimeout(r, 60)); });
+    const selectAll = document.querySelector('[data-testid="grant-group-0-picker-select-all"]') as HTMLElement | null;
+    expect(selectAll).not.toBeNull();
+    selectAll!.click();
+    await settle();
+    expect(document.querySelector('[data-testid="grant-group-0-picker-tool-alpha"]')).not.toBeNull();
+    const clear = document.querySelector('[data-testid="grant-group-0-picker-clear"]') as HTMLElement | null;
+    expect(clear).not.toBeNull();
+    clear!.click();
+    await settle();
+    selectAll!.click();
+    await settle();
+    const save = document.querySelector('[data-testid="grants-save"]') as HTMLButtonElement | null;
+    expect(save).not.toBeNull();
+    save!.click();
+    await settle();
+    expect(saved.length).toBe(1);
+    expect(saved[0].include).toEqual(["existing", "alpha", "beta", "gamma"]);
+  });
+});
+
 describe("ToolPicker parent batch handlers (stale-closure regression)", () => {
   // Mirrors the parent-side toggleTools in GrantsEditor/VmcpForm:
   // one batched state update per select-all/clear. The pre-fix shape

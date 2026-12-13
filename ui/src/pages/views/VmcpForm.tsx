@@ -294,6 +294,7 @@ function VmcpGroupEditor({
                 setActivePatterns(activePatterns.filter((p) => p !== pattern))
               }
               disabled={disabled || (group.activeMode === "include" && allTools)}
+              resetKey={`${group.clientId}:${group.serverId}`}
               testId={`vmcp-group-${index}-picker`}
               emptyHint={
                 toolsQuery.isError

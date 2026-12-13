@@ -8,6 +8,8 @@
  * and must render inline.
  */
 
+import { APP_BASENAME } from "../lib/share.ts";
+
 export class ApiClientError extends Error {
   readonly status: number;
   readonly code: string;
@@ -23,7 +25,7 @@ export class ApiClientError extends Error {
 const LOGIN_PATH = "/api/login";
 
 /** Full pages (basename included) that must never be bounced to login. */
-const LOGIN_PAGE = "/workspace/login";
+const LOGIN_PAGE = `${APP_BASENAME}/login`;
 
 /**
  * URL for the session-expired bounce, or `null` when already on the

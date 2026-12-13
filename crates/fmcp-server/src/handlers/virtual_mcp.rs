@@ -69,6 +69,18 @@ pub struct VmcpToolsInput {
     pub tools: Vec<VmcpToolInput>,
 }
 
+/// `preview-tools` envelope: the visible tools plus a per-server
+/// staleness map. A member server with no snapshot contributes zero
+/// tool rows (so no per-tool flag can carry its staleness) — the map
+/// is the only signal that part of the tool universe is missing.
+#[derive(Debug, Serialize)]
+pub struct PreviewResponse {
+    pub tools: Vec<PreviewTool>,
+    /// server_id → snapshot stale/absent for EVERY member server named
+    /// by a rule, including servers contributing no tools.
+    pub stale_by_server: std::collections::HashMap<String, bool>,
+}
+
 /// One entry of `preview-tools`:
 /// `{ exposed_name, server_slug, server_id, tool, stale }`.
 #[derive(Debug, Serialize)]
@@ -239,7 +251,7 @@ pub async fn preview_tools(
     State(state): State<AppState>,
     _admin: AuthedAdmin,
     Path(id): Path<String>,
-) -> Result<Json<Vec<PreviewTool>>, ApiError> {
+) -> Result<Json<PreviewResponse>, ApiError> {
     let vrepo = repo(&state);
     let vmcp = vrepo
         .get_vmcp(&id)
@@ -327,5 +339,8 @@ pub async fn preview_tools(
             ToolSource::Server(_, _) => None,
         })
         .collect();
-    Ok(Json(preview))
+    Ok(Json(PreviewResponse {
+        tools: preview,
+        stale_by_server,
+    }))
 }

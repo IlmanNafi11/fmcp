@@ -5,7 +5,7 @@
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -104,8 +104,16 @@ pub async fn create(
             expires_at: input.expires_at.clone(),
         })
         .await?;
+    // `no-store`: this is the only response carrying the plaintext
+    // token; shared proxies/log layers must never retain it.
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        "no-store".parse().expect("static cache-control value"),
+    );
     Ok((
         StatusCode::CREATED,
+        headers,
         Json(CreatedKey {
             view: VirtualKeyView::from(&key),
             token,

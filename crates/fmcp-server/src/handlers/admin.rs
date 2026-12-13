@@ -52,6 +52,18 @@ fn normalized_public_base_url(state: &AppState) -> Option<String> {
 /// cookie never outlives the stored session row. `Secure` is added iff
 /// `cfg.cookie_secure` (SEC-05: secure by default; only a plain-http
 /// loopback `public_base_url` defaults to insecure).
+/// `Cache-Control: no-store` for responses carrying credentials
+/// (login session, one-time virtual-key token): shared proxies and
+/// log layers must never retain them.
+fn no_store_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        "no-store".parse().expect("static cache-control value"),
+    );
+    headers
+}
+
 fn session_cookie_headers(state: &AppState, session_id: &str) -> HeaderMap {
     let secure = if state.cfg.cookie_secure {
         "; Secure"
@@ -130,8 +142,10 @@ pub async fn login(
         Err(other) => return Err(other.into()),
     };
     state.throttle.clear(&key);
+    let mut headers = session_cookie_headers(&state, &session_id);
+    headers.extend(no_store_headers());
     Ok((
-        session_cookie_headers(&state, &session_id),
+        headers,
         Json(MeResponse {
             email: payload.email.to_lowercase(),
             public_base_url: normalized_public_base_url(&state),

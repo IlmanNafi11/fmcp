@@ -103,7 +103,7 @@ function VmcpTargetGroupEditor({
 }) {
   const previewQuery = useVmcpPreview(group.targetId.length > 0 ? group.targetId : null);
   const tools = useMemo<PickerTool[]>(() => {
-    const all = previewQuery.data ?? [];
+    const all = previewQuery.data?.tools ?? [];
     const scoped =
       group.serverId === null
         ? all
@@ -159,10 +159,8 @@ function VmcpTargetGroupEditor({
         tools={tools}
         stale={
           group.serverId === null
-            ? (previewQuery.data ?? []).some((tool) => tool.stale)
-            : (previewQuery.data ?? []).some(
-                (tool) => tool.server_id === group.serverId && tool.stale,
-              )
+            ? Object.values(previewQuery.data?.stale_by_server ?? {}).some(Boolean)
+            : previewQuery.data?.stale_by_server[group.serverId] === true
         }
         loading={previewQuery.isPending}
         error={previewQuery.isError}
@@ -328,6 +326,7 @@ function GroupBody({
                 setActivePatterns(activePatterns.filter((p) => p !== pattern))
               }
               disabled={disabled || (group.activeMode === "include" && group.include.includes("*"))}
+              resetKey={`${group.clientId}:${group.targetKind}:${group.targetId}:${group.serverId ?? ""}`}
               testId={`grant-group-${index}-picker`}
               emptyHint={
                 error

@@ -274,14 +274,14 @@ export function VirtualMcp() {
               Could not load preview:{" "}
               {previewQuery.error instanceof Error ? previewQuery.error.message : "unknown error"}
             </Alert>
-          ) : previewQuery.data.length === 0 ? (
+          ) : previewQuery.data.tools.length === 0 ? (
             <p className="text-sm text-muted" data-testid="vmcp-preview-empty">
               No tools visible through this virtual MCP. Check its rules and that the referenced
               servers have cached tools.
             </p>
           ) : (
             <ul className="space-y-1 text-sm" data-testid="vmcp-preview-list">
-              {previewQuery.data.map((tool) => (
+              {previewQuery.data.tools.map((tool) => (
                 <li
                   key={tool.exposed_name}
                   className="flex items-center justify-between rounded-md bg-black/5 px-2 py-1"

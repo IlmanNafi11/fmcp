@@ -779,7 +779,9 @@ async fn preview_stale_flag_tracks_snapshot_presence() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "body: {preview}");
-    let preview = preview.as_array().expect("preview-tools is an array");
+    let stale_a = preview["stale_by_server"][server_a.as_str()].clone();
+    let stale_b = preview["stale_by_server"][server_b.as_str()].clone();
+    let preview = preview["tools"].as_array().expect("preview tools array");
     // Only server A's tool surfaces (B has no snapshot to serve).
     assert_eq!(preview.len(), 1, "preview: {preview:?}");
     assert_eq!(preview[0]["server_id"], json!(server_a));
@@ -787,6 +789,11 @@ async fn preview_stale_flag_tracks_snapshot_presence() {
     // visible snapshot in this harness always reads stale=false. An
     // always-true (or inverted) mapping fails this assertion.
     assert_eq!(preview[0]["stale"], json!(false), "preview: {preview:?}");
+    // The envelope carries B's snapshot-absence even though B
+    // contributes zero tool rows — the only signal the UI's stale
+    // badge can honestly show for the unscoped group.
+    assert_eq!(stale_a, json!(false), "envelope stale A");
+    assert_eq!(stale_b, json!(true), "envelope stale B (no snapshot)");
     assert!(
         matches!(
             state.upstreams.status(&server_a),
@@ -833,7 +840,12 @@ async fn preview_stale_flag_tracks_snapshot_presence() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "body: {preview}");
-    let preview = preview.as_array().expect("preview-tools is an array");
+    assert_eq!(
+        preview["stale_by_server"][server_a.as_str()],
+        json!(true),
+        "envelope stale A after kill: {preview:?}"
+    );
+    let preview = preview["tools"].as_array().expect("preview tools array");
     assert_eq!(
         preview.len(),
         1,
@@ -921,7 +933,15 @@ async fn vmcp_crud_and_preview_tools() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "body: {preview}");
-    let preview = preview.as_array().expect("preview-tools is an array");
+    // Envelope: stale_by_server mirrors the per-tool flag for every
+    // member server (here the single echo server; exact per-tool
+    // values are pinned deterministically by
+    // `preview_stale_flag_tracks_snapshot_presence`).
+    assert_eq!(
+        preview["stale_by_server"][&server_id], preview["tools"][0]["stale"],
+        "envelope must mirror per-tool stale: {preview:?}"
+    );
+    let preview = preview["tools"].as_array().expect("preview tools array");
     assert_eq!(preview.len(), 1, "preview: {preview:?}");
     assert_eq!(preview[0]["exposed_name"], "__writing__echo");
     assert_eq!(preview[0]["server_slug"], "echo1");
@@ -929,10 +949,6 @@ async fn vmcp_crud_and_preview_tools() {
     // D2: preview carries the originating server id so the UI groups
     // tools by server instead of guessing from exposed names.
     assert_eq!(preview[0]["server_id"], json!(server_id));
-    // Snapshot honesty (/ship R1): the flag's exact value depends on
-    // connection state, pinned deterministically by
-    // `preview_stale_flag_tracks_snapshot_presence` below. Here the
-    // field must at least always be present as a bool.
     assert!(
         preview[0]["stale"].is_boolean(),
         "preview stale flag present: {preview:?}",
@@ -959,7 +975,15 @@ async fn vmcp_crud_and_preview_tools() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(preview.as_array().unwrap().len(), 0, "preview: {preview}");
+    assert_eq!(
+        preview["tools"].as_array().unwrap().len(),
+        0,
+        "preview: {preview}"
+    );
+    assert!(
+        preview["stale_by_server"].is_object(),
+        "envelope stale map present even when empty: {preview:?}"
+    );
 
     // Unknown server in a rule is a validation error.
     let (status, body) = req_json(
@@ -1004,6 +1028,198 @@ async fn vmcp_crud_and_preview_tools() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// R7: the per-request existence caches in `set_grants`/`set_tools`
+/// must not leak verdicts across targets or change error precedence.
+/// Interleaving a valid target, an invalid one, then the valid one
+/// again (and a second invalid target on the other kind) pins both:
+/// a cache keyed without the target would wrongly accept the invalid
+/// rows; a cache that skipped the repeat lookup would mis-order the
+/// first failing grant.
+#[tokio::test]
+async fn existence_cache_keeps_per_target_verdicts_and_precedence() {
+    let (_dir, state, admin, _probe) = test_state().await;
+    let cookie = login(&admin).await;
+    let vrepo = virtual_repo(&state);
+
+    for (id, slug) in [("srv-good", "goodsvc"), ("srv-good2", "goodsvc2")] {
+        state
+            .mcp_servers_repo()
+            .insert(&McpServerRecord {
+                id: id.into(),
+                slug: slug.into(),
+                name: slug.into(),
+                transport: Transport::StreamableHttp,
+                url: Some("https://example.invalid/mcp".into()),
+                command: None,
+                args: vec![],
+                env: Default::default(),
+                auth_mode: fmcp_mcp::types::AuthMode::None,
+                auth_config: AuthConfig::default(),
+                enabled: false,
+                created_at: "2026-12-09T00:00:00Z".into(),
+                updated_at: "2026-12-09T00:00:00Z".into(),
+                verified_at: None,
+            })
+            .await
+            .unwrap();
+    }
+    let (status, created) = req_json(
+        &admin,
+        &cookie,
+        "POST",
+        "/api/virtual-keys",
+        Some(json!({ "name": "cachepin" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let key_id = created["id"].as_str().unwrap().to_owned();
+
+    // valid(srv-good) → invalid(srv-missing) → valid(srv-good2):
+    // must 400 on target_id (the missing server), not silently pass.
+    let (status, body) = req_json(
+        &admin,
+        &cookie,
+        "PUT",
+        &format!("/api/virtual-keys/{key_id}/grants"),
+        Some(json!({
+            "grants": [
+                { "target_kind": "server", "target_id": "srv-good", "mode": "include", "tool_pattern": "a" },
+                { "target_kind": "server", "target_id": "srv-missing", "mode": "include", "tool_pattern": "b" },
+                { "target_kind": "server", "target_id": "srv-good2", "mode": "include", "tool_pattern": "c" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("target_id"),
+        "body: {body}"
+    );
+
+    // Repeated VALID target twice in one request still succeeds
+    // (cache hit path), and the stored set keeps both rows.
+    let (status, body) = req_json(
+        &admin,
+        &cookie,
+        "PUT",
+        &format!("/api/virtual-keys/{key_id}/grants"),
+        Some(json!({
+            "grants": [
+                { "target_kind": "server", "target_id": "srv-good", "mode": "include", "tool_pattern": "a" },
+                { "target_kind": "server", "target_id": "srv-good", "mode": "include", "tool_pattern": "b" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body.as_array().unwrap().len(), 2, "body: {body}");
+
+    // set_tools: valid → invalid → valid interleaving likewise 400s.
+    let (status, vmcp) = req_json(
+        &admin,
+        &cookie,
+        "POST",
+        "/api/virtual-mcp",
+        Some(json!({ "slug": "cachepin", "name": "Cache Pin" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {vmcp}");
+    let vmcp_id = vmcp["id"].as_str().unwrap().to_owned();
+    let (status, body) = req_json(
+        &admin,
+        &cookie,
+        "PUT",
+        &format!("/api/virtual-mcp/{vmcp_id}/tools"),
+        Some(json!({
+            "tools": [
+                { "server_id": "srv-good", "tool_pattern": "a", "mode": "include" },
+                { "server_id": "srv-missing", "tool_pattern": "b", "mode": "include" },
+                { "server_id": "srv-good", "tool_pattern": "c", "mode": "include" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("server_id"),
+        "body: {body}"
+    );
+    let _ = vrepo;
+}
+
+/// Credential-carrying responses must never be retained by shared
+/// caches: login and one-time token creation both send
+/// `Cache-Control: no-store`.
+#[tokio::test]
+async fn credential_responses_carry_no_store() {
+    let (_dir, _state, admin, _probe) = test_state().await;
+
+    let resp = admin
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/login")
+                .header("content-type", "application/json")
+                .header("host", "127.0.0.1")
+                .body(Body::from(
+                    json!({ "email": EMAIL, "password": PASSWORD }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("cache-control")
+            .expect("login no-store")
+            .to_str()
+            .unwrap(),
+        "no-store"
+    );
+    let cookie = resp
+        .headers()
+        .get("set-cookie")
+        .expect("login sets fmcp_session")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    let resp = admin
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/virtual-keys")
+                .header("content-type", "application/json")
+                .header("host", "127.0.0.1")
+                .header(COOKIE, &cookie)
+                .body(Body::from(json!({ "name": "nostore" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    assert_eq!(
+        resp.headers()
+            .get("cache-control")
+            .expect("create-key no-store")
+            .to_str()
+            .unwrap(),
+        "no-store"
+    );
 }
 
 /// Admin routes stay behind admin session auth.

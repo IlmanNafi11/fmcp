@@ -39,6 +39,13 @@ export interface ToolPickerProps {
   testId: string;
   /** Shown when `tools` is empty (caller owns snapshot-missing wording). */
   emptyHint?: string;
+  /**
+   * Universe identity for the search-filter reset: when it changes the
+   * query clears. Callers pass the target/server-scope key they already
+   * have (`group.clientId` + scope) — never a per-render object — so a
+   * correct key cannot be forgotten the way memoizing `tools` could.
+   */
+  resetKey?: string;
 }
 
 /**
@@ -60,15 +67,19 @@ export function ToolPicker({
   disabled = false,
   testId,
   emptyHint,
+  resetKey,
 }: ToolPickerProps) {
   const [query, setQuery] = useState("");
   // Reset the filter when the tool universe changes (new server /
   // target): a stale query would hide the new server's tools behind
-  // a no-match empty state. Identity-based (the memoized array from
-  // the caller changes exactly when the source server changes).
-  const prevToolsRef = useRef(tools);
-  if (prevToolsRef.current !== tools) {
-    prevToolsRef.current = tools;
+  // a no-match empty state. Keyed on `resetKey` (caller-supplied
+  // universe identity), NOT on `tools` array identity: React Query
+  // returns a fresh array on every refetch, so identity-based reset
+  // would clear a filter the admin is actively typing against the
+  // same server.
+  const prevResetKeyRef = useRef(resetKey);
+  if (prevResetKeyRef.current !== resetKey) {
+    prevResetKeyRef.current = resetKey;
     if (query.length > 0) setQuery("");
   }
   const visible = useMemo(() => {

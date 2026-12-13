@@ -1,5 +1,6 @@
 import { useQuery, type QueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
+import { APP_BASENAME } from "./share.ts";
 
 /**
  * `GET /api/me` response: the signed-in admin's email plus the
@@ -37,5 +38,5 @@ export async function logout(queryClient: QueryClient): Promise<void> {
   } finally {
     queryClient.clear();
   }
-  window.location.assign("/workspace/login");
+  window.location.assign(`${APP_BASENAME}/login`);
 }

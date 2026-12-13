@@ -1,4 +1,11 @@
 /**
+ * Router basename the app is served under (see `ui/vite.config.ts`
+ * `base` and `main.tsx`): the single source for the literal every
+ * consumer (share stripper, login bounce, logout redirect) needs.
+ */
+export const APP_BASENAME = "/workspace";
+
+/**
  * Post-login redirect target resolution (pure).
  *
  * `?next=` arrives from the URL bar, so it is attacker-controllable:
@@ -20,12 +27,12 @@ export function safeNextTarget(raw: string | null | undefined): string {
     return "/";
   }
   // Strip the router basename when present (exact segment only:
-  // "/workspace" itself maps home; "/workspacefoo" is not stripped).
+  // the basename itself maps home; "<basename>foo" is not stripped).
   const stripped =
-    raw === "/workspace"
+    raw === APP_BASENAME
       ? "/"
-      : raw.startsWith("/workspace/")
-        ? raw.slice("/workspace".length) || "/"
+      : raw.startsWith(`${APP_BASENAME}/`)
+        ? raw.slice(APP_BASENAME.length) || "/"
         : raw;
   // Re-validate AFTER the strip: "/workspace//evil.com" passes the raw
   // pre-checks above but strips to a protocol-relative path.

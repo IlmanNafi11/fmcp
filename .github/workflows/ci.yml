@@ -36,6 +36,8 @@ jobs:
           sh scripts/check-arch.sh
       - name: Release workflow structure guard
         run: node scripts/check-release-workflows.mjs
+      - name: Constraints floor guard (diff-scoped)
+        run: node scripts/floor-guard.mjs --base ${{ github.event.pull_request.base.sha || github.event.before }}
 
   embed-ui:
     runs-on: ubuntu-latest
@@ -76,6 +78,9 @@ jobs:
       - name: UI component tests (bun + happy-dom)
         working-directory: ui
         run: npm run test:components
+      - name: UI test typecheck (test files included)
+        working-directory: ui
+        run: npm run typecheck:test
 
   coverage:
     runs-on: ubuntu-latest

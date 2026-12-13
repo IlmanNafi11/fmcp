@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "node --test src/api/*.test.ts src/components/*.test.ts src/lib/*.test.ts",
-    "test:components": "bun test src/components/ToolPicker.test.tsx src/components/ui/dialog.test.tsx"
+    "test:components": "bun test src/components/ToolPicker.test.tsx src/components/interactions.test.tsx src/components/primitives-smoke.test.tsx src/components/ui/dialog.test.tsx",
+    "typecheck:test": "tsc --noEmit -p tsconfig.test.json"
   },
   "dependencies": {
     "@animate-ui/react": "2.5.1",
@@ -30,6 +31,7 @@
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "6.3.1",
+    "bun-types": "^1.3.14",
     "happy-dom": "^21.0.4",
     "tailwindcss": "4.3.5",
     "typescript": "7.0.2",

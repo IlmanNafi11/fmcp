@@ -39,6 +39,14 @@ use crate::manager::{ServerRepo, UpstreamManager};
 type RoleServerRx = ClientJsonRpcMessage;
 type SessionTx = mpsc::Sender<RoleServerRx>;
 
+/// One live SSE session: the client-message sender plus the handler
+/// relay whose scope the POST path refreshes from the mount
+/// middleware's per-request `ResolvedScope` (see `sse_post`).
+struct SseSession {
+    tx: SessionTx,
+    relay: crate::inbound::handler::SessionRelay,
+}
+
 /// Axum extension carrying the authenticated key id that owns an inbound
 /// session. Installed by the mount middleware (fmcp-server) after key
 /// auth; never an HTTP header — a client cannot forge it.
@@ -68,7 +76,7 @@ struct SseState<R: ServerRepo> {
     deps: SseInboundDeps<R>,
     /// Mount prefix (`/mcp` union, `/mcp/<slug>` per-slug).
     base: String,
-    sessions: Arc<Mutex<HashMap<String, SessionTx>>>,
+    sessions: Arc<Mutex<HashMap<String, SseSession>>>,
     /// session_id → owning key id (bound at GET /sse when the mount
     /// middleware installed a [`SessionOwnerKey`]).
     owners: Arc<Mutex<HashMap<String, String>>>,
@@ -188,11 +196,13 @@ async fn sse_get<R: ServerRepo>(
     let (client_tx, client_rx) = mpsc::channel::<RoleServerRx>(64);
     let (server_tx, server_rx) = mpsc::channel::<TxJsonRpcMessage<rmcp::RoleServer>>(64);
 
-    state
-        .sessions
-        .lock()
-        .await
-        .insert(session_id.clone(), client_tx);
+    state.sessions.lock().await.insert(
+        session_id.clone(),
+        SseSession {
+            tx: client_tx,
+            relay: handler.relay(),
+        },
+    );
 
     let sessions = state.sessions.clone();
     let owners = state.owners.clone();
@@ -266,13 +276,24 @@ async fn sse_post<R: ServerRepo>(
             return StatusCode::FORBIDDEN;
         }
     }
-    let tx = {
+    // Refresh the session scope BEFORE dispatch: the mount middleware
+    // re-resolves grants per request and stamps them in extensions,
+    // so an open SSE session tracks narrowing/revocation immediately
+    // instead of keeping its initialize-time scope until disconnect.
+    // Without an extension (bare embedders) the initialize-time scope
+    // stands — same fallback streamable has without Parts.
+    let session = {
         let guard = state.sessions.lock().await;
-        guard.get(&q.session_id).cloned()
+        guard
+            .get(&q.session_id)
+            .map(|s| (s.tx.clone(), s.relay.clone()))
     };
-    let Some(tx) = tx else {
+    let Some((tx, relay)) = session else {
         return StatusCode::NOT_FOUND;
     };
+    if let Some(scope) = parts.extensions.get::<ResolvedScope>().cloned() {
+        relay.set_scope(scope).await;
+    }
     // `ClientJsonRpcMessage` is `RxJsonRpcMessage<RoleServer>` by alias.
     match tx.send(message).await {
         Ok(()) => StatusCode::ACCEPTED,

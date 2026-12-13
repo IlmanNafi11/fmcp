@@ -116,9 +116,15 @@ function tomlBasicString(value: string): string {
 }
 
 function codexToml(name: string, url: string): string {
+  // `[mcp_servers.<name>]`: a dotted name would split into nested
+  // tables, and a name with `"`/`]` would break out of the header.
+  // Bare keys stay bare (every server-validated slug qualifies, so
+  // the standard snippet is unchanged); anything outside the bare
+  // charset is quoted as a TOML basic string.
+  const key = /^[A-Za-z0-9_-]+$/.test(name) ? name : `"${tomlBasicString(name)}"`;
   return [
     `# Set FMCP_TOKEN to your virtual key first (export FMCP_TOKEN=fmk_…)`,
-    `[mcp_servers.${name}]`,
+    `[mcp_servers.${key}]`,
     `url = "${tomlBasicString(url)}"`,
     `bearer_token_env_var = "FMCP_TOKEN"`,
   ].join("\n");

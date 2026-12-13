@@ -3,7 +3,7 @@
 // DOM is installed; only type imports are static.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
-import type { PickerTool, ToolPickerProps } from "./ToolPicker";
+import type { PickerChip, PickerTool, ToolPickerProps } from "./ToolPicker";
 
 import {
   act,
@@ -154,7 +154,7 @@ describe("ToolPicker", () => {
     expect(mounted.container.querySelector('[data-testid="picker-tools"]')).toBeNull();
   });
 
-  test("filter text resets when the tool list identity changes (server switch)", async () => {
+  test("filter text resets when resetKey changes (server switch), not on array identity", async () => {
     const { ToolPicker } = await import("./ToolPicker.tsx");
     const base = {
       selected: new Set<string>(),
@@ -164,15 +164,25 @@ describe("ToolPicker", () => {
       onRemoveChip: () => {},
       testId: "picker",
     };
-    await render(mounted, <ToolPicker {...base} tools={[{ name: "alpha" }]} />);
+    await render(mounted, <ToolPicker {...base} tools={[{ name: "alpha" }]} resetKey="srv-a" />);
     const search = mounted.container.querySelector(
       '[data-testid="picker-search"]',
     ) as HTMLInputElement;
     search.focus();
     await typeInto(search, "zzz");
     expect(byTestId("picker-no-match")).not.toBeNull();
-    // Switch server: fresh tools array identity, query must clear.
-    await render(mounted, <ToolPicker {...base} tools={[{ name: "omega" }]} />);
+    // Re-render with a FRESH tools array but the SAME resetKey (a
+    // React Query refetch): the active filter must survive — identity
+    // alone is not a universe change.
+    await render(mounted, <ToolPicker {...base} tools={[{ name: "omega" }]} resetKey="srv-a" />);
+    await act(async () => {});
+    const searchMid = mounted.container.querySelector(
+      '[data-testid="picker-search"]',
+    ) as HTMLInputElement;
+    expect(searchMid.value).toBe("zzz");
+    expect(byTestId("picker-no-match")).not.toBeNull();
+    // Switch server: resetKey changes, query must clear.
+    await render(mounted, <ToolPicker {...base} tools={[{ name: "omega" }]} resetKey="srv-b" />);
     await act(async () => {});
     const search2 = mounted.container.querySelector(
       '[data-testid="picker-search"]',
