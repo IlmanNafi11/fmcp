@@ -865,6 +865,7 @@ dependencies = [
  "aes-gcm",
  "argon2",
  "base64 0.22.1",
+ "criterion",
  "glob",
  "rand 0.9.3",
  "serde",
