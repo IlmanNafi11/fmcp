@@ -28,6 +28,17 @@ tag (`vX.Y.Z`); unreleased work accumulates under **Unreleased**.
   protocol-relative, backslash, scheme, and login-loop targets fall
   back home. Codex connect snippets now TOML-escape the base URL so a
   quoted override cannot inject keys.
+- **Multi-arch image publish completes in minutes, not hours**: the
+  pipeline built both architectures in one QEMU-emulated job, where the
+  arm64 Rust build alone ran past 2h40m without finishing. Each
+  architecture is now built natively on its own runner (amd64 on
+  `ubuntu-latest`, arm64 on `ubuntu-24.04-arm`) and pushed by digest, then
+  merged into the index with `docker buildx imagetools create` — which
+  keeps provenance and SBOM attestations, unlike `docker manifest create`.
+  `merge` is the only job that moves `:beta`/`:stable`, so a failed
+  per-arch build leaves the previous tag intact. Jobs now carry
+  `timeout-minutes`, and `cancel-in-progress: true` stops one slow run from
+  queueing the next release behind it.
 
 ### Added
 - **Multi-arch Docker images**: release images now publish for both

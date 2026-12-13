@@ -6,54 +6,141 @@ name: Docker
 #   tag v*                     -> :stable and :vX.Y.Z
 # The image itself is the multi-stage Dockerfile from T28 (UI -> musl
 # binary -> alpine runtime); this workflow only builds and publishes it.
+#
+# Each architecture is built natively on a matching runner (amd64 on
+# ubuntu-latest, arm64 on ubuntu-24.04-arm) and pushed by digest; the merge
+# job assembles the multi-arch index with `docker buildx imagetools create`.
+# The first multi-arch publish built both platforms in one QEMU-emulated job
+# and did not finish in 2h40m (arm64 Rust compiled under emulation, cold
+# layer cache); the same arm64 build takes ~2 min natively, as release.yml
+# already does for the binaries.
 
 on:
   push:
     branches: [staging, main]
     tags: ['v*']
   pull_request:
-    branches: [staging, main]
+    # dev included so a Dockerfile change is proven on the PR that makes it,
+    # not only once it reaches staging/main.
+    branches: [dev, staging, main]
 
 permissions:
   contents: read
 
 concurrency:
   group: docker-${{ github.ref }}
-  cancel-in-progress: false
+  # Tags only move in the merge job, so cancelling an in-flight run for a
+  # newer commit is safe — and it keeps one slow build from queueing the
+  # next release behind it.
+  cancel-in-progress: true
+
+env:
+  REGISTRY_IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
   # PRs get a build-only check (no GHCR login, no push) so a broken
-  # Dockerfile fails review instead of the release pipeline.
+  # Dockerfile fails review instead of the release pipeline. Built per-arch
+  # on native runners: no QEMU emulation anywhere in this workflow.
   build-check:
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - uses: docker/setup-qemu-action@4574d27a4764455b42196d70a065bc6853246a25 # v3.4.0
       - uses: docker/setup-buildx-action@f7ce87c1d6bead3e36075b2ce75da1f6cc28aaca # v3.9.0
-      - name: Build only (multi-arch, no push)
+      - name: Build only (native ${{ matrix.platform }}, no push)
         uses: docker/build-push-action@67a2d409c0a876cbe6b11854e3e25193efe4e62d # v6.12.0
         with:
           context: .
           file: ./Dockerfile
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{ matrix.platform }}
           push: false
-          cache-from: type=gha
-  publish:
+          cache-from: type=gha,scope=docker-${{ matrix.platform }}
+
+  # One job per architecture, each on a native runner, each pushing an
+  # untagged image by digest. Nothing here moves :beta / :stable.
+  build:
     if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     permissions:
       contents: read
       packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - uses: docker/setup-qemu-action@4574d27a4764455b42196d70a065bc6853246a25 # v3.4.0
+      - uses: docker/setup-buildx-action@f7ce87c1d6bead3e36075b2ce75da1f6cc28aaca # v3.9.0
+      - name: Log in to GHCR
+        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # No metadata-action here on purpose: this job pushes by digest and
+      # never applies a tag. The index's OCI labels come from the merge job;
+      # these per-arch labels keep the digests self-describing.
+      - name: Build and push by digest (native ${{ matrix.platform }})
+        id: build
+        uses: docker/build-push-action@67a2d409c0a876cbe6b11854e3e25193efe4e62d # v6.12.0
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          outputs: type=image,name=${{ env.REGISTRY_IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=docker-${{ matrix.platform }}
+          cache-to: type=gha,mode=max,scope=docker-${{ matrix.platform }}
+          provenance: true
+          sbom: true
+      - name: Export digest
+        run: |
+          mkdir -p "${{ runner.temp }}/digests"
+          touch "${{ runner.temp }}/digests/${{ steps.build.outputs.digest }}"
+      - uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
+        with:
+          name: digests-${{ matrix.platform }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # The only job that moves a tag. `imagetools create` keeps each platform's
+  # attestation manifests (provenance + SBOM); the legacy
+  # `docker manifest create` drops them, so it must not be used here.
+  merge:
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          pattern: digests-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/digests
       - uses: docker/setup-buildx-action@f7ce87c1d6bead3e36075b2ce75da1f6cc28aaca # v3.9.0
       - name: Log in to GHCR
         uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
@@ -65,21 +152,38 @@ jobs:
         id: meta
         uses: docker/metadata-action@8e5442c4ef9f78752691e2d8f8d19755c6f78e81 # v5.5.1
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ${{ env.REGISTRY_IMAGE }}
           tags: |
             type=raw,value=beta,enable=${{ github.ref_name == 'staging' }}
             type=raw,value=stable,enable=${{ github.ref_type == 'tag' || github.ref_name == 'main' }}
             type=semver,pattern={{version}}
-      - name: "Build and push (multi-arch manifest: linux/amd64 + linux/arm64)"
-        uses: docker/build-push-action@67a2d409c0a876cbe6b11854e3e25193efe4e62d # v6.12.0
-        with:
-          context: .
-          file: ./Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          provenance: true
-          sbom: true
+      - name: Create multi-arch index (moves :beta / :stable / :vX.Y.Z)
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          METADATA: ${{ steps.meta.outputs.json }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tags=$(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$METADATA")
+          sources=()
+          for digest in sha256:*; do sources+=("${{ env.REGISTRY_IMAGE }}@$digest"); done
+          if [ "${#sources[@]}" -ne 2 ]; then
+            echo "expected 2 per-arch digests, found ${#sources[@]}: ${sources[*]}" >&2
+            exit 1
+          fi
+          echo "tags:    $tags"
+          echo "sources: ${sources[*]}"
+          docker buildx imagetools create $tags "${sources[@]}"
+      - name: Verify the published index carries both architectures
+        env:
+          METADATA: ${{ steps.meta.outputs.json }}
+        run: |
+          set -euo pipefail
+          tag=$(jq -cr '.tags[0]' <<< "$METADATA")
+          docker buildx imagetools inspect "$tag"
+          platforms=$(docker buildx imagetools inspect --raw "$tag" | jq -r '[.manifests[].platform.architecture] | sort | join(",")')
+          echo "platforms: $platforms"
+          case "$platforms" in
+            *amd64*arm64*) ;;
+            *) echo "published index is missing amd64 or arm64: $platforms" >&2; exit 1 ;;
+          esac
