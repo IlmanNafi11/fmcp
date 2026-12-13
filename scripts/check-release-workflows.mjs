@@ -121,6 +121,11 @@ check(!code(docker).includes("docker manifest"), "docker.yml: must not use 'dock
 // matrix.platform (linux/arm64) fails the upload after a green build.
 check(!code(docker).includes("digests-${{ matrix.platform }}"),
   "docker.yml: digest artifact name must not use matrix.platform (contains '/')");
+// Artifact file paths reject ':': naming the digest file with the full
+// sha256:… form fails the upload after the by-digest push succeeded.
+check(!code(docker).includes("digests/${{ steps.build.outputs.digest }}"),
+  "docker.yml: digest file must be named by hex only (strip the sha256: prefix)");
+check(docker.includes("@sha256:$"), "docker.yml: merge job must restore the sha256: prefix when rebuilding sources");
 check(/\btimeout-minutes:/.test(docker), "docker.yml: jobs must bound wall-clock time with timeout-minutes");
 
 // docs/release.md — the runbook T29 acceptance names.
