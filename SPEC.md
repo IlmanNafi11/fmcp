@@ -145,8 +145,9 @@ Conventions:
 - Architecture test: `rmcp::` is forbidden outside `fmcp-mcp` (enforced by `deny.toml` + `cargo deny check`).
 - Test names state the behavior (`union_lists_only_granted_tools`, `exclude_never_hidden_by_key_grant`).
 - Coverage: changed lines ≥ 80% (`cargo llvm-cov` intersect diff). Whole suite green at task end.
-- Performance: `proxy_overhead` bench on the layer-2 path; accepted when mean < 2 ms (margin under
-  the < 5 ms p99 target); results recorded in README.
+- Performance: benchmark suite (`proxy_overhead`, `visible_tools`, `inbound_e2e`, `concurrency`);
+  `proxy_overhead` on the layer-2 path accepted when mean < 2 ms (margin under the < 5 ms p99
+  target); results recorded in README.
 - Manual checklist: `docs/manual/acceptance-v1.md` (Claude Code + real GitHub MCP).
 
 ## Boundaries
@@ -211,7 +212,7 @@ Conventions:
 4. Two upstreams requesting sampling on one inbound session both get correct answers.
 5. SSE disconnect closes the session and upstream tasks (`sessions_active` returns to 0 within ≤2 s).
 6. `cargo test --workspace`, clippy `-D warnings`, `fmt --check`, `cargo deny check` green; changed-line
-   coverage ≥ 80%; bench mean < 2 ms.
+   coverage ≥ 80%; benchmark suite recorded in README (`proxy_overhead` mean < 2 ms).
 7. Single binary and `docker run` work; beta/stable channels published by CI (plan 04).
 
 ## Out of Scope (Deferred)

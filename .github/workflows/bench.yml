@@ -24,6 +24,15 @@ jobs:
         # the measured-only contract in CONSTRAINTS.md.
         shell: bash -o pipefail -e -c
         run: cargo bench -p fmcp-mcp --bench proxy_overhead 2>&1 | tee bench-output.txt
+      - name: Visible-tools matcher bench (visible_tools, criterion)
+        shell: bash -o pipefail -e -c
+        run: cargo bench -p fmcp-core --bench visible_tools 2>&1 | tee bench-visible-tools.txt
+      - name: Inbound e2e bench (inbound_e2e, criterion)
+        shell: bash -o pipefail -e -c
+        run: cargo bench -p fmcp-mcp --bench inbound_e2e 2>&1 | tee bench-inbound-e2e.txt
+      - name: Concurrency bench (concurrency, closed-loop)
+        shell: bash -o pipefail -e -c
+        run: cargo bench -p fmcp-mcp --bench concurrency 2>&1 | tee bench-concurrency.txt
       - name: Publish summary
         if: always()
         run: |
@@ -31,5 +40,17 @@ jobs:
             echo '## Bench: proxy_overhead (manual, non-gating)'
             echo '```'
             cat bench-output.txt
+            echo '```'
+            echo '## Bench: visible_tools (manual, non-gating)'
+            echo '```'
+            cat bench-visible-tools.txt
+            echo '```'
+            echo '## Bench: inbound_e2e (manual, non-gating)'
+            echo '```'
+            cat bench-inbound-e2e.txt
+            echo '```'
+            echo '## Bench: concurrency (manual, non-gating)'
+            echo '```'
+            cat bench-concurrency.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

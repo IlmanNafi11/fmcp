@@ -24,7 +24,19 @@ npm run check:full   # check:task + cargo deny check + osv-scanner
 Architecture rule: `rmcp` usage is confined to the `fmcp-mcp` crate (enforced by
 `scripts/check-arch.sh` and `deny.toml` at review time).
 
-## Proxy overhead benchmark
+## Benchmarks
+
+All four benchmarks are measured-only (`CONSTRAINTS.md`): they run manually
+(locally or via `.github/workflows/bench.yml`, `workflow_dispatch`) and never
+gate a build, because criterion numbers are runner-noise-sensitive. Every
+table quotes measured values verbatim from its run — re-runs replace the
+rows, they do not get rounded toward expectations. The inbound/concurrency
+benches ride real loopback Streamable HTTP, so their raw numbers include a
+common-mode ~40 ms delayed-ACK stall (rmcp SSE transport); read the deltas
+and the flat-across-levels shapes, not the absolute loopback milliseconds,
+as the forwarding cost.
+
+### `proxy_overhead` — layer-2 forwarding overhead (fmcp-mcp)
 
 `crates/fmcp-mcp/benches/proxy_overhead.rs` measures layer-2 forwarding
 (`UpstreamManager::session()` + `call_tool`) against a direct connector
@@ -48,6 +60,82 @@ layer2_reused 41.918 ms, direct_fresh 13.546 ms, layer2_fresh
 (rmcp SSE transport, present on both sides there). Quote these
 numbers, not expectations, on re-runs.
 Reproduce: `mise exec -- cargo bench -p fmcp-mcp --bench proxy_overhead`.
+
+### `visible_tools` — grant matcher, pure (fmcp-core)
+
+`crates/fmcp-core/benches/visible_tools.rs` times the pure grant matcher at
+three production-shaped scales, glob compilation inside the timed region and
+inputs prebuilt outside it. Per-scale exposed-count assertions run before
+timing, so a broken fixture cannot report a vacuously fast number (small
+1×5 direct `All`; medium 6×40 with scoped `get_*` and VMCP `admin_*`
+exclude; large 12×100 across 3 VMCPs). Criterion: sample 100, measurement
+3 s.
+
+| Date | Commit | Scale | Exposed | Mean |
+|------|--------|-------|---------|------|
+| 2026-12-14 | `a63f623` | small (1×5) | 5 | 2.38 µs |
+| 2026-12-14 | `a63f623` | medium (6×40) | 120 | 92.3 µs |
+| 2026-12-14 | `a63f623` | large (12×100) | 1105 | 801.6 µs |
+
+Reproduce: `mise exec -- cargo bench -p fmcp-core --bench visible_tools`.
+
+### `inbound_e2e` — full inbound path (fmcp-mcp)
+
+`crates/fmcp-mcp/benches/inbound_e2e.rs` drives the real inbound Streamable
+HTTP path over a real SQLite store with virtual-key auth: mode (a)
+per-request union scope resolution (mount.rs shape) vs mode (b)
+initialize-time static scope, union route only. The medium seed mirrors the
+`visible_tools` medium shape exactly (6×40). `list_cache_miss` pays a fresh
+handshake per iteration (setup, outside the timed region); `call_denied`
+asserts JSON-RPC `-32601` per iteration. Criterion: sample 20, warmup 1 s,
+measurement 5 s (criterion extends measurement where 20 samples of ~43 ms
+iterations do not fit).
+
+| Date | Commit | Group | Mean |
+|------|--------|-------|------|
+| 2026-12-14 | `c54376a` | mode_a/small/list_cache_hit | 42.852 ms |
+| 2026-12-14 | `c54376a` | mode_a/small/list_cache_miss | 42.428 ms |
+| 2026-12-14 | `c54376a` | mode_a/small/call_allowed | 42.870 ms |
+| 2026-12-14 | `c54376a` | mode_a/small/call_denied | 42.823 ms |
+| 2026-12-14 | `c54376a` | mode_a/small/scope_resolution | 49.551 µs |
+| 2026-12-14 | `c54376a` | mode_a/medium/list_cache_hit | 44.084 ms |
+| 2026-12-14 | `c54376a` | mode_a/medium/list_cache_miss | 43.356 ms |
+| 2026-12-14 | `c54376a` | mode_a/medium/call_allowed | 43.949 ms |
+| 2026-12-14 | `c54376a` | mode_a/medium/call_denied | 43.554 ms |
+| 2026-12-14 | `c54376a` | mode_a/medium/scope_resolution | 142.55 µs |
+| 2026-12-14 | `c54376a` | mode_b/medium/list_cache_hit | 42.516 ms |
+| 2026-12-14 | `c54376a` | mode_b/medium/call_allowed | 42.828 ms |
+
+Manual ordering pass (fresh handshake + timed list, `hit < miss` asserted):
+`mode_a/medium list_cache_hit=44.099ms list_cache_miss=47.617ms
+scope_resolution=0.538ms`. Noise caveat: the criterion medium hit/miss pair
+inverts (44.084 vs 43.356 ms) — within the ~40 ms loopback stall noise; the
+manual ordering pass is the tripwire, and both numbers are quoted here.
+Reproduce: `mise exec -- cargo bench -p fmcp-mcp --bench inbound_e2e`.
+
+### `concurrency` — closed-loop clients (fmcp-mcp)
+
+`crates/fmcp-mcp/benches/concurrency.rs` is a hand-rolled `main` bench (no
+criterion groups): 10/50/100 concurrent closed-loop clients against the
+mode-(a) inbound stack (medium seed). Each task handshakes, warms up
+untimed (one list + one call), then runs timed 1:1 list/call to a shared
+deadline; errors are counted, never unwrapped. `FMCP_BENCH_SECS` overrides
+the default 10 s per level. Percentiles use the same formula as the
+`proxy_overhead` paired pass. Flat latencies across levels = the numbers
+are loopback-stall dominated, not forwarding bound.
+
+| Date | Commit | Level | ops | errors | list p50/p95/p99 | call p50/p95/p99 |
+|------|--------|-------|-----|--------|------------------|------------------|
+| 2026-12-14 | `7c86371` | 10 | 2235 | 0 | 44.187/46.703/47.583 ms | 44.405/47.086/47.978 ms |
+| 2026-12-14 | `7c86371` | 50 | 11658 | 0 | 42.084/43.702/44.885 ms | 42.397/44.240/45.625 ms |
+| 2026-12-14 | `7c86371` | 100 | 22464 | 0 | 42.596/49.497/52.836 ms | 42.887/50.039/53.113 ms |
+
+Verbatim run lines:
+`level=10 secs=10 ops=2235 errors=0 list_p50=44.187ms list_p95=46.703ms list_p99=47.583ms call_p50=44.405ms call_p95=47.086ms call_p99=47.978ms`;
+`level=50 secs=10 ops=11658 errors=0 list_p50=42.084ms list_p95=43.702ms list_p99=44.885ms call_p50=42.397ms call_p95=44.240ms call_p99=45.625ms`;
+`level=100 secs=10 ops=22464 errors=0 list_p50=42.596ms list_p95=49.497ms list_p99=52.836ms call_p50=42.887ms call_p95=50.039ms call_p99=53.113ms`.
+Reproduce: `mise exec -- cargo bench -p fmcp-mcp --bench concurrency`
+(`FMCP_BENCH_SECS=<n>` for a shorter run).
 
 ## Deployment
 
