@@ -14,7 +14,7 @@
 
 ## Global Constraints
 
-- `CONSTRAINTS.md` floor applies in full: no suppression comments, no stubs/`todo!()`, no skipped/deleted tests without a reason in the commit message, clippy `-D warnings` + fmt + semgrep + gitleaks clean, changed-line Rust coverage ≥ 80%.
+- `CONSTRAINTS.md` floor applies in full: no suppression comments, no stubs or unfinished-work markers, no skipped/deleted tests without a reason in the commit message, clippy `-D warnings` + fmt + semgrep + gitleaks clean, changed-line Rust coverage ≥ 80%.
 - npm deps pinned EXACT (no `^`/`~`) in `ui/package.json`; lockfile committed.
 - All UI strings English; every interactive element keeps/extends `data-testid` (`<entity>-<element>-<qualifier>`), never renames existing ones.
 - API changes limited to additive D1/D2/D6. `public_base_url` is an origin only (`https://hello-world.example.com`); guides append `/mcp…`.

@@ -96,8 +96,8 @@ one coherent improvement cycle — not a deferred backlog — in this order:
   `@animate-ui/react` requires the scoped packages), `class-variance-authority`,
   `clsx`, `tailwind-merge`, `lucide-react`. Versions pinned exact in
   `ui/package.json` (existing repo rule: no `^`/`~`).
-- `CONSTRAINTS.md` floor applies: no suppression comments, no stub/TODO
-  code, no skipped/deleted tests without a reason, clippy/fmt/semgrep/
+- `CONSTRAINTS.md` floor applies: no suppression comments, no stub or
+  unfinished-work code, no skipped/deleted tests without a reason, clippy/fmt/semgrep/
   gitleaks clean, changed-line coverage ≥ 80% for Rust changes; UI tests
   run via `npm test` in `ui/` (node --test) plus typecheck/build.
 - All UI strings remain English; every interactive element keeps a

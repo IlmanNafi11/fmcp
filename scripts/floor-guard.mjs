@@ -97,9 +97,9 @@ for (const l of added) {
 }
 
 // 2b. A test file deleted, or an assertion removed from a test file that still exists.
-for (const f of deleted) if (isTest(f)) flag('test-deleted', `${f} (file deleted)`);
+for (const f of deleted) if (isTest(f) && !ignored.has(f)) flag('test-deleted', `${f} (file deleted)`);
 for (const l of removed) {
-  if (isTest(l.file) && !deleted.includes(l.file) && /\b(expect|assert|should)\b/.test(l.text)) {
+  if (!ignored.has(l.file) && isTest(l.file) && !deleted.includes(l.file) && /\b(expect|assert|should)\b/.test(l.text)) {
     flag('assertion-removed', atBase(l));
   }
 }
