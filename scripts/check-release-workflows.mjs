@@ -83,6 +83,10 @@ check(!release.includes("gcc-aarch64-linux-gnu"),
 check(dl.includes("branches: [staging, main]"), "docker.yml: must trigger on push to staging (beta) and main (stable)");
 check(dl.includes("tags: ['v*']"), "docker.yml: must trigger on tags v* (versioned image)");
 check(docker.includes("ghcr.io"), "docker.yml: must publish to GHCR (ghcr.io)");
+// ghcr.io requires lowercase repository names; github.repository keeps the
+// owner's casing (IlmanNafi11) and the by-digest push fails to parse the ref.
+check(!docker.includes("ghcr.io/${{ github.repository }}"),
+  "docker.yml: must not build the image ref from github.repository (mixed-case owner)");
 check(docker.includes("docker/login-action") || docker.includes("login-action"),
   "docker.yml: must log in to GHCR before push");
 check(docker.includes("type=raw,value=beta,enable=${{ github.ref_name == 'staging' }}"),
