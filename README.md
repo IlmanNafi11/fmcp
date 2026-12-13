@@ -34,14 +34,19 @@ defaults per plan 03 (sample 100, warmup 1 s, measurement 10 s).
 
 | Date | Commit | Pair | Mean (layer-2 − direct) | Median (layer-2 − direct) |
 |------|--------|------|--------------------------|----------------------------|
-| 2026-12-10 | `129cc87` | reused session, `call_tool` only | −0.06 ms | −0.05 ms |
-| 2026-12-10 | `129cc87` | fresh session + `call_tool` + close | +1.56 ms | +0.23 ms |
+| 2026-12-14 | `7760e99` | reused session, `call_tool` only | +0.14 ms | +0.23 ms |
+| 2026-12-14 | `7760e99` | fresh session + `call_tool` + close | −4.26 ms | −10.89 ms |
 
 Accepted: overhead mean < 2 ms (margin under the < 5 ms p99 spec target).
-Raw means (direct_reused 41.15 ms, layer2_reused 41.09 ms,
-direct_fresh 25.73 ms, layer2_fresh 27.30 ms) include a common-mode
-~40 ms delayed-ACK stall on reused loopback connections (rmcp SSE
-transport, present on both sides); it cancels in the subtraction.
+Paired pass (n=100, reused pair, back-to-back): p50 −40.609 ms,
+p95 −39.804 ms, p99 −39.488 ms — passes the < 5 ms line, but the
+paired direct call shows the ~40 ms stall while layer-2 does not,
+so the paired deltas are dominated by loopback transport timing,
+not forwarding cost. Criterion raw means (direct_reused 41.775 ms,
+layer2_reused 41.918 ms, direct_fresh 13.546 ms, layer2_fresh
+9.285 ms) likewise include that loopback stall on the reused pair
+(rmcp SSE transport, present on both sides there). Quote these
+numbers, not expectations, on re-runs.
 Reproduce: `mise exec -- cargo bench -p fmcp-mcp --bench proxy_overhead`.
 
 ## Deployment
