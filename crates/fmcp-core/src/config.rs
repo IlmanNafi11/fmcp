@@ -41,6 +41,9 @@ struct ConfigFile {
     secret_key: Option<SecretKeyValueFile>,
     upstream_allow_cidrs: Option<Vec<String>>,
     trusted_hosts: Option<Vec<String>>,
+    stdio_runtimes_enabled: Option<bool>,
+    stdio_runtime_dir: Option<PathBuf>,
+    stdio_fetch_timeout_secs: Option<u64>,
 }
 
 /// `secret_key` in the file: either a path string or `{ file = "..." }`.
@@ -79,6 +82,18 @@ pub struct Config {
     /// as `Host`); list extra public names here. Parsed from
     /// `trusted_hosts` / `FMCP_TRUSTED_HOSTS`.
     pub trusted_hosts: Vec<String>,
+    /// Whether STDIO commands may be satisfied by downloading a pinned,
+    /// checksum-verified runtime into `stdio_runtime_dir` (design D1/D2).
+    /// `false` restricts resolution to the command path and the host
+    /// `PATH` — an air-gapped operator pre-seeds the cache and turns
+    /// downloads off. Cached runtimes are still honored when disabled.
+    pub stdio_runtimes_enabled: bool,
+    /// Root of the managed-runtime cache; `None` resolves to
+    /// `<data_dir>/runtimes`. Single-writer: two `fmcp serve` processes
+    /// must not share one directory (design D11).
+    pub stdio_runtime_dir: Option<PathBuf>,
+    /// Cap on a single runtime download, in seconds. Rejects `0`.
+    pub stdio_fetch_timeout_secs: u64,
 }
 
 impl Config {
@@ -113,6 +128,9 @@ impl Config {
             secret_key: None,
             upstream_allow_cidrs: Vec::new(),
             trusted_hosts: Vec::new(),
+            stdio_runtimes_enabled: true,
+            stdio_runtime_dir: None,
+            stdio_fetch_timeout_secs: 300,
         };
 
         let path = explicit_path.map_or_else(|| Path::new("fmcp.toml"), Path::new);
@@ -134,6 +152,11 @@ impl Config {
             }
             if let Some(list) = &file.trusted_hosts {
                 cfg.trusted_hosts = parse_trusted_hosts(list);
+            }
+            cfg.stdio_runtimes_enabled = file.stdio_runtimes_enabled.unwrap_or(true);
+            cfg.stdio_runtime_dir = file.stdio_runtime_dir.clone();
+            if let Some(secs) = file.stdio_fetch_timeout_secs {
+                cfg.stdio_fetch_timeout_secs = parse_positive_secs(secs)?;
             }
             if let Some(sk) = file.secret_key {
                 let file_path = match sk {
@@ -162,6 +185,11 @@ impl Config {
                 "FMCP_TRUSTED_HOSTS" => {
                     cfg.trusted_hosts =
                         parse_trusted_hosts(&value.split(',').map(str::trim).collect::<Vec<_>>());
+                }
+                "FMCP_STDIO_RUNTIMES_ENABLED" => cfg.stdio_runtimes_enabled = parse_bool(value)?,
+                "FMCP_STDIO_RUNTIME_DIR" => cfg.stdio_runtime_dir = Some(PathBuf::from(value)),
+                "FMCP_STDIO_FETCH_TIMEOUT_SECS" => {
+                    cfg.stdio_fetch_timeout_secs = parse_secs_str(value)?;
                 }
                 _ => {}
             }
@@ -226,6 +254,25 @@ fn parse_bool(value: &str) -> Result<bool, FmcpError> {
         ))),
     }
 }
+
+/// A fetch timeout of zero would fail every download instantly; the file
+/// and env paths share this rejection so both fail the same way.
+fn parse_positive_secs(secs: u64) -> Result<u64, FmcpError> {
+    if secs == 0 {
+        return Err(FmcpError::Config(
+            "stdio_fetch_timeout_secs must be greater than 0".into(),
+        ));
+    }
+    Ok(secs)
+}
+
+fn parse_secs_str(value: &str) -> Result<u64, FmcpError> {
+    let secs = value.trim().parse::<u64>().map_err(|e| {
+        FmcpError::Config(format!("invalid stdio_fetch_timeout_secs {value:?}: {e}"))
+    })?;
+    parse_positive_secs(secs)
+}
+
 /// Parse `a.b.c.d/prefix` (v4) or `ipv6/prefix` entries (SEC-01 allowlist).
 pub fn parse_cidrs(list: &[impl AsRef<str>]) -> Result<Vec<(IpAddr, u8)>, FmcpError> {
     let mut out = Vec::new();
@@ -281,6 +328,35 @@ fn url_is_loopback_http(url: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn stdio_runtime_defaults_and_overrides() {
+        let cfg = Config::from_parts(None, &[]).unwrap();
+        assert!(cfg.stdio_runtimes_enabled);
+        assert_eq!(cfg.stdio_runtime_dir, None);
+        assert_eq!(cfg.stdio_fetch_timeout_secs, 300);
+
+        let env = [
+            ("FMCP_STDIO_RUNTIMES_ENABLED", "false"),
+            ("FMCP_STDIO_RUNTIME_DIR", "/srv/rt"),
+            ("FMCP_STDIO_FETCH_TIMEOUT_SECS", "45"),
+        ];
+        let cfg = Config::from_parts(None, &env).unwrap();
+        assert!(!cfg.stdio_runtimes_enabled);
+        assert_eq!(
+            cfg.stdio_runtime_dir.as_deref(),
+            Some(std::path::Path::new("/srv/rt"))
+        );
+        assert_eq!(cfg.stdio_fetch_timeout_secs, 45);
+
+        assert!(
+            Config::from_parts(None, &[("FMCP_STDIO_RUNTIMES_ENABLED", "maybe")]).is_err(),
+            "a bad bool is a config error, not a silent default"
+        );
+        assert!(
+            Config::from_parts(None, &[("FMCP_STDIO_FETCH_TIMEOUT_SECS", "0")]).is_err(),
+            "a zero fetch timeout would make every download fail instantly"
+        );
+    }
     #[test]
     fn cookie_secure_defaults_from_public_base_url() {
         let https =
