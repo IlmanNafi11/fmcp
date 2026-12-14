@@ -153,23 +153,23 @@ Aturan yang berlaku: `CONSTRAINTS.md` tidak dilemahkan; tanpa suppression commen
 
   **Estimated scope:** M (4 files)
 
-- [ ] Task 7: UI status line form + alasan baris terparkir
+- [x] Task 7: UI status line form + alasan baris terparkir — **DONE**
 
   **Description:** Form server menampilkan status resolusi command (host/cached/akan diunduh/hilang) untuk STDIO, dan daftar server menampilkan alasan pada baris yang parkir, tanpa pernah menampilkan detail mentah.
 
   **Acceptance criteria:**
-  - [ ] `commandStatusMessage` memetakan `host`/`managed` → `ok`, `missing` → `warn`, teks = detail terkurasi apa adanya
-  - [ ] Form memanggil probe ter-debounce hanya saat transport STDIO dan merender di `server-form-command-status`
-  - [ ] Baris `failed` menampilkan alasan di `server-row-status-detail`
-  - [ ] Test-connection tidak pernah mengklaim `connected` palsu dan tidak menampilkan raw detail
+  - [x] `commandStatusMessage` memetakan `host`/`managed` → `ok`, `missing` → `warn`, teks = detail terkurasi apa adanya
+  - [x] Form memanggil probe ter-debounce hanya saat transport STDIO dan merender di `server-form-command-status`
+  - [x] Baris `failed` menampilkan alasan di `server-row-status-detail`
+  - [x] Test-connection tidak pernah mengklaim `connected` palsu dan tidak menampilkan raw detail
 
   **Verification:**
-  - [ ] Test lulus: `cd ui && npm test`
-  - [ ] Build sukses: `cd ui && npm run build`
+  - [x] Test lulus: `cd ui && npm test` → 84 passed; `npm run test:components` → 35 passed (termasuk `server-command-status.test.tsx`: debounce coalescing, gating non-STDIO/kosong, parked-row detail); `npm run typecheck:test` bersih
+  - [x] Build sukses: `cd ui && npm run build`
 
   **Dependencies:** Task 6
 
-  **Files likely touched:** `ui/src/api/servers.ts`, `ui/src/pages/views/ServerForm.tsx`, `ui/src/pages/views/Servers.tsx`, `ui/src/api/servers.test.ts`
+  **Files likely touched:** `ui/src/api/servers.ts`, `ui/src/pages/views/ServerForm.tsx`, `ui/src/pages/Servers.tsx`, `ui/src/api/servers.test.ts`
 
   **Estimated scope:** S (4 files)
 

@@ -71,7 +71,7 @@ graph TD
 ### Phase 3: Exposure (API + UI)
 
 - [ ] Task 6: Wiring `RuntimeService` + field `command_status` + endpoint preview
-- [ ] Task 7: UI status line form + alasan baris terparkir
+- [x] Task 7: UI status line form + alasan baris terparkir — DONE
 
 ### Checkpoint: Exposure
 

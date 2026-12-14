@@ -1,0 +1,226 @@
+// STDIO command-status UI (plan Task 7): ServerForm debounced probe
+// gating + Servers parked-row reason. bun + happy-dom harness.
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router";
+
+import {
+  act,
+  installDom,
+  mount,
+  render,
+  uninstallDom,
+  unmount,
+  type Mounted,
+} from "./dom-harness";
+
+let mounted: Mounted;
+
+beforeEach(() => {
+  installDom();
+  mounted = mount();
+});
+
+afterEach(() => {
+  unmount(mounted);
+  uninstallDom();
+});
+
+function byTestId(id: string): HTMLElement | null {
+  return document.querySelector(`[data-testid="${id}"]`) as HTMLElement | null;
+}
+
+async function settle(ms = 30): Promise<void> {
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, ms));
+  });
+}
+
+interface ProbeCall {
+  url: string;
+  body: { transport?: string; command?: string } | null;
+}
+
+function stubFetch(serversBody: unknown, probeCalls: ProbeCall[]): void {
+  const fetchStub = async (input: unknown, init?: RequestInit) => {
+    const url =
+      typeof input === "string"
+        ? input
+        : input !== null && typeof input === "object" && "url" in input && typeof input.url === "string"
+          ? input.url
+          : "";
+    if (url.startsWith("/api/mcp-servers/command-status")) {
+      probeCalls.push({
+        url,
+        body: init?.body ? JSON.parse(String(init.body)) : null,
+      });
+      return {
+        status: 200,
+        ok: true,
+        text: async () =>
+          JSON.stringify({
+            status: "missing",
+            detail: "`npx` not on PATH; managed node 26.15.0 will download on first connect",
+          }),
+      };
+    }
+    if (url.startsWith("/api/mcp-servers")) {
+      return { status: 200, ok: true, text: async () => JSON.stringify(serversBody) };
+    }
+    if (url.startsWith("/api/catalog")) {
+      return { status: 200, ok: true, text: async () => JSON.stringify([]) };
+    }
+    return {
+      status: 404,
+      ok: false,
+      text: async () => JSON.stringify({ error: { code: "not_found", message: "no stub" } }),
+    };
+  };
+  Object.defineProperty(globalThis, "fetch", { value: fetchStub, configurable: true, writable: true });
+}
+
+function qc() {
+  return new QueryClient({ defaultOptions: { queries: { retry: false } } });
+}
+
+/** Type per character the way React's value tracker accepts (ToolPicker pattern). */
+async function typeInto(id: string, text: string): Promise<void> {
+  const input = byTestId(id) as HTMLInputElement;
+  input.focus();
+  const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value")?.set;
+  for (const ch of text) {
+    input.dispatchEvent(new window.KeyboardEvent("keydown", { key: ch, bubbles: true }));
+    if (setter) setter.call(input, input.value + ch);
+    else input.value += ch;
+    input.dispatchEvent(new window.InputEvent("input", { bubbles: true, data: ch }));
+    input.dispatchEvent(new window.KeyboardEvent("keyup", { key: ch, bubbles: true }));
+    await act(async () => {});
+  }
+}
+
+describe("ServerForm command-status probe", () => {
+  test("stdio: debounced probe coalesces typing, renders warn line with curated detail", async () => {
+    const { ServerForm, blankForm } = await import("../pages/views/ServerForm.tsx");
+    const calls: ProbeCall[] = [];
+    stubFetch([], calls);
+    await render(
+      mounted,
+      <QueryClientProvider client={qc()}>
+        <ServerForm
+          initial={blankForm({ transport: "stdio", command: "" })}
+          submitLabel="Create server"
+          pending={false}
+          onSubmit={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+    // Type before the 300 ms debounce fires: only the final value probes.
+    await typeInto("server-form-command", "uvx");
+    await settle(450);
+    expect(calls.length).toBe(1);
+    expect(calls[0].body).toEqual({ transport: "stdio", command: "uvx" });
+    const line = byTestId("server-form-command-status");
+    expect(line).not.toBeNull();
+    expect(line?.textContent).toContain("will download on first connect");
+    expect(line?.getAttribute("data-tone")).toBe("warn");
+  });
+
+  test("non-stdio and empty command never probe and render no line", async () => {
+    const { ServerForm, blankForm } = await import("../pages/views/ServerForm.tsx");
+    const calls: ProbeCall[] = [];
+    stubFetch([], calls);
+    await render(
+      mounted,
+      <QueryClientProvider client={qc()}>
+        <ServerForm
+          initial={blankForm({ transport: "streamable_http", url: "https://example.com/mcp", command: "npx" })}
+          submitLabel="Create server"
+          pending={false}
+          onSubmit={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+    await settle(450);
+    expect(calls.length).toBe(0);
+    expect(byTestId("server-form-command-status")).toBeNull();
+
+    // STDIO with an empty command also probes nothing (server would 400).
+    unmount(mounted);
+    mounted = mount();
+    await render(
+      mounted,
+      <QueryClientProvider client={qc()}>
+        <ServerForm
+          initial={blankForm({ transport: "stdio", command: "" })}
+          submitLabel="Create server"
+          pending={false}
+          onSubmit={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+    await settle(450);
+    expect(calls.length).toBe(0);
+    expect(byTestId("server-form-command-status")).toBeNull();
+  });
+});
+
+describe("Servers parked-row reason", () => {
+  test("failed stdio row shows curated command_detail at server-row-status-detail", async () => {
+    const { Servers } = await import("../pages/Servers.tsx");
+    const auth = {
+      auth_mode: "none",
+      has_api_key: false,
+      api_key_location: null,
+      api_key_header: null,
+      has_oauth_client_secret: false,
+      oauth_client_id: null,
+      header_names: [],
+    };
+    const failed = {
+      id: "srv-failed",
+      slug: "nope",
+      name: "Nope",
+      transport: "stdio",
+      url: null,
+      command: "npx",
+      args: [],
+      env_keys: [],
+      auth_mode: "none",
+      auth,
+      enabled: true,
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      verified_at: null,
+      status: { status: "failed", last_error: "upstream_config_error" },
+      command_status: "missing",
+      command_detail: "`npx` not on PATH and managed node 26.15.0 is not cached (managed downloads disabled)",
+    };
+    const healthy = {
+      ...failed,
+      id: "srv-ok",
+      slug: "ok",
+      name: "Ok",
+      transport: "streamable_http",
+      command: null,
+      url: "https://example.com/mcp",
+      status: { status: "connected", tools: 2, since: "2026-01-01T00:00:00Z" },
+      command_status: undefined,
+      command_detail: undefined,
+    };
+    const calls: ProbeCall[] = [];
+    stubFetch([failed, healthy], calls);
+    await render(
+      mounted,
+      <QueryClientProvider client={qc()}>
+        <MemoryRouter initialEntries={["/servers"]}>
+          <Servers />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    await settle(80);
+    const details = document.querySelectorAll('[data-testid="server-row-status-detail"]');
+    expect(details.length).toBe(1);
+    expect(details[0]?.textContent).toContain("managed downloads disabled");
+    expect(details[0]?.textContent).not.toContain("upstream_config_error");
+  });
+});

@@ -1,5 +1,13 @@
-import { useState, type ReactNode } from "react";
-import type { EditServerForms, FormState, KvRow, ServerView } from "../../api/servers";
+import { useEffect, useState, type ReactNode } from "react";
+import {
+  commandStatusMessage,
+  probeCommandStatus,
+  type CommandStatus,
+  type EditServerForms,
+  type FormState,
+  type KvRow,
+  type ServerView,
+} from "../../api/servers";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -188,6 +196,33 @@ export function ServerForm({
   const set = <K extends keyof FormState>(key: K, value: FormState[K]) =>
     setForm((prev) => ({ ...prev, [key]: value }));
 
+  // Debounced STDIO resolvability probe (spec D14): stat/PATH only,
+  // never downloads. Runs only for STDIO with a non-empty command;
+  // a failed probe hides the line rather than showing raw errors.
+  const [commandProbe, setCommandProbe] = useState<CommandStatus | null>(null);
+  const trimmedCommand = form.command.trim();
+  useEffect(() => {
+    if (!isStdio || trimmedCommand.length === 0) {
+      setCommandProbe(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void probeCommandStatus({ transport: form.transport, command: trimmedCommand })
+        .then((result) => {
+          if (!cancelled) setCommandProbe(result);
+        })
+        .catch(() => {
+          if (!cancelled) setCommandProbe(null);
+        });
+    }, 300);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [isStdio, form.transport, trimmedCommand]);
+  const commandMessage = commandProbe ? commandStatusMessage(commandProbe.status, commandProbe.detail) : null;
+
   return (
     <form
       className="space-y-4"
@@ -244,6 +279,20 @@ export function ServerForm({
               required
             />
           </Field>
+          {commandMessage && (
+            <p
+              data-testid="server-form-command-status"
+              data-tone={commandMessage.tone}
+              role="status"
+              className={
+                commandMessage.tone === "warn"
+                  ? "mt-1 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800"
+                  : "mt-1 rounded-md bg-emerald-50 px-3 py-2 text-xs text-emerald-800"
+              }
+            >
+              {commandMessage.text}
+            </p>
+          )}
           <Field label="Args (space-separated)" hint="One field; split on whitespace.">
             <Input
               data-testid="server-form-args"

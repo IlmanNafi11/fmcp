@@ -4,6 +4,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { MoreHorizontal } from "lucide-react";
 import {
   catalogPrefill,
+  failedReason,
   toServerInput,
   useAuthorizeServer,
   useCatalog,
@@ -242,6 +243,7 @@ export function Servers() {
             <TableBody>
               {(servers ?? []).map((server) => {
                 const test = testResults[server.id];
+                const reason = failedReason(server);
                 return (
                   <TableRow key={server.id}>
                     <TableCell className="font-medium" data-testid="server-row-name">
@@ -251,6 +253,11 @@ export function Servers() {
                     <TableCell>{server.transport}</TableCell>
                     <TableCell>
                       <ServerStatusBadge status={server.status} />
+                      {reason && (
+                        <p className="mt-1 text-xs text-red-700" data-testid="server-row-status-detail">
+                          {reason}
+                        </p>
+                      )}
                       {test && (
                         <p className="mt-1 text-xs text-muted" data-testid="server-test-result">
                           Test: {test.status.status} · {test.tools} tools
