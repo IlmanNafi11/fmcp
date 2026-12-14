@@ -17,8 +17,10 @@
 //! a global warm-up would leave every task's first list cold),
 //! then a timed closed-loop 1:1 list/call alternation until the
 //! shared deadline. Errors are counted, never unwrapped, in the
-//! loop; a >1% rate prints a stderr WARNING and continues (the
-//! number is the finding). Duration via `FMCP_BENCH_SECS`
+//! loop; a >1% rate over *attempts* (successes + errors) prints a
+//! stderr WARNING and continues (the number is the finding), so a run
+//! whose handshakes all fail still warns instead of reporting a clean
+//! empty sample. Duration via `FMCP_BENCH_SECS`
 //! (default 10). Loopback honesty: raw numbers carry the ~40 ms
 //! delayed-ACK transport noise, as in `inbound_e2e.rs`.
 
@@ -323,11 +325,12 @@ fn deps_for(fx: &BenchFixture, scope: ResolvedScope) -> InboundDeps<fmcp_store::
 struct ScopeState {
     vrepo: Arc<fmcp_store::VirtualRepo>,
     auth: Arc<VirtualKeyAuth>,
-    token: String,
 }
 
 /// Mode (a) middleware: thin `mount.rs` `union_middleware` minus
-/// `SessionOwnerKey`/`OwnerBinder` (see `inbound_e2e.rs` header).
+/// `SessionOwnerKey`/`OwnerBinder` (see `inbound_e2e.rs` header). A
+/// missing or malformed header panics instead of falling back to a
+/// bench-local token (production answers 401 there).
 async fn union_scope_middleware(
     State(state): State<ScopeState>,
     mut req: Request,
@@ -339,7 +342,7 @@ async fn union_scope_middleware(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::to_owned)
-        .unwrap_or_else(|| state.token.clone());
+        .expect("bench client always sends Authorization");
     let scope = resolve_union_scope(&state.vrepo, &state.auth, &token).await;
     req.extensions_mut().insert(scope);
     next.run(req).await
@@ -362,7 +365,6 @@ async fn spawn_inbound_mode_a(fx: &BenchFixture) -> String {
     let state = ScopeState {
         vrepo: fx.vrepo.clone(),
         auth: fx.auth.clone(),
-        token: fx.token.clone(),
     };
     let router = axum::Router::new().nest_service("/mcp", service).layer(
         axum::middleware::from_fn_with_state(state, union_scope_middleware),
@@ -579,12 +581,15 @@ async fn main() {
                     let started = Instant::now();
                     match post_rpc(&client, &token, &url, &body, Some(&sid)).await {
                         Ok((200, _, datas)) => {
+                            // Capture the clock before parsing so client-side
+                            // JSON walking never lands inside the latency.
+                            let elapsed = started.elapsed();
                             let ok = match kind {
                                 OpKind::List => !tool_names(&datas).is_empty(),
                                 OpKind::Call => call_result_text(&datas) == Some("bench"),
                             };
                             if ok {
-                                latencies.push((kind, started.elapsed()));
+                                latencies.push((kind, elapsed));
                             } else {
                                 errors += 1;
                             }
@@ -625,11 +630,15 @@ async fn main() {
             ms(percentile(&call, 95.0)),
             ms(percentile(&call, 99.0)),
         );
-        if ops > 0 && (errors as f64 / ops as f64) > 0.01 {
+        // Denominator is attempts, not successes: gating on `ops > 0`
+        // let a run that failed every handshake print `ops=0` and exit
+        // 0 without a warning.
+        let attempts = ops + errors;
+        if attempts > 0 && (errors as f64 / attempts as f64) > 0.01 {
             eprintln!(
                 "WARNING: error rate {:.2}% exceeds 1% at level={level} \
-                 (errors={errors} ops={ops})",
-                errors as f64 * 100.0 / ops as f64
+                 (errors={errors} ops={ops} attempts={attempts})",
+                errors as f64 * 100.0 / attempts as f64
             );
         }
     }

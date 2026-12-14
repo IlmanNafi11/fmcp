@@ -106,11 +106,16 @@ iterations do not fit).
 | 2026-12-14 | `c54376a` | mode_b/medium/list_cache_hit | 42.516 ms |
 | 2026-12-14 | `c54376a` | mode_b/medium/call_allowed | 42.828 ms |
 
-Manual ordering pass (fresh handshake + timed list, `hit < miss` asserted):
-`mode_a/medium list_cache_hit=44.099ms list_cache_miss=47.617ms
-scope_resolution=0.538ms`. Noise caveat: the criterion medium hit/miss pair
-inverts (44.084 vs 43.356 ms) — within the ~40 ms loopback stall noise; the
-manual ordering pass is the tripwire, and both numbers are quoted here.
+Manual pass (informational, printed after the groups):
+`mode_a/medium list_cache_hit=45.549ms list_cache_miss=43.285ms
+scope_resolution=0.620ms`. Both loops time only the `tools/list` round trip —
+the miss loop's fresh handshake is untimed setup, mirroring the criterion
+`list_cache_miss` `iter_batched` setup. The hit/miss ordering is **noise**,
+not a result: the difference is far below the ~40 ms loopback stall, so it
+inverts across runs (the criterion pair shows the same inversion, 44.084 vs
+43.356 ms). No wall-clock ordering assertion is made; the asserted tripwire
+is structural — both paths must expose the full 120-name medium view, so a
+degenerate fresh-session view fails instead of timing green.
 Reproduce: `mise exec -- cargo bench -p fmcp-mcp --bench inbound_e2e`.
 
 ### `concurrency` — closed-loop clients (fmcp-mcp)

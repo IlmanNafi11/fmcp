@@ -35,22 +35,19 @@ jobs:
         run: cargo bench -p fmcp-mcp --bench concurrency 2>&1 | tee bench-concurrency.txt
       - name: Publish summary
         if: always()
+        # A bench that died before `tee` created its file must not fail the
+        # summary step too: name the missing output instead of `cat`-ing a
+        # path that does not exist.
         run: |
+          section() {
+            echo "## Bench: $1 (manual, non-gating)"
+            echo '```'
+            if [ -f "$2" ]; then cat "$2"; else echo "no output ($2 missing: the bench step failed before writing it)"; fi
+            echo '```'
+          }
           {
-            echo '## Bench: proxy_overhead (manual, non-gating)'
-            echo '```'
-            cat bench-output.txt
-            echo '```'
-            echo '## Bench: visible_tools (manual, non-gating)'
-            echo '```'
-            cat bench-visible-tools.txt
-            echo '```'
-            echo '## Bench: inbound_e2e (manual, non-gating)'
-            echo '```'
-            cat bench-inbound-e2e.txt
-            echo '```'
-            echo '## Bench: concurrency (manual, non-gating)'
-            echo '```'
-            cat bench-concurrency.txt
-            echo '```'
+            section proxy_overhead bench-output.txt
+            section visible_tools bench-visible-tools.txt
+            section inbound_e2e bench-inbound-e2e.txt
+            section concurrency bench-concurrency.txt
           } >> "$GITHUB_STEP_SUMMARY"
