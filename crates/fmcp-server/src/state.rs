@@ -275,4 +275,40 @@ mod tests {
             .unwrap();
         assert_eq!(state.session_ttl, Duration::from_secs(60));
     }
+
+    #[tokio::test]
+    async fn stdio_runtime_config_reaches_default_runtime_service() {
+        // /ship test gap: the default builder must wire stdio keys from
+        // Config into RuntimeService — a dropped clone silently
+        // disables managed runtimes or uses wrong timeout/dir.
+        let dir = tempfile::tempdir().unwrap();
+        let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());
+        let store = store(&dir).await;
+        let cfg = Arc::new(
+            Config::from_parts(
+                None,
+                &[
+                    ("FMCP_STDIO_FETCH_TIMEOUT_SECS", "45"),
+                    ("FMCP_STDIO_RUNTIMES_ENABLED", "false"),
+                ],
+            )
+            .unwrap(),
+        );
+        let state = AppStateBuilder::new()
+            .store(store)
+            .crypto(crypto)
+            .config(cfg)
+            .build()
+            .unwrap();
+        let runtime = state.upstreams.runtime();
+        assert_eq!(runtime.fetch_timeout(), Duration::from_secs(45));
+        // Disabled + uncached: probe for a catalog launcher reports the
+        // disabled detail (host PATH miss assumed in CI container).
+        let probe = runtime.check_command_in_dirs("npx", &[]);
+        assert_eq!(
+            probe.status,
+            fmcp_mcp::connect::runtime::CommandAvailability::Missing
+        );
+        assert!(probe.detail.contains("disabled"), "{}", probe.detail);
+    }
 }

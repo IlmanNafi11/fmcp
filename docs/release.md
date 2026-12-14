@@ -88,15 +88,20 @@ The state that matters lives in the data directory (`/data` in the image,
 
 **Managed runtime cache (`runtimes/`, `stdio-homes/`):** `runtimes/`
 holds checksum-verified Node/uv/Bun installs downloaded on first STDIO
-connect; `stdio-homes/<server_id>/` holds the per-server `HOME`/`TMPDIR`
-for managed spawns only. Both are derived state: exclude them from
-backup snapshots (they re-download / re-create on next connect), and
-never delete them automatically while the service runs. Restoring a
-snapshot without them is correct — first connect re-fetches. For
-offline deployments, pre-seed by copying a populated `runtimes/` into
-the volume (`cp -a runtimes/ <volume>/`, `.ok` markers intact) and set
-`FMCP_STDIO_RUNTIMES_ENABLED=false`. The cache is single-writer: run one
-`fmcp serve` per runtimes dir (two writers can at worst re-download).
+connect under `<arch>-<libc>/<runtime>/<version>/`; `stdio-homes/<server_id>/`
+holds the per-server `HOME`/`TMPDIR` for managed spawns only. Both are
+derived state: exclude them from backup snapshots (they re-download /
+re-create on next connect), and never delete them automatically while
+the service runs. Restoring a snapshot without them is correct — first
+connect re-fetches. For offline deployments, pre-seed by copying a
+populated `runtimes/` into the volume (`cp -a runtimes/ <volume>/`,
+`.ok` markers intact) and set `FMCP_STDIO_RUNTIMES_ENABLED=false`. The
+`.ok` marker carries the archive SHA-256; keep the runtime dir private
+(`0700`) — write access to the cache can substitute binaries. Per-server
+`HOME`/`TMPDIR` prevents accidental cross-talk between children, not a
+malicious child running as the same user. The cache is single-writer:
+run one `fmcp serve` per runtimes dir (two writers can at worst
+re-download).
 
 ### Bumping a pinned runtime catalog entry
 

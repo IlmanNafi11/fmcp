@@ -31,6 +31,15 @@ tag (`vX.Y.Z`); unreleased work accumulates under **Unreleased**.
   `command_status` (`host`/`managed`/`missing`) incl.
   `POST /api/mcp-servers/command-status`; the probe never downloads.
 ### Fixed
+- **Managed uv/Bun runtimes fixed against real upstream archives**:
+  uv tarballs ship `uv`/`uvx` at the archive root and Bun zips ship only
+  `bun` at the root; installs now normalize root launchers into `bin/`
+  and synthesize `bunx`. Pinned glibc (`gnu`) uv/Bun assets added.
+  Transient download failures (network/timeout/5xx) now back off and
+  retry instead of parking forever; deterministic failures still park.
+  Downloads are bounded by an overall deadline, https-only redirects,
+  decompression caps, and masked archive modes; the `.ok` marker now
+  carries the verified SHA-256.
 - **Per-server grant scoping hardened (D2)**: a key grant scoped to one
   upstream server no longer leaks visibility to same-named tools on
   other servers — evaluating a tool now fails closed per

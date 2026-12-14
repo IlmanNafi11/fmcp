@@ -502,7 +502,7 @@ impl fmcp_mcp::connect::runtime::Fetcher for CountingFetcher {
         _hosts: &[&str],
         _max_bytes: u64,
         _timeout: std::time::Duration,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Vec<u8>, fmcp_mcp::connect::runtime::FetchError> {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(Vec::new())
     }

@@ -137,15 +137,24 @@ offline/air-gapped deployments and tests.
 
 **Pre-seed (offline):** copy a populated cache into the volume before
 first start, e.g. `cp -a runtimes/ <volume>/` (preserving the
-`<libc>-<arch>/<runtime>/<version>/` layout and its `.ok` markers), then
-run with downloads disabled if desired. Without network and without a
-pre-seeded cache, the server is parked as `failed` with a curated reason in
-the UI instead of retrying forever.
+`<arch>-<libc>/<runtime>/<version>/` layout and its `.ok` markers), then
+run with downloads disabled if desired. The `.ok` marker carries the
+archive SHA-256 that produced the install; a marker naming a different
+digest is ignored and the runtime re-downloads (legacy `ok` markers
+from older builds are still honored). Keep the runtime dir private
+(`0700`): anything that can write the cache can substitute binaries,
+and the per-server `HOME`/`TMPDIR` isolation does not protect against
+a malicious stdio child running as the same user. Without network and
+without a pre-seeded cache, resolution failures are deterministic
+(`failed` park with a curated reason); transient download failures
+(network/timeout/5xx) back off and retry instead of parking forever.
 
 **Known asset gaps:** upstream publishes no Node `linux-arm64-musl` build,
 so `npx`/`node` on arm64-musl (the slim arm64 image) cannot be managed —
 the probe reports `missing` naming the `(arch, libc)` gap rather than
-fetching a 404. Deno is host-only (no musl catalog entry): provide it on
+fetching a 404. Node, uv, and Bun all publish glibc (`gnu`) builds for
+x86_64/aarch64, and those are catalogued alongside the musl builds.
+Deno is host-only (no musl catalog entry): provide it on
 `PATH` or via an explicit path. The admin form/API probe
 (`command_status`: `host` / `managed` / `missing`) never downloads; only
 connect does.

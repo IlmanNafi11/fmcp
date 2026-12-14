@@ -8,7 +8,7 @@
 
 pub mod fetch;
 
-pub use fetch::{Fetcher, HttpFetcher, extract_archive};
+pub use fetch::{FetchError, Fetcher, HttpFetcher, extract_archive};
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -138,11 +138,35 @@ const UV: ManagedRuntime = ManagedRuntime {
             ],
         },
         RuntimeAsset {
+            arch: Arch::X86_64,
+            libc: Libc::Gnu,
+            format: ArchiveFormat::TarGz,
+            url: "https://github.com/astral-sh/uv/releases/download/0.13.15/uv-x86_64-unknown-linux-gnu.tar.gz",
+            sha256: "0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab",
+            hosts: &[
+                "github.com",
+                "objects.githubusercontent.com",
+                "release-assets.githubusercontent.com",
+            ],
+        },
+        RuntimeAsset {
             arch: Arch::Aarch64,
             libc: Libc::Musl,
             format: ArchiveFormat::TarGz,
             url: "https://github.com/astral-sh/uv/releases/download/0.13.15/uv-aarch64-unknown-linux-musl.tar.gz",
             sha256: "eab6756903bfbaf27015064efa62cf673666824af90cae099f5ba309005fd133",
+            hosts: &[
+                "github.com",
+                "objects.githubusercontent.com",
+                "release-assets.githubusercontent.com",
+            ],
+        },
+        RuntimeAsset {
+            arch: Arch::Aarch64,
+            libc: Libc::Gnu,
+            format: ArchiveFormat::TarGz,
+            url: "https://github.com/astral-sh/uv/releases/download/0.13.15/uv-aarch64-unknown-linux-gnu.tar.gz",
+            sha256: "9c7ffc5ef480251577f6388ef1c09b5d717a61df5b23bdbd03ebf63ee9102767",
             hosts: &[
                 "github.com",
                 "objects.githubusercontent.com",
@@ -170,11 +194,35 @@ const BUN: ManagedRuntime = ManagedRuntime {
             ],
         },
         RuntimeAsset {
+            arch: Arch::X86_64,
+            libc: Libc::Gnu,
+            format: ArchiveFormat::Zip,
+            url: "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip",
+            sha256: "94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb",
+            hosts: &[
+                "github.com",
+                "objects.githubusercontent.com",
+                "release-assets.githubusercontent.com",
+            ],
+        },
+        RuntimeAsset {
             arch: Arch::Aarch64,
             libc: Libc::Musl,
             format: ArchiveFormat::Zip,
             url: "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-aarch64-musl.zip",
             sha256: "d655765d3a0c0fdf707e27c7aa1a4f2c84f1bbc1f759db7e6e3d3c5be414396c",
+            hosts: &[
+                "github.com",
+                "objects.githubusercontent.com",
+                "release-assets.githubusercontent.com",
+            ],
+        },
+        RuntimeAsset {
+            arch: Arch::Aarch64,
+            libc: Libc::Gnu,
+            format: ArchiveFormat::Zip,
+            url: "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-aarch64.zip",
+            sha256: "18656a3bf0ea5641f5796ae4213b75255579a70a0fded2f337933785568cdf84",
             hosts: &[
                 "github.com",
                 "objects.githubusercontent.com",
@@ -261,6 +309,33 @@ pub enum ResolvedCommand {
     Managed { program: PathBuf, bin_dir: PathBuf },
 }
 
+/// Install failure kind. `Transient` (network/timeout/5xx fetch) maps to
+/// `Unavailable` at the resolve site so the supervisor backs off and
+/// retries; every other failure is deterministic and parks as `Config`.
+/// The `String` payload is raw detail — tracing only, never events/UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallError {
+    Transient(String),
+    Permanent(String),
+}
+
+impl std::fmt::Display for InstallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InstallError::Transient(m) | InstallError::Permanent(m) => f.write_str(m),
+        }
+    }
+}
+
+impl InstallError {
+    fn permanent(msg: impl Into<String>) -> Self {
+        InstallError::Permanent(msg.into())
+    }
+    fn is_transient(&self) -> bool {
+        matches!(self, InstallError::Transient(_))
+    }
+}
+
 /// Managed-runtime resolution state shared by connect and probe paths.
 pub struct RuntimeService {
     root: Option<PathBuf>,
@@ -269,7 +344,9 @@ pub struct RuntimeService {
     arch: Option<Arch>,
     libc: Libc,
     fetcher: std::sync::Arc<dyn Fetcher>,
-    install_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    install_locks: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    >,
     event_sink: std::sync::Arc<dyn fmcp_core::events::EventSink>,
     #[cfg(test)]
     expected_sha256_override: std::sync::Arc<std::sync::Mutex<Option<String>>>,
@@ -302,7 +379,9 @@ impl RuntimeService {
             arch: host_arch(),
             libc: host_libc(),
             fetcher: std::sync::Arc::new(HttpFetcher::new()),
-            install_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            install_locks: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             event_sink: std::sync::Arc::new(fmcp_core::events::NoopSink),
             #[cfg(test)]
             expected_sha256_override: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -319,7 +398,9 @@ impl RuntimeService {
             arch: host_arch(),
             libc: host_libc(),
             fetcher: std::sync::Arc::new(HttpFetcher::new()),
-            install_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            install_locks: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             event_sink: std::sync::Arc::new(fmcp_core::events::NoopSink),
             #[cfg(test)]
             expected_sha256_override: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -336,7 +417,9 @@ impl RuntimeService {
             arch: Some(arch),
             libc,
             fetcher: std::sync::Arc::new(HttpFetcher::new()),
-            install_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            install_locks: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             event_sink: std::sync::Arc::new(fmcp_core::events::NoopSink),
             expected_sha256_override: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
@@ -431,22 +514,76 @@ impl RuntimeService {
             return false;
         }
         let dir = self.install_dir(rt, arch, libc);
-        dir.join(".ok").is_file()
-            && rt
-                .launchers
-                .iter()
-                .any(|l| dir.join("bin").join(l).is_file())
+        let has_launcher = rt
+            .launchers
+            .iter()
+            .any(|l| dir.join("bin").join(l).is_file());
+        if !has_launcher {
+            return false;
+        }
+        // `.ok` carries the archive SHA-256 that produced this install.
+        // A legacy `ok` file (pre-hardening caches) has no digest to
+        // compare against and is trusted as-is; a digest that names a
+        // different asset (tampered catalog/cache) is rejected and the
+        // runtime re-downloads. `for_test` overrides apply only when the
+        // catalog digest differs, so test fixtures must write the digest
+        // of their fake archive (see `expected_digest_for`).
+        let marker = dir.join(".ok");
+        let Ok(content) = std::fs::read_to_string(&marker) else {
+            return false;
+        };
+        let trimmed = content.trim();
+        if trimmed == "ok" || trimmed.is_empty() {
+            return true;
+        }
+        let expected = self.expected_digest_for(rt, arch, libc);
+        match expected {
+            Some(exp) => !exp.is_empty() && trimmed == exp,
+            None => true,
+        }
+    }
+
+    fn expected_digest_for(
+        &self,
+        rt: &'static ManagedRuntime,
+        arch: Arch,
+        libc: Libc,
+    ) -> Option<String> {
+        #[cfg(test)]
+        if let Some(ov) = self.expected_sha256() {
+            return Some(ov);
+        }
+        rt.asset(arch, libc).map(|a| a.sha256.to_string())
+    }
+
+    /// Per-runtime install lock: distinct runtimes download in parallel,
+    /// same-runtime first-connects still collapse to one download.
+    async fn install_guard(
+        &self,
+        rt: &'static ManagedRuntime,
+        arch: Arch,
+        libc: Libc,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let key = format!("{}-{}-{}-{}", rt.id, rt.version, arch, libc);
+        let lock = {
+            let mut map = self.install_locks.lock().expect("install locks map");
+            map.entry(key)
+                .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        lock.lock_owned().await
     }
 
     /// Fetch, verify, extract, and atomically install a managed runtime.
-    /// Serialized process-wide: concurrent first-connects trigger exactly
-    /// one download; waiters re-check the cache after acquiring the lock.
+    /// Serialized per runtime: concurrent first-connects for the same
+    /// runtime trigger exactly one download; waiters re-check the cache
+    /// after acquiring the lock. Distinct runtimes proceed in parallel.
     pub async fn ensure_runtime(
         &self,
         rt: &'static ManagedRuntime,
         arch: Arch,
         libc: Libc,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<PathBuf, InstallError> {
         self.ensure_runtime_scoped(rt, arch, libc, None).await
     }
 
@@ -456,7 +593,7 @@ impl RuntimeService {
         arch: Arch,
         libc: Libc,
         server_id: Option<&str>,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<PathBuf, InstallError> {
         let label = format!("{}@{}", rt.id, rt.version);
         match self.ensure_runtime_inner(rt, arch, libc, server_id).await {
             Ok(p) => Ok(p),
@@ -479,27 +616,29 @@ impl RuntimeService {
         arch: Arch,
         libc: Libc,
         server_id: Option<&str>,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<PathBuf, InstallError> {
         let install = self.install_dir(rt, arch, libc);
         if self.is_installed(rt, arch, libc) {
-            write_python_shims(rt, &install)?;
+            // Best-effort legacy shim backfill: skip when shims already
+            // exist, tolerate a read-only pre-seeded cache on the hit path.
+            let _ = write_python_shims(rt, &install);
             return Ok(install);
         }
         let Some(asset) = rt.asset(arch, libc) else {
-            return Err(format!(
+            return Err(InstallError::permanent(format!(
                 "managed {} {} has no {arch}-{libc} build published",
                 rt.id, rt.version
-            ));
+            )));
         };
         if !self.enabled || self.root.is_none() {
-            return Err(format!(
+            return Err(InstallError::permanent(format!(
                 "managed {} {} is not cached and downloads are disabled",
                 rt.id, rt.version
-            ));
+            )));
         }
-        let _guard = self.install_lock.lock().await;
+        let _guard = self.install_guard(rt, arch, libc).await;
         if self.is_installed(rt, arch, libc) {
-            write_python_shims(rt, &install)?;
+            let _ = write_python_shims(rt, &install);
             return Ok(install);
         }
         let label = format!("{}@{}", rt.id, rt.version);
@@ -511,13 +650,21 @@ impl RuntimeService {
         .await;
         let root = self.root.clone().expect("enabled implies a root");
         let flavor = root.join(format!("{arch}-{libc}"));
-        let staging = flavor.join(format!(".staging-{}-{}", rt.id, std::process::id()));
+        // Random suffix: two processes sharing a dir (against the
+        // single-writer rule) must not collide on a predictable name.
+        let nonce: u64 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+            ^ ((std::process::id() as u64) << 32);
+        let staging = flavor.join(format!(".staging-{}-{:x}", rt.id, nonce));
         let cleanup = |dir: &Path| {
             let _ = std::fs::remove_dir_all(dir);
         };
         cleanup(&staging);
-        std::fs::create_dir_all(&staging)
-            .map_err(|e| format!("create staging dir {}: {e}", staging.display()))?;
+        std::fs::create_dir_all(&staging).map_err(|e| {
+            InstallError::permanent(format!("create staging dir {}: {e}", staging.display()))
+        })?;
         let fetched = self
             .fetcher
             .fetch(
@@ -529,47 +676,76 @@ impl RuntimeService {
             .await;
         let bytes = match fetched {
             Ok(bytes) => bytes,
-            Err(e) => {
+            Err(FetchError::Transient(m)) => {
                 cleanup(&staging);
-                return Err(e);
+                return Err(InstallError::Transient(m));
+            }
+            Err(FetchError::Permanent(m)) => {
+                cleanup(&staging);
+                return Err(InstallError::permanent(m));
             }
         };
-        #[cfg(test)]
         let expected = self
-            .expected_sha256()
+            .expected_digest_for(rt, arch, libc)
             .unwrap_or_else(|| asset.sha256.to_string());
-        #[cfg(not(test))]
-        let expected = asset.sha256.to_string();
         let actual = sha256_hex_of(&bytes);
         if actual != expected {
             cleanup(&staging);
-            return Err(format!(
+            return Err(InstallError::permanent(format!(
                 "checksum mismatch for {} {}: expected {expected}, got {actual}",
                 rt.id, rt.version
-            ));
+            )));
         }
         if let Err(e) = fetch::extract_archive(&bytes, asset.format, &staging) {
             cleanup(&staging);
-            return Err(e);
+            return Err(InstallError::permanent(e));
+        }
+        if let Err(e) = normalize_layout(rt, &staging) {
+            cleanup(&staging);
+            return Err(InstallError::permanent(e));
         }
         if let Err(e) = write_python_shims(rt, &staging) {
             cleanup(&staging);
-            return Err(e);
+            return Err(InstallError::permanent(e));
         }
-        if let Err(e) = std::fs::write(staging.join(".ok"), b"ok\n") {
+        // `.ok` carries the verified digest; legacy `ok` caches remain
+        // readable by `is_installed`.
+        if let Err(e) = std::fs::write(staging.join(".ok"), format!("{expected}\n")) {
             cleanup(&staging);
-            return Err(format!("write .ok marker: {e}"));
+            return Err(InstallError::permanent(format!("write .ok marker: {e}")));
         }
+        // Durability before the rename is visible: sync files + staging
+        // dir so a power loss cannot expose a torn `.ok` install.
+        sync_tree(&staging);
         if let Err(e) = std::fs::create_dir_all(install.parent().expect("install parent")) {
             cleanup(&staging);
-            return Err(format!("create install dir: {e}"));
+            return Err(InstallError::permanent(format!("create install dir: {e}")));
         }
-        if install.exists() {
-            let _ = std::fs::remove_dir_all(&install);
+        // Swap via a trash rename so a crash mid-swap never leaves the
+        // version dir half-deleted: rename old aside, rename staging in,
+        // then drop the old tree.
+        let trash = install.with_extension(format!("old-{:x}", nonce));
+        let _ = std::fs::remove_dir_all(&trash);
+        let had_old = install.exists();
+        if had_old && let Err(e) = std::fs::rename(&install, &trash) {
+            cleanup(&staging);
+            return Err(InstallError::permanent(format!(
+                "install {} {}: {e}",
+                rt.id, rt.version
+            )));
         }
         if let Err(e) = std::fs::rename(&staging, &install) {
+            if had_old {
+                let _ = std::fs::rename(&trash, &install);
+            }
             cleanup(&staging);
-            return Err(format!("install {} {}: {e}", rt.id, rt.version));
+            return Err(InstallError::permanent(format!(
+                "install {} {}: {e}",
+                rt.id, rt.version
+            )));
+        }
+        if had_old {
+            let _ = std::fs::remove_dir_all(&trash);
         }
         self.emit_runtime_event(
             fmcp_core::events::EventLevel::Info,
@@ -597,6 +773,16 @@ impl RuntimeService {
     /// Non-fetching probe against the process `PATH`.
     pub fn check_command(&self, command: &str) -> CommandStatus {
         self.check_command_in(command, &path_dirs())
+    }
+
+    pub fn check_command_in_dirs(&self, command: &str, path_dirs: &[PathBuf]) -> CommandStatus {
+        self.check_command_in(command, path_dirs)
+    }
+
+    /// Snapshot of the process `PATH` search dirs for callers probing
+    /// many records in one request (avoids re-splitting `PATH` per row).
+    pub fn host_path_dirs() -> Vec<PathBuf> {
+        path_dirs()
     }
 
     /// Probe against an explicit `PATH` search list (tests avoid mutating
@@ -765,11 +951,18 @@ impl RuntimeService {
                 rt.id, rt.version, self.libc
             )));
         }
+        let unavailable = |detail: String| UpstreamError::Unavailable(detail);
         let install = match self
             .ensure_runtime_scoped(rt, arch, self.libc, server_id)
             .await
         {
             Ok(dir) => dir,
+            Err(e) if e.is_transient() => {
+                return Err(unavailable(format!(
+                    "command '{command}' not on PATH; managed {} {} install failed transiently (will retry): {e}",
+                    rt.id, rt.version
+                )));
+            }
             Err(e) => {
                 return Err(config(format!(
                     "command '{command}' not on PATH; managed {} {} could not be installed: {e}",
@@ -797,10 +990,86 @@ impl RuntimeService {
         )
     }
 }
+/// Normalize an extracted runtime tree to the `bin/<launcher>` layout
+/// every resolution path requires. Node tarballs already ship `bin/`;
+/// uv tarballs ship `uv`/`uvx` at the root; Bun zips ship only `bun`
+/// at the root. Move each root launcher into `bin/` when `bin/` lacks
+/// it, and synthesize `bunx` (a copy of `bun`) for the Bun zip asset,
+/// which contains no `bunx` entry. Idempotent: a Node-shaped tree is
+/// left untouched.
+fn normalize_layout(rt: &ManagedRuntime, install: &Path) -> Result<(), String> {
+    let bin = install.join("bin");
+    for launcher in rt.launchers {
+        // python/python3 are synthesized shims, never archive entries.
+        if *launcher == "python" || *launcher == "python3" {
+            continue;
+        }
+        let at_bin = bin.join(launcher);
+        let at_root = install.join(launcher);
+        if at_bin.is_file() || at_bin.exists() {
+            continue;
+        }
+        if at_root.is_file() {
+            std::fs::create_dir_all(&bin)
+                .map_err(|e| format!("create bin dir {}: {e}", bin.display()))?;
+            std::fs::rename(&at_root, &at_bin)
+                .map_err(|e| format!("move {} into bin: {e}", launcher))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(&at_bin, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
+    // Bun's zip has no bunx: synthesize it as a copy of bun so
+    // `command=bunx` resolves exactly like `command=bun`.
+    if rt.id == "bun" {
+        let bun_bin = bin.join("bun");
+        let bunx = bin.join("bunx");
+        if bun_bin.is_file() && !bunx.exists() {
+            std::fs::create_dir_all(&bin)
+                .map_err(|e| format!("create bin dir {}: {e}", bin.display()))?;
+            std::fs::copy(&bun_bin, &bunx).map_err(|e| format!("synthesize bunx: {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(&bunx, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// fsync every regular file and directory under `dir` (best-effort):
+/// a crash after the install rename must not expose torn bytes that
+/// the `.ok` marker claims are complete.
+fn sync_tree(dir: &Path) {
+    fn sync_one(path: &Path) {
+        if let Ok(f) = std::fs::File::open(path) {
+            let _ = f.sync_all();
+        }
+    }
+    sync_one(dir);
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && !path.is_symlink() {
+                sync_tree(&path);
+            } else if path.is_file() {
+                sync_one(&path);
+            }
+        }
+    }
+}
+
 /// uv ships `uv`/`uvx` but no `python3`/`python` binary. Write the
 /// spike-validated shims (spec Q2) next to `uv` so `command=python3`
 /// resolves through the managed cache exactly like `uvx` does. No-op
-/// for other runtimes, and for uv installs without a `uv` binary.
+/// for other runtimes, for uv installs without a `uv` binary, and
+/// when the shims already exist (cache-hit path: never rewrite, so a
+/// read-only pre-seeded cache still resolves). The shim invokes uv
+/// via a `$0`-relative path so no operator-controlled path is ever
+/// interpolated into shell code (SEC-06).
 fn write_python_shims(rt: &ManagedRuntime, install: &Path) -> Result<(), String> {
     if rt.id != "uv" {
         return Ok(());
@@ -810,13 +1079,16 @@ fn write_python_shims(rt: &ManagedRuntime, install: &Path) -> Result<(), String>
     if !uv.is_file() {
         return Ok(());
     }
+    if bin.join("python3").is_file() && bin.join("python").is_file() {
+        return Ok(());
+    }
     std::fs::create_dir_all(&bin).map_err(|e| format!("create bin dir {}: {e}", bin.display()))?;
     for name in ["python3", "python"] {
         let shim = bin.join(name);
-        let body = format!(
-            "#!/bin/sh\nexec \"{}\" run --no-project python3 \"$@\"\n",
-            uv.display()
-        );
+        if shim.is_file() {
+            continue;
+        }
+        let body = "#!/bin/sh\nexec \"$(dirname \"$0\")/uv\" run --no-project python3 \"$@\"\n";
         std::fs::write(&shim, body).map_err(|e| format!("write {} shim: {e}", shim.display()))?;
         #[cfg(unix)]
         {
@@ -847,8 +1119,8 @@ mod tests {
     fn catalog_entries_are_pinned_to_official_https_assets() {
         let expected: &[(&str, &str, usize)] = &[
             ("node", "26.15.0", 3),
-            ("uv", "0.13.15", 2),
-            ("bun", "1.4.5", 2),
+            ("uv", "0.13.15", 4),
+            ("bun", "1.4.5", 4),
         ];
         assert_eq!(catalog().len(), expected.len());
         for (id, version, asset_count) in expected {
@@ -1024,7 +1296,7 @@ mod tests {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         {
             let mut tar = tar::Builder::new(&mut encoder);
-            for name in ["uv-x/bin/uv", "uv-x/bin/uvx"] {
+            for name in ["uv-x/uv", "uv-x/uvx"] {
                 let mut header = tar::Header::new_gnu();
                 header.set_size(2);
                 header.set_mode(0o755);
@@ -1057,7 +1329,7 @@ mod tests {
             _hosts: &[&str],
             _max_bytes: u64,
             _timeout: Duration,
-        ) -> Result<Vec<u8>, String> {
+        ) -> Result<Vec<u8>, FetchError> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(self.body.clone())
         }

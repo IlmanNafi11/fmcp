@@ -13,11 +13,10 @@ use crate::types::McpServerRecord;
 const ENV_WHITELIST: [&str; 6] = ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TERM"];
 
 /// Build the child environment: cleared slate + whitelisted parent vars
-/// (only when present) + record env entries, which win on conflict.
+/// (only when present) + managed defaults (runtime `bin/` prepend,
+/// per-server `HOME`/`TMPDIR`) + record env entries, which win last.
 /// Parent vars are injected so tests can assert filtering without
 /// mutating process env; production passes `std::env::vars().collect()`.
-/// managed bin prepend + per-server home defaults layered between the
-/// whitelist and record env (record env wins last).
 pub fn child_env_for(
     managed_bin: Option<&std::path::Path>,
     per_server_home: Option<&std::path::Path>,
@@ -272,5 +271,23 @@ mod tests {
             "detail names the command: {}",
             err.detail()
         );
+    }
+
+    #[test]
+    fn resolve_host_only_missing_path_is_config() {
+        let err = resolve_host_only("/no/such/bin/fmcp-xyz").unwrap_err();
+        assert_eq!(err.client_code(), "upstream_config_error");
+        assert!(
+            err.detail().contains("not found at the given path"),
+            "{}",
+            err.detail()
+        );
+    }
+
+    #[test]
+    fn resolve_host_only_missing_bare_name_is_config() {
+        let err = resolve_host_only("definitely-not-a-binary-xyz-abc").unwrap_err();
+        assert_eq!(err.client_code(), "upstream_config_error");
+        assert!(err.detail().contains("not on PATH"), "{}", err.detail());
     }
 }

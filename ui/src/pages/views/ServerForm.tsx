@@ -286,8 +286,8 @@ export function ServerForm({
               role="status"
               className={
                 commandMessage.tone === "warn"
-                  ? "mt-1 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800"
-                  : "mt-1 rounded-md bg-emerald-50 px-3 py-2 text-xs text-emerald-800"
+                  ? "mt-1 rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive"
+                  : "mt-1 rounded-md bg-secondary px-3 py-2 text-xs text-foreground"
               }
             >
               {commandMessage.text}

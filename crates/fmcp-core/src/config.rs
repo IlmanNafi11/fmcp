@@ -155,6 +155,13 @@ impl Config {
             }
             cfg.stdio_runtimes_enabled = file.stdio_runtimes_enabled.unwrap_or(true);
             cfg.stdio_runtime_dir = file.stdio_runtime_dir.clone();
+            if let Some(dir) = &cfg.stdio_runtime_dir
+                && dir.as_os_str().is_empty()
+            {
+                return Err(FmcpError::Config(
+                    "stdio_runtime_dir must not be empty".into(),
+                ));
+            }
             if let Some(secs) = file.stdio_fetch_timeout_secs {
                 cfg.stdio_fetch_timeout_secs = parse_positive_secs(secs)?;
             }
@@ -187,7 +194,14 @@ impl Config {
                         parse_trusted_hosts(&value.split(',').map(str::trim).collect::<Vec<_>>());
                 }
                 "FMCP_STDIO_RUNTIMES_ENABLED" => cfg.stdio_runtimes_enabled = parse_bool(value)?,
-                "FMCP_STDIO_RUNTIME_DIR" => cfg.stdio_runtime_dir = Some(PathBuf::from(value)),
+                "FMCP_STDIO_RUNTIME_DIR" => {
+                    if value.trim().is_empty() {
+                        return Err(FmcpError::Config(
+                            "FMCP_STDIO_RUNTIME_DIR must not be empty".into(),
+                        ));
+                    }
+                    cfg.stdio_runtime_dir = Some(PathBuf::from(value));
+                }
                 "FMCP_STDIO_FETCH_TIMEOUT_SECS" => {
                     cfg.stdio_fetch_timeout_secs = parse_secs_str(value)?;
                 }
@@ -355,6 +369,47 @@ mod tests {
         assert!(
             Config::from_parts(None, &[("FMCP_STDIO_FETCH_TIMEOUT_SECS", "0")]).is_err(),
             "a zero fetch timeout would make every download fail instantly"
+        );
+        assert!(
+            Config::from_parts(None, &[("FMCP_STDIO_FETCH_TIMEOUT_SECS", "abc")]).is_err(),
+            "a non-numeric fetch timeout is a config error"
+        );
+        assert!(
+            Config::from_parts(None, &[("FMCP_STDIO_RUNTIME_DIR", "")]).is_err(),
+            "an empty runtime dir must not silently resolve against cwd"
+        );
+        assert!(
+            Config::from_parts(None, &[("FMCP_STDIO_RUNTIME_DIR", "  ")]).is_err(),
+            "a whitespace runtime dir is empty"
+        );
+    }
+
+    #[test]
+    fn stdio_runtime_keys_from_file_and_zero_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fmcp.toml");
+        std::fs::write(
+            &path,
+            "stdio_runtimes_enabled = false\nstdio_runtime_dir = \"/srv/rt-file\"\nstdio_fetch_timeout_secs = 60\n",
+        )
+        .unwrap();
+        let cfg = Config::from_parts(Some(&path), &[]).unwrap();
+        assert!(!cfg.stdio_runtimes_enabled);
+        assert_eq!(
+            cfg.stdio_runtime_dir.as_deref(),
+            Some(std::path::Path::new("/srv/rt-file"))
+        );
+        assert_eq!(cfg.stdio_fetch_timeout_secs, 60);
+
+        std::fs::write(&path, "stdio_fetch_timeout_secs = 0\n").unwrap();
+        assert!(
+            Config::from_parts(Some(&path), &[]).is_err(),
+            "file zero timeout rejected like env zero"
+        );
+        std::fs::write(&path, "stdio_runtime_dir = \"\"\n").unwrap();
+        assert!(
+            Config::from_parts(Some(&path), &[]).is_err(),
+            "file empty runtime dir rejected like env empty"
         );
     }
     #[test]

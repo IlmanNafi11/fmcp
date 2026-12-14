@@ -133,6 +133,7 @@ fn command_probe(
     state: &AppState,
     transport: Transport,
     command: Option<&str>,
+    path_dirs: &[std::path::PathBuf],
 ) -> (
     Option<fmcp_mcp::connect::runtime::CommandAvailability>,
     Option<String>,
@@ -142,7 +143,10 @@ fn command_probe(
     }
     match command.filter(|c| !c.trim().is_empty()) {
         Some(command) => {
-            let probe = state.upstreams.runtime().check_command(command);
+            let probe = state
+                .upstreams
+                .runtime()
+                .check_command_in_dirs(command, path_dirs);
             (Some(probe.status), Some(probe.detail))
         }
         None => (None, None),
@@ -154,9 +158,23 @@ fn server_view(
     rec: &McpServerRecord,
     status: fmcp_mcp::types::ServerStatus,
 ) -> ServerView {
+    let dirs = fmcp_mcp::connect::runtime::RuntimeService::host_path_dirs();
+    server_view_with_dirs(state, rec, status, &dirs)
+}
+
+fn server_view_with_dirs(
+    state: &AppState,
+    rec: &McpServerRecord,
+    status: fmcp_mcp::types::ServerStatus,
+    path_dirs: &[std::path::PathBuf],
+) -> ServerView {
     let summary = McpServersRepo::redacted(rec);
-    let (command_status, command_detail) =
-        command_probe(state, summary.transport, summary.command.as_deref());
+    let (command_status, command_detail) = command_probe(
+        state,
+        summary.transport,
+        summary.command.as_deref(),
+        path_dirs,
+    );
     ServerView {
         summary,
         status,
@@ -338,10 +356,13 @@ pub async fn list(
     _admin: AuthedAdmin,
 ) -> Result<Json<Vec<ServerView>>, ApiError> {
     let records = repo(&state).list().await?;
+    // One PATH snapshot for the whole list: probing each record must
+    // not re-split the process PATH per row.
+    let dirs = fmcp_mcp::connect::runtime::RuntimeService::host_path_dirs();
     let views: Vec<ServerView> = records
         .iter()
         .map(|rec| {
-            server_view(
+            server_view_with_dirs(
                 &state,
                 rec,
                 state.upstreams.status(&rec.id).unwrap_or(if rec.enabled {
@@ -349,6 +370,7 @@ pub async fn list(
                 } else {
                     fmcp_mcp::types::ServerStatus::Disabled
                 }),
+                &dirs,
             )
         })
         .collect();

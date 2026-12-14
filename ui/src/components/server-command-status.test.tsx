@@ -36,6 +36,16 @@ async function settle(ms = 30): Promise<void> {
   });
 }
 
+/** Poll until `check` passes or the budget expires (avoids fixed-sleep flakes). */
+async function waitFor(check: () => boolean, timeoutMs = 3000): Promise<boolean> {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    if (check()) return true;
+    await settle(25);
+  }
+  return check();
+}
+
 interface ProbeCall {
   url: string;
   body: { transport?: string; command?: string } | null;
@@ -116,8 +126,7 @@ describe("ServerForm command-status probe", () => {
     );
     // Type before the 300 ms debounce fires: only the final value probes.
     await typeInto("server-form-command", "uvx");
-    await settle(450);
-    expect(calls.length).toBe(1);
+    expect(await waitFor(() => calls.length === 1)).toBe(true);
     expect(calls[0].body).toEqual({ transport: "stdio", command: "uvx" });
     const line = byTestId("server-form-command-status");
     expect(line).not.toBeNull();

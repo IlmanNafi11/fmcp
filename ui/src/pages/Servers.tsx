@@ -254,7 +254,7 @@ export function Servers() {
                     <TableCell>
                       <ServerStatusBadge status={server.status} />
                       {reason && (
-                        <p className="mt-1 text-xs text-red-700" data-testid="server-row-status-detail">
+                        <p className="mt-1 text-xs text-destructive" data-testid="server-row-status-detail">
                           {reason}
                         </p>
                       )}

@@ -4,6 +4,7 @@
 //! builder (spec D9): release redirects must be allowed, but only to the
 //! catalog entry's host allowlist. SHA-256 verification is the second line.
 
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -13,6 +14,40 @@ use super::ArchiveFormat;
 
 pub const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_EXTRACTED_BYTES: u64 = 1024 * 1024 * 1024;
+/// Raw (decompressed) tar bytes are capped at the extracted cap plus
+/// slack for per-entry headers/padding, so a decompression bomb cannot
+/// expand unboundedly in memory before header validation runs.
+const MAX_RAW_TAR_BYTES: u64 = MAX_EXTRACTED_BYTES + 64 * 1024 * 1024;
+
+/// Download failure kind. `Transient` failures (network, timeout, 5xx)
+/// may heal by waiting, so callers map them to retry-with-backoff;
+/// `Permanent` failures (bad asset, unapproved redirect, cap, 4xx)
+/// park as configuration errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchError {
+    Transient(String),
+    Permanent(String),
+}
+
+impl std::fmt::Display for FetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FetchError::Transient(m) | FetchError::Permanent(m) => f.write_str(m),
+        }
+    }
+}
+
+impl FetchError {
+    pub fn transient(msg: impl Into<String>) -> Self {
+        FetchError::Transient(msg.into())
+    }
+    pub fn permanent(msg: impl Into<String>) -> Self {
+        FetchError::Permanent(msg.into())
+    }
+    pub fn is_transient(&self) -> bool {
+        matches!(self, FetchError::Transient(_))
+    }
+}
 
 /// Injectable download source. Tests serve in-test archives; production
 /// uses [`HttpFetcher`]. No test may touch the network.
@@ -24,7 +59,7 @@ pub trait Fetcher: Send + Sync {
         hosts: &[&str],
         max_bytes: u64,
         timeout: Duration,
-    ) -> Result<Vec<u8>, String>;
+    ) -> Result<Vec<u8>, FetchError>;
 }
 
 /// Production fetcher over a dedicated rustls `reqwest::Client`.
@@ -61,64 +96,138 @@ impl Fetcher for HttpFetcher {
         hosts: &[&str],
         max_bytes: u64,
         timeout: Duration,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Vec<u8>, FetchError> {
+        let started = url::Url::parse(url)
+            .map_err(|e| FetchError::permanent(format!("invalid URL {url}: {e}")))?;
+        if !scheme_allowed(&started) {
+            return Err(FetchError::permanent(format!(
+                "download URL {url} is not https"
+            )));
+        }
+        if let Some(host) = started.host_str()
+            && !hosts.contains(&host)
+        {
+            return Err(FetchError::permanent(format!(
+                "download host {host} is not in the catalog allowlist"
+            )));
+        }
         let deadline = tokio::time::Instant::now() + timeout;
         let mut current = url.to_string();
         for _ in 0..=10 {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(FetchError::transient(format!(
+                    "download of {url} timed out"
+                )));
+            }
             let request = self
                 .client
                 .get(&current)
-                .timeout(timeout)
+                .timeout(remaining)
                 .build()
-                .map_err(|e| format!("build request for {current}: {e}"))?;
+                .map_err(|e| FetchError::permanent(format!("build request for {current}: {e}")))?;
             let resp = tokio::time::timeout_at(deadline, self.client.execute(request))
                 .await
-                .map_err(|_| format!("download of {url} timed out"))?
-                .map_err(|e| format!("download of {url} failed: {e}"))?;
+                .map_err(|_| FetchError::transient(format!("download of {url} timed out")))?
+                .map_err(|e| FetchError::transient(format!("download of {url} failed: {e}")))?;
             let status = resp.status();
             if status.is_redirection() {
                 let Some(location) = resp.headers().get(reqwest::header::LOCATION) else {
-                    return Err(format!("redirect from {current} without Location"));
+                    return Err(FetchError::permanent(format!(
+                        "redirect from {current} without Location"
+                    )));
                 };
-                let location = location
-                    .to_str()
-                    .map_err(|_| "redirect Location header is not valid text".to_string())?;
-                let next = resolve_redirect(&current, location)?;
+                let location = location.to_str().map_err(|_| {
+                    FetchError::permanent("redirect Location header is not valid text")
+                })?;
+                let next = resolve_redirect(&current, location).map_err(FetchError::permanent)?;
+                if !scheme_allowed(&next) {
+                    return Err(FetchError::permanent(format!(
+                        "redirect to non-https scheme {} refused",
+                        next.scheme()
+                    )));
+                }
                 let host = next
                     .host_str()
-                    .ok_or_else(|| format!("redirect target {next} has no host"))?
+                    .ok_or_else(|| FetchError::permanent("redirect target has no host"))?
                     .to_string();
                 if !hosts.contains(&host.as_str()) {
-                    return Err(format!("redirect to unapproved host {host} refused"));
+                    return Err(FetchError::permanent(format!(
+                        "redirect to unapproved host {host} refused"
+                    )));
                 }
                 current = next.to_string();
                 continue;
             }
+            if status.is_server_error() {
+                return Err(FetchError::transient(format!(
+                    "download of {url} returned HTTP {status}"
+                )));
+            }
             if !status.is_success() {
-                return Err(format!("download of {url} returned HTTP {status}"));
+                return Err(FetchError::permanent(format!(
+                    "download of {url} returned HTTP {status}"
+                )));
             }
             if let Some(len) = resp.content_length()
                 && len > max_bytes
             {
-                return Err(format!(
+                return Err(FetchError::permanent(format!(
                     "download of {url} is {len} bytes, over the {max_bytes}-byte cap"
-                ));
+                )));
             }
             let mut body: Vec<u8> = Vec::new();
             let mut stream = resp.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|e| format!("download of {url} failed: {e}"))?;
+            loop {
+                let chunk = match tokio::time::timeout_at(deadline, stream.next()).await {
+                    Ok(Some(Ok(chunk))) => chunk,
+                    Ok(Some(Err(e))) => {
+                        return Err(FetchError::transient(format!(
+                            "download of {url} failed: {e}"
+                        )));
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        return Err(FetchError::transient(format!(
+                            "download of {url} timed out"
+                        )));
+                    }
+                };
                 if (body.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
-                    return Err(format!(
+                    return Err(FetchError::permanent(format!(
                         "download of {url} exceeded the {max_bytes}-byte cap while streaming"
-                    ));
+                    )));
                 }
                 body.extend_from_slice(&chunk);
             }
             return Ok(body);
         }
-        Err(format!("download of {url} exceeded the redirect limit"))
+        Err(FetchError::permanent(format!(
+            "download of {url} exceeded the redirect limit"
+        )))
     }
+}
+
+/// Only `https` is allowed for catalog downloads. `http` to a loopback
+/// host is additionally allowed in tests so `HttpFetcher` can be
+/// exercised against a local server without a TLS fixture; the catalog
+/// URLs are `https`-pinned at compile time, so this never widens
+/// production reachability.
+fn scheme_allowed(url: &url::Url) -> bool {
+    if url.scheme() == "https" {
+        return true;
+    }
+    #[cfg(test)]
+    {
+        if url.scheme() == "http"
+            && let Some(host) = url.host()
+        {
+            return matches!(host, url::Host::Ipv4(ip) if ip.is_loopback())
+                || matches!(host, url::Host::Ipv6(ip) if ip.is_loopback())
+                || matches!(host, url::Host::Domain(d) if *d == *"localhost");
+        }
+    }
+    false
 }
 
 fn resolve_redirect(base: &str, location: &str) -> Result<url::Url, String> {
@@ -146,14 +255,22 @@ pub fn extract_archive(archive: &[u8], format: ArchiveFormat, dest: &Path) -> Re
     }
 }
 
-fn extract_tar<R: std::io::Read>(mut reader: R, dest: &Path) -> Result<(), String> {
+fn extract_tar<R: std::io::Read>(reader: R, dest: &Path) -> Result<(), String> {
     // Two passes over an in-memory copy: the first validates every entry
     // and the total size without writing, so a malicious entry late in
     // the archive cannot leave earlier files behind; the second unpacks.
+    // The decoder is capped so a decompression bomb cannot expand
+    // unboundedly before header validation runs (SEC-01).
+    let mut limited = reader.take(MAX_RAW_TAR_BYTES + 1);
     let mut raw = Vec::new();
-    reader
+    limited
         .read_to_end(&mut raw)
         .map_err(|e| format!("read tar archive: {e}"))?;
+    if raw.len() as u64 > MAX_RAW_TAR_BYTES {
+        return Err(format!(
+            "decompressed tar size exceeds the {MAX_RAW_TAR_BYTES}-byte cap"
+        ));
+    }
     validate_tar(&raw)?;
     unpack_tar(&raw, dest)
 }
@@ -240,9 +357,14 @@ fn unpack_tar(raw: &[u8], dest: &Path) -> Result<(), String> {
                         std::fs::create_dir_all(parent)
                             .map_err(|e| format!("create {}: {e}", parent.display()))?;
                     }
+                    // Capture header mode before unpack consumes the
+                    // entry, then mask setuid/setgid/sticky bits (SEC-05):
+                    // archive metadata must never grant privilege.
+                    let mode = entry.header().mode().unwrap_or(0o644) & 0o755;
                     entry
                         .unpack(&target)
                         .map_err(|e| format!("unpack {}: {e}", target.display()))?;
+                    mask_mode(&target, mode);
                 }
             }
             entry_type @ (tar::EntryType::Symlink | tar::EntryType::Link) => {
@@ -337,15 +459,39 @@ fn extract_zip(archive: &[u8], dest: &Path) -> Result<(), String> {
         }
         let mut out = std::fs::File::create(&target)
             .map_err(|e| format!("create {}: {e}", target.display()))?;
-        std::io::copy(&mut file, &mut out)
+        // Running cap: declared sizes were summed in pass 1, but the
+        // stream itself must not exceed them (SEC-01 zip twin).
+        let declared = file.size();
+        let mut limited = std::io::Read::take(&mut file, declared + 1);
+        let written = std::io::copy(&mut limited, &mut out)
             .map_err(|e| format!("write {}: {e}", target.display()))?;
+        if written > declared {
+            let _ = std::fs::remove_file(&target);
+            return Err(format!(
+                "extracted entry {} exceeds its declared size",
+                stripped.display()
+            ));
+        }
         #[cfg(unix)]
         if let Some(mode) = file.unix_mode() {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode));
+            mask_mode(&target, mode & 0o755);
         }
     }
     Ok(())
+}
+
+/// Apply an already-masked mode to `path` (unix only; no-op elsewhere).
+/// Callers mask to `0o755` so setuid/setgid/sticky bits never survive.
+fn mask_mode(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+    }
 }
 
 fn is_zip_symlink<R: std::io::Read>(file: &zip::read::ZipFile<'_, R>) -> bool {
@@ -469,7 +615,7 @@ mod tests {
             _hosts: &[&str],
             _max_bytes: u64,
             _timeout: Duration,
-        ) -> Result<Vec<u8>, String> {
+        ) -> Result<Vec<u8>, FetchError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.delay).await;
             Ok(self.body.clone())
@@ -484,9 +630,8 @@ mod tests {
             header.set_size(2);
             header.set_mode(0o755);
             header.set_cksum();
-            tar.append_data(&mut header, "uv-x/bin/uv", &b"uv"[..])
-                .unwrap();
-            tar.append_data(&mut header, "uv-x/bin/uvx", &b"uv"[..])
+            tar.append_data(&mut header, "uv-x/uv", &b"uv"[..]).unwrap();
+            tar.append_data(&mut header, "uv-x/uvx", &b"uv"[..])
                 .unwrap();
             tar.finish().unwrap();
         }
@@ -806,10 +951,342 @@ mod tests {
 
     #[test]
     fn extract_strips_one_leading_component() {
-        let archive = tar_gz_with_entries(&["uv-x/bin/uv", "uv-x/bin/uvx"]);
+        let archive = tar_gz_with_entries(&["uv-x/uv", "uv-x/uvx"]);
         let dir = tempfile::tempdir().unwrap();
         extract_archive(&archive, ArchiveFormat::TarGz, dir.path()).unwrap();
-        assert!(dir.path().join("bin").join("uv").exists());
-        assert!(dir.path().join("bin").join("uvx").exists());
+        // Extraction strips one component; `normalize_layout` (mod.rs)
+        // is what moves root launchers into `bin/` at install time.
+        assert!(dir.path().join("uv").exists());
+        assert!(dir.path().join("uvx").exists());
+    }
+
+    #[test]
+    fn extract_tarxz_strips_one_component_and_writes_files() {
+        // All Node assets are TarXz; build a real .tar.xz in-test.
+        let mut encoder = xz2::write::XzEncoder::new(Vec::new(), 6);
+        {
+            let mut tar = tar::Builder::new(&mut encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(4);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tar.append_data(&mut header, "node-v1-linux-x64/bin/node", &b"node"[..])
+                .unwrap();
+            tar.finish().unwrap();
+        }
+        let archive = encoder.finish().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        extract_archive(&archive, ArchiveFormat::TarXz, dir.path()).unwrap();
+        assert!(dir.path().join("bin").join("node").is_file());
+    }
+
+    #[test]
+    fn extract_zip_symlink_happy_path_writes_link() {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default().unix_permissions(0o755);
+            zip.start_file("pkg/bun", opts).unwrap();
+            std::io::Write::write_all(&mut zip, b"bun").unwrap();
+            zip.add_symlink("pkg/bunx", "bun", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.finish().unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        extract_archive(buf.get_ref(), ArchiveFormat::Zip, dir.path()).unwrap();
+        let link = dir.path().join("bunx");
+        assert!(link.is_symlink(), "zip symlink entry must become a symlink");
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            std::path::Path::new("bun")
+        );
+    }
+
+    #[test]
+    fn extract_zip_masks_setuid_bits() {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default().unix_permissions(0o4755);
+            zip.start_file("pkg/tool", opts).unwrap();
+            std::io::Write::write_all(&mut zip, b"x").unwrap();
+            zip.finish().unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        extract_archive(buf.get_ref(), ArchiveFormat::Zip, dir.path()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(dir.path().join("tool"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o4000,
+                0,
+                "setuid bit must never survive extraction: {mode:o}"
+            );
+            assert_eq!(mode & 0o777, 0o755, "{mode:o}");
+        }
+    }
+
+    #[test]
+    fn extract_tar_masks_setuid_bits() {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut tar = tar::Builder::new(&mut encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(1);
+            header.set_mode(0o4755);
+            header.set_cksum();
+            tar.append_data(&mut header, "pkg/tool", &b"x"[..]).unwrap();
+            tar.finish().unwrap();
+        }
+        let archive = encoder.finish().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        extract_archive(&archive, ArchiveFormat::TarGz, dir.path()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(dir.path().join("tool"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o4000,
+                0,
+                "setuid bit must never survive extraction: {mode:o}"
+            );
+        }
+    }
+
+    // --- HttpFetcher against a raw loopback HTTP server (no network) ---
+
+    /// Serve `responses` (raw HTTP/1.1 replies) in order on an ephemeral
+    /// loopback port; returns the base URL. Each connection reads one
+    /// request then writes the next queued response.
+    fn serve_once(responses: Vec<String>) -> String {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for resp in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        format!("http://127.0.0.1:{}", addr.port())
+    }
+
+    fn http_ok(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    }
+
+    #[tokio::test]
+    async fn http_fetcher_returns_body_and_enforces_caps() {
+        let fetcher = HttpFetcher::new();
+        let base = serve_once(vec![http_ok("hello")]);
+        let got = fetcher
+            .fetch(
+                &format!("{base}/x"),
+                &["127.0.0.1"],
+                1024,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got, b"hello");
+
+        // Declared Content-Length over the cap: permanent refusal.
+        let base = serve_once(vec![http_ok("hello")]);
+        let err = fetcher
+            .fetch(
+                &format!("{base}/x"),
+                &["127.0.0.1"],
+                2,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FetchError::Permanent(_)), "{err:?}");
+        assert!(err.to_string().contains("cap"), "{err}");
+
+        // Chunked-length body over the cap while streaming.
+        let chunked = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n".to_string();
+        let base = serve_once(vec![chunked]);
+        let err = fetcher
+            .fetch(
+                &format!("{base}/x"),
+                &["127.0.0.1"],
+                2,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FetchError::Permanent(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn http_fetcher_refuses_redirect_to_unapproved_host() {
+        let fetcher = HttpFetcher::new();
+        // Entry host 127.0.0.1 is allowlisted; redirect target uses a
+        // different loopback hostname (`localhost`) that is not.
+        let other = serve_once(vec![http_ok("nope")]);
+        let target = other.replacen("127.0.0.1", "localhost", 1) + "/y";
+        let redir = format!(
+            "HTTP/1.1 302 Found\r\nlocation: {target}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        );
+        let base = serve_once(vec![redir]);
+        let err = fetcher
+            .fetch(
+                &format!("{base}/x"),
+                &["127.0.0.1"],
+                1024,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unapproved host"), "{err}");
+        assert!(matches!(err, FetchError::Permanent(_)), "{err:?}");
+
+        // Mismatched allowlist: fetch entry host not allowlisted at all.
+        let base = serve_once(vec![http_ok("x")]);
+        let err = fetcher
+            .fetch(
+                &format!("{base}/x"),
+                &["example.com"],
+                1024,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FetchError::Permanent(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn http_fetcher_maps_status_codes_to_kinds() {
+        let fetcher = HttpFetcher::new();
+        let base = serve_once(vec![
+            "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
+        ]);
+        let err = fetcher
+            .fetch(
+                &format!("{base}/x"),
+                &["127.0.0.1"],
+                1024,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, FetchError::Permanent(_)),
+            "404 is permanent: {err:?}"
+        );
+
+        let base = serve_once(vec![
+            "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                .to_string(),
+        ]);
+        let err = fetcher
+            .fetch(
+                &format!("{base}/x"),
+                &["127.0.0.1"],
+                1024,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, FetchError::Transient(_)),
+            "503 is transient: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_fetcher_follows_allowlisted_redirect_and_refuses_loop() {
+        let fetcher = HttpFetcher::new();
+        let redir =
+            "HTTP/1.1 302 Found\r\nlocation: /y\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                .to_string();
+        let base = serve_once(vec![redir, http_ok("landed")]);
+        let got = fetcher
+            .fetch(
+                &format!("{base}/x"),
+                &["127.0.0.1"],
+                1024,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got, b"landed");
+
+        let loop_resps: Vec<String> = (0..12)
+            .map(|_| "HTTP/1.1 302 Found\r\nlocation: /x\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string())
+            .collect();
+        let base = serve_once(loop_resps);
+        let err = fetcher
+            .fetch(
+                &format!("{base}/x"),
+                &["127.0.0.1"],
+                1024,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("redirect limit"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn http_fetcher_rejects_non_https_and_times_out() {
+        let fetcher = HttpFetcher::new();
+        // Plain http to a non-loopback host is refused before any I/O.
+        let err = fetcher
+            .fetch(
+                "http://example.com/x",
+                &["example.com"],
+                1024,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FetchError::Permanent(_)), "{err:?}");
+        assert!(err.to_string().contains("not https"), "{err}");
+
+        // Slow drip past a tiny deadline reads as transient timeout even
+        // though each hop would get a fresh reqwest timeout.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n5\r\nhello\r\n");
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_secs(3));
+            }
+        });
+        let err = fetcher
+            .fetch(
+                &format!("http://127.0.0.1:{}/x", addr.port()),
+                &["127.0.0.1"],
+                1024,
+                Duration::from_millis(300),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, FetchError::Transient(_)),
+            "timeout is transient: {err:?}"
+        );
     }
 }
