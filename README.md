@@ -110,6 +110,46 @@ credentials cannot be decrypted), and `secret.key` without the DB protects
 nothing.** Snapshot before every upgrade — see the backup/restore and
 rollback procedures in [`docs/release.md`](docs/release.md).
 
+### STDIO upstreams: managed on-demand runtimes
+
+The slim Docker image ships no Node, Python, uv, Git, or Bash for STDIO
+upstreams to spawn. Instead of baking them into the image, FMCP resolves
+each STDIO `command` at connect time: explicit path → host `PATH` → managed
+cache → download. Known launchers map to pinned, checksum-verified
+runtimes downloaded from the official upstream release into the data
+directory: `node`/`npm`/`npx` → Node, `uv`/`uvx`/`python`/`python3` → uv,
+`bun`/`bunx` → Bun. The first connect therefore downloads (seconds to
+minutes, bounded by `stdio_fetch_timeout_secs`, default 300); later
+connects reuse the cache under `runtimes/` (default `<data_dir>/runtimes`,
+override with `FMCP_STDIO_RUNTIME_DIR`). Host-resolved commands keep
+today's environment unchanged; only managed spawns get a prepended
+runtime `bin/` on `PATH` and a per-server `HOME`/`TMPDIR` under
+`stdio-homes/<server_id>/`. Unknown bare names and commands containing
+`/` never trigger a download — they resolve only via path/host `PATH`.
+
+Config keys (file in `fmcp.toml`, env overrides): `stdio_runtimes_enabled`
+/ `FMCP_STDIO_RUNTIMES_ENABLED` (default `true`), `stdio_runtime_dir` /
+`FMCP_STDIO_RUNTIME_DIR` (default unset → `<data_dir>/runtimes`),
+`stdio_fetch_timeout_secs` / `FMCP_STDIO_FETCH_TIMEOUT_SECS` (default
+`300`; `0` is a config error). Set `FMCP_STDIO_RUNTIMES_ENABLED=false` to
+disable downloads entirely — cached runtimes are still honored — for
+offline/air-gapped deployments and tests.
+
+**Pre-seed (offline):** copy a populated cache into the volume before
+first start, e.g. `cp -a runtimes/ <volume>/` (preserving the
+`<libc>-<arch>/<runtime>/<version>/` layout and its `.ok` markers), then
+run with downloads disabled if desired. Without network and without a
+pre-seeded cache, the server is parked as `failed` with a curated reason in
+the UI instead of retrying forever.
+
+**Known asset gaps:** upstream publishes no Node `linux-arm64-musl` build,
+so `npx`/`node` on arm64-musl (the slim arm64 image) cannot be managed —
+the probe reports `missing` naming the `(arch, libc)` gap rather than
+fetching a 404. Deno is host-only (no musl catalog entry): provide it on
+`PATH` or via an explicit path. The admin form/API probe
+(`command_status`: `host` / `managed` / `missing`) never downloads; only
+connect does.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

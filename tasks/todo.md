@@ -181,20 +181,22 @@ Aturan yang berlaku: `CONSTRAINTS.md` tidak dilemahkan; tanpa suppression commen
 
 ## Phase 4: Polish & Proof
 
-- [ ] Task 8: Dokumentasi (README, release runbook, SPEC, CHANGELOG)
+- [x] Task 8: Dokumentasi (README, release runbook, SPEC, CHANGELOG)
 
   **Description:** Menulis mekanisme yang sudah terbukti di smoke: cara kerja managed runtime, escape hatch dan resep pre-seed offline, celah aset (Node arm64-musl, Deno host-only), aturan backup cache, prosedur bump pin katalog, dan perubahan perilaku yang terlihat.
 
+
   **Acceptance criteria:**
-  - [ ] README: first-connect download, `FMCP_STDIO_RUNTIMES_ENABLED=false`, resep pre-seed (`cp -a runtimes/ <volume>/`), celah arm64-musl Node dan Deno host-only di Alpine
-  - [ ] `docs/release.md`: `runtimes/` + `stdio-homes/` adalah cache yang dapat diregenerasi dan di luar unit backup; prosedur bump satu entri katalog (versi + checksum per arch + `cargo deny check`)
-  - [ ] `SPEC.md`: klaim kemampuan "docker run works" menyebut mekanisme runtime secara jujur
-  - [ ] `CHANGELOG.md`: bug, fix, tiga config key, dan perubahan perilaku (command hilang parkir `failed`, bukan reconnect selamanya)
-  - [ ] Tidak ada klaim "STDIO langsung jalan di Docker" tanpa menyebut mekanisme
+  - [x] README: first-connect download, `FMCP_STDIO_RUNTIMES_ENABLED=false`, resep pre-seed (`cp -a runtimes/ <volume>/`), celah arm64-musl Node dan Deno host-only di Alpine
+  - [x] `docs/release.md`: `runtimes/` + `stdio-homes/` adalah cache yang dapat diregenerasi dan di luar unit backup; prosedur bump satu entri katalog (versi + checksum per arch + `cargo deny check`)
+  - [x] `SPEC.md`: klaim kemampuan "docker run works" menyebut mekanisme runtime secara jujur (Normative Decision 11 + Success Criterion 7)
+  - [x] `CHANGELOG.md`: bug, fix, tiga config key, dan perubahan perilaku (command hilang parkir `failed`, bukan reconnect selamanya)
+  - [x] Tidak ada klaim "STDIO langsung jalan di Docker" tanpa menyebut mekanisme
+
 
   **Verification:**
-  - [ ] Manual check: `grep` kata kunci (`FMCP_STDIO_RUNTIMES_ENABLED`, `runtimes/`, `arm64`, `parked`) ada di keempat file
-  - [ ] Build sukses: tidak ada perubahan kode, `cargo build --workspace` tetap bersih
+  - [x] Manual check: `grep` kata kunci (`FMCP_STDIO_RUNTIMES_ENABLED`, `runtimes/`, `arm64`, `parked`) ada di keempat file — terverifikasi True semua
+  - [x] Build sukses: tidak ada perubahan kode, `cargo build --workspace` bersih; `cargo fmt --check` + clippy `-D warnings` bersih (di dalam `npm run check:fast`); semgrep via `uvx` pada 4 file docs bersih. `semgrep`/`gitleaks` binaries tidak di PATH host ini (sama seperti catatan T9) — `check:fast` penuh tidak diklaim hijau di host ini
 
   **Dependencies:** Task 9
 

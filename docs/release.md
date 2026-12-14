@@ -84,6 +84,40 @@ The state that matters lives in the data directory (`/data` in the image,
 | `secret.key` | encryption key for stored credentials | without it, the DB's encrypted secrets are unreadable |
 | `fmcp.toml` | listen address, `data_dir`, `public_base_url` | deployment config |
 
+| `runtimes/` (+ `stdio-homes/`) | managed STDIO runtime cache + per-server homes (see below) | **regenerable cache — outside the backup unit** |
+
+**Managed runtime cache (`runtimes/`, `stdio-homes/`):** `runtimes/`
+holds checksum-verified Node/uv/Bun installs downloaded on first STDIO
+connect; `stdio-homes/<server_id>/` holds the per-server `HOME`/`TMPDIR`
+for managed spawns only. Both are derived state: exclude them from
+backup snapshots (they re-download / re-create on next connect), and
+never delete them automatically while the service runs. Restoring a
+snapshot without them is correct — first connect re-fetches. For
+offline deployments, pre-seed by copying a populated `runtimes/` into
+the volume (`cp -a runtimes/ <volume>/`, `.ok` markers intact) and set
+`FMCP_STDIO_RUNTIMES_ENABLED=false`. The cache is single-writer: run one
+`fmcp serve` per runtimes dir (two writers can at worst re-download).
+
+### Bumping a pinned runtime catalog entry
+
+Releases pin exact runtime versions + SHA-256 per `(arch, libc)` in
+`crates/fmcp-mcp/src/connect/runtime/mod.rs` (Node, uv, Bun). To bump one
+entry (e.g. Node):
+
+1. Download the new official artifacts for every supported
+   `(arch, libc)` and record their SHA-256 (`sha256sum`); keep the
+   allowlisted official URLs, update the version string.
+2. Respect real gaps: do **not** fabricate an aarch64-musl Node entry
+   (upstream publishes none; arm64-musl Node must stay absent) — a parked
+   (`failed`) combination gets a curated reason, not a 404 at fetch time.
+3. Update the pin tests in the same module (version/asset-count
+   assertions), never by weakening them.
+4. Gate: `cargo test -p fmcp-mcp connect::runtime` and `cargo deny check`
+   green (new archive deps are pinned exact; if a dep fails `cargo deny`,
+   drop that runtime from the catalog — never weaken `deny.toml`).
+5. Announce per "Announcing a breaking change" above if available
+   `(arch, libc)` combinations shrink.
+
 **The DB without `secret.key` is useless, and vice versa.** Always snapshot
 all three files together, with the same timestamp.
 
