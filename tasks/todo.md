@@ -61,17 +61,17 @@ Aturan yang berlaku: `CONSTRAINTS.md` tidak dilemahkan; tanpa suppression commen
   **Description:** Pipeline yang mengambil arsip resmi, memverifikasi SHA-256, mengekstrak dengan penolakan traversal/oversize, dan memasangnya secara atomik (`.tmp` → verify → ekstrak → `.ok` → rename) di bawah satu lock proses, sehingga N server yang connect bersamaan memicu satu download.
 
   **Acceptance criteria:**
-  - [ ] Dependensi baru ter-pin exact (`tar`, `flate2`, `xz2`, `zip`); `cargo deny check` hijau; bila `zip` gagal lisensi → Bun dibuang dari katalog, `deny.toml` tidak disentuh
-  - [ ] Concurrent first-connect (dua `ensure_runtime` paralel) memicu tepat satu panggilan fetcher dan menghasilkan satu pohon terpasang ber-`.ok`
-  - [ ] Checksum mismatch / unduhan rusak meninggalkan direktori tanpa `.ok` sehingga `check_command` tetap `missing`
-  - [ ] Ekstraksi menolak entri path absolut dan `..` sebelum menulis apa pun; total ukuran ekstraksi dibatasi
-  - [ ] Fetcher adalah trait ter-injeksi; test memakai arsip kecil buatan sendiri, tanpa jaringan
-  - [ ] Spike tervalidasi: shim `python3` via uv menyelesaikan handshake STDIO di musl x64; gagal → STOP & lapor sebelum wiring
+  - [x] Dependensi baru ter-pin exact (`tar`, `flate2`, `xz2`, `zip`); `cargo deny check` hijau; bila `zip` gagal lisensi → Bun dibuang dari katalog, `deny.toml` tidak disentuh
+  - [x] Concurrent first-connect (dua `ensure_runtime` paralel) memicu tepat satu panggilan fetcher dan menghasilkan satu pohon terpasang ber-`.ok`
+  - [x] Checksum mismatch / unduhan rusak meninggalkan direktori tanpa `.ok` sehingga `check_command` tetap `missing`
+  - [x] Ekstraksi menolak entri path absolut dan `..` sebelum menulis apa pun; total ukuran ekstraksi dibatasi
+  - [x] Fetcher adalah trait ter-injeksi; test memakai arsip kecil buatan sendiri, tanpa jaringan
+  - [x] Spike tervalidasi: shim `python3` via uv menyelesaikan handshake STDIO di musl x64; gagal → STOP & lapor sebelum wiring
 
   **Verification:**
-  - [ ] Test lulus: `cargo test -p fmcp-mcp connect::runtime::fetch`
-  - [ ] Dependency gate: `cargo deny check`
-  - [ ] Manual check: hasil spike tercatat di commit message (perintah + keluaran handshake)
+  - [x] Test lulus: `cargo test -p fmcp-mcp connect::runtime::fetch`
+  - [x] Dependency gate: `cargo deny check`
+  - [x] Manual check: hasil spike tercatat di commit message (perintah + keluaran handshake)
 
   **Dependencies:** Task 2
 
@@ -106,16 +106,16 @@ Aturan yang berlaku: `CONSTRAINTS.md` tidak dilemahkan; tanpa suppression commen
   **Description:** Supervisor memarkir kegagalan `Config` (binary hilang, runtime tak bisa diunduh) sebagai `ServerStatus::Failed` dan menunggu perintah operator, bukan retry 60 s selamanya; `detail` masuk tracing di semua jalur kegagalan, sementara event/API tetap hanya kode stabil.
 
   **Acceptance criteria:**
-  - [ ] `Err(UpstreamError::Config)` → status `Failed`, event `Warn` dengan detail = `upstream_config_error`, log tracing memuat `detail`, lalu `park()`; bangun lagi hanya via `ReconnectNow`/edit/enable
-  - [ ] `Unavailable`/`Protocol` tetap backoff-retry seperti hari ini dan mendapat `detail` di tracing
-  - [ ] Kegagalan tool-discovery tetap retry dan mendapat `detail` di tracing
-  - [ ] Event `detail` tidak pernah memuat teks mentah (hanya kode stabil)
-  - [ ] Tidak ada hang/panic: server terparkir tetap bisa di-wake, dan status tidak berubah sendiri setelah melewati satu langkah backoff
+  - [x] `Err(UpstreamError::Config)` → status `Failed`, event `Warn` dengan detail = `upstream_config_error`, log tracing memuat `detail`, lalu `park()`; bangun lagi hanya via `ReconnectNow`/edit/enable
+  - [x] `Unavailable`/`Protocol` tetap backoff-retry seperti hari ini dan mendapat `detail` di tracing
+  - [x] Kegagalan tool-discovery tetap retry dan mendapat `detail` di tracing
+  - [x] Event `detail` tidak pernah memuat teks mentah (hanya kode stabil)
+  - [x] Tidak ada hang/panic: server terparkir tetap bisa di-wake, dan status tidak berubah sendiri setelah melewati satu langkah backoff
 
   **Verification:**
-  - [ ] Test lulus: `cargo test -p fmcp-mcp --test manager config_failure`
-  - [ ] Test backoff transient dan test event-stable-code lulus
-  - [ ] Suite paket: `cargo test -p fmcp-mcp`
+  - [x] Test lulus: `cargo test -p fmcp-mcp --test manager config_failure`
+  - [x] Test backoff transient dan test event-stable-code lulus
+  - [x] Suite paket: `cargo test -p fmcp-mcp`
 
   **Dependencies:** Task 4
 
