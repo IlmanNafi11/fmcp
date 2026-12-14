@@ -56,7 +56,7 @@ Aturan yang berlaku: `CONSTRAINTS.md` tidak dilemahkan; tanpa suppression commen
 
 ## Phase 2: Core Runtime
 
-- [ ] Task 3: Download + verifikasi + ekstraksi + install atomik
+- [x] Task 3: Download + verifikasi + ekstraksi + install atomik — **DONE**
 
   **Description:** Pipeline yang mengambil arsip resmi, memverifikasi SHA-256, mengekstrak dengan penolakan traversal/oversize, dan memasangnya secara atomik (`.tmp` → verify → ekstrak → `.ok` → rename) di bawah satu lock proses, sehingga N server yang connect bersamaan memicu satu download.
 

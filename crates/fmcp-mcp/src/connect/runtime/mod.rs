@@ -6,6 +6,10 @@
 //! `missing` with a curated reason, so list/view reads stay cheap and
 //! downloads remain confined to connect paths.
 
+pub mod fetch;
+
+pub use fetch::{Fetcher, HttpFetcher, extract_archive};
+
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -249,13 +253,34 @@ pub struct CommandStatus {
 }
 
 /// Managed-runtime resolution state shared by connect and probe paths.
-#[derive(Debug)]
 pub struct RuntimeService {
     root: Option<PathBuf>,
     enabled: bool,
     fetch_timeout: Duration,
     arch: Option<Arch>,
     libc: Libc,
+    fetcher: std::sync::Arc<dyn Fetcher>,
+    install_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    #[cfg(test)]
+    expected_sha256_override: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl fmt::Debug for RuntimeService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RuntimeService")
+            .field("root", &self.root)
+            .field("enabled", &self.enabled)
+            .field("fetch_timeout", &self.fetch_timeout)
+            .field("arch", &self.arch)
+            .field("libc", &self.libc)
+            .finish_non_exhaustive()
+    }
+}
+
+fn sha256_hex_of(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl RuntimeService {
@@ -266,6 +291,10 @@ impl RuntimeService {
             fetch_timeout: cfg.fetch_timeout,
             arch: host_arch(),
             libc: host_libc(),
+            fetcher: std::sync::Arc::new(HttpFetcher::new()),
+            install_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(test)]
+            expected_sha256_override: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -278,6 +307,10 @@ impl RuntimeService {
             fetch_timeout: Duration::from_secs(0),
             arch: host_arch(),
             libc: host_libc(),
+            fetcher: std::sync::Arc::new(HttpFetcher::new()),
+            install_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(test)]
+            expected_sha256_override: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -290,11 +323,149 @@ impl RuntimeService {
             fetch_timeout: Duration::from_secs(300),
             arch: Some(arch),
             libc,
+            fetcher: std::sync::Arc::new(HttpFetcher::new()),
+            install_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            expected_sha256_override: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    pub fn with_fetcher(mut self, fetcher: std::sync::Arc<dyn Fetcher>) -> Self {
+        self.fetcher = fetcher;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn set_expected_sha256_for_test(&self, sha256: String) {
+        // Test-only: lets a fake fetcher's tiny archive stand in for the
+        // pinned release bytes. Production always uses the catalog digest.
+        *self.expected_sha256_override.lock().unwrap() = Some(sha256);
+    }
+
+    #[cfg(test)]
+    fn expected_sha256(&self) -> Option<String> {
+        self.expected_sha256_override.lock().unwrap().clone()
+    }
+
+    #[cfg(test)]
+    fn check_command_in_for_test(&self, command: &str) -> CommandAvailability {
+        self.check_command_in(command, &[]).status
     }
 
     pub fn fetch_timeout(&self) -> Duration {
         self.fetch_timeout
+    }
+
+    /// Final install path for a runtime flavor:
+    /// `<root>/<arch>-<libc>/<id>/<version>`.
+    pub fn install_dir(&self, rt: &'static ManagedRuntime, arch: Arch, libc: Libc) -> PathBuf {
+        let root = self.root.clone().unwrap_or_default();
+        root.join(format!("{arch}-{libc}"))
+            .join(rt.id)
+            .join(rt.version)
+    }
+
+    fn is_installed(&self, rt: &'static ManagedRuntime, arch: Arch, libc: Libc) -> bool {
+        // No root (host-only service) means nothing can be installed: never
+        // resolve relative paths against the process cwd.
+        if self.root.is_none() {
+            return false;
+        }
+        let dir = self.install_dir(rt, arch, libc);
+        dir.join(".ok").is_file()
+            && rt
+                .launchers
+                .iter()
+                .any(|l| dir.join("bin").join(l).is_file())
+    }
+
+    /// Fetch, verify, extract, and atomically install a managed runtime.
+    /// Serialized process-wide: concurrent first-connects trigger exactly
+    /// one download; waiters re-check the cache after acquiring the lock.
+    pub async fn ensure_runtime(
+        &self,
+        rt: &'static ManagedRuntime,
+        arch: Arch,
+        libc: Libc,
+    ) -> Result<PathBuf, String> {
+        let install = self.install_dir(rt, arch, libc);
+        if self.is_installed(rt, arch, libc) {
+            return Ok(install);
+        }
+        let Some(asset) = rt.asset(arch, libc) else {
+            return Err(format!(
+                "managed {} {} has no {arch}-{libc} build published",
+                rt.id, rt.version
+            ));
+        };
+        if !self.enabled || self.root.is_none() {
+            return Err(format!(
+                "managed {} {} is not cached and downloads are disabled",
+                rt.id, rt.version
+            ));
+        }
+        let _guard = self.install_lock.lock().await;
+        if self.is_installed(rt, arch, libc) {
+            return Ok(install);
+        }
+        let root = self.root.clone().expect("enabled implies a root");
+        let flavor = root.join(format!("{arch}-{libc}"));
+        let staging = flavor.join(format!(".staging-{}-{}", rt.id, std::process::id()));
+        let cleanup = |dir: &Path| {
+            let _ = std::fs::remove_dir_all(dir);
+        };
+        cleanup(&staging);
+        std::fs::create_dir_all(&staging)
+            .map_err(|e| format!("create staging dir {}: {e}", staging.display()))?;
+        let fetched = self
+            .fetcher
+            .fetch(
+                asset.url,
+                asset.hosts,
+                fetch::MAX_ARCHIVE_BYTES,
+                self.fetch_timeout,
+            )
+            .await;
+        let bytes = match fetched {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                cleanup(&staging);
+                return Err(e);
+            }
+        };
+        #[cfg(test)]
+        let expected = self
+            .expected_sha256()
+            .unwrap_or_else(|| asset.sha256.to_string());
+        #[cfg(not(test))]
+        let expected = asset.sha256.to_string();
+        let actual = sha256_hex_of(&bytes);
+        if actual != expected {
+            cleanup(&staging);
+            return Err(format!(
+                "checksum mismatch for {} {}: expected {expected}, got {actual}",
+                rt.id, rt.version
+            ));
+        }
+        if let Err(e) = fetch::extract_archive(&bytes, asset.format, &staging) {
+            cleanup(&staging);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::write(staging.join(".ok"), b"ok\n") {
+            cleanup(&staging);
+            return Err(format!("write .ok marker: {e}"));
+        }
+        if let Err(e) = std::fs::create_dir_all(install.parent().expect("install parent")) {
+            cleanup(&staging);
+            return Err(format!("create install dir: {e}"));
+        }
+        if install.exists() {
+            let _ = std::fs::remove_dir_all(&install);
+        }
+        if let Err(e) = std::fs::rename(&staging, &install) {
+            cleanup(&staging);
+            return Err(format!("install {} {}: {e}", rt.id, rt.version));
+        }
+        Ok(install)
     }
 
     fn cache_dir(&self, rt: &'static ManagedRuntime) -> Option<PathBuf> {
