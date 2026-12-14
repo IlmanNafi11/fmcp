@@ -338,6 +338,17 @@ impl RuntimeService {
         }
     }
 
+    /// Enabled service rooted at `root` with host arch/libc detection,
+    /// for cross-crate tests that inject a counting fetcher. Production
+    /// wiring uses [`RuntimeService::new`] from `Config` (Task 6).
+    pub fn for_test_enabled(root: impl AsRef<Path>) -> Self {
+        Self::new(RuntimeConfig {
+            root: root.as_ref().to_path_buf(),
+            enabled: true,
+            fetch_timeout: Duration::from_secs(300),
+        })
+    }
+
     pub fn with_fetcher(mut self, fetcher: std::sync::Arc<dyn Fetcher>) -> Self {
         self.fetcher = fetcher;
         self

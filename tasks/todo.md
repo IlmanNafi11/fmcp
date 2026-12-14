@@ -132,20 +132,20 @@ Aturan yang berlaku: `CONSTRAINTS.md` tidak dilemahkan; tanpa suppression commen
 
 ## Phase 3: Exposure (API + UI)
 
-- [ ] Task 6: Wiring `RuntimeService` + field `command_status` + endpoint preview
+- [x] Task 6: Wiring `RuntimeService` + field `command_status` + endpoint preview — **DONE**
 
   **Description:** `AppStateBuilder` membangun service dari `Config`; `ServerView` mendapat field aditif `command_status`/`command_detail` khusus STDIO; endpoint preview menjawab untuk form yang belum tersimpan, semuanya tanpa download.
 
   **Acceptance criteria:**
-  - [ ] Service dibangun dari `Config` (`stdio_runtime_dir` atau `<data_dir>/runtimes`, `stdio_runtimes_enabled`, `stdio_fetch_timeout_secs`) dan dipasang ke manager
-  - [ ] `ServerView` STDIO memuat `command_status` (`host`/`managed`/`missing`) + `command_detail`; record HTTP/SSE tidak memuat field itu sama sekali
-  - [ ] `POST /api/mcp-servers/command-status` menjawab status untuk input belum tersimpan; STDIO tanpa command → 400 `validation_error`
-  - [ ] Probe tidak pernah memanggil fetcher (dibuktikan dengan counting fetcher = 0)
-  - [ ] `validate_wiring` tetap permisif: menyimpan `command=npx` saat belum tersedia tidak ditolak
+  - [x] Service dibangun dari `Config` (`stdio_runtime_dir` atau `<data_dir>/runtimes`, `stdio_runtimes_enabled`, `stdio_fetch_timeout_secs`) dan dipasang ke manager
+  - [x] `ServerView` STDIO memuat `command_status` (`host`/`managed`/`missing`) + `command_detail`; record HTTP/SSE tidak memuat field itu sama sekali
+  - [x] `POST /api/mcp-servers/command-status` menjawab status untuk input belum tersimpan; STDIO tanpa command → 400 `validation_error`
+  - [x] Probe tidak pernah memanggil fetcher (dibuktikan dengan counting fetcher = 0)
+  - [x] `validate_wiring` tetap permisif: menyimpan `command=npx` saat belum tersedia tidak ditolak
 
   **Verification:**
-  - [ ] Test lulus: `cargo test -p fmcp-server --test mcp_servers_routes` (stdio vs http view, preview-never-downloads, create-stdio-tanpa-command tetap 400)
-  - [ ] Suite workspace: `cargo test --workspace`
+  - [x] Test lulus: `cargo test -p fmcp-server --test mcp_servers_routes` (12 passed; stdio vs http view, preview-never-downloads, create-stdio-tanpa-command tetap 400)
+  - [x] Suite workspace: `cargo test --workspace` — semua target lulus kecuali `fmcp-mcp --test connect` yang gagal di baseline juga (`CARGO_BIN_EXE_fmcp-test-echo-mcp` tidak ter-set dengan cargo 1.99 + `required-features`; terverifikasi via stash, bukan regresi Task 6); `cargo build --workspace`, clippy `-D warnings`, fmt, `check-arch.sh` hijau
 
   **Dependencies:** Task 2, Task 5
 

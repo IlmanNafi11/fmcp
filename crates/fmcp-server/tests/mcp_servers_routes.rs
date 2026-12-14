@@ -483,3 +483,174 @@ async fn write_succeeds_but_apply_failure_is_500() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(list.as_array().unwrap().len(), 1, "write survives");
 }
+
+/// Fetcher that only counts: a probe must never call it.
+#[derive(Default)]
+struct CountingFetcher(std::sync::atomic::AtomicUsize);
+
+impl CountingFetcher {
+    fn calls(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl fmcp_mcp::connect::runtime::Fetcher for CountingFetcher {
+    async fn fetch(
+        &self,
+        _url: &str,
+        _hosts: &[&str],
+        _max_bytes: u64,
+        _timeout: std::time::Duration,
+    ) -> Result<Vec<u8>, String> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Vec::new())
+    }
+}
+
+/// State whose manager carries a counting-fetcher runtime service rooted
+/// in `dir`, so probe tests can prove no download is ever triggered.
+async fn test_state_with_runtime(
+    runtime: fmcp_mcp::connect::runtime::RuntimeService,
+) -> (tempfile::TempDir, axum::Router) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config::from_parts(None, &[]).unwrap();
+    let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());
+    let store = Store::open(&dir.path().join("fmcp.sqlite")).await.unwrap();
+    store
+        .insert_admin(EMAIL, &fmcp_core::crypto::hash_password(PASSWORD).unwrap())
+        .await
+        .unwrap();
+    let oauth = Arc::new(OAuthFlow::new(
+        InMemoryBackend::default(),
+        PendingAuthRegistry::new(),
+        cfg.public_base_url.clone(),
+    ));
+    let repo = fmcp_store::McpServersRepo::new(store.pool().clone(), crypto.clone());
+    let upstreams =
+        Arc::new(UpstreamManager::new(repo, crypto.clone(), oauth).with_runtime(runtime));
+    let state = AppStateBuilder::new()
+        .config(Arc::new(cfg))
+        .crypto(crypto)
+        .store(store)
+        .upstreams(upstreams)
+        .build()
+        .unwrap();
+    (dir, router(state))
+}
+
+#[tokio::test]
+async fn stdio_view_reports_command_status_and_http_view_does_not() {
+    let (_dir, router) = test_state().await;
+    let cookie = login(&router).await;
+
+    let (status, stdio) = req_json(
+        &router,
+        &cookie,
+        "POST",
+        "/api/mcp-servers",
+        Some(json!({
+            "slug": "s", "name": "S", "transport": "stdio",
+            "command": "fmcp-no-such-launcher-xyz", "enabled": false, "auth_mode": "none"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {stdio}");
+    let id = stdio["id"].as_str().unwrap().to_owned();
+    let (status, body) = req_json(
+        &router,
+        &cookie,
+        "GET",
+        &format!("/api/mcp-servers/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["command_status"], "missing");
+    assert!(
+        body["command_detail"]
+            .as_str()
+            .unwrap()
+            .contains("fmcp-no-such-launcher-xyz"),
+        "detail names the command: {body}"
+    );
+
+    let (status, http) = req_json(
+        &router,
+        &cookie,
+        "POST",
+        "/api/mcp-servers",
+        Some(json!({
+            "slug": "h", "name": "H", "transport": "streamable_http",
+            "url": "https://example.com/mcp", "enabled": false, "auth_mode": "none"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {http}");
+    let id = http["id"].as_str().unwrap().to_owned();
+    let (status, body) = req_json(
+        &router,
+        &cookie,
+        "GET",
+        &format!("/api/mcp-servers/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.get("command_status").is_none(),
+        "http records carry no command status: {body}"
+    );
+    assert!(
+        body.get("command_detail").is_none(),
+        "http records carry no command detail: {body}"
+    );
+}
+
+#[tokio::test]
+async fn preview_probe_answers_without_downloading() {
+    let counter = Arc::new(CountingFetcher::default());
+    let runtime = fmcp_mcp::connect::runtime::RuntimeService::for_test_enabled("/nonexistent-root")
+        .with_fetcher(counter.clone());
+    let (_dir, router) = test_state_with_runtime(runtime).await;
+    let cookie = login(&router).await;
+    let (status, body) = req_json(
+        &router,
+        &cookie,
+        "POST",
+        "/api/mcp-servers/command-status",
+        Some(json!({"transport": "stdio", "command": "fmcp-no-such-launcher-xyz"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["status"], "missing");
+    assert!(
+        body["detail"]
+            .as_str()
+            .unwrap()
+            .contains("fmcp-no-such-launcher-xyz"),
+        "detail names the command: {body}"
+    );
+    assert_eq!(counter.calls(), 0, "a probe must never spend bandwidth");
+}
+
+#[tokio::test]
+async fn preview_probe_stdio_without_command_is_400() {
+    let (_dir, router) = test_state().await;
+    let cookie = login(&router).await;
+    for body in [
+        json!({"transport": "stdio"}),
+        json!({"transport": "stdio", "command": "  "}),
+    ] {
+        let (status, err) = req_json(
+            &router,
+            &cookie,
+            "POST",
+            "/api/mcp-servers/command-status",
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {err}");
+        assert_eq!(err["error"]["code"], "validation_error");
+    }
+}

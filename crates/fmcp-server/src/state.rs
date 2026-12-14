@@ -175,10 +175,21 @@ impl AppStateBuilder {
             Some(u) => u,
             None => {
                 let repo = fmcp_store::McpServersRepo::new(store.pool().clone(), crypto.clone());
+                let runtime = fmcp_mcp::connect::runtime::RuntimeService::new(
+                    fmcp_mcp::connect::runtime::RuntimeConfig {
+                        root: cfg
+                            .stdio_runtime_dir
+                            .clone()
+                            .unwrap_or_else(|| cfg.data_dir.join("runtimes")),
+                        enabled: cfg.stdio_runtimes_enabled,
+                        fetch_timeout: Duration::from_secs(cfg.stdio_fetch_timeout_secs),
+                    },
+                );
                 Arc::new(
                     UpstreamManager::new(repo, crypto.clone(), oauth.clone())
                         .with_upstream_allow_cidrs(cfg.upstream_allow_cidrs.clone())
-                        .with_event_sink(events.clone()),
+                        .with_event_sink(events.clone())
+                        .with_runtime(runtime),
                 )
             }
         };
