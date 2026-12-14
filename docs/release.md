@@ -12,6 +12,16 @@ Pipelines: `.github/workflows/release.yml` (binaries + GitHub Release) and
 `npm run check:fast` and `npm run check:task` before packaging; binaries embed
 the UI (`--features embed-ui`, built with `npm ci`).
 
+**Gate coverage limits:** `check:fast` / `check:task` / `check:full` never
+touch the live network — managed-runtime downloads are exercised only
+against loopback fixtures and pinned-digest fakes, so a broken upstream
+host, TLS drift, or a catalog URL that moved is invisible to the gate.
+Before promoting `staging` → `main`, run the Docker smoke against a
+real image with downloads enabled (a first-connect STDIO record must
+provision its runtime from the official host) and confirm the beta
+image boots and serves `/health` on both architectures reachable from
+the promotion host. Never promote on gate-green alone.
+
 Docker tags (`:beta`, `:stable`, `:vX.Y.Z`) are **multi-arch manifests**
 (`linux/amd64` + `linux/arm64`): `docker pull`/`docker run` resolve the
 right image for the host architecture automatically — no per-arch tag to

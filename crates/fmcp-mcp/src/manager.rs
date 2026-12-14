@@ -822,7 +822,7 @@ async fn connect_with_oauth(
                     .insert("Authorization".to_string(), format!("Bearer {token}"));
                 secrets
             };
-            let token = oauth.get_valid_token(rec).await?;
+            let token = oauth.get_valid_token_ct(rec, &ct).await?;
             match Connector::connect_with(
                 rec,
                 &attempt(token),
@@ -842,7 +842,7 @@ async fn connect_with_oauth(
                     // Refresh exactly once and retry exactly once; a
                     // failed refresh surfaces as AuthRequired (park in
                     // NeedsReauth), a failed retry surfaces as-is.
-                    let fresh = oauth.refresh(rec).await?;
+                    let fresh = oauth.refresh_ct(rec, &ct).await?;
                     Connector::connect_with(
                         rec,
                         &attempt(fresh),

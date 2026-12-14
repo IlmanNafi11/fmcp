@@ -297,7 +297,7 @@ impl Default for RuntimeConfig {
             root: PathBuf::from("runtimes"),
             enabled: true,
             fetch_timeout: Duration::from_secs(300),
-            fetch_permits: 2,
+            fetch_permits: 1,
         }
     }
 }
@@ -367,6 +367,11 @@ pub struct RuntimeService {
         std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     >,
     event_sink: std::sync::Arc<dyn fmcp_core::events::EventSink>,
+    /// Explicit PATH search dirs overriding the process `PATH`
+    /// snapshot. Production always holds `None` (resolve/probe read
+    /// the live env); tests inject `Some(vec![])` so a probe never
+    /// depends on — or mutates — the process environment.
+    path_dirs_override: Option<Vec<PathBuf>>,
     #[cfg(test)]
     expected_sha256_override:
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
@@ -484,65 +489,201 @@ enum RootTrust {
 
 /// Effective uid from `/proc/self/status` (Linux), avoiding an
 /// `unsafe` libc call. `None` where `/proc` is unavailable; callers
-/// keep the remaining trust gates active in that case.
+/// keep the remaining trust gates active in that case. Cached per
+/// process: the euid cannot change without exec, and the probe path
+/// consults it once per STDIO row in a list response.
 #[cfg(unix)]
 fn process_euid() -> Option<u32> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    status.lines().find_map(|line| {
-        let rest = line.strip_prefix("Uid:")?;
-        // Effective uid is the second field of `Uid: real eff saved fs`.
-        rest.split_whitespace().nth(1)?.parse().ok()
-    })
+    static EUID: std::sync::LazyLock<Option<u32>> = std::sync::LazyLock::new(|| {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        status.lines().find_map(|line| {
+            let rest = line.strip_prefix("Uid:")?;
+            // Effective uid is the second field of `Uid: real eff saved fs`.
+            rest.split_whitespace().nth(1)?.parse().ok()
+        })
+    });
+    *EUID
+}
+
+/// One plain-directory trust check: not a symlink, owner == euid
+/// (where discoverable), no group/other write bits. `label` names
+/// the component in refusal messages. `NotFound` (any component, at
+/// any depth) is `NotInstalled` — a half-seeded chain is simply not
+/// installed, never trusted.
+#[cfg(unix)]
+fn dir_trust(path: &Path, label: &str, euid: Option<u32>) -> RootTrust {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => RootTrust::NotInstalled,
+        Err(e) => RootTrust::Refused(format!("stat {label} {}: {e}", path.display())),
+        Ok(md) => {
+            if md.file_type().is_symlink() || !md.is_dir() {
+                return RootTrust::Refused(format!(
+                    "{label} {} is not a plain directory; refusing to trust it",
+                    path.display()
+                ));
+            }
+            if let Some(euid) = euid
+                && md.uid() != euid
+            {
+                return RootTrust::Refused(format!(
+                    "{label} {} is owned by uid {} (process euid {euid}); refusing to trust it",
+                    path.display(),
+                    md.uid()
+                ));
+            }
+            let mode = md.permissions().mode();
+            if mode & 0o022 != 0 {
+                return RootTrust::Refused(format!(
+                    "{label} {} is group/other-writable (mode {mode:o}); refusing to trust it - tighten it to 0700 or remove write access for others",
+                    path.display()
+                ));
+            }
+            RootTrust::Trusted
+        }
+    }
+}
+
+/// Trust check for a FILE component (launcher, `.ok` marker):
+/// owner == euid where discoverable, never a symlink. Mode is not
+/// gated here: launchers are legitimately 0755, and write access by
+/// others to a launcher in a gated 0700 chain is already excluded
+/// by the directory checks.
+#[cfg(unix)]
+fn file_trust(path: &Path, label: &str, euid: Option<u32>) -> RootTrust {
+    use std::os::unix::fs::MetadataExt as _;
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => RootTrust::NotInstalled,
+        Err(e) => RootTrust::Refused(format!("stat {label} {}: {e}", path.display())),
+        Ok(md) => {
+            if md.file_type().is_symlink() || !md.is_file() {
+                return RootTrust::Refused(format!(
+                    "{label} {} is not a plain file; refusing to trust it",
+                    path.display()
+                ));
+            }
+            if let Some(euid) = euid
+                && md.uid() != euid
+            {
+                return RootTrust::Refused(format!(
+                    "{label} {} is owned by uid {} (process euid {euid}); refusing to trust it",
+                    path.display(),
+                    md.uid()
+                ));
+            }
+            RootTrust::Trusted
+        }
+    }
 }
 
 fn cache_root_trust(root: &Path) -> RootTrust {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        match std::fs::symlink_metadata(root) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RootTrust::NotInstalled,
-            Err(e) => {
-                return RootTrust::Refused(format!(
-                    "stat runtime cache root {}: {e}",
-                    root.display()
-                ));
-            }
-            Ok(md) => {
-                if md.file_type().is_symlink() || !md.is_dir() {
-                    return RootTrust::Refused(format!(
-                        "runtime cache root {} is not a plain directory; refusing to trust it",
-                        root.display()
-                    ));
-                }
-                // Ownership check where the effective uid is
-                // discoverable without `unsafe` (Linux /proc). Where it
-                // is not (no /proc), the symlink and mode gates above
-                // still apply; ownership stays defense-in-depth.
-                if let Some(euid) = process_euid()
-                    && md.uid() != euid
-                {
-                    return RootTrust::Refused(format!(
-                        "runtime cache root {} is owned by uid {} (process euid {euid}); refusing to trust it",
-                        root.display(),
-                        md.uid()
-                    ));
-                }
-                let mode = md.permissions().mode();
-                if mode & 0o022 != 0 {
-                    return RootTrust::Refused(format!(
-                        "runtime cache root {} is group/other-writable (mode {mode:o}); refusing to trust it - tighten it to 0700 or remove write access for others",
-                        root.display()
-                    ));
-                }
-            }
+    cache_root_trust_with_euid(root, None, process_euid())
+}
+
+/// Seam for tests: inject the expected euid instead of reading
+/// `/proc` (`None` keeps the production "undiscoverable" skip).
+/// `component` is `None` for the root-only check, or the relative
+/// chain (`<arch>-<libc>/<id>/<version>`, plus `bin` for launcher
+/// checks) verified component by component: a planted symlink or
+/// loose mode at ANY depth refuses, closing the pre-seed hole
+/// where only the root was gated.
+#[cfg(unix)]
+fn cache_root_trust_with_euid(
+    root: &Path,
+    component: Option<&Path>,
+    euid: Option<u32>,
+) -> RootTrust {
+    match dir_trust(root, "runtime cache root", euid) {
+        RootTrust::Trusted => {}
+        other => return other,
+    }
+    let Some(component) = component else {
+        return RootTrust::Trusted;
+    };
+    let mut cur = root.to_path_buf();
+    for comp in component.components() {
+        let std::path::Component::Normal(name) = comp else {
+            continue;
+        };
+        cur.push(name);
+        match dir_trust(&cur, "runtime cache path component", euid) {
+            RootTrust::Trusted => {}
+            other => return other,
         }
-        RootTrust::Trusted
     }
-    #[cfg(not(unix))]
-    {
-        let _ = root;
-        RootTrust::Trusted
+    RootTrust::Trusted
+}
+
+#[cfg(not(unix))]
+fn cache_root_trust(_root: &Path) -> RootTrust {
+    RootTrust::Trusted
+}
+
+#[cfg(not(unix))]
+fn cache_root_trust_with_euid(
+    _root: &Path,
+    _component: Option<&Path>,
+    _euid: Option<u32>,
+) -> RootTrust {
+    RootTrust::Trusted
+}
+
+/// Full chain trust for one cached install about to be executed:
+/// root + flavor + id + version (+ `bin` when a launcher is named)
+/// as plain directories, then the launcher and `.ok` marker as
+/// plain euid-owned files. Any deviation refuses — the `.ok`
+/// digest is public, so component trust is the only barrier
+/// against binaries planted under a trusted root.
+#[cfg(unix)]
+fn install_chain_trust(
+    root: &Path,
+    rt: &ManagedRuntime,
+    arch: Arch,
+    libc: Libc,
+    launcher: Option<&str>,
+) -> RootTrust {
+    let euid = process_euid();
+    let version_rel = Path::new(&format!("{arch}-{libc}"))
+        .join(rt.id)
+        .join(rt.version);
+    let include_bin = launcher.is_some();
+    let rel = if include_bin {
+        version_rel.join("bin")
+    } else {
+        version_rel
+    };
+    match cache_root_trust_with_euid(root, Some(&rel), euid) {
+        RootTrust::Trusted => {}
+        other => return other,
     }
+    let install = root
+        .join(format!("{arch}-{libc}"))
+        .join(rt.id)
+        .join(rt.version);
+    // `.ok` marker must be a plain file, never a symlink out of the
+    // cache (its digest content is public by design).
+    match file_trust(&install.join(".ok"), "runtime .ok marker", euid) {
+        RootTrust::Trusted => {}
+        other => return other,
+    }
+    if let Some(cmd) = launcher {
+        match file_trust(&install.join("bin").join(cmd), "runtime launcher", euid) {
+            RootTrust::Trusted => {}
+            other => return other,
+        }
+    }
+    RootTrust::Trusted
+}
+
+#[cfg(not(unix))]
+fn install_chain_trust(
+    _root: &Path,
+    _rt: &ManagedRuntime,
+    _arch: Arch,
+    _libc: Libc,
+    _launcher: Option<&str>,
+) -> RootTrust {
+    RootTrust::Trusted
 }
 
 /// Tighten a directory to `0700` where the platform supports modes.
@@ -646,7 +787,12 @@ fn finish_install(
     let parent = pending
         .install
         .parent()
-        .expect("install parent")
+        .ok_or_else(|| {
+            InstallError::permanent(format!(
+                "install path {} has no parent",
+                pending.install.display()
+            ))
+        })?
         .to_path_buf();
     std::fs::create_dir_all(&parent)
         .map_err(|e| InstallError::permanent(format!("create install dir: {e}")))?;
@@ -668,6 +814,19 @@ fn finish_install(
     if had_old {
         let _ = std::fs::remove_dir_all(&trash);
         sync_dir(&parent);
+    }
+    // The parent chain was just created with umask modes (0775 on
+    // many hosts) — and the trust gate refuses group/other-writable
+    // components on the NEXT cache hit. Tighten every directory we
+    // just made (flavor, id, version, bin) to 0700 so our own
+    // install always passes the gate it must survive.
+    restrict_dir_0700(&pending.install);
+    restrict_dir_0700(&pending.install.join("bin"));
+    if let Some(id_dir) = pending.install.parent() {
+        restrict_dir_0700(id_dir);
+        if let Some(flavor_dir) = id_dir.parent() {
+            restrict_dir_0700(flavor_dir);
+        }
     }
     Ok(byte_len)
 }
@@ -704,7 +863,14 @@ fn is_executable_file(path: &Path) -> bool {
 /// resolution (cached installs still honored) instead of panicking at
 /// startup. The failure is logged once here, the only construction site.
 fn production_fetcher() -> std::sync::Arc<dyn Fetcher> {
-    match HttpFetcher::try_new() {
+    fetcher_or_disabled(HttpFetcher::try_new())
+}
+
+/// Degradation seam: TLS client construction failure lands here.
+/// Testable without a broken platform store — the `Err` arm is
+/// proven by `tls_failure_degrades_to_disabled_fetcher` below.
+fn fetcher_or_disabled(result: Result<HttpFetcher, String>) -> std::sync::Arc<dyn Fetcher> {
+    match result {
         Ok(f) => std::sync::Arc::new(f),
         Err(e) => {
             tracing::error!(
@@ -735,6 +901,7 @@ impl RuntimeService {
                 std::collections::HashMap::new(),
             )),
             event_sink: std::sync::Arc::new(fmcp_core::events::NoopSink),
+            path_dirs_override: None,
             #[cfg(test)]
             expected_sha256_override: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
@@ -757,6 +924,7 @@ impl RuntimeService {
                 std::collections::HashMap::new(),
             )),
             event_sink: std::sync::Arc::new(fmcp_core::events::NoopSink),
+            path_dirs_override: None,
             #[cfg(test)]
             expected_sha256_override: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
@@ -775,11 +943,12 @@ impl RuntimeService {
             arch: Some(arch),
             libc,
             fetcher: production_fetcher(),
-            fetch_semaphore: new_fetch_semaphore(2),
+            fetch_semaphore: new_fetch_semaphore(1),
             install_locks: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
             event_sink: std::sync::Arc::new(fmcp_core::events::NoopSink),
+            path_dirs_override: None,
             expected_sha256_override: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
@@ -795,7 +964,7 @@ impl RuntimeService {
             root: root.as_ref().to_path_buf(),
             enabled: true,
             fetch_timeout: Duration::from_secs(300),
-            fetch_permits: 2,
+            fetch_permits: 1,
         })
     }
 
@@ -810,6 +979,19 @@ impl RuntimeService {
     ) -> Self {
         self.event_sink = sink;
         self
+    }
+
+    /// Pin the PATH search dirs for resolve/probe instead of reading
+    /// the process env. Tests use `vec![]` so a managed-runtime probe
+    /// is deterministic without mutating the process-global `PATH`
+    /// (which races every other test in the binary).
+    pub fn with_path_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.path_dirs_override = Some(dirs);
+        self
+    }
+
+    fn effective_path_dirs(&self) -> Vec<PathBuf> {
+        self.path_dirs_override.clone().unwrap_or_else(path_dirs)
     }
 
     async fn emit_runtime_event(
@@ -879,6 +1061,54 @@ impl RuntimeService {
 
     fn is_installed(&self, rt: &'static ManagedRuntime, arch: Arch, libc: Libc) -> bool {
         self.is_installed_for(rt, arch, libc, None)
+    }
+
+    /// Trust verdict for a cached install about to be trusted:
+    /// `Refused(reason)` when any component of the chain (root,
+    /// flavor, id, version, `bin`, launcher, `.ok`) fails the F1
+    /// gate; `Trusted` otherwise (including no-root / not-installed,
+    /// where the installed predicate already returned false).
+    fn chain_trust_verdict(
+        &self,
+        rt: &'static ManagedRuntime,
+        arch: Arch,
+        libc: Libc,
+        launcher: Option<&str>,
+    ) -> RootTrust {
+        let Some(root) = self.root.as_deref() else {
+            return RootTrust::Trusted;
+        };
+        install_chain_trust(root, rt, arch, libc, launcher)
+    }
+
+    /// Sweep stale `.staging-<id>-<nonce>` trees an earlier crashed
+    /// or dropped install left in the flavor dir (up to ~1 GiB
+    /// extracted per orphan). Only ever called under the per-runtime
+    /// install lock, where no staging tree of THIS runtime can be
+    /// active (distinct runtimes use distinct file names but share
+    /// the flavor dir — the filter is id-scoped). Symlink entries
+    /// are never followed or removed through (F1 discipline, same
+    /// as `recover_orphaned_swap`); a read error leaves the orphans
+    /// for the next attempt instead of failing the caller.
+    fn sweep_staging_orphans(&self, rt: &'static ManagedRuntime, arch: Arch, libc: Libc) {
+        let Some(root) = self.root.as_deref() else {
+            return;
+        };
+        let flavor = root.join(format!("{arch}-{libc}"));
+        let Ok(entries) = std::fs::read_dir(&flavor) else {
+            return;
+        };
+        let prefix = format!(".staging-{}-", rt.id);
+        for entry in entries.flatten() {
+            let is_symlink = entry.file_type().is_ok_and(|t| t.is_symlink());
+            if is_symlink {
+                continue;
+            }
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(&prefix) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
     }
 
     /// Installed check, optionally pinned to one launcher the caller is
@@ -1039,6 +1269,13 @@ impl RuntimeService {
         // even with downloads disabled.
         recover_orphaned_swap(&install);
         if self.is_installed(rt, arch, libc) {
+            // Chain trust on the hit path too: a planted symlink or
+            // loose mode below a trusted root must refuse here
+            // exactly as on resolve/probe, never fall through to
+            // "installed" and get executed by the caller.
+            if let RootTrust::Refused(reason) = self.chain_trust_verdict(rt, arch, libc, None) {
+                return Err(InstallError::permanent(reason));
+            }
             // Best-effort legacy shim backfill: skip when shims already
             // exist, tolerate a read-only pre-seeded cache on the hit
             // path — but log the failure so a missing shim on a
@@ -1063,7 +1300,7 @@ impl RuntimeService {
         if ct.as_ref().is_some_and(|t| t.is_cancelled()) {
             return Err(InstallError::Transient("runtime install cancelled".into()));
         }
-        let _guard = match &ct {
+        let guard = match &ct {
             Some(token) => {
                 tokio::select! {
                     biased;
@@ -1078,19 +1315,42 @@ impl RuntimeService {
         // Adopt a tree stranded by a crashed earlier swap before
         // deciding the cache is cold.
         recover_orphaned_swap(&install);
+        // Sweep staging trees orphaned by a crashed/dropped earlier
+        // install: under this runtime's install lock no staging tree
+        // of ours can be active, so any `.staging-<id>-*` sibling is
+        // residue (up to ~1 GiB extracted) that must not accumulate.
+        self.sweep_staging_orphans(rt, arch, libc);
         if self.is_installed(rt, arch, libc) {
+            if let RootTrust::Refused(reason) = self.chain_trust_verdict(rt, arch, libc, None) {
+                return Err(InstallError::permanent(reason));
+            }
             if let Err(e) = write_python_shims(rt, &install) {
                 tracing::warn!(runtime = %rt.id, error = %e, "python shim backfill failed on cache hit");
             }
             return Ok(install);
         }
         let label = format!("{}@{}", rt.id, rt.version);
-        self.emit_runtime_event(
-            fmcp_core::events::EventLevel::Info,
-            server_id,
-            &format!("stdio runtime download started: {label}"),
-        )
-        .await;
+        // Fire the "download started" event WITHOUT awaiting it
+        // under the install lock: the sink may wait up to 5 s, and
+        // same-runtime waiters queued on this lock do not need a
+        // cosmetic event. Spawned so ordering vs. the completion
+        // event is best-effort (the sink itself is the only store).
+        {
+            let sink = self.event_sink.clone();
+            let event = fmcp_core::events::NewEvent {
+                level: fmcp_core::events::EventLevel::Info,
+                server_id: server_id.map(str::to_owned),
+                message: format!("stdio runtime download started: {label}"),
+                detail: None,
+            };
+            tokio::spawn(async move {
+                match tokio::time::timeout(Duration::from_secs(5), sink.append(event)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => tracing::warn!(error = %e, "runtime event sink failed"),
+                    Err(_) => tracing::warn!("runtime event sink timed out; dropping event"),
+                }
+            });
+        }
         let Some(root) = self.root.clone() else {
             return Err(InstallError::permanent(
                 "managed runtime install requires a cache root",
@@ -1150,8 +1410,14 @@ impl RuntimeService {
                 "create staging dir: name collisions exhausted",
             ));
         }
-        let cleanup = |dir: &Path| {
-            let _ = std::fs::remove_dir_all(dir);
+        // Staging cleanup runs on the blocking pool: removing a
+        // multi-thousand-file runtime tree on the async executor
+        // would stall a worker for hundreds of ms to seconds.
+        let cleanup = |dir: PathBuf| async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = std::fs::remove_dir_all(dir);
+            })
+            .await;
         };
         // F3: bound total in-memory download concurrency across
         // runtimes. The permit is held through fetch AND extraction
@@ -1167,14 +1433,14 @@ impl RuntimeService {
                 tokio::select! {
                     biased;
                     _ = token.cancelled() => {
-                        cleanup(&staging);
+                        cleanup(staging.clone()).await;
                         return Err(InstallError::Transient("runtime install cancelled".into()));
                     }
-                    permit = self.fetch_semaphore.acquire() => {
+                    permit = self.fetch_semaphore.clone().acquire_owned() => {
                         match permit {
                             Ok(p) => p,
                             Err(_) => {
-                                cleanup(&staging);
+                                cleanup(staging.clone()).await;
                                 return Err(InstallError::permanent(
                                     "runtime fetch semaphore closed",
                                 ));
@@ -1183,10 +1449,10 @@ impl RuntimeService {
                     }
                 }
             }
-            None => match self.fetch_semaphore.acquire().await {
+            None => match self.fetch_semaphore.clone().acquire_owned().await {
                 Ok(p) => p,
                 Err(_) => {
-                    cleanup(&staging);
+                    cleanup(staging.clone()).await;
                     return Err(InstallError::permanent("runtime fetch semaphore closed"));
                 }
             },
@@ -1196,7 +1462,7 @@ impl RuntimeService {
                 tokio::select! {
                     biased;
                     _ = token.cancelled() => {
-                        cleanup(&staging);
+                        cleanup(staging.clone()).await;
                         return Err(InstallError::Transient("runtime install cancelled".into()));
                     }
                     got = self.fetcher.fetch(
@@ -1223,11 +1489,11 @@ impl RuntimeService {
         let bytes = match fetched {
             Ok(bytes) => bytes,
             Err(FetchError::Transient(m)) => {
-                cleanup(&staging);
+                cleanup(staging.clone()).await;
                 return Err(InstallError::Transient(m));
             }
             Err(FetchError::Permanent(m)) => {
-                cleanup(&staging);
+                cleanup(staging.clone()).await;
                 return Err(InstallError::permanent(m));
             }
         };
@@ -1235,8 +1501,11 @@ impl RuntimeService {
             .expected_digest_for(rt, arch, libc)
             .unwrap_or_else(|| asset.sha256.to_string());
         let actual = sha256_hex_of(&bytes);
-        if actual != expected {
-            cleanup(&staging);
+        // Case-folded comparison: catalog pins are lowercase, but a
+        // mixed-case override/pin must not turn a good download into
+        // a permanent mismatch.
+        if !actual.eq_ignore_ascii_case(&expected) {
+            cleanup(staging.clone()).await;
             return Err(InstallError::permanent(format!(
                 "checksum mismatch for {} {}: expected {expected}, got {actual}",
                 rt.id, rt.version
@@ -1246,26 +1515,37 @@ impl RuntimeService {
             rt,
             staging: staging.clone(),
             install: install.clone(),
-            expected,
+            expected: expected.to_ascii_lowercase(),
             format: asset.format,
             trash_nonce,
         };
         let ct_clone = ct.clone();
-        let byte_len =
-            match tokio::task::spawn_blocking(move || finish_install(bytes, pending, ct_clone))
-                .await
-            {
-                Ok(Ok(len)) => len,
-                Ok(Err(e)) => {
-                    cleanup(&staging);
-                    return Err(e);
-                }
-                Err(e) => {
-                    cleanup(&staging);
-                    return Err(InstallError::permanent(format!("install task failed: {e}")));
-                }
-            };
-        drop(_permit);
+        // The semaphore permit and this runtime's install lock move
+        // INTO the blocking task: if the caller drops this future
+        // (probe timeout, teardown), the guards still live until
+        // `finish_install` actually finishes, so the memory bound
+        // and same-runtime serialization hold on the drop path too.
+        // Both guard types are `Send` (no `.await` is held across
+        // them), so moving them into the closure is sound; dropping
+        // the outer future detaches the blocking task, it does not
+        // cancel it.
+        let byte_len = match tokio::task::spawn_blocking(move || {
+            let _permit = _permit;
+            let _guard = guard;
+            finish_install(bytes, pending, ct_clone)
+        })
+        .await
+        {
+            Ok(Ok(len)) => len,
+            Ok(Err(e)) => {
+                cleanup(staging.clone()).await;
+                return Err(e);
+            }
+            Err(e) => {
+                cleanup(staging.clone()).await;
+                return Err(InstallError::permanent(format!("install task failed: {e}")));
+            }
+        };
         self.emit_runtime_event(
             fmcp_core::events::EventLevel::Info,
             server_id,
@@ -1286,9 +1566,10 @@ impl RuntimeService {
         )
     }
 
-    /// Non-fetching probe against the process `PATH`.
+    /// Non-fetching probe against the process `PATH` (or the pinned
+    /// override from [`Self::with_path_dirs`]).
     pub fn check_command(&self, command: &str) -> CommandStatus {
-        self.check_command_in(command, &path_dirs())
+        self.check_command_in(command, &self.effective_path_dirs())
     }
 
     pub fn check_command_in_dirs(&self, command: &str, path_dirs: &[PathBuf]) -> CommandStatus {
@@ -1344,13 +1625,15 @@ impl RuntimeService {
         // executable launcher, so probe and spawn never disagree.
         // The F1 trust gate runs HERE too: the cache-hit branch is
         // the path that leads to exec, and it must never bless a
-        // group/other-writable, symlinked, or foreign-owned root.
+        // group/other-writable, symlinked, or foreign-owned chain
+        // (root through launcher and `.ok` marker).
         if let Some(arch) = self.arch
             && self.is_installed_for(rt, arch, self.libc, Some(command))
         {
-            if let Some(root) = self.root.as_deref()
-                && matches!(cache_root_trust(root), RootTrust::Refused(_))
-            {
+            if matches!(
+                self.chain_trust_verdict(rt, arch, self.libc, Some(command)),
+                RootTrust::Refused(_)
+            ) {
                 return missing(format!(
                     "`{command}` not on PATH; managed {} {} cache is not trusted (cache root permissions/ownership)",
                     rt.id, rt.version
@@ -1414,7 +1697,7 @@ impl RuntimeService {
         &self,
         command: &str,
     ) -> Result<ResolvedCommand, crate::error::UpstreamError> {
-        self.resolve_command_scoped_in(command, &path_dirs(), None, None)
+        self.resolve_command_scoped_in(command, &self.effective_path_dirs(), None, None)
             .await
     }
 
@@ -1423,7 +1706,7 @@ impl RuntimeService {
         command: &str,
         server_id: Option<&str>,
     ) -> Result<ResolvedCommand, crate::error::UpstreamError> {
-        self.resolve_command_scoped_in(command, &path_dirs(), server_id, None)
+        self.resolve_command_scoped_in(command, &self.effective_path_dirs(), server_id, None)
             .await
     }
 
@@ -1436,7 +1719,7 @@ impl RuntimeService {
         server_id: Option<&str>,
         ct: tokio_util::sync::CancellationToken,
     ) -> Result<ResolvedCommand, crate::error::UpstreamError> {
-        self.resolve_command_scoped_in(command, &path_dirs(), server_id, Some(ct))
+        self.resolve_command_scoped_in(command, &self.effective_path_dirs(), server_id, Some(ct))
             .await
     }
 
@@ -1492,13 +1775,15 @@ impl RuntimeService {
         // Managed cache hit (honored even when fetching is disabled).
         // F1: the trust gate runs on this branch too — it is the
         // exact path that leads to exec, so a group/other-writable,
-        // symlinked, or foreign-owned cache root refuses here and
-        // parks as Config instead of spawning planted binaries.
+        // symlinked, or foreign-owned component anywhere in the
+        // chain (root through launcher and `.ok` marker) refuses
+        // here and parks as Config instead of spawning planted
+        // binaries under a trusted root.
         if let Some(arch) = self.arch
             && self.is_installed_for(rt, arch, self.libc, Some(command))
         {
-            if let Some(root) = self.root.as_deref()
-                && let RootTrust::Refused(reason) = cache_root_trust(root)
+            if let RootTrust::Refused(reason) =
+                self.chain_trust_verdict(rt, arch, self.libc, Some(command))
             {
                 return Err(config(format!(
                     "command '{command}' not on PATH; managed {} {} cache refused: {reason}",
@@ -1717,6 +2002,25 @@ mod tests {
     fn write_file(path: &Path) {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).unwrap();
+            // Fixture dirs must pass the chain-trust gate (no
+            // group/other write bits): tighten every ancestor the
+            // fixture creates, mirroring what finish_install does
+            // for real installs. 0775-umask hosts would otherwise
+            // seed a chain the gate itself refuses.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                // Tighten from the leaf up to (and including) the
+                // tempdir root: stop once the parent stops being
+                // under the system temp dir the fixture lives in.
+                let mut cur = Some(parent.to_path_buf());
+                while let Some(dir) = cur {
+                    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+                    cur = dir.parent().and_then(|p| {
+                        (p != Path::new("/tmp") && p != Path::new("/")).then(|| p.to_path_buf())
+                    });
+                }
+            }
         }
         std::fs::write(path, b"x").unwrap();
         #[cfg(unix)]
@@ -2201,6 +2505,232 @@ mod tests {
         assert_eq!(err.client_code(), "upstream_config_error", "{err:?}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn foreign_owned_root_is_refused_via_euid_seam() {
+        // Ownership branch of the F1 gate, proven through the seam:
+        // a root owned by a different uid than the injected euid
+        // refuses — the branch the mode/symlink tests cannot reach.
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("runtimes");
+        std::fs::create_dir_all(&root).unwrap();
+        chmod_mode(&root, 0o700);
+        let owner = std::fs::symlink_metadata(&root).unwrap().uid();
+        assert_eq!(
+            cache_root_trust_with_euid(&root, None, Some(owner)),
+            RootTrust::Trusted,
+            "matching owner trusts"
+        );
+        match cache_root_trust_with_euid(&root, None, Some(owner.wrapping_add(1))) {
+            RootTrust::Refused(reason) => {
+                assert!(reason.contains("owned by uid"), "{reason}")
+            }
+            other => panic!("foreign-owned root must refuse, got {other:?}"),
+        }
+        // Undiscoverable euid (no /proc): owner check skipped, the
+        // remaining mode+symlink gates still apply.
+        assert_eq!(
+            cache_root_trust_with_euid(&root, None, None),
+            RootTrust::Trusted
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stat_error_on_root_is_refused_not_trusted() {
+        // A stat failure other than NotFound (here: a path through a
+        // regular file yields ENOTDIR) must fail closed as Refused —
+        // never silently Trusted. NotFound stays NotInstalled.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a-file");
+        std::fs::write(&file, b"x").unwrap();
+        let root = file.join("runtimes");
+        match cache_root_trust(&root) {
+            RootTrust::Refused(reason) => {
+                assert!(reason.contains("stat"), "{reason}")
+            }
+            other => panic!("stat error must refuse, got {other:?}"),
+        }
+        let missing = dir.path().join("does-not-exist");
+        assert_eq!(cache_root_trust(&missing), RootTrust::NotInstalled);
+    }
+
+    #[tokio::test]
+    async fn tls_failure_degrades_to_disabled_fetcher() {
+        // Production degradation seam: a failed TLS client build
+        // yields a fetcher that refuses permanently (host-only
+        // resolution continues) instead of panicking at startup.
+        let fetcher = fetcher_or_disabled(Err("broken platform store".into()));
+        let err = fetcher
+            .fetch(
+                "https://nodejs.org/x",
+                &["nodejs.org"],
+                1024,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, FetchError::Permanent(_)),
+            "degraded fetcher refuses permanently, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn symlinked_flavor_dir_is_refused_on_cache_hit() {
+        // F1 subpath regression: the trust gate must cover the whole
+        // root->flavor->id->version chain, not just the cache root.
+        // A symlinked flavor dir (e.g. from a `cp -a` pre-seed) must
+        // never resolve to Managed nor spawn.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("runtimes");
+        let svc = service_in(&root, false, Arch::X86_64, Libc::Musl);
+        let install = seed_valid_node_cache(&svc);
+        let flavor = install
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .unwrap()
+            .to_path_buf();
+        let real_flavor = dir.path().join("real-flavor");
+        std::fs::rename(&flavor, &real_flavor).unwrap();
+        std::os::unix::fs::symlink(&real_flavor, &flavor).unwrap();
+        assert_eq!(
+            svc.check_command_in("npx", &[]).status,
+            CommandAvailability::Missing,
+            "probe must not bless a cache reached through a symlinked flavor dir"
+        );
+        let err = svc.resolve_command_in("npx", &[]).await.unwrap_err();
+        assert_eq!(
+            err.client_code(),
+            "upstream_config_error",
+            "symlinked flavor dir must park, not spawn: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn group_writable_version_dir_is_refused_on_cache_hit() {
+        // Root 0700 (passes the root gate) but a group-writable
+        // version dir planted by a loose pre-seed: any writer in the
+        // group could swap `bin/` under a trusted root.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("runtimes");
+        let svc = service_in(&root, false, Arch::X86_64, Libc::Musl);
+        let install = seed_valid_node_cache(&svc);
+        chmod_mode(&install, 0o775);
+        assert_eq!(
+            svc.check_command_in("npx", &[]).status,
+            CommandAvailability::Missing,
+            "probe must not bless a group-writable version dir"
+        );
+        let err = svc.resolve_command_in("npx", &[]).await.unwrap_err();
+        assert_eq!(err.client_code(), "upstream_config_error", "{err:?}");
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn symlinked_launcher_is_refused_on_cache_hit() {
+        // The gate covers the final component too: a launcher that is
+        // a symlink (even to a real executable) is never trusted —
+        // `is_executable_file` follows links, so without this check
+        // the probe would report Managed and spawn the link target.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("runtimes");
+        let svc = service_in(&root, false, Arch::X86_64, Libc::Musl);
+        let install = seed_valid_node_cache(&svc);
+        let launcher = install.join("bin").join("npx");
+        let target = dir.path().join("elsewhere-npx");
+        std::fs::rename(&launcher, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &launcher).unwrap();
+        assert_eq!(
+            svc.check_command_in("npx", &[]).status,
+            CommandAvailability::Missing,
+            "probe must not bless a symlinked launcher"
+        );
+        let err = svc.resolve_command_in("npx", &[]).await.unwrap_err();
+        assert_eq!(err.client_code(), "upstream_config_error", "{err:?}");
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn symlinked_ok_marker_is_refused_on_cache_hit() {
+        // The `.ok` marker carries only a PUBLIC digest, so its mere
+        // presence proves nothing; a symlinked marker proves even
+        // less (its target can be rewritten from outside the cache).
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("runtimes");
+        let svc = service_in(&root, false, Arch::X86_64, Libc::Musl);
+        let install = seed_valid_node_cache(&svc);
+        let marker = install.join(".ok");
+        let elsewhere = dir.path().join("elsewhere-ok");
+        std::fs::rename(&marker, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &marker).unwrap();
+        assert_eq!(
+            svc.check_command_in("npx", &[]).status,
+            CommandAvailability::Missing,
+            "probe must not bless a symlinked .ok marker"
+        );
+        let err = svc.resolve_command_in("npx", &[]).await.unwrap_err();
+        assert_eq!(err.client_code(), "upstream_config_error", "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn stale_staging_dirs_are_swept_on_ensure() {
+        // A crashed/dropped install leaves `.staging-<id>-<nonce>`
+        // trees behind (up to ~1 GiB extracted). The next ensure for
+        // the same runtime — under its install lock, where no staging
+        // tree of this runtime can be active — must sweep them.
+        let dir = tempfile::tempdir().unwrap();
+        let body = tiny_uv_tar_gz();
+        let fetcher = std::sync::Arc::new(CountingFetcher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            body: body.clone(),
+        });
+        let svc = service_in(dir.path(), true, Arch::X86_64, Libc::Musl).with_fetcher(fetcher);
+        svc.set_expected_sha256_for_test(digest_hex(&body));
+        let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
+        let install = svc.install_dir(rt, Arch::X86_64, Libc::Musl);
+        let flavor = install.parent().and_then(|p| p.parent()).unwrap();
+        let stale = flavor.join(".staging-uv-deadbeefdeadbeef");
+        std::fs::create_dir_all(stale.join("pkg")).unwrap();
+        std::fs::write(stale.join("pkg").join("junk"), b"orphaned").unwrap();
+        let result = svc.ensure_runtime(rt, Arch::X86_64, Libc::Musl).await;
+        assert!(result.is_ok(), "ensure succeeds after sweep: {result:?}");
+        assert!(
+            !stale.exists(),
+            "stale staging tree must be swept by the next ensure"
+        );
+        assert!(
+            staging_residue(&svc, rt).is_empty(),
+            "no staging residue after ensure: {:?}",
+            staging_residue(&svc, rt)
+        );
+    }
+
+    #[tokio::test]
+    async fn uppercase_expected_digest_still_verifies() {
+        // Digest comparison is case-folded: an uppercase override (or
+        // a future mixed-case catalog pin) must not turn a good
+        // download into a permanent checksum mismatch.
+        let dir = tempfile::tempdir().unwrap();
+        let body = tiny_uv_tar_gz();
+        let fetcher = std::sync::Arc::new(CountingFetcher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            body: body.clone(),
+        });
+        let svc = service_in(dir.path(), true, Arch::X86_64, Libc::Musl).with_fetcher(fetcher);
+        svc.set_expected_sha256_for_test(digest_hex(&body).to_uppercase());
+        let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
+        let result = svc.ensure_runtime(rt, Arch::X86_64, Libc::Musl).await;
+        assert!(
+            result.is_ok(),
+            "uppercase expected digest must verify: {result:?}"
+        );
+    }
+
     #[tokio::test]
     async fn ensure_with_prior_good_install_keeps_it_on_truncated_extract() {
         // The name promises "keeps prior install": seed one first
@@ -2509,7 +3039,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ensure_read_only_root_fails_without_ok() {
+    async fn ensure_hardens_loose_root_to_0700_and_installs() {
         // F1 hardens an existing root to 0700 on entry, so a chmod-0500
         // root is legitimately repaired and installs succeed — the old
         // "0500 must fail" expectation no longer describes the contract.

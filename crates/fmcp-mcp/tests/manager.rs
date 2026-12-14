@@ -1640,39 +1640,28 @@ async fn probe_timeout_bounds_first_connect_download() {
     // `call_probe` (lines covered: spawn/cancel, connect, error arm)
     // that the happy-path probe never exercises.
     // `npx`/`uvx`/`python3` exist on many dev hosts and would resolve
-    // as HostPath, never reaching the fetcher. Empty PATH forces the
-    // managed path deterministically; restored right after the probe
-    // (only this test is PATH-sensitive for spawns: the other stdio
-    // tests use missing binaries or HTTP upstreams).
-    let saved_path = std::env::var_os("PATH");
-    // SAFETY: PATH is restored below before this test returns, and no
-    // other test in this binary spawns via PATH while it runs (HTTP
-    // upstreams and missing-binary records only).
-    unsafe { std::env::set_var("PATH", "") };
+    // as HostPath, never reaching the fetcher. An empty pinned PATH
+    // (via `with_path_dirs`) forces the managed path deterministically
+    // without mutating the process-global `PATH`, which races every
+    // other test in this binary.
     let dir = tempfile::tempdir().unwrap();
     let mut rec = stdio_record("npx");
     rec.id = "probe-dl".into();
     let started = Arc::new(tokio::sync::Notify::new());
     let calls = Arc::new(AtomicUsize::new(0));
     let runtime = fmcp_mcp::connect::runtime::RuntimeService::for_test_enabled(dir.path())
+        .with_path_dirs(Vec::new())
         .with_fetcher(Arc::new(BlockingProbeFetcher {
             started: started.clone(),
             calls: calls.clone(),
         }));
     let mgr = UpstreamManager::new(MemRepo::with(rec), crypto(), oauth()).with_runtime(runtime);
     let t0 = std::time::Instant::now();
-    // Restore PATH immediately after the probe returns, BEFORE any
-    // assertion that could panic: a leaked empty PATH would poison
-    // every other test in this binary running in parallel.
     let result = tokio::time::timeout(
         Duration::from_secs(5),
         mgr.call_probe("probe-dl", "echo", None),
     )
     .await;
-    match saved_path {
-        Some(v) => unsafe { std::env::set_var("PATH", v) },
-        None => unsafe { std::env::remove_var("PATH") },
-    }
     let result = result.expect("probe must return at its deadline, not hang on the download");
     assert!(
         t0.elapsed() < Duration::from_secs(4),

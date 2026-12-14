@@ -232,15 +232,22 @@ export function statusLabel(status: ServerStatus): string {
 }
 
 /**
- * Map a probe result to a form status line. `host`/`managed` → `ok`,
- * `missing` → `warn`; text is the curated detail verbatim (the server
- * builds it secret-free — raw detail never reaches the API, spec D10).
+ * Map a probe result to a form status line. `host`/`managed` → `ok`;
+ * `missing` is `warn` when the command cannot run at all, but a
+ * "will download on first connect" missing is informational (`ok`)
+ * — first connect will provision it. Text is the curated detail
+ * verbatim (the server builds it secret-free — raw detail never
+ * reaches the API, spec D10).
  */
 export function commandStatusMessage(
   status: CommandAvailability,
   detail: string,
 ): { tone: "ok" | "warn"; text: string } {
-  return { tone: status === "missing" ? "warn" : "ok", text: detail };
+  if (status !== "missing") return { tone: "ok", text: detail };
+  if (detail.includes("will download on first connect")) {
+    return { tone: "ok", text: detail };
+  }
+  return { tone: "warn", text: detail };
 }
 
 /** Preview probe for an unsaved form; never downloads (stat/PATH server-side). */

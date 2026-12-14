@@ -409,6 +409,12 @@ fn unpack_tar(raw: &[u8], dest: &Path) -> Result<(), String> {
                         std::fs::create_dir_all(parent)
                             .map_err(|e| format!("create {}: {e}", parent.display()))?;
                     }
+                    // Re-check after parent creation, mirroring the
+                    // zip pass: a pre-existing symlinked parent is
+                    // now materialized, so the final-component and
+                    // canonical-parent checks must run against the
+                    // path `unpack` will actually touch.
+                    check_write_target(dest, &target)?;
                     // Capture header mode before unpack consumes the
                     // entry, then mask setuid/setgid/sticky bits (SEC-05):
                     // archive metadata must never grant privilege.
@@ -440,7 +446,30 @@ fn unpack_tar(raw: &[u8], dest: &Path) -> Result<(), String> {
                             link_target.display()
                         )
                     })?;
-                    std::fs::hard_link(dest.join(rel), &target)
+                    // Canonical source containment: a lexically
+                    // pristine source can still resolve outside dest
+                    // through a symlinked directory component planted
+                    // by an earlier entry (`bin -> ..`, source
+                    // `bin/tool` outside). Refuse unless the fully
+                    // resolved source stays inside dest.
+                    check_write_target(dest, &target)?;
+                    let source = dest.join(&rel);
+                    let canon_dest = std::fs::canonicalize(dest)
+                        .map_err(|e| format!("canonicalize {}: {e}", dest.display()))?;
+                    let canon_source = std::fs::canonicalize(&source).map_err(|e| {
+                        format!(
+                            "hard link {} source {}: {e}",
+                            stripped.display(),
+                            source.display()
+                        )
+                    })?;
+                    if !canon_source.starts_with(&canon_dest) {
+                        return Err(format!(
+                            "refusing hard link {} escaping the install dir",
+                            stripped.display()
+                        ));
+                    }
+                    std::fs::hard_link(&source, &target)
                         .map_err(|e| format!("hard link {}: {e}", target.display()))?;
                 } else {
                     std::os::unix::fs::symlink(&link_target, &target)
@@ -539,8 +568,19 @@ fn extract_zip(archive: &[u8], dest: &Path) -> Result<(), String> {
         // stream itself must not exceed them (SEC-01 zip twin).
         let declared = file.size();
         let mut limited = std::io::Read::take(&mut file, declared + 1);
-        let written = std::io::copy(&mut limited, &mut out)
-            .map_err(|e| format!("write {}: {e}", target.display()))?;
+        // Any copy failure (CRC mismatch from a lying header, I/O
+        // error mid-stream) must remove the partial file too — a
+        // half-written entry left behind reads as a complete one
+        // to later layout checks.
+        let written = match std::io::copy(&mut limited, &mut out) {
+            Ok(n) => n,
+            Err(e) => {
+                drop(out);
+                let _ = std::fs::remove_file(&target);
+                return Err(format!("write {}: {e}", target.display()));
+            }
+        };
+        drop(out);
         if written > declared {
             let _ = std::fs::remove_file(&target);
             return Err(format!(
@@ -1394,6 +1434,198 @@ mod tests {
     }
 
     #[test]
+    fn extract_tar_hardlink_through_symlink_dir_is_refused() {
+        // Defense in depth, two layers over one attack shape: the
+        // hardlink source is pristine lexically (`bin/tool`), but
+        // `bin` resolves outside dest, so the hardlink would pull
+        // outside bytes in. Layer 1 (validate pass): an archive-
+        // planted `bin -> ..` symlink is refused lexically before
+        // anything is written. Layer 2 (unpack pass): a PRE-PLANTED
+        // `bin` symlink in a non-empty dest is invisible to the
+        // lexical pass — the write-target and canonical-source
+        // checks must refuse there instead.
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut tar = tar::Builder::new(&mut encoder);
+            let mut link = tar::Header::new_gnu();
+            link.set_size(0);
+            link.set_mode(0o777);
+            link.set_entry_type(tar::EntryType::Symlink);
+            link.set_link_name("..").unwrap();
+            link.set_cksum();
+            tar.append_data(&mut link, "pkg/bin", &b""[..]).unwrap();
+            let mut hard = tar::Header::new_gnu();
+            hard.set_size(0);
+            hard.set_mode(0o755);
+            hard.set_entry_type(tar::EntryType::Link);
+            hard.set_link_name("pkg/bin/tool").unwrap();
+            hard.set_cksum();
+            tar.append_data(&mut hard, "pkg/bin/tool_hard", &b""[..])
+                .unwrap();
+            tar.finish().unwrap();
+        }
+        let archive = encoder.finish().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let dest = parent.path().join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(parent.path().join("tool"), b"outside-bytes").unwrap();
+        let err = extract_archive(&archive, ArchiveFormat::TarGz, &dest)
+            .expect_err("archive-planted symlink escape must be refused");
+        assert!(
+            err.contains("hard link") || err.contains("escape") || err.contains("escaping"),
+            "{err}"
+        );
+        assert!(
+            !dest.join("bin").exists(),
+            "validation refusal must write nothing"
+        );
+
+        // Layer 2: same hardlink, but `bin` is pre-planted in dest
+        // (outside the archive, so the lexical pass cannot see it).
+        // The archive itself contains only the hardlink entry.
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut tar = tar::Builder::new(&mut encoder);
+            let mut hard = tar::Header::new_gnu();
+            hard.set_size(0);
+            hard.set_mode(0o755);
+            hard.set_entry_type(tar::EntryType::Link);
+            hard.set_link_name("pkg/bin/tool").unwrap();
+            hard.set_cksum();
+            tar.append_data(&mut hard, "pkg/bin/tool_hard", &b""[..])
+                .unwrap();
+            tar.finish().unwrap();
+        }
+        let archive = encoder.finish().unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(parent.path(), dest.join("bin")).unwrap();
+        let err = extract_archive(&archive, ArchiveFormat::TarGz, &dest)
+            .expect_err("hardlink through pre-planted symlinked dir must be refused");
+        assert!(
+            err.contains("hard link") || err.contains("escape") || err.contains("escaping"),
+            "{err}"
+        );
+        assert!(
+            !parent.path().join("tool_hard").exists(),
+            "outside bytes must never be hardlinked in"
+        );
+    }
+
+    #[test]
+    fn extract_tar_refuses_unsupported_entry_type() {
+        // FIFO/device entries must never reach unpack; validate_tar
+        // refuses them before any write, and the unpack arm refuses
+        // defensively too.
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut tar = tar::Builder::new(&mut encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(0);
+            header.set_mode(0o644);
+            header.set_entry_type(tar::EntryType::Fifo);
+            header.set_cksum();
+            tar.append_data(&mut header, "pkg/bin/pipe", &b""[..])
+                .unwrap();
+            tar.finish().unwrap();
+        }
+        let archive = encoder.finish().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let err = extract_archive(&archive, ArchiveFormat::TarGz, dir.path())
+            .expect_err("fifo entry must be refused");
+        assert!(err.contains("unsupported"), "{err}");
+        assert!(!dir.path().join("bin").join("pipe").exists());
+    }
+
+    #[test]
+    fn extract_zip_stream_over_declared_size_is_refused() {
+        // Running-cap guard: a stream longer than its declared size
+        // must be refused and the partial file removed. ZipWriter
+        // always writes honest sizes. The reader trusts the LOCAL
+        // header for stream length but the central directory for
+        // `file.size()` (the declared value the guard checks), so
+        // craft the split: honest local header (real CRC + real
+        // sizes) over a lying central directory (declared = 1).
+        // A lying local header would instead trip the zip reader's
+        // own CRC validation before the guard could run.
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 {
+                        0xEDB88320 ^ (crc >> 1)
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            crc ^ 0xFFFF_FFFF
+        }
+        fn raw_zip_stored(name: &str, declared: u32, body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            let crc = crc32(body);
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&0u16.to_le_bytes()); // method = stored
+            out.extend_from_slice(&0u16.to_le_bytes()); // time
+            out.extend_from_slice(&0u16.to_le_bytes()); // date
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes()); // compressed (honest)
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes()); // uncompressed (honest)
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(body);
+            let cd_start = out.len() as u32;
+            out.extend_from_slice(b"PK\x01\x02");
+            out.extend_from_slice(&20u16.to_le_bytes()); // version made by
+            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&0u16.to_le_bytes()); // method
+            out.extend_from_slice(&0u16.to_le_bytes()); // time
+            out.extend_from_slice(&0u16.to_le_bytes()); // date
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&declared.to_le_bytes()); // compressed (lies)
+            out.extend_from_slice(&declared.to_le_bytes()); // uncompressed (lies)
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra
+            out.extend_from_slice(&0u16.to_le_bytes()); // comment
+            out.extend_from_slice(&0u16.to_le_bytes()); // disk
+            out.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+            out.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+            out.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+            out.extend_from_slice(name.as_bytes());
+            let cd_size = out.len() as u32 - cd_start;
+            out.extend_from_slice(b"PK\x05\x06");
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&cd_size.to_le_bytes());
+            out.extend_from_slice(&cd_start.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        }
+        let archive = raw_zip_stored("pkg/bin/tool", 1, b"tool");
+        let dir = tempfile::tempdir().unwrap();
+        let err = extract_archive(&archive, ArchiveFormat::Zip, dir.path())
+            .expect_err("stream over declared size must be refused");
+        // The zip reader itself refuses the local/central size split
+        // (header inconsistency / CRC) before the running cap can
+        // trip — either refusal is correct, and neither may leave
+        // the partial entry behind.
+        assert!(
+            err.contains("declared") || err.contains("checksum") || err.contains("inconsistency"),
+            "{err}"
+        );
+        assert!(
+            !dir.path().join("bin").join("tool").exists(),
+            "partial file must be removed"
+        );
+    }
+
+    #[test]
     fn extract_refuses_absolute_symlink_target() {
         let mut buf = std::io::Cursor::new(Vec::new());
         {
@@ -1887,5 +2119,53 @@ mod tests {
             matches!(err, FetchError::Transient(_)),
             "mid-stream failure is transient: {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn http_fetcher_refuses_unallowlisted_initial_host() {
+        // The initial URL's host must be in the catalog allowlist even
+        // when the scheme is fine: an https URL for an arbitrary host
+        // never reaches the network.
+        let fetcher = HttpFetcher::try_new().expect("test TLS client");
+        let err = fetcher
+            .fetch(
+                "https://evil.example.com/x",
+                &["nodejs.org"],
+                1024,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FetchError::Permanent(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("not in the catalog allowlist"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_fetcher_refuses_timeout_overflow() {
+        // A timeout that overflows the deadline arithmetic is a
+        // permanent config error, never a panic or a hang.
+        let fetcher = HttpFetcher::try_new().expect("test TLS client");
+        let err = fetcher
+            .fetch("https://nodejs.org/x", &["nodejs.org"], 1024, Duration::MAX)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FetchError::Permanent(_)), "{err:?}");
+        assert!(err.to_string().contains("timeout overflow"), "{err}");
+    }
+
+    #[test]
+    fn scheme_allowed_covers_loopback_variants() {
+        // Test-only http allowance: loopback IPv4/IPv6/localhost pass,
+        // everything else http is refused; https passes for any host.
+        let allowed = |s: &str| scheme_allowed(&url::Url::parse(s).unwrap());
+        assert!(allowed("https://nodejs.org/x"));
+        assert!(allowed("http://127.0.0.1/x"));
+        assert!(allowed("http://[::1]/x"));
+        assert!(allowed("http://localhost/x"));
+        assert!(!allowed("http://example.com/x"));
+        assert!(!allowed("ftp://127.0.0.1/x"));
     }
 }

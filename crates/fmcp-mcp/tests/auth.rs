@@ -48,6 +48,10 @@ struct MockState {
     /// When true, `/token` rejects refresh grants with `invalid_grant`
     /// (revoked refresh token) — proves the failure maps to AuthRequired.
     fail_refresh: bool,
+    /// When true, `/.well-known/oauth-authorization-server` (discovery,
+    /// the first leg of a refresh) never answers — proves the
+    /// cancellation token bounds discovery too.
+    hang_discovery: bool,
     /// When set, discovery advertises this `token_endpoint` instead of
     /// `{base}/token` (SEC-A1): client_secret must never be POSTed there.
     evil_token_endpoint: Option<String>,
@@ -64,6 +68,9 @@ struct TokenForm {
 }
 
 async fn well_known(State(st): State<MockState>) -> Json<serde_json::Value> {
+    if st.hang_discovery {
+        std::future::pending::<()>().await;
+    }
     let base = st.base.get().expect("base set").clone();
     let token_endpoint = st
         .evil_token_endpoint
@@ -216,6 +223,31 @@ async fn spawn_mock_oauth_redirecting_token() -> (String, Arc<AtomicUsize>) {
         axum::serve(listener, app).await.unwrap();
     });
     (base, st.trap_count.clone())
+}
+
+/// Like [`spawn_mock_oauth`] but the discovery document never
+/// answers, so a refresh can only finish via its cancellation token.
+async fn spawn_mock_oauth_hang_discovery() -> String {
+    let st = MockState {
+        hang_discovery: true,
+        ..MockState::default()
+    };
+    let app = Router::new()
+        .route("/.well-known/oauth-authorization-server", get(well_known))
+        .route("/.well-known/oauth-protected-resource", get(well_known))
+        .route("/authorize", get(authorize))
+        .route("/register", post(register))
+        .route("/token", post(token))
+        .route("/trap", post(trap).get(trap))
+        .with_state(st.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let _ = st.base.set(base.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    base
 }
 
 /// Like [`spawn_mock_oauth`] but refresh grants answer `invalid_grant`.
@@ -460,6 +492,51 @@ async fn expired_token_without_refresh_token_is_auth_required() {
 /// I-4a: a revoked refresh token (`invalid_grant` from the token
 /// endpoint) maps to `AuthRequired` — never Protocol — and the stored
 /// credentials stay untouched (no half-written token).
+#[tokio::test]
+async fn cancelled_ct_bounds_refresh_discovery() {
+    // Expired token + hanging discovery: without the token the
+    // refresh would run to the HTTP client's own timeout in the
+    // background; with it, cancellation returns promptly as
+    // retryable Unavailable — a probe deadline must never read as
+    // an auth failure nor leak a detached refresh.
+    let base = spawn_mock_oauth_hang_discovery().await;
+    let (_dir, repo, flow) = setup(None).await;
+    let rec = record(&base, AuthMode::OAuth2Code);
+    let creds = fmcp_mcp::types::StoredCredentials {
+        client_id: "fmcp-client".into(),
+        client_secret: Some("cs-secret".into()),
+        access_token: "tok-expired".into(),
+        refresh_token: Some("refresh-1".into()),
+        expires_at: "2000-01-01T00:00:00Z".into(),
+        scope: Some("read".into()),
+        token_type: Some("Bearer".into()),
+    };
+    repo.save("srv-oauth", &creds).await.unwrap();
+    let ct = tokio_util::sync::CancellationToken::new();
+    let canceller = ct.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        canceller.cancel();
+    });
+    let t0 = std::time::Instant::now();
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        flow.get_valid_token_ct(&rec, &ct),
+    )
+    .await
+    .expect("cancellation must bound the refresh, not hang")
+    .unwrap_err();
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(4),
+        "refresh held open {:?}",
+        t0.elapsed()
+    );
+    assert!(
+        matches!(err, fmcp_mcp::error::UpstreamError::Unavailable(_)),
+        "cancelled refresh is retryable Unavailable, got {err:?}"
+    );
+}
+
 #[tokio::test]
 async fn refresh_invalid_grant_is_auth_required_and_keeps_stored() {
     let (base, refresh_count) = spawn_mock_oauth_fail_refresh().await;

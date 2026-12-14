@@ -497,6 +497,45 @@ mod tests {
         assert!(err.detail().contains("not on PATH"), "{}", err.detail());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn stdio_home_symlinked_ancestor_is_refused() {
+        // Pre-planted symlink at any home-chain component must be
+        // refused: creating/writing under it would follow the link
+        // out of the data dir into wherever the attacker pointed.
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let homes = dir.path().join("stdio-homes");
+        std::os::unix::fs::symlink(&outside, &homes).unwrap();
+        let err = ensure_private_stdio_home(&homes.join("srv-1"))
+            .expect_err("symlinked ancestor refused");
+        assert_eq!(err.client_code(), "upstream_unavailable", "{err:?}");
+        assert!(
+            err.detail().contains("not a plain directory"),
+            "{}",
+            err.detail()
+        );
+        assert!(
+            !outside.join("srv-1").exists(),
+            "nothing may be created through the planted symlink"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdio_home_symlinked_home_dir_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let homes = dir.path().join("stdio-homes");
+        std::fs::create_dir_all(&homes).unwrap();
+        std::os::unix::fs::symlink(&outside, homes.join("srv-1")).unwrap();
+        let err = ensure_private_stdio_home(&homes.join("srv-1"))
+            .expect_err("symlinked home dir refused");
+        assert_eq!(err.client_code(), "upstream_unavailable", "{err:?}");
+    }
+
     #[test]
     fn managed_env_home_create_failure_is_unavailable() {
         // Parent of the runtime root is a regular file: per-server

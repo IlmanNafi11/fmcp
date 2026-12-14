@@ -197,7 +197,7 @@ impl AppStateBuilder {
                         .unwrap_or_else(|| cfg.data_dir.join("runtimes")),
                     enabled: cfg.stdio_runtimes_enabled,
                     fetch_timeout: Duration::from_secs(cfg.stdio_fetch_timeout_secs),
-                    fetch_permits: 2,
+                    fetch_permits: 1,
                 },
             )
             .with_event_sink(events.clone())

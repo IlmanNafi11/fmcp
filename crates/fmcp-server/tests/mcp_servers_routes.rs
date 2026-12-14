@@ -608,6 +608,54 @@ async fn stdio_view_reports_command_status_and_http_view_does_not() {
 }
 
 #[tokio::test]
+async fn create_and_update_responses_carry_command_status_for_stdio() {
+    // The write responses must carry the same probe fields as GET:
+    // the admin form paints the status line straight off the
+    // create/update reply without a refetch.
+    let (_dir, router) = test_state().await;
+    let cookie = login(&router).await;
+    let (status, created) = req_json(
+        &router,
+        &cookie,
+        "POST",
+        "/api/mcp-servers",
+        Some(json!({
+            "slug": "cu", "name": "CU", "transport": "stdio",
+            "command": "fmcp-no-such-launcher-xyz", "enabled": false, "auth_mode": "none"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    assert_eq!(created["command_status"], "missing", "create: {created}");
+    assert!(
+        created["command_detail"]
+            .as_str()
+            .unwrap()
+            .contains("fmcp-no-such-launcher-xyz"),
+        "create detail names the command: {created}"
+    );
+    let id = created["id"].as_str().unwrap().to_owned();
+
+    let (status, updated) = req_json(
+        &router,
+        &cookie,
+        "PUT",
+        &format!("/api/mcp-servers/{id}"),
+        Some(json!({ "command": "fmcp-no-such-launcher-xyz" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {updated}");
+    assert_eq!(updated["command_status"], "missing", "update: {updated}");
+    assert!(
+        updated["command_detail"]
+            .as_str()
+            .unwrap()
+            .contains("fmcp-no-such-launcher-xyz"),
+        "update detail names the command: {updated}"
+    );
+}
+
+#[tokio::test]
 async fn preview_probe_answers_without_downloading() {
     let counter = Arc::new(CountingFetcher::default());
     let runtime = fmcp_mcp::connect::runtime::RuntimeService::for_test_enabled("/nonexistent-root")

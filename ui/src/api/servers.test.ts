@@ -239,6 +239,18 @@ describe("commandStatusMessage", () => {
       tone: "warn",
       text: "npx not found",
     });
+    // A missing that first-connect downloads is informational, not a
+    // warning: the command will be provisioned on connect.
+    assert.deepEqual(
+      commandStatusMessage(
+        "missing",
+        "`npx` not on PATH; managed node 26.15.0 will download on first connect",
+      ),
+      {
+        tone: "ok",
+        text: "`npx` not on PATH; managed node 26.15.0 will download on first connect",
+      },
+    );
   });
 });
 

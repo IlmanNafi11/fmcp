@@ -676,10 +676,55 @@ impl OAuthFlow {
     /// Refresh the stored token via rmcp (which persists the new token
     /// through [`DbCredentialStore`]). Returns the new access token.
     pub async fn refresh(&self, rec: &McpServerRecord) -> Result<String, UpstreamError> {
+        self.refresh_inner(rec).await
+    }
+
+    async fn refresh_inner(&self, rec: &McpServerRecord) -> Result<String, UpstreamError> {
         let placeholder_redirect = Self::server_url(rec)?;
         let (manager, _metadata) = self.configured_manager(rec, &placeholder_redirect).await?;
         let fresh = manager.refresh_token().await.map_err(map_auth_error)?;
         Ok(fresh.access_token().secret().to_string())
+    }
+
+    /// Cancellation-bounded token vending for connect paths: when
+    /// `ct` fires (probe deadline, supervisor teardown), the whole
+    /// refresh — discovery plus the token POST inside rmcp — stops
+    /// at the next await point instead of running to the HTTP
+    /// client's own timeout in the background. Cancellation maps to
+    /// `Unavailable` (retryable) so a probe deadline reads as a
+    /// timeout, never as an auth failure. The underlying rmcp
+    /// futures are dropped, not aborted server-side: a refresh POST
+    /// already sent may still persist server-side, which is safe
+    /// (the stored token simply rotates).
+    pub async fn get_valid_token_ct(
+        &self,
+        rec: &McpServerRecord,
+        ct: &tokio_util::sync::CancellationToken,
+    ) -> Result<String, UpstreamError> {
+        let creds = self
+            .backend
+            .load(&rec.id)
+            .await?
+            .ok_or_else(|| UpstreamError::AuthRequired("no oauth credentials".into()))?;
+        if !creds.is_expired(&fmcp_core::datetime::now_rfc3339()) {
+            return Ok(creds.access_token.clone());
+        }
+        self.refresh_ct(rec, ct).await
+    }
+
+    /// [`Self::refresh`] bounded by `ct`; see [`Self::get_valid_token_ct`].
+    pub async fn refresh_ct(
+        &self,
+        rec: &McpServerRecord,
+        ct: &tokio_util::sync::CancellationToken,
+    ) -> Result<String, UpstreamError> {
+        tokio::select! {
+            biased;
+            _ = ct.cancelled() => Err(UpstreamError::Unavailable(
+                "oauth token refresh cancelled".into()
+            )),
+            r = self.refresh_inner(rec) => r,
+        }
     }
 
     /// Forget stored credentials (revoke/logout path).

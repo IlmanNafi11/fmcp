@@ -685,13 +685,22 @@ async fn managed_stdio_spawn_connects_and_calls_echo() {
         .expect("test host flavor has a uv asset");
     let install = svc.install_dir(rt, arch, libc);
     std::fs::create_dir_all(install.join("bin")).unwrap();
-    // Seeded caches model a trusted operator root: tighten the root
-    // to 0700 (tempfile parents inherit the host umask, which the F1
-    // gate rightly refuses when group/other-writable).
+    // Seeded caches model a trusted operator root: tighten the
+    // whole chain to 0700 (tempfile parents inherit the host umask
+    // — 0775 on many hosts — which the F1 chain gate rightly
+    // refuses when group/other-writable at ANY depth).
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for dir in [
+            root.clone(),
+            install.parent().unwrap().parent().unwrap().to_path_buf(),
+            install.parent().unwrap().to_path_buf(),
+            install.clone(),
+            install.join("bin"),
+        ] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
     }
     std::fs::copy(&echo_bin, install.join("bin").join("python")).unwrap();
     #[cfg(unix)]
