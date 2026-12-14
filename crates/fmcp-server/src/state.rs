@@ -184,7 +184,8 @@ impl AppStateBuilder {
                         enabled: cfg.stdio_runtimes_enabled,
                         fetch_timeout: Duration::from_secs(cfg.stdio_fetch_timeout_secs),
                     },
-                );
+                )
+                .with_event_sink(events.clone());
                 Arc::new(
                     UpstreamManager::new(repo, crypto.clone(), oauth.clone())
                         .with_upstream_allow_cidrs(cfg.upstream_allow_cidrs.clone())

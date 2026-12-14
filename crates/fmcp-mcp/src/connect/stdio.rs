@@ -96,7 +96,7 @@ pub async fn connect_wrapped(
     // Resolve BEFORE spawn; never fall through to spawning the bare
     // record command after a failed resolution.
     let resolved = match runtime {
-        Some(svc) => svc.resolve_command(command).await?,
+        Some(svc) => svc.resolve_command_scoped(command, Some(&rec.id)).await?,
         None => resolve_host_only(command)?,
     };
 

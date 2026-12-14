@@ -570,6 +570,102 @@ mod tests {
         assert!(a.unwrap().join(".ok").exists());
     }
 
+    #[derive(Clone, Default)]
+    struct RecordingSink {
+        events: Arc<std::sync::Mutex<Vec<fmcp_core::events::NewEvent>>>,
+    }
+    impl fmcp_core::events::EventSink for RecordingSink {
+        fn append(
+            &self,
+            event: fmcp_core::events::NewEvent,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<(), fmcp_core::error::FmcpError>> + Send + '_>,
+        > {
+            let events = self.events.clone();
+            Box::pin(async move {
+                events.lock().unwrap().push(event);
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_runtime_emits_download_events_without_raw_detail() {
+        let body = tiny_uv_tar_gz_launcher();
+        let dir = tempfile::tempdir().unwrap();
+        let sink = RecordingSink::default();
+        let fetcher = CountingFetcher::serving(body.clone());
+        let svc = RuntimeService::for_test(
+            dir.path(),
+            true,
+            crate::connect::runtime::Arch::X86_64,
+            crate::connect::runtime::Libc::Musl,
+        )
+        .with_fetcher(fetcher)
+        .with_event_sink_for_test(Arc::new(sink.clone()));
+        svc.set_expected_sha256_for_test(sha256_hex(&body));
+        let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
+        svc.ensure_runtime_scoped(
+            rt,
+            crate::connect::runtime::Arch::X86_64,
+            crate::connect::runtime::Libc::Musl,
+            Some("srv-1"),
+        )
+        .await
+        .unwrap();
+        let events = sink.events.lock().unwrap().clone();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(
+            events[0].message,
+            "stdio runtime download started: uv@0.13.15"
+        );
+        assert_eq!(events[0].server_id.as_deref(), Some("srv-1"));
+        assert!(
+            events[1]
+                .message
+                .starts_with("stdio runtime download installed: uv@0.13.15"),
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|e| e.detail.as_deref().is_none_or(|d| !d.contains("checksum"))),
+            "no raw detail: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_runtime_emits_failed_event_on_checksum_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = RecordingSink::default();
+        let (svc, _) = fake_service_serving(dir.path(), b"not the pinned archive");
+        let svc = svc.with_event_sink_for_test(Arc::new(sink.clone()));
+        let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
+        assert!(
+            svc.ensure_runtime_scoped(
+                rt,
+                crate::connect::runtime::Arch::X86_64,
+                crate::connect::runtime::Libc::Musl,
+                None
+            )
+            .await
+            .is_err()
+        );
+        let events = sink.events.lock().unwrap().clone();
+        assert!(
+            events.iter().any(|e| e
+                .message
+                .starts_with("stdio runtime download failed: uv@0.13.15")),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().all(|e| e
+                .detail
+                .as_deref()
+                .is_none_or(|d| !d.contains("checksum mismatch") && !d.contains("expected"))),
+            "raw detail must stay in tracing only: {events:?}"
+        );
+    }
     #[tokio::test]
     async fn checksum_mismatch_leaves_nothing_usable() {
         let dir = tempfile::tempdir().unwrap();

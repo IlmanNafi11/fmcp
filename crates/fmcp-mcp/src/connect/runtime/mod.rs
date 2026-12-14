@@ -270,6 +270,7 @@ pub struct RuntimeService {
     libc: Libc,
     fetcher: std::sync::Arc<dyn Fetcher>,
     install_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    event_sink: std::sync::Arc<dyn fmcp_core::events::EventSink>,
     #[cfg(test)]
     expected_sha256_override: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
@@ -302,6 +303,7 @@ impl RuntimeService {
             libc: host_libc(),
             fetcher: std::sync::Arc::new(HttpFetcher::new()),
             install_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            event_sink: std::sync::Arc::new(fmcp_core::events::NoopSink),
             #[cfg(test)]
             expected_sha256_override: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
@@ -318,6 +320,7 @@ impl RuntimeService {
             libc: host_libc(),
             fetcher: std::sync::Arc::new(HttpFetcher::new()),
             install_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            event_sink: std::sync::Arc::new(fmcp_core::events::NoopSink),
             #[cfg(test)]
             expected_sha256_override: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
@@ -334,6 +337,7 @@ impl RuntimeService {
             libc,
             fetcher: std::sync::Arc::new(HttpFetcher::new()),
             install_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            event_sink: std::sync::Arc::new(fmcp_core::events::NoopSink),
             expected_sha256_override: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
     }
@@ -352,6 +356,42 @@ impl RuntimeService {
     pub fn with_fetcher(mut self, fetcher: std::sync::Arc<dyn Fetcher>) -> Self {
         self.fetcher = fetcher;
         self
+    }
+
+    pub fn with_event_sink(
+        mut self,
+        sink: std::sync::Arc<dyn fmcp_core::events::EventSink>,
+    ) -> Self {
+        self.event_sink = sink;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_event_sink_for_test(
+        mut self,
+        sink: std::sync::Arc<dyn fmcp_core::events::EventSink>,
+    ) -> Self {
+        self.event_sink = sink;
+        self
+    }
+
+    async fn emit_runtime_event(
+        &self,
+        level: fmcp_core::events::EventLevel,
+        server_id: Option<&str>,
+        message: &str,
+    ) {
+        let event = fmcp_core::events::NewEvent {
+            level,
+            server_id: server_id.map(str::to_owned),
+            message: message.to_owned(),
+            detail: None,
+        };
+        match tokio::time::timeout(Duration::from_secs(5), self.event_sink.append(event)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(error = %e, "runtime event sink failed"),
+            Err(_) => tracing::warn!("runtime event sink timed out; dropping event"),
+        }
     }
 
     #[cfg(test)]
@@ -407,6 +447,39 @@ impl RuntimeService {
         arch: Arch,
         libc: Libc,
     ) -> Result<PathBuf, String> {
+        self.ensure_runtime_scoped(rt, arch, libc, None).await
+    }
+
+    pub async fn ensure_runtime_scoped(
+        &self,
+        rt: &'static ManagedRuntime,
+        arch: Arch,
+        libc: Libc,
+        server_id: Option<&str>,
+    ) -> Result<PathBuf, String> {
+        let label = format!("{}@{}", rt.id, rt.version);
+        match self.ensure_runtime_inner(rt, arch, libc, server_id).await {
+            Ok(p) => Ok(p),
+            Err(e) => {
+                tracing::warn!(runtime = %label, server_id = ?server_id, detail = %e, "stdio runtime download failed");
+                self.emit_runtime_event(
+                    fmcp_core::events::EventLevel::Warn,
+                    server_id,
+                    &format!("stdio runtime download failed: {label}"),
+                )
+                .await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn ensure_runtime_inner(
+        &self,
+        rt: &'static ManagedRuntime,
+        arch: Arch,
+        libc: Libc,
+        server_id: Option<&str>,
+    ) -> Result<PathBuf, String> {
         let install = self.install_dir(rt, arch, libc);
         if self.is_installed(rt, arch, libc) {
             write_python_shims(rt, &install)?;
@@ -429,6 +502,13 @@ impl RuntimeService {
             write_python_shims(rt, &install)?;
             return Ok(install);
         }
+        let label = format!("{}@{}", rt.id, rt.version);
+        self.emit_runtime_event(
+            fmcp_core::events::EventLevel::Info,
+            server_id,
+            &format!("stdio runtime download started: {label}"),
+        )
+        .await;
         let root = self.root.clone().expect("enabled implies a root");
         let flavor = root.join(format!("{arch}-{libc}"));
         let staging = flavor.join(format!(".staging-{}-{}", rt.id, std::process::id()));
@@ -491,6 +571,15 @@ impl RuntimeService {
             cleanup(&staging);
             return Err(format!("install {} {}: {e}", rt.id, rt.version));
         }
+        self.emit_runtime_event(
+            fmcp_core::events::EventLevel::Info,
+            server_id,
+            &format!(
+                "stdio runtime download installed: {label} ({})",
+                bytes.len()
+            ),
+        )
+        .await;
         Ok(install)
     }
 
@@ -591,7 +680,17 @@ impl RuntimeService {
         &self,
         command: &str,
     ) -> Result<ResolvedCommand, crate::error::UpstreamError> {
-        self.resolve_command_in(command, &path_dirs()).await
+        self.resolve_command_scoped_in(command, &path_dirs(), None)
+            .await
+    }
+
+    pub async fn resolve_command_scoped(
+        &self,
+        command: &str,
+        server_id: Option<&str>,
+    ) -> Result<ResolvedCommand, crate::error::UpstreamError> {
+        self.resolve_command_scoped_in(command, &path_dirs(), server_id)
+            .await
     }
 
     /// [`resolve_command`](Self::resolve_command) against an explicit
@@ -602,6 +701,16 @@ impl RuntimeService {
         &self,
         command: &str,
         path_dirs: &[PathBuf],
+    ) -> Result<ResolvedCommand, crate::error::UpstreamError> {
+        self.resolve_command_scoped_in(command, path_dirs, None)
+            .await
+    }
+
+    pub(crate) async fn resolve_command_scoped_in(
+        &self,
+        command: &str,
+        path_dirs: &[PathBuf],
+        server_id: Option<&str>,
     ) -> Result<ResolvedCommand, crate::error::UpstreamError> {
         use crate::error::UpstreamError;
         let config = |detail: String| UpstreamError::Config(detail);
@@ -655,7 +764,10 @@ impl RuntimeService {
                 rt.id, rt.version, self.libc
             )));
         }
-        let install = match self.ensure_runtime(rt, arch, self.libc).await {
+        let install = match self
+            .ensure_runtime_scoped(rt, arch, self.libc, server_id)
+            .await
+        {
             Ok(dir) => dir,
             Err(e) => {
                 return Err(config(format!(
