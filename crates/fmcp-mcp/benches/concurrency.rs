@@ -390,6 +390,10 @@ fn bench_client() -> reqwest::Client {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .pool_max_idle_per_host(64)
+        // A wedged loopback connection must fail its task in seconds,
+        // not hang the closed loop past the shared deadline forever.
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
         .build()
         .expect("bench client")
 }
@@ -529,7 +533,7 @@ fn secs_from_env() -> u64 {
     std::env::var("FMCP_BENCH_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
-        .filter(|s| *s > 0)
+        .filter(|s| (1..=300).contains(s))
         .unwrap_or(10)
 }
 
@@ -574,9 +578,14 @@ async fn main() {
                 };
                 // Untimed per-task warm-up: one list + one call so
                 // this session's view cache is warm before the clock.
+                // Warm-up outcomes never enter the timed error rate:
+                // failures here are not attempts, and counting them
+                // would spuriously warn on a run whose timed loop is
+                // clean (the loop re-checks the same paths and will
+                // count real failures itself).
                 match post_rpc(&client, &token, &url, &list_body(2), Some(&sid)).await {
-                    Ok((200, _, datas)) if !tool_names(&datas).is_empty() => {}
-                    _ => errors += 1,
+                    Ok((200, _, datas)) if tool_names(&datas).len() == MEDIUM_EXPOSED => {}
+                    _ => {}
                 }
                 match post_rpc(
                     &client,
@@ -588,7 +597,7 @@ async fn main() {
                 .await
                 {
                     Ok((200, _, datas)) if call_result_text(&datas) == Some("bench") => {}
-                    _ => errors += 1,
+                    _ => {}
                 }
                 let mut id: u64 = 4;
                 let mut call_turn = false;
@@ -607,7 +616,7 @@ async fn main() {
                             // JSON walking never lands inside the latency.
                             let elapsed = started.elapsed();
                             let ok = match kind {
-                                OpKind::List => !tool_names(&datas).is_empty(),
+                                OpKind::List => tool_names(&datas).len() == MEDIUM_EXPOSED,
                                 OpKind::Call => call_result_text(&datas) == Some("bench"),
                             };
                             if ok {
@@ -640,17 +649,27 @@ async fn main() {
         call.sort();
         let ops = (list.len() + call.len()) as u64;
         let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        // An empty sample set (every op of that kind errored) prints
+        // `n/a`, never `0.000ms` — `percentile`'s ZERO fallback would
+        // otherwise read as a plausible measurement.
+        let fmt_pct = |v: &[Duration], p: f64| -> String {
+            if v.is_empty() {
+                "n/a".to_string()
+            } else {
+                format!("{:.3}", ms(percentile(v, p)))
+            }
+        };
         println!(
             "level={level} secs={secs} ops={} errors={errors} \
-             list_p50={:.3}ms list_p95={:.3}ms list_p99={:.3}ms \
-             call_p50={:.3}ms call_p95={:.3}ms call_p99={:.3}ms",
+             list_p50={}ms list_p95={}ms list_p99={}ms \
+             call_p50={}ms call_p95={}ms call_p99={}ms",
             ops,
-            ms(percentile(&list, 50.0)),
-            ms(percentile(&list, 95.0)),
-            ms(percentile(&list, 99.0)),
-            ms(percentile(&call, 50.0)),
-            ms(percentile(&call, 95.0)),
-            ms(percentile(&call, 99.0)),
+            fmt_pct(&list, 50.0),
+            fmt_pct(&list, 95.0),
+            fmt_pct(&list, 99.0),
+            fmt_pct(&call, 50.0),
+            fmt_pct(&call, 95.0),
+            fmt_pct(&call, 99.0),
         );
         // Denominator is attempts, not successes: gating on `ops > 0`
         // let a run that failed every handshake print `ops=0` and exit

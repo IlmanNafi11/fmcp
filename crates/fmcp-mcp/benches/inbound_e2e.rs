@@ -448,6 +448,10 @@ fn bench_client() -> reqwest::Client {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .pool_max_idle_per_host(64)
+        // A wedged loopback connection must fail the bench in seconds,
+        // not hang the manual job until the platform default timeout.
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
         .build()
         .expect("bench client")
 }
@@ -566,6 +570,10 @@ const MEDIUM_DENIED: &str = "__svc-3__get_u_0";
 /// VMCP view, which dedupes onto the same three slugs (40 + 40 + 40).
 const MEDIUM_EXPOSED: usize = 120;
 const SMALL_ALLOWED: &str = "__svc-small__echo";
+/// Small shape: one upstream (`svc-small`) serving `echo` under an `All`
+/// grant, exposed directly and again through the VMCP view — but the
+/// fixture dedupes onto the same slug, so exactly one name is exposed.
+const SMALL_EXPOSED: usize = 1;
 // The small upstream serves exactly one tool (`echo`) under an `All`
 // grant, so no existing-but-denied probe exists at this scale: this
 // name measures the upstream-miss `-32601` path, NOT a grant denial
@@ -633,6 +641,37 @@ fn inbound_e2e(c: &mut Criterion) {
             has_error_code(&datas, -32601),
             "medium denied call is -32601: {datas:?}"
         );
+        // Pin the other two URLs' views too: mode_b's scope comes from
+        // `resolve_union_scope`, so a scope that dropped VMCP rules
+        // would expose the 90-name direct-only view and the mode_a/
+        // mode_b differential would silently measure different views.
+        let sid = runtime.block_on(handshake(&client, &small_fx.token, &mode_a_small_url));
+        let (_, _, datas) = runtime.block_on(post_rpc(
+            &client,
+            &small_fx.token,
+            &mode_a_small_url,
+            &list_body(5),
+            Some(&sid),
+        ));
+        assert_eq!(
+            tool_names(&datas).len(),
+            SMALL_EXPOSED,
+            "small mode_a list exposes exactly {SMALL_EXPOSED} name: {datas:?}"
+        );
+        let sid = runtime.block_on(handshake(&client, &medium_fx.token, &mode_b_medium_url));
+        let (_, _, datas) = runtime.block_on(post_rpc(
+            &client,
+            &medium_fx.token,
+            &mode_b_medium_url,
+            &list_body(6),
+            Some(&sid),
+        ));
+        assert_eq!(
+            tool_names(&datas).len(),
+            MEDIUM_EXPOSED,
+            "medium mode_b list exposes the full {MEDIUM_EXPOSED}-name shape \
+             (a dropped VMCP rule would expose only the 90-name direct view): {datas:?}"
+        );
     }
 
     let mut group = c.benchmark_group("inbound_e2e");
@@ -666,7 +705,11 @@ fn inbound_e2e(c: &mut Criterion) {
                     assert_eq!(status, 200, "list_cache_hit status: {datas:?}");
                     datas
                 });
-                assert!(!tool_names(&datas).is_empty(), "hit list non-empty");
+                assert_eq!(
+                    tool_names(&datas).len(),
+                    SMALL_EXPOSED,
+                    "hit list exposes the small view"
+                );
                 black_box(datas)
             },
             BatchSize::SmallInput,
@@ -689,7 +732,11 @@ fn inbound_e2e(c: &mut Criterion) {
                     assert_eq!(status, 200, "list_cache_miss status: {datas:?}");
                     datas
                 });
-                assert!(!tool_names(&datas).is_empty(), "miss list non-empty");
+                assert_eq!(
+                    tool_names(&datas).len(),
+                    SMALL_EXPOSED,
+                    "miss list exposes the small view"
+                );
                 black_box(datas)
             },
             BatchSize::SmallInput,
@@ -785,7 +832,11 @@ fn inbound_e2e(c: &mut Criterion) {
                     assert_eq!(status, 200, "list_cache_hit status: {datas:?}");
                     datas
                 });
-                assert!(!tool_names(&datas).is_empty(), "hit list non-empty");
+                assert_eq!(
+                    tool_names(&datas).len(),
+                    MEDIUM_EXPOSED,
+                    "hit list exposes the full medium view"
+                );
                 black_box(datas)
             },
             BatchSize::SmallInput,
@@ -808,7 +859,11 @@ fn inbound_e2e(c: &mut Criterion) {
                     assert_eq!(status, 200, "list_cache_miss status: {datas:?}");
                     datas
                 });
-                assert!(!tool_names(&datas).is_empty(), "miss list non-empty");
+                assert_eq!(
+                    tool_names(&datas).len(),
+                    MEDIUM_EXPOSED,
+                    "miss list exposes the full medium view"
+                );
                 black_box(datas)
             },
             BatchSize::SmallInput,
@@ -908,7 +963,11 @@ fn inbound_e2e(c: &mut Criterion) {
                     assert_eq!(status, 200, "mode_b list_cache_hit status: {datas:?}");
                     datas
                 });
-                assert!(!tool_names(&datas).is_empty(), "hit list non-empty");
+                assert_eq!(
+                    tool_names(&datas).len(),
+                    MEDIUM_EXPOSED,
+                    "mode_b hit list exposes the full medium view"
+                );
                 black_box(datas)
             },
             BatchSize::SmallInput,
@@ -964,8 +1023,12 @@ fn inbound_e2e(c: &mut Criterion) {
         &list_body(2),
         Some(&warm_sid),
     ));
-    let t0 = std::time::Instant::now();
+    // Capture each iteration's elapsed before the assert parses the
+    // 120 names, mirroring the miss loop below — timing the assert
+    // would bias hit upward against miss.
+    let mut hit_total = Duration::ZERO;
     for i in 0..n {
+        let started = std::time::Instant::now();
         let datas = runtime.block_on(async {
             let (_, _, datas) = post_rpc(
                 &client,
@@ -977,13 +1040,14 @@ fn inbound_e2e(c: &mut Criterion) {
             .await;
             datas
         });
+        hit_total += started.elapsed();
         assert_eq!(
             tool_names(&datas).len(),
             MEDIUM_EXPOSED,
             "ordering hit list exposes the full medium view"
         );
     }
-    let hit_ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+    let hit_ms = hit_total.as_secs_f64() * 1000.0 / n as f64;
 
     // The fresh handshake per iteration is the *untimed* setup,
     // mirroring the criterion `list_cache_miss` `iter_batched` setup,

@@ -86,10 +86,15 @@ HTTP path over a real SQLite store with virtual-key auth: mode (a)
 per-request union scope resolution (mount.rs shape) vs mode (b)
 initialize-time static scope, union route only. The medium seed mirrors the
 `visible_tools` medium shape exactly (6×40). `list_cache_miss` pays a fresh
-handshake per iteration (setup, outside the timed region); `call_denied`
-asserts JSON-RPC `-32601` per iteration. Criterion: sample 20, warmup 1 s,
-measurement 5 s (criterion extends measurement where 20 samples of ~43 ms
-iterations do not fit).
+handshake per iteration (setup, outside the timed region); the medium
+`call_denied` asserts JSON-RPC `-32601` per iteration (the small pair's
+probe is the `call_unknown` upstream-miss path — see the correction note
+below). Criterion: sample 20, warmup 1 s, measurement 5 s (criterion
+extends measurement where 20 samples of ~43 ms iterations do not fit).
+The bench middleware omits production's Host allowlist and
+session-owner binding layers (named in the bench source header), so
+these numbers exclude that cost and must not be quoted as full inbound
+auth overhead.
 
 | Date | Commit | Group | Mean |
 |------|--------|-------|------|
@@ -117,8 +122,18 @@ on an ungranted server). Recorded values are unchanged.
 Manual pass (informational, printed after the groups):
 `mode_a/medium list_cache_hit=45.549ms list_cache_miss=43.285ms
 scope_resolution=0.620ms`. Both loops time only the `tools/list` round trip —
-the miss loop's fresh handshake is untimed setup, mirroring the criterion
-`list_cache_miss` `iter_batched` setup. The hit/miss ordering is **noise**,
+each iteration's clock stops before the 120-name assert parses the
+response, and the miss loop's fresh handshake is untimed setup, mirroring
+the criterion `list_cache_miss` `iter_batched` setup. (The recorded line
+above predates that timing fix; the hit value included the assert parse.)
+
+Re-measured after the 2026-12-14 ship review fixed that asymmetry and added
+the mode_b/small view pins: `mode_a/medium list_cache_hit=43.903ms
+list_cache_miss=42.737ms scope_resolution=0.495ms`, criterion groups within
+`−1.9%…+0.4%` of the table above — except `mode_a/medium/scope_resolution`,
+which measured 352–376 µs here and 353–388 µs on unmodified `fcf270a`
+(the recorded 142.55 µs did not reproduce at either revision, so the row is
+a recording from the original run, not a regression signal). The hit/miss ordering is **noise**,
 not a result: the difference is far below the ~40 ms loopback stall, so it
 inverts across runs (the criterion pair shows the same inversion, 44.084 vs
 43.356 ms). No wall-clock ordering assertion is made; the asserted tripwire
@@ -133,9 +148,13 @@ criterion groups): 10/50/100 concurrent closed-loop clients against the
 mode-(a) inbound stack (medium seed). Each task handshakes, warms up
 untimed (one list + one call), then runs timed 1:1 list/call to a shared
 deadline; errors are counted, never unwrapped. `FMCP_BENCH_SECS` overrides
-the default 10 s per level. Percentiles use the same formula as the
-`proxy_overhead` paired pass. Flat latencies across levels = the numbers
-are loopback-stall dominated, not forwarding bound.
+the default 10 s per level (accepted range 1–300). Percentiles use the same
+formula as the `proxy_overhead` paired pass; an empty sample set prints
+`n/a` rather than `0.000ms`, and warm-up outcomes never enter the timed
+error rate. Every timed list must expose the full 120-name medium view, so a
+degenerate view counts as an error instead of timing green. Flat latencies
+across levels = the numbers are loopback-stall dominated, not forwarding
+bound.
 
 | Date | Commit | Level | ops | errors | list p50/p95/p99 | call p50/p95/p99 |
 |------|--------|-------|-----|--------|------------------|------------------|
@@ -147,6 +166,13 @@ Verbatim run lines:
 `level=10 secs=10 ops=2235 errors=0 list_p50=44.187ms list_p95=46.703ms list_p99=47.583ms call_p50=44.405ms call_p95=47.086ms call_p99=47.978ms`;
 `level=50 secs=10 ops=11658 errors=0 list_p50=42.084ms list_p95=43.702ms list_p99=44.885ms call_p50=42.397ms call_p95=44.240ms call_p99=45.625ms`;
 `level=100 secs=10 ops=22464 errors=0 list_p50=42.596ms list_p95=49.497ms list_p99=52.836ms call_p50=42.887ms call_p95=50.039ms call_p99=53.113ms`.
+2026-12-14 ship-review re-run (`FMCP_BENCH_SECS=1`, proves the harness still
+runs after the view-pin and warm-up fixes; not comparable to the 10 s rows):
+`level=10 secs=1 ops=216 errors=0 list_p50=42.973ms list_p95=44.736ms
+list_p99=45.324ms call_p50=42.916ms call_p95=44.468ms call_p99=46.177ms`;
+`level=50 secs=1 ops=978 errors=0 ...`; `level=100 secs=1 ops=1570
+errors=0 ...`.
+
 Reproduce: `mise exec -- cargo bench -p fmcp-mcp --bench concurrency`
 (`FMCP_BENCH_SECS=<n>` for a shorter run).
 
