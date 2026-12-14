@@ -66,7 +66,7 @@ graph TD
 ### Checkpoint: Core Runtime
 
 - [ ] `cargo deny check` hijau; concurrent first-connect = 1 download; host-resolved STDIO tidak berubah; command hilang parkir sebagai `failed` dan bangun via `ReconnectNow`
-- [ ] Review dengan human sebelum Phase 3
+- [x] Review dengan human sebelum Phase 3 — APPROVED 2026-12-14
 
 ### Phase 3: Exposure (API + UI)
 
@@ -86,7 +86,7 @@ graph TD
 
 - [ ] Semua acceptance T1–T9 terpenuhi; T1 tetap `[x]`
 - [ ] Docker smoke: STDIO nyata `connected` + tools terdaftar; kasus negatif parkir dengan alasan, tanpa WARN-loop
-- [ ] Review dengan human sebelum merge; tanpa push/merge tanpa izin eksplisit
+- [x] Review dengan human sebelum merge — APPROVED 2026-12-14; tanpa push/merge tanpa izin eksplisit terpisah
 
 Detail per task (acceptance criteria, verification, dependencies, files, scope) ada di `tasks/todo.md`.
 

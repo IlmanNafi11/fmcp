@@ -52,7 +52,7 @@ Aturan yang berlaku: `CONSTRAINTS.md` tidak dilemahkan; tanpa suppression commen
 
 - [ ] Test T1 dan T2 hijau; build bersih
 - [ ] Katalog ter-pin persis spec, termasuk tidak adanya entri arm64-musl Node dan tidak adanya deno
-- [ ] Review dengan human sebelum Phase 2
+- [x] Review dengan human sebelum Phase 2 — APPROVED 2026-12-14
 
 ## Phase 2: Core Runtime
 
@@ -128,7 +128,7 @@ Aturan yang berlaku: `CONSTRAINTS.md` tidak dilemahkan; tanpa suppression commen
 - [ ] `cargo deny check` hijau dengan dependensi baru
 - [ ] Concurrent first-connect terbukti satu download; checksum mismatch & traversal ditolak
 - [ ] Host-resolved STDIO tidak berubah; command hilang parkir sebagai `failed` dan bangun via `ReconnectNow`
-- [ ] Review dengan human sebelum Phase 3
+- [x] Review dengan human sebelum Phase 3 — APPROVED 2026-12-14
 
 ## Phase 3: Exposure (API + UI)
 
@@ -177,7 +177,7 @@ Aturan yang berlaku: `CONSTRAINTS.md` tidak dilemahkan; tanpa suppression commen
 
 - [ ] `cargo test --workspace` hijau; UI test + build hijau
 - [ ] Probe terbukti tidak pernah memanggil fetcher; field HTTP/SSE tidak berubah
-- [ ] Review dengan human sebelum Phase 4
+- [x] Review dengan human sebelum Phase 4 — APPROVED 2026-12-14
 
 ## Phase 4: Polish & Proof
 
@@ -230,4 +230,4 @@ Aturan yang berlaku: `CONSTRAINTS.md` tidak dilemahkan; tanpa suppression commen
 
 - [ ] Semua acceptance T1–T9 terpenuhi; T1 tetap `[x]`
 - [ ] Docker smoke hijau dan kasus negatif terbukti; perintah tercatat
-- [ ] Review dengan human sebelum merge; tanpa push/merge tanpa izin eksplisit
+- [x] Review dengan human sebelum merge — APPROVED 2026-12-14; tanpa push/merge tanpa izin eksplisit terpisah
