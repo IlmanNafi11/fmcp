@@ -1432,4 +1432,205 @@ mod tests {
                 .is_none()
         );
     }
+
+    struct FailingFetcher;
+
+    #[async_trait::async_trait]
+    impl Fetcher for FailingFetcher {
+        async fn fetch(
+            &self,
+            _url: &str,
+            _hosts: &[&str],
+            _max_bytes: u64,
+            _timeout: Duration,
+        ) -> Result<Vec<u8>, FetchError> {
+            Err(FetchError::transient("simulated network failure"))
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_error_propagates_transient_and_preserves_good_install() {
+        let dir = tempfile::tempdir().unwrap();
+        // Pre-seed a good install for a DIFFERENT flavor path check:
+        // ensure must leave an existing (broken-digest) install untouched
+        // on fetch error rather than deleting it.
+        let svc = service_in(dir.path(), true, Arch::X86_64, Libc::Musl)
+            .with_fetcher(std::sync::Arc::new(FailingFetcher));
+        let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
+        let install = svc.install_dir(rt, Arch::X86_64, Libc::Musl);
+        std::fs::create_dir_all(install.join("bin")).unwrap();
+        std::fs::write(install.join("bin").join("uv"), b"old").unwrap();
+        std::fs::write(install.join(".ok"), b"ok\n").unwrap();
+        // Legacy `ok` marker counts as installed, so ensure short-circuits;
+        // use a mismatched digest to force the fetch path.
+        std::fs::write(install.join(".ok"), format!("{}\n", "0".repeat(64))).unwrap();
+        let err = svc
+            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("simulated network failure"),
+            "{err}"
+        );
+        assert!(
+            install.join("bin").join("uv").exists(),
+            "good install untouched"
+        );
+        assert!(
+            !install.join(".ok").exists()
+                || std::fs::read_to_string(install.join(".ok"))
+                    .unwrap()
+                    .contains("0000")
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_transient_fetch_maps_to_unavailable_not_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service_in(dir.path(), true, Arch::X86_64, Libc::Musl)
+            .with_fetcher(std::sync::Arc::new(FailingFetcher));
+        let err = svc.resolve_command_in("npx", &[]).await.unwrap_err();
+        assert_eq!(
+            err.client_code(),
+            "upstream_unavailable",
+            "transient must back off, got {err:?}"
+        );
+        assert!(err.detail().contains("npx"), "{}", err.detail());
+    }
+
+    #[tokio::test]
+    async fn resolve_arch_mismatch_is_config_with_gap_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service_in(dir.path(), true, Arch::Aarch64, Libc::Musl);
+        let err = svc.resolve_command_in("npx", &[]).await.unwrap_err();
+        assert_eq!(err.client_code(), "upstream_config_error");
+        assert!(err.detail().contains("aarch64"), "{}", err.detail());
+        assert!(err.detail().contains("musl"), "{}", err.detail());
+    }
+
+    #[tokio::test]
+    async fn resolve_cache_hit_honors_disabled_without_fetching() {
+        let dir = tempfile::tempdir().unwrap();
+        let fetcher = std::sync::Arc::new(CountingFetcher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            body: Vec::new(),
+        });
+        let svc =
+            service_in(dir.path(), false, Arch::X86_64, Libc::Musl).with_fetcher(fetcher.clone());
+        let rt = catalog().iter().find(|r| r.id == "node").unwrap();
+        let install = svc.install_dir(rt, Arch::X86_64, Libc::Musl);
+        write_file(&install.join("bin").join("npx"));
+        std::fs::write(install.join(".ok"), b"ok\n").unwrap();
+        let resolved = svc.resolve_command_in("npx", &[]).await.unwrap();
+        assert!(
+            matches!(resolved, ResolvedCommand::Managed { .. }),
+            "{resolved:?}"
+        );
+        assert_eq!(fetcher.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn python_shim_actually_executes_uv() {
+        let dir = tempfile::tempdir().unwrap();
+        // Replace uv payload with a fake script echoing its args: rebuild
+        // archive with executable uv that prints argv.
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut tar = tar::Builder::new(&mut encoder);
+            let script = b"#!/bin/sh\necho \"fake-uv:$@\"\n";
+            for (name, payload) in [("uv-x/uv", script.as_slice()), ("uv-x/uvx", &b"uv"[..])] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(payload.len() as u64);
+                header.set_mode(0o755);
+                header.set_cksum();
+                tar.append_data(&mut header, name, payload).unwrap();
+            }
+            tar.finish().unwrap();
+        }
+        let body = encoder.finish().unwrap();
+        let fetcher = std::sync::Arc::new(CountingFetcher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            body: body.clone(),
+        });
+        let svc = service_in(dir.path(), true, Arch::X86_64, Libc::Musl).with_fetcher(fetcher);
+        svc.set_expected_sha256_for_test(digest_hex(&body));
+        let resolved = svc.resolve_command_in("python3", &[]).await.unwrap();
+        let program = match &resolved {
+            ResolvedCommand::Managed { program, .. } => program.clone(),
+            other => panic!("{other:?}"),
+        };
+        let out = std::process::Command::new(&program)
+            .arg("--version")
+            .output()
+            .expect("shim executes");
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        assert!(
+            text.contains("run --no-project python3"),
+            "shim must delegate to uv: {text} (status {:?})",
+            out.status
+        );
+        let _ = body;
+    }
+
+    #[tokio::test]
+    async fn ensure_read_only_root_fails_without_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("runtimes");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let body = tiny_uv_tar_gz();
+            let fetcher = std::sync::Arc::new(CountingFetcher {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                body: body.clone(),
+            });
+            let svc = service_in(&root, true, Arch::X86_64, Libc::Musl).with_fetcher(fetcher);
+            svc.set_expected_sha256_for_test(digest_hex(&body));
+            let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
+            let result = svc.ensure_runtime(rt, Arch::X86_64, Libc::Musl).await;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if result.is_err() {
+                let install = svc.install_dir(rt, Arch::X86_64, Libc::Musl);
+                assert!(!install.join(".ok").exists());
+            }
+            // Running as root ignores 0o500; only assert when not root.
+            let uid = std::env::var("UID").unwrap_or_default();
+            if uid != "0" {
+                assert!(result.is_err(), "read-only root must fail staging creation");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_reinstall_over_existing_install_replaces_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = tiny_uv_tar_gz();
+        let fetcher = std::sync::Arc::new(CountingFetcher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            body: body.clone(),
+        });
+        let svc =
+            service_in(dir.path(), true, Arch::X86_64, Libc::Musl).with_fetcher(fetcher.clone());
+        svc.set_expected_sha256_for_test(digest_hex(&body));
+        let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
+        let first = svc
+            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .await
+            .unwrap();
+        assert!(first.join("bin").join("uv").is_file());
+        // Corrupt digest forces reinstall; second fetch (counting would go
+        // to 2) replaces the tree atomically.
+        std::fs::write(first.join(".ok"), format!("{}\n", "f".repeat(64))).unwrap();
+        let second = svc
+            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .await
+            .unwrap();
+        assert_eq!(first, second);
+        assert!(second.join("bin").join("uv").is_file());
+        assert!(second.join("bin").join("python3").is_file());
+        assert_eq!(fetcher.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
 }

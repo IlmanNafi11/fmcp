@@ -233,3 +233,61 @@ describe("Servers parked-row reason", () => {
     expect(details[0]?.textContent).not.toContain("upstream_config_error");
   });
 });
+
+describe("ServerForm command-status ok/failure paths", () => {
+  test("host probe renders ok-tone line with curated detail", async () => {
+    const { ServerForm, blankForm } = await import("../pages/views/ServerForm.tsx");
+    const calls: ProbeCall[] = [];
+    // Override stub: probe answers host.
+    const hostStub = async (input: unknown, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : "";
+      if (url.startsWith("/api/mcp-servers/command-status")) {
+        calls.push({ url, body: init?.body ? JSON.parse(String(init.body)) : null });
+        return {
+          status: 200,
+          ok: true,
+          text: async () => JSON.stringify({ status: "host", detail: "`npx` found on host PATH" }),
+        };
+      }
+      if (url.startsWith("/api/catalog")) {
+        return { status: 200, ok: true, text: async () => JSON.stringify([]) };
+      }
+      return { status: 404, ok: false, text: async () => JSON.stringify({ error: { code: "x", message: "no" } }) };
+    };
+    Object.defineProperty(globalThis, "fetch", { value: hostStub, configurable: true, writable: true });
+    await render(
+      mounted,
+      <QueryClientProvider client={qc()}>
+        <ServerForm initial={blankForm({ transport: "stdio", command: "npx" })} submitLabel="Create server" pending={false} onSubmit={() => {}} />
+      </QueryClientProvider>,
+    );
+    expect(await waitFor(() => byTestId("server-form-command-status") !== null)).toBe(true);
+    const line = byTestId("server-form-command-status");
+    expect(line?.getAttribute("data-tone")).toBe("ok");
+    expect(line?.textContent).toContain("found on host PATH");
+  });
+
+  test("failed probe hides the line and never shows raw error text", async () => {
+    const { ServerForm, blankForm } = await import("../pages/views/ServerForm.tsx");
+    const failStub = async (input: unknown, _init?: RequestInit) => {
+      const url = typeof input === "string" ? input : "";
+      if (url.startsWith("/api/mcp-servers/command-status")) {
+        throw new Error("network exploded: SECRET-DETAIL");
+      }
+      if (url.startsWith("/api/catalog")) {
+        return { status: 200, ok: true, text: async () => JSON.stringify([]) };
+      }
+      return { status: 404, ok: false, text: async () => JSON.stringify({ error: { code: "x", message: "no" } }) };
+    };
+    Object.defineProperty(globalThis, "fetch", { value: failStub, configurable: true, writable: true });
+    await render(
+      mounted,
+      <QueryClientProvider client={qc()}>
+        <ServerForm initial={blankForm({ transport: "stdio", command: "npx" })} submitLabel="Create server" pending={false} onSubmit={() => {}} />
+      </QueryClientProvider>,
+    );
+    await settle(600);
+    expect(byTestId("server-form-command-status")).toBeNull();
+    expect(document.body.textContent).not.toContain("SECRET-DETAIL");
+  });
+});

@@ -1492,3 +1492,58 @@ async fn transient_failure_logs_raw_detail_to_tracing() {
         logged()
     );
 }
+
+struct TransientFetchFail;
+
+#[async_trait::async_trait]
+impl fmcp_mcp::connect::runtime::Fetcher for TransientFetchFail {
+    async fn fetch(
+        &self,
+        _url: &str,
+        _hosts: &[&str],
+        _max_bytes: u64,
+        _timeout: Duration,
+    ) -> Result<Vec<u8>, fmcp_mcp::connect::runtime::FetchError> {
+        Err(fmcp_mcp::connect::runtime::FetchError::transient(
+            "simulated network failure",
+        ))
+    }
+}
+
+#[tokio::test]
+async fn transient_runtime_fetch_backs_off_instead_of_parking() {
+    // A stdio record whose launcher needs a managed download, with a
+    // fetcher that fails transiently: the supervisor must back off as
+    // Reconnecting, never Failed-park. On hosts where the launcher is
+    // already on PATH (dev machines), resolution short-circuits to the
+    // host binary and the fetch never happens — the deterministic
+    // transient->Unavailable mapping is covered by the runtime unit
+    // test (`resolve_transient_fetch_maps_to_unavailable_not_config`).
+    // Either way the invariant under test holds: never Failed.
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = fmcp_mcp::connect::runtime::RuntimeService::for_test_enabled(dir.path())
+        .with_fetcher(Arc::new(TransientFetchFail));
+    let rec = stdio_record("npx");
+    let mgr =
+        UpstreamManager::new(MemRepo::with(rec.clone()), crypto(), oauth()).with_runtime(runtime);
+    let ct = CancellationToken::new();
+    mgr.start_all(ct).await;
+    let saw_retry_or_connected = wait_for(Duration::from_secs(10), || {
+        matches!(
+            mgr.status(&rec.id),
+            Some(
+                ServerStatus::Reconnecting { .. }
+                    | ServerStatus::Connected { .. }
+                    | ServerStatus::Connecting
+            )
+        )
+    })
+    .await;
+    assert!(saw_retry_or_connected, "status: {:?}", mgr.status(&rec.id));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !matches!(mgr.status(&rec.id), Some(ServerStatus::Failed { .. })),
+        "transient fetch must never park as Failed, got {:?}",
+        mgr.status(&rec.id)
+    );
+}

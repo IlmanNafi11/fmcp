@@ -654,3 +654,56 @@ async fn preview_probe_stdio_without_command_is_400() {
         assert_eq!(err["error"]["code"], "validation_error");
     }
 }
+
+#[tokio::test]
+async fn preview_probe_without_command_non_stdio_is_missing_no_command_given() {
+    let (_dir, router) = test_state().await;
+    let cookie = login(&router).await;
+    for body in [
+        json!({}),
+        json!({"transport": "streamable_http"}),
+        json!({"transport": "streamable_http", "command": "  "}),
+    ] {
+        let (status, resp) = req_json(
+            &router,
+            &cookie,
+            "POST",
+            "/api/mcp-servers/command-status",
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {resp}");
+        assert_eq!(resp["status"], "missing", "{resp}");
+        assert_eq!(resp["detail"], "no command given", "{resp}");
+    }
+}
+
+#[tokio::test]
+async fn list_view_carries_command_status_for_stdio_records() {
+    let (_dir, router) = test_state().await;
+    let cookie = login(&router).await;
+    let (status, _) = req_json(
+        &router,
+        &cookie,
+        "POST",
+        "/api/mcp-servers",
+        Some(json!({
+            "slug": "lists", "name": "Lists", "transport": "stdio",
+            "command": "fmcp-no-such-launcher-xyz", "enabled": false, "auth_mode": "none"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, list) = req_json(&router, &cookie, "GET", "/api/mcp-servers", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = list.as_array().expect("list array");
+    assert_eq!(rows.len(), 1, "{list}");
+    assert_eq!(rows[0]["command_status"], "missing", "{list}");
+    assert!(
+        rows[0]["command_detail"]
+            .as_str()
+            .unwrap()
+            .contains("fmcp-no-such-launcher-xyz"),
+        "LIST probe detail names the command: {list}"
+    );
+}
