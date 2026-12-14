@@ -26,8 +26,8 @@
 //!
 //! Matrix (12 criterion groups):
 //! - mode (a) per-request scope resolution × {small, medium} ×
-//!   {list_cache_hit, list_cache_miss, call_allowed, call_denied,
-//!   scope_resolution}
+//!   {list_cache_hit, list_cache_miss, call_allowed, call_denied
+//!   (medium) / call_unknown (small), scope_resolution}
 //! - mode (b) initialize-time static scope × medium ×
 //!   {list_cache_hit, call_allowed} (differential pair isolating
 //!   middleware cost)
@@ -566,7 +566,12 @@ const MEDIUM_DENIED: &str = "__svc-3__get_u_0";
 /// VMCP view, which dedupes onto the same three slugs (40 + 40 + 40).
 const MEDIUM_EXPOSED: usize = 120;
 const SMALL_ALLOWED: &str = "__svc-small__echo";
-const SMALL_DENIED: &str = "__svc-small__nonexistent";
+// The small upstream serves exactly one tool (`echo`) under an `All`
+// grant, so no existing-but-denied probe exists at this scale: this
+// name measures the upstream-miss `-32601` path, NOT a grant denial
+// (the medium pair above is the grant-denied probe). Named
+// `call_unknown`, not `call_denied`, so the group label stays honest.
+const SMALL_UNKNOWN: &str = "__svc-small__nonexistent";
 
 fn inbound_e2e(c: &mut Criterion) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -714,7 +719,7 @@ fn inbound_e2e(c: &mut Criterion) {
         );
     });
 
-    group.bench_function("mode_a/small/call_denied", |b| {
+    group.bench_function("mode_a/small/call_unknown", |b| {
         let sid = runtime.block_on(handshake(&client, &small_fx.token, &mode_a_small_url));
         b.iter_batched(
             || (),
@@ -724,7 +729,7 @@ fn inbound_e2e(c: &mut Criterion) {
                         &client,
                         &small_fx.token,
                         &mode_a_small_url,
-                        &call_body(5, SMALL_DENIED, "bench"),
+                        &call_body(5, SMALL_UNKNOWN, "bench"),
                         Some(&sid),
                     )
                     .await;
@@ -732,7 +737,7 @@ fn inbound_e2e(c: &mut Criterion) {
                 });
                 assert!(
                     has_error_code(&datas, -32601),
-                    "denied is -32601: {datas:?}"
+                    "unknown tool is -32601: {datas:?}"
                 );
                 black_box(datas)
             },

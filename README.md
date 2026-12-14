@@ -106,6 +106,14 @@ iterations do not fit).
 | 2026-12-14 | `c54376a` | mode_b/medium/list_cache_hit | 42.516 ms |
 | 2026-12-14 | `c54376a` | mode_b/medium/call_allowed | 42.828 ms |
 
+Recorded-label correction (2026-12-14 ship review): the small pair's
+`mode_a/small/call_denied` row above measures the upstream-miss `-32601`
+path, not a grant denial — the small upstream serves only `echo` under an
+`All` grant, so no existing-but-denied tool exists at that scale. The
+bench source renames that group to `call_unknown`; the medium
+`call_denied` pair is the grant-denied probe (the tool exists upstream
+on an ungranted server). Recorded values are unchanged.
+
 Manual pass (informational, printed after the groups):
 `mode_a/medium list_cache_hit=45.549ms list_cache_miss=43.285ms
 scope_resolution=0.620ms`. Both loops time only the `tools/list` round trip —

@@ -52,6 +52,10 @@ const PROTO: &str = "2025-03-26";
 const ACCEPT: &str = "application/json, text/event-stream";
 // Exposed name escapes `_` → `_u_` (grants.rs `escape_name`).
 const MEDIUM_ALLOWED: &str = "__svc-0__get_u_0";
+/// Medium shape exposes 120 names (mirror of `inbound_e2e.rs`):
+/// svc-0/svc-1 fully plus svc-2 via its scoped `get_*` grant, deduped
+/// with the VMCP view. Pinned by the preflight assert in `main`.
+const MEDIUM_EXPOSED: usize = 120;
 
 // --- Helpers cloned from inbound_e2e.rs (keep in sync) ---
 
@@ -535,6 +539,24 @@ async fn main() {
     let fx = bench_fixture().await;
     let url = spawn_inbound_mode_a(&fx).await;
     let client = bench_client();
+
+    // Preflight (untimed): the medium seed must expose the full
+    // 120-name view before any level runs — a seed that lost the
+    // VMCP would otherwise measure a degenerate view green. This
+    // mirrors `inbound_e2e.rs`'s pre-flight pin.
+    let sid = match handshake(&client, &fx.token, &url).await {
+        Ok(sid) => sid,
+        Err(_) => panic!("concurrency preflight handshake failed"),
+    };
+    let (_, _, datas) = match post_rpc(&client, &fx.token, &url, &list_body(2), Some(&sid)).await {
+        Ok(triple) => triple,
+        Err(_) => panic!("concurrency preflight list failed"),
+    };
+    assert_eq!(
+        tool_names(&datas).len(),
+        MEDIUM_EXPOSED,
+        "concurrency preflight: medium seed must expose {MEDIUM_EXPOSED} names"
+    );
 
     for &level in &[10usize, 50, 100] {
         let deadline = Instant::now() + Duration::from_secs(secs);
