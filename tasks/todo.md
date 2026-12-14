@@ -79,21 +79,21 @@ Aturan yang berlaku: `CONSTRAINTS.md` tidak dilemahkan; tanpa suppression commen
 
   **Estimated scope:** M (4 files)
 
-- [ ] Task 4: Resolve sebelum spawn + environment child terkelola
+- [x] Task 4: Resolve sebelum spawn + environment child terkelola
 
   **Description:** Connector STDIO me-resolve command sebelum `Command::new` (path → host `PATH` → cache terkelola → fetch → `Config`), memetakan spawn yang gagal ke `Config`, dan menyiapkan environment child: prepend `bin/` runtime terkelola ke `PATH`, `HOME`/`TMPDIR` per-server untuk spawn terkelola saja, dengan record env tetap menang dan whitelist tidak berubah.
 
   **Acceptance criteria:**
-  - [ ] Command hasil resolusi host menjaga environment persis hari ini (tanpa per-server home, `PATH` apa adanya) — binary mode tidak berubah perilakunya
-  - [ ] Spawn terkelola: `PATH` diawali `bin/` runtime, `HOME`/`TMPDIR` menunjuk `stdio-homes/<server_id>/` (+ `tmp/` dibuat); record env tetap menang; `FMCP_SECRET_KEY` tidak pernah ada di env child
-  - [ ] Tidak pernah jatuh ke spawn nama bare setelah resolusi gagal; kegagalan resolusi/spawn → `UpstreamError::Config` dengan detail yang menyebut command
-  - [ ] `RuntimeService` dapat dijangkau dari semua jalur connect (`Connector::connect_with`, `stdio::connect_wrapped`, `connect_with_oauth`, `session`, `call_probe`), dengan `host_only()` sebagai default `UpstreamManager::new` agar test/bench tak pernah fetch
-  - [ ] `cargo test -p fmcp-mcp` hijau setelah call site di-thread (bench dan `tests/connect.rs` memakai `None`)
+  - [x] Command hasil resolusi host menjaga environment persis hari ini (tanpa per-server home, `PATH` apa adanya) — binary mode tidak berubah perilakunya
+  - [x] Spawn terkelola: `PATH` diawali `bin/` runtime, `HOME`/`TMPDIR` menunjuk `stdio-homes/<server_id>/` (+ `tmp/` dibuat); record env tetap menang; `FMCP_SECRET_KEY` tidak pernah ada di env child
+  - [x] Tidak pernah jatuh ke spawn nama bare setelah resolusi gagal; kegagalan resolusi/spawn → `UpstreamError::Config` dengan detail yang menyebut command
+  - [x] `RuntimeService` dapat dijangkau dari semua jalur connect (`Connector::connect_with`, `stdio::connect_wrapped`, `connect_with_oauth`, `session`, `call_probe`), dengan `host_only()` sebagai default `UpstreamManager::new` agar test/bench tak pernah fetch
+  - [x] `cargo test -p fmcp-mcp` hijau setelah call site di-thread (bench dan `tests/connect.rs` memakai `None`)
 
   **Verification:**
-  - [ ] Test lulus: `cargo test -p fmcp-mcp connect::stdio`
-  - [ ] Suite paket: `cargo test -p fmcp-mcp`
-  - [ ] Build sukses: `cargo build --workspace --all-targets`
+  - [x] Test lulus: `cargo test -p fmcp-mcp connect::stdio`
+  - [x] Suite paket: `cargo test -p fmcp-mcp`
+  - [x] Build sukses: `cargo build --workspace --all-targets`
 
   **Dependencies:** Task 1, Task 2, Task 3
 

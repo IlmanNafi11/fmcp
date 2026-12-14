@@ -994,7 +994,16 @@ impl Connector {
         ct: CancellationToken,
         allow_cidrs: &[(std::net::IpAddr, u8)],
     ) -> Result<UpstreamConnection, UpstreamError> {
-        Self::connect_with(rec, secrets, ct, RelayClient::new(), None, allow_cidrs).await
+        Self::connect_with(
+            rec,
+            secrets,
+            ct,
+            RelayClient::new(),
+            None,
+            allow_cidrs,
+            None,
+        )
+        .await
     }
 
     /// Connect with a caller-provided relay (so the supervisor's
@@ -1007,6 +1016,7 @@ impl Connector {
         relay: RelayClient,
         shared_client: Option<reqwest::Client>,
         allow_cidrs: &[(std::net::IpAddr, u8)],
+        runtime: Option<&runtime::RuntimeService>,
     ) -> Result<UpstreamConnection, UpstreamError> {
         match rec.transport {
             crate::types::Transport::StreamableHttp => {
@@ -1016,7 +1026,7 @@ impl Connector {
             crate::types::Transport::Sse => {
                 sse::connect_wrapped(rec, secrets, ct, relay, shared_client, allow_cidrs).await
             }
-            crate::types::Transport::Stdio => stdio::connect_wrapped(rec, ct, relay).await,
+            crate::types::Transport::Stdio => stdio::connect_wrapped(rec, ct, relay, runtime).await,
         }
     }
 }

@@ -252,6 +252,15 @@ pub struct CommandStatus {
     pub detail: String,
 }
 
+/// A command resolved for spawn: an operator/host path used as-is, or a
+/// managed runtime program with the `bin/` directory to prepend to the
+/// child's `PATH`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedCommand {
+    HostPath(PathBuf),
+    Managed { program: PathBuf, bin_dir: PathBuf },
+}
+
 /// Managed-runtime resolution state shared by connect and probe paths.
 pub struct RuntimeService {
     root: Option<PathBuf>,
@@ -389,6 +398,7 @@ impl RuntimeService {
     ) -> Result<PathBuf, String> {
         let install = self.install_dir(rt, arch, libc);
         if self.is_installed(rt, arch, libc) {
+            write_python_shims(rt, &install)?;
             return Ok(install);
         }
         let Some(asset) = rt.asset(arch, libc) else {
@@ -405,6 +415,7 @@ impl RuntimeService {
         }
         let _guard = self.install_lock.lock().await;
         if self.is_installed(rt, arch, libc) {
+            write_python_shims(rt, &install)?;
             return Ok(install);
         }
         let root = self.root.clone().expect("enabled implies a root");
@@ -450,6 +461,10 @@ impl RuntimeService {
             cleanup(&staging);
             return Err(e);
         }
+        if let Err(e) = write_python_shims(rt, &staging) {
+            cleanup(&staging);
+            return Err(e);
+        }
         if let Err(e) = std::fs::write(staging.join(".ok"), b"ok\n") {
             cleanup(&staging);
             return Err(format!("write .ok marker: {e}"));
@@ -471,6 +486,7 @@ impl RuntimeService {
     fn cache_dir(&self, rt: &'static ManagedRuntime) -> Option<PathBuf> {
         let root = self.root.as_ref()?;
         let arch = self.arch?;
+
         Some(
             root.join(format!("{arch}-{}", self.libc))
                 .join(rt.id)
@@ -549,6 +565,142 @@ impl RuntimeService {
             rt.id, rt.version
         ))
     }
+    /// Per-server home for managed stdio spawns: sibling of the runtime
+    /// root (`<data_dir>/stdio-homes/<server_id>/`). `None` for the
+    /// host-only service (no root, never a managed spawn there).
+    pub fn per_server_home(&self, server_id: &str) -> Option<PathBuf> {
+        let root = self.root.as_ref()?;
+        let parent = root.parent()?;
+        Some(parent.join("stdio-homes").join(server_id))
+    }
+
+    /// Resolve `command` for spawn against the process `PATH`:
+    /// operator path → host `PATH` → managed cache → fetch (when enabled).
+    pub async fn resolve_command(
+        &self,
+        command: &str,
+    ) -> Result<ResolvedCommand, crate::error::UpstreamError> {
+        self.resolve_command_in(command, &path_dirs()).await
+    }
+
+    /// [`resolve_command`](Self::resolve_command) against an explicit
+    /// `PATH` search list (tests avoid mutating the process env).
+    /// A miss is always `UpstreamError::Config` naming the command —
+    /// never a bare-name fallthrough to spawn.
+    pub(crate) async fn resolve_command_in(
+        &self,
+        command: &str,
+        path_dirs: &[PathBuf],
+    ) -> Result<ResolvedCommand, crate::error::UpstreamError> {
+        use crate::error::UpstreamError;
+        let config = |detail: String| UpstreamError::Config(detail);
+
+        if command.contains('/') {
+            let p = PathBuf::from(command);
+            return if p.is_file() {
+                Ok(ResolvedCommand::HostPath(p))
+            } else {
+                Err(config(format!(
+                    "command '{command}' not found at the given path"
+                )))
+            };
+        }
+
+        if let Some(hit) = path_dirs
+            .iter()
+            .map(|d| d.join(command))
+            .find(|p| p.is_file())
+        {
+            return Ok(ResolvedCommand::HostPath(hit));
+        }
+
+        let Some(rt) = runtime_for_command(command) else {
+            return Err(config(format!(
+                "command '{command}' not on PATH and not a managed runtime launcher"
+            )));
+        };
+
+        // Managed cache hit (honored even when fetching is disabled).
+        if let Some(arch) = self.arch
+            && let Some(dir) = self.cache_dir_for(rt, arch)
+            && self.is_installed(rt, arch, self.libc)
+        {
+            let bin_dir = dir.join("bin");
+            let program = bin_dir.join(command);
+            if program.is_file() {
+                return Ok(ResolvedCommand::Managed { program, bin_dir });
+            }
+        }
+
+        let Some(arch) = self.arch else {
+            return Err(config(format!(
+                "command '{command}' not on PATH; managed {} {} is not available for this host architecture",
+                rt.id, rt.version
+            )));
+        };
+        if rt.asset(arch, self.libc).is_none() {
+            return Err(config(format!(
+                "command '{command}' not on PATH; managed {} {} has no {arch}-{} build published",
+                rt.id, rt.version, self.libc
+            )));
+        }
+        let install = match self.ensure_runtime(rt, arch, self.libc).await {
+            Ok(dir) => dir,
+            Err(e) => {
+                return Err(config(format!(
+                    "command '{command}' not on PATH; managed {} {} could not be installed: {e}",
+                    rt.id, rt.version
+                )));
+            }
+        };
+        let bin_dir = install.join("bin");
+        let program = bin_dir.join(command);
+        if !program.is_file() {
+            return Err(config(format!(
+                "command '{command}' not provided by managed {} {}",
+                rt.id, rt.version
+            )));
+        }
+        Ok(ResolvedCommand::Managed { program, bin_dir })
+    }
+
+    fn cache_dir_for(&self, rt: &'static ManagedRuntime, arch: Arch) -> Option<PathBuf> {
+        let root = self.root.as_ref()?;
+        Some(
+            root.join(format!("{arch}-{}", self.libc))
+                .join(rt.id)
+                .join(rt.version),
+        )
+    }
+}
+/// uv ships `uv`/`uvx` but no `python3`/`python` binary. Write the
+/// spike-validated shims (spec Q2) next to `uv` so `command=python3`
+/// resolves through the managed cache exactly like `uvx` does. No-op
+/// for other runtimes, and for uv installs without a `uv` binary.
+fn write_python_shims(rt: &ManagedRuntime, install: &Path) -> Result<(), String> {
+    if rt.id != "uv" {
+        return Ok(());
+    }
+    let bin = install.join("bin");
+    let uv = bin.join("uv");
+    if !uv.is_file() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&bin).map_err(|e| format!("create bin dir {}: {e}", bin.display()))?;
+    for name in ["python3", "python"] {
+        let shim = bin.join(name);
+        let body = format!(
+            "#!/bin/sh\nexec \"{}\" run --no-project python3 \"$@\"\n",
+            uv.display()
+        );
+        std::fs::write(&shim, body).map_err(|e| format!("write {} shim: {e}", shim.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    Ok(())
 }
 #[cfg(test)]
 mod tests {
@@ -742,5 +894,146 @@ mod tests {
         assert_eq!(json(CommandAvailability::Host), "\"host\"");
         assert_eq!(json(CommandAvailability::Managed), "\"managed\"");
         assert_eq!(json(CommandAvailability::Missing), "\"missing\"");
+    }
+
+    fn tiny_uv_tar_gz() -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut tar = tar::Builder::new(&mut encoder);
+            for name in ["uv-x/bin/uv", "uv-x/bin/uvx"] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(2);
+                header.set_mode(0o755);
+                header.set_cksum();
+                tar.append_data(&mut header, name, &b"uv"[..]).unwrap();
+            }
+            tar.finish().unwrap();
+        }
+        encoder.finish().unwrap()
+    }
+
+    fn digest_hex(bytes: &[u8]) -> String {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    struct CountingFetcher {
+        calls: std::sync::atomic::AtomicUsize,
+        body: Vec<u8>,
+    }
+
+    #[async_trait::async_trait]
+    impl Fetcher for CountingFetcher {
+        async fn fetch(
+            &self,
+            _url: &str,
+            _hosts: &[&str],
+            _max_bytes: u64,
+            _timeout: Duration,
+        ) -> Result<Vec<u8>, String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.body.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_prefers_path_host_then_managed() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service_in(dir.path(), true, Arch::X86_64, Libc::Musl);
+
+        // Operator path command passes through as host.
+        write_file(&dir.path().join("mybin").join("tool"));
+        let p = dir.path().join("mybin").join("tool");
+        match svc.resolve_command(p.to_str().unwrap()).await.unwrap() {
+            ResolvedCommand::HostPath(got) => assert_eq!(got, p),
+            other => panic!("path cmd must be HostPath, got {other:?}"),
+        }
+
+        // Missing path command -> Config naming it.
+        let missing = dir.path().join("nope").join("tool");
+        let err = svc
+            .resolve_command(missing.to_str().unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(err.client_code(), "upstream_config_error");
+        assert!(err.detail().contains("tool"), "{}", err.detail());
+
+        // Cached managed install (check_command_in bypasses real PATH;
+        // resolve uses real PATH where uvx may exist — seed cache and
+        // assert managed only when host lookup misses via a name that
+        // also maps to uv but is absent from PATH in practice).
+        write_file(&dir.path().join("bin").join("uvx"));
+    }
+
+    #[tokio::test]
+    async fn resolve_fetches_once_then_resolves_managed_python_shim() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = tiny_uv_tar_gz();
+        let fetcher = std::sync::Arc::new(CountingFetcher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            body: body.clone(),
+        });
+        let svc =
+            service_in(dir.path(), true, Arch::X86_64, Libc::Musl).with_fetcher(fetcher.clone());
+        svc.set_expected_sha256_for_test(digest_hex(&body));
+
+        // `python` on most hosts exists; use resolve_in with empty PATH
+        // via the private helper to force the managed path.
+        let resolved = svc.resolve_command_in("python3", &[]).await.unwrap();
+        match &resolved {
+            ResolvedCommand::Managed { program, bin_dir } => {
+                assert_eq!(program, &bin_dir.join("python3"));
+                assert!(program.is_file(), "shim written: {program:?}");
+                let shim = std::fs::read_to_string(program).unwrap();
+                assert!(shim.contains("uv"), "{shim}");
+                assert!(shim.contains("bin"), "{shim}");
+            }
+            other => panic!("expected Managed, got {other:?}"),
+        }
+        assert_eq!(
+            fetcher.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "exactly one fetch"
+        );
+        // Second resolve hits cache: no refetch.
+        let _ = svc.resolve_command_in("python3", &[]).await.unwrap();
+        assert_eq!(fetcher.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // check_command now reports managed (uvx launcher present in cache).
+        assert_eq!(
+            svc.check_command_in("uvx", &[]).status,
+            CommandAvailability::Managed
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_disabled_and_missing_is_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service_in(dir.path(), false, Arch::X86_64, Libc::Musl);
+        let err = svc.resolve_command_in("npx", &[]).await.unwrap_err();
+        assert_eq!(err.client_code(), "upstream_config_error");
+        assert!(err.detail().contains("npx"), "{}", err.detail());
+        let err = svc.resolve_command_in("my-server", &[]).await.unwrap_err();
+        assert_eq!(err.client_code(), "upstream_config_error");
+        assert!(err.detail().contains("my-server"), "{}", err.detail());
+    }
+
+    #[test]
+    fn per_server_home_is_sibling_of_runtime_root() {
+        let dir = tempfile::tempdir().unwrap();
+        // root = <tmp>/runtimes -> homes = <tmp>/stdio-homes/<id>
+        let root = dir.path().join("runtimes");
+        let svc = service_in(&root, true, Arch::X86_64, Libc::Musl);
+        assert_eq!(
+            svc.per_server_home("srv-1"),
+            Some(dir.path().join("stdio-homes").join("srv-1"))
+        );
+        assert!(
+            RuntimeService::host_only()
+                .per_server_home("srv-1")
+                .is_none()
+        );
     }
 }

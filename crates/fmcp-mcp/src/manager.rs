@@ -158,6 +158,9 @@ pub struct UpstreamManager<R: ServerRepo> {
     /// manager builds so DNS names resolving to private addresses are
     /// refused at dial time, not just at registration time.
     upstream_allow_cidrs: Vec<(std::net::IpAddr, u8)>,
+    /// Managed STDIO runtime service; `host_only()` by default so
+    /// tests/benches never download. `Arc` so supervisor tasks share it.
+    runtime: Arc<crate::connect::runtime::RuntimeService>,
 }
 
 fn now_rfc3339() -> String {
@@ -182,6 +185,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
             event_sink: Arc::new(NoopSink),
             health_interval: DEFAULT_HEALTH_INTERVAL,
             upstream_allow_cidrs: Vec::new(),
+            runtime: Arc::new(crate::connect::runtime::RuntimeService::host_only()),
             view_stamps: std::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -266,6 +270,18 @@ impl<R: ServerRepo> UpstreamManager<R> {
     pub fn with_health_interval(mut self, interval: Duration) -> Self {
         self.health_interval = interval;
         self
+    }
+
+    /// Install the managed STDIO runtime service. Must be called before
+    /// `start_all`/`session`; supervisors spawned earlier keep the old one.
+    pub fn with_runtime(mut self, rt: crate::connect::runtime::RuntimeService) -> Self {
+        self.runtime = Arc::new(rt);
+        self
+    }
+
+    /// The manager's managed-runtime service (probe path, Task 6).
+    pub fn runtime(&self) -> &crate::connect::runtime::RuntimeService {
+        &self.runtime
     }
 
     /// Pooled client carrying this record's static auth headers (api key +
@@ -415,6 +431,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
                 event_sink: self.event_sink.clone(),
                 health_interval: self.health_interval,
                 upstream_allow_cidrs: self.upstream_allow_cidrs.clone(),
+                runtime: self.runtime.clone(),
             },
             supervisor_ct.clone(),
         ));
@@ -612,15 +629,16 @@ impl<R: ServerRepo> UpstreamManager<R> {
         // with): `deregister_session`/`close_sessions` cancelling it
         // now really tears the session down.
         let session_ct = CancellationToken::new();
-        let conn = connect_with_oauth(
-            &rec,
-            &secrets,
-            &self.oauth,
+        let conn = connect_with_oauth(ConnectOauthArgs {
+            rec: &rec,
+            secrets: &secrets,
+            oauth: &self.oauth,
             relay,
-            client,
-            &self.upstream_allow_cidrs,
-            session_ct.clone(),
-        )
+            shared_client: client,
+            allow_cidrs: &self.upstream_allow_cidrs,
+            ct: session_ct.clone(),
+            runtime: Some(&self.runtime),
+        })
         .await?;
         lock_recover(&self.sessions)
             .entry(server_id.to_string())
@@ -645,16 +663,18 @@ impl<R: ServerRepo> UpstreamManager<R> {
             .secrets(&rec)
             .await
             .map_err(|e| UpstreamError::Config(e.to_string()))?;
-        let conn = connect_with_oauth(
-            &rec,
-            &secrets,
-            &self.oauth,
-            RelayClient::new(),
-            self.client_for_static(&rec, &secrets)
+        let conn = connect_with_oauth(ConnectOauthArgs {
+            rec: &rec,
+            secrets: &secrets,
+            oauth: &self.oauth,
+            relay: RelayClient::new(),
+            shared_client: self
+                .client_for_static(&rec, &secrets)
                 .map_err(|e| UpstreamError::Config(e.to_string()))?,
-            &self.upstream_allow_cidrs,
-            CancellationToken::new(),
-        )
+            allow_cidrs: &self.upstream_allow_cidrs,
+            ct: CancellationToken::new(),
+            runtime: Some(&self.runtime),
+        })
         .await?;
         let outcome = tokio::time::timeout(Duration::from_millis(450), conn.call_tool(tool, args))
             .await
@@ -708,15 +728,30 @@ fn upstream_of(e: FmcpError) -> UpstreamError {
 /// `apply_change` teardown could not reach the connection — child
 /// processes and transports leaked past every reconnect, piling up
 /// until the host OOM-killed the whole FMCP process.
-async fn connect_with_oauth(
-    rec: &McpServerRecord,
-    secrets: &AuthSecrets,
-    oauth: &OAuthFlow,
+struct ConnectOauthArgs<'a> {
+    rec: &'a McpServerRecord,
+    secrets: &'a AuthSecrets,
+    oauth: &'a OAuthFlow,
     relay: RelayClient,
     shared_client: reqwest::Client,
-    allow_cidrs: &[(std::net::IpAddr, u8)],
+    allow_cidrs: &'a [(std::net::IpAddr, u8)],
     ct: CancellationToken,
+    runtime: Option<&'a crate::connect::runtime::RuntimeService>,
+}
+
+async fn connect_with_oauth(
+    args: ConnectOauthArgs<'_>,
 ) -> Result<UpstreamConnection, UpstreamError> {
+    let ConnectOauthArgs {
+        rec,
+        secrets,
+        oauth,
+        relay,
+        shared_client,
+        allow_cidrs,
+        ct,
+        runtime,
+    } = args;
     match rec.auth_mode {
         crate::types::AuthMode::OAuth2ClientCredentials | crate::types::AuthMode::OAuth2Code => {
             // OAuth records must NOT reuse the shared pooled client: it
@@ -742,6 +777,7 @@ async fn connect_with_oauth(
                 relay.clone(),
                 None,
                 allow_cidrs,
+                runtime,
             )
             .await
             {
@@ -761,6 +797,7 @@ async fn connect_with_oauth(
                         relay,
                         None,
                         allow_cidrs,
+                        runtime,
                     )
                     .await
                 }
@@ -768,7 +805,16 @@ async fn connect_with_oauth(
             }
         }
         _ => {
-            Connector::connect_with(rec, secrets, ct, relay, Some(shared_client), allow_cidrs).await
+            Connector::connect_with(
+                rec,
+                secrets,
+                ct,
+                relay,
+                Some(shared_client),
+                allow_cidrs,
+                runtime,
+            )
+            .await
         }
     }
 }
@@ -829,6 +875,7 @@ struct SupervisorArgs {
     event_sink: Arc<dyn EventSink>,
     health_interval: Duration,
     upstream_allow_cidrs: Vec<(std::net::IpAddr, u8)>,
+    runtime: Arc<crate::connect::runtime::RuntimeService>,
 }
 
 async fn supervisor_loop(
@@ -849,6 +896,7 @@ async fn supervisor_loop(
         event_sink,
         health_interval,
         upstream_allow_cidrs,
+        runtime,
     } = args;
     let backoff = Backoff::default_policy();
     let mut attempt: u32 = 0;
@@ -858,15 +906,16 @@ async fn supervisor_loop(
             return;
         }
         status_tx.send_replace(ServerStatus::Connecting);
-        let conn = match connect_with_oauth(
-            &rec,
-            &secrets,
-            &oauth,
-            layer1_relay(&refresh_tx),
-            http.clone(),
-            &upstream_allow_cidrs,
-            ct.child_token(),
-        )
+        let conn = match connect_with_oauth(ConnectOauthArgs {
+            rec: &rec,
+            secrets: &secrets,
+            oauth: &oauth,
+            relay: layer1_relay(&refresh_tx),
+            shared_client: http.clone(),
+            allow_cidrs: &upstream_allow_cidrs,
+            ct: ct.child_token(),
+            runtime: Some(&runtime),
+        })
         .await
         {
             Ok(c) => c,

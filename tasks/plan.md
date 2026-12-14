@@ -60,7 +60,7 @@ graph TD
 ### Phase 2: Core Runtime
 
 - [x] Task 3: Download + verifikasi + ekstraksi + install atomik — DONE
-- [ ] Task 4: Resolve sebelum spawn + environment child terkelola
+- [x] Task 4: Resolve sebelum spawn + environment child terkelola — DONE
 - [ ] Task 5: Park kegagalan `Config`; raw detail hanya ke tracing
 
 ### Checkpoint: Core Runtime
