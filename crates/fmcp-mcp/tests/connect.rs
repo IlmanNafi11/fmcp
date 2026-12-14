@@ -217,7 +217,13 @@ async fn stdio_child_death_is_unavailable() {
     let rec = McpServerRecord {
         transport: Transport::Stdio,
         url: None,
-        command: Some(env!("CARGO_BIN_EXE_fmcp-test-echo-mcp").into()),
+        // Runtime lookup, not `env!`: Cargo does not define compile-time
+        // `CARGO_BIN_EXE_*` for a bin gated by `required-features`, even
+        // though this crate's dev-dependency enables `test-fixtures`.
+        command: Some(
+            std::env::var("CARGO_BIN_EXE_fmcp-test-echo-mcp")
+                .expect("echo fixture binary built via test-fixtures dev-dependency"),
+        ),
         ..record(Transport::Stdio, String::new())
     };
     let conn = Connector::connect(&rec, &AuthSecrets::default(), CancellationToken::new(), &[])

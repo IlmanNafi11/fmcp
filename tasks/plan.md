@@ -55,7 +55,7 @@ graph TD
 
 ### Checkpoint: Foundation
 
-- [ ] Test T1 + T2 hijau; build bersih; katalog ter-pin persis spec (termasuk tidak adanya entri arm64-musl Node)
+- [x] Test T1 + T2 hijau; build bersih; katalog ter-pin persis spec (termasuk tidak adanya entri arm64-musl Node)
 
 ### Phase 2: Core Runtime
 
@@ -65,17 +65,17 @@ graph TD
 
 ### Checkpoint: Core Runtime
 
-- [ ] `cargo deny check` hijau; concurrent first-connect = 1 download; host-resolved STDIO tidak berubah; command hilang parkir sebagai `failed` dan bangun via `ReconnectNow`
+- [x] `cargo deny check` hijau; concurrent first-connect = 1 download; host-resolved STDIO tidak berubah; command hilang parkir sebagai `failed` dan bangun via `ReconnectNow`
 - [x] Review dengan human sebelum Phase 3 — APPROVED 2026-12-14
 
 ### Phase 3: Exposure (API + UI)
 
-- [ ] Task 6: Wiring `RuntimeService` + field `command_status` + endpoint preview
+- [x] Task 6: Wiring `RuntimeService` + field `command_status` + endpoint preview — DONE
 - [x] Task 7: UI status line form + alasan baris terparkir — DONE
 
 ### Checkpoint: Exposure
 
-- [ ] `cargo test --workspace` hijau; UI test + build hijau; probe terbukti tidak pernah memanggil fetcher
+- [x] `cargo test --workspace` hijau; UI test + build hijau; probe terbukti tidak pernah memanggil fetcher
 
 ### Phase 4: Polish & Proof
 
@@ -84,8 +84,8 @@ graph TD
 
 ### Checkpoint: Complete
 
-- [ ] Semua acceptance T1–T9 terpenuhi; T1 tetap `[x]`
-- [ ] Docker smoke: STDIO nyata `connected` + tools terdaftar; kasus negatif parkir dengan alasan, tanpa WARN-loop
+- [x] Semua acceptance T1–T9 terpenuhi; T1 tetap `[x]`
+- [x] Docker smoke: STDIO nyata `connected` + tools terdaftar; kasus negatif parkir dengan alasan, tanpa WARN-loop
 - [x] Review dengan human sebelum merge — APPROVED 2026-12-14; tanpa push/merge tanpa izin eksplisit terpisah
 
 Detail per task (acceptance criteria, verification, dependencies, files, scope) ada di `tasks/todo.md`.

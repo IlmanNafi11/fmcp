@@ -50,8 +50,8 @@ Aturan yang berlaku: `CONSTRAINTS.md` tidak dilemahkan; tanpa suppression commen
 
 ### Checkpoint: Foundation
 
-- [ ] Test T1 dan T2 hijau; build bersih
-- [ ] Katalog ter-pin persis spec, termasuk tidak adanya entri arm64-musl Node dan tidak adanya deno
+- [x] Test T1 dan T2 hijau; build bersih
+- [x] Katalog ter-pin persis spec, termasuk tidak adanya entri arm64-musl Node dan tidak adanya deno
 - [x] Review dengan human sebelum Phase 2 — APPROVED 2026-12-14
 
 ## Phase 2: Core Runtime
@@ -125,9 +125,9 @@ Aturan yang berlaku: `CONSTRAINTS.md` tidak dilemahkan; tanpa suppression commen
 
 ### Checkpoint: Core Runtime
 
-- [ ] `cargo deny check` hijau dengan dependensi baru
-- [ ] Concurrent first-connect terbukti satu download; checksum mismatch & traversal ditolak
-- [ ] Host-resolved STDIO tidak berubah; command hilang parkir sebagai `failed` dan bangun via `ReconnectNow`
+- [x] `cargo deny check` hijau dengan dependensi baru
+- [x] Concurrent first-connect terbukti satu download; checksum mismatch & traversal ditolak
+- [x] Host-resolved STDIO tidak berubah; command hilang parkir sebagai `failed` dan bangun via `ReconnectNow`
 - [x] Review dengan human sebelum Phase 3 — APPROVED 2026-12-14
 
 ## Phase 3: Exposure (API + UI)
@@ -145,7 +145,7 @@ Aturan yang berlaku: `CONSTRAINTS.md` tidak dilemahkan; tanpa suppression commen
 
   **Verification:**
   - [x] Test lulus: `cargo test -p fmcp-server --test mcp_servers_routes` (12 passed; stdio vs http view, preview-never-downloads, create-stdio-tanpa-command tetap 400)
-  - [x] Suite workspace: `cargo test --workspace` — semua target lulus kecuali `fmcp-mcp --test connect` yang gagal di baseline juga (`CARGO_BIN_EXE_fmcp-test-echo-mcp` tidak ter-set dengan cargo 1.99 + `required-features`; terverifikasi via stash, bukan regresi Task 6); `cargo build --workspace`, clippy `-D warnings`, fmt, `check-arch.sh` hijau
+  - [x] Suite workspace: `cargo test --workspace` hijau penuh setelah perbaikan `CARGO_BIN_EXE_fmcp-test-echo-mcp` (runtime lookup di `tests/connect.rs`); `cargo build --workspace`, clippy `-D warnings`, fmt, `check-arch.sh` hijau
 
   **Dependencies:** Task 2, Task 5
 
@@ -175,8 +175,8 @@ Aturan yang berlaku: `CONSTRAINTS.md` tidak dilemahkan; tanpa suppression commen
 
 ### Checkpoint: Exposure
 
-- [ ] `cargo test --workspace` hijau; UI test + build hijau
-- [ ] Probe terbukti tidak pernah memanggil fetcher; field HTTP/SSE tidak berubah
+- [x] `cargo test --workspace` hijau; UI test + build hijau
+- [x] Probe terbukti tidak pernah memanggil fetcher; field HTTP/SSE tidak berubah
 - [x] Review dengan human sebelum Phase 4 — APPROVED 2026-12-14
 
 ## Phase 4: Polish & Proof
@@ -228,6 +228,6 @@ Aturan yang berlaku: `CONSTRAINTS.md` tidak dilemahkan; tanpa suppression commen
 
 ### Checkpoint: Complete
 
-- [ ] Semua acceptance T1–T9 terpenuhi; T1 tetap `[x]`
-- [ ] Docker smoke hijau dan kasus negatif terbukti; perintah tercatat
+- [x] Semua acceptance T1–T9 terpenuhi; T1 tetap `[x]`
+- [x] Docker smoke hijau dan kasus negatif terbukti; perintah tercatat
 - [x] Review dengan human sebelum merge — APPROVED 2026-12-14; tanpa push/merge tanpa izin eksplisit terpisah
