@@ -159,8 +159,12 @@ pub struct UpstreamManager<R: ServerRepo> {
     /// refused at dial time, not just at registration time.
     upstream_allow_cidrs: Vec<(std::net::IpAddr, u8)>,
     /// Managed STDIO runtime service; `host_only()` by default so
-    /// tests/benches never download. `Arc` so supervisor tasks share it.
-    runtime: Arc<crate::connect::runtime::RuntimeService>,
+    /// tests/benches never download. Behind an RwLock so the state
+    /// builder can inject the Config-derived service into an
+    /// already-built manager (`set_runtime`) instead of silently
+    /// bypassing config for injected managers. Clone the Arc out
+    /// via `runtime_service()`; never hold the read lock across await.
+    runtime: std::sync::RwLock<Arc<crate::connect::runtime::RuntimeService>>,
 }
 
 fn now_rfc3339() -> String {
@@ -185,7 +189,9 @@ impl<R: ServerRepo> UpstreamManager<R> {
             event_sink: Arc::new(NoopSink),
             health_interval: DEFAULT_HEALTH_INTERVAL,
             upstream_allow_cidrs: Vec::new(),
-            runtime: Arc::new(crate::connect::runtime::RuntimeService::host_only()),
+            runtime: std::sync::RwLock::new(Arc::new(
+                crate::connect::runtime::RuntimeService::host_only(),
+            )),
             view_stamps: std::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -274,14 +280,31 @@ impl<R: ServerRepo> UpstreamManager<R> {
 
     /// Install the managed STDIO runtime service. Must be called before
     /// `start_all`/`session`; supervisors spawned earlier keep the old one.
-    pub fn with_runtime(mut self, rt: crate::connect::runtime::RuntimeService) -> Self {
-        self.runtime = Arc::new(rt);
+    pub fn with_runtime(self, rt: crate::connect::runtime::RuntimeService) -> Self {
+        self.set_runtime(rt);
         self
     }
 
+    /// Replace the managed STDIO runtime service in place. The state
+    /// builder calls this on an injected manager so Config-derived
+    /// runtime settings are never silently bypassed. Supervisors
+    /// already spawned keep the service they captured at spawn time.
+    pub fn set_runtime(&self, rt: crate::connect::runtime::RuntimeService) {
+        *self.runtime.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rt);
+    }
+
+    /// Clone out the current managed-runtime service (probe path,
+    /// Task 6). Never hold the read lock across an await point.
+    pub fn runtime_service(&self) -> Arc<crate::connect::runtime::RuntimeService> {
+        self.runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// The manager's managed-runtime service (probe path, Task 6).
-    pub fn runtime(&self) -> &crate::connect::runtime::RuntimeService {
-        &self.runtime
+    pub fn runtime(&self) -> Arc<crate::connect::runtime::RuntimeService> {
+        self.runtime_service()
     }
 
     /// Pooled client carrying this record's static auth headers (api key +
@@ -431,7 +454,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
                 event_sink: self.event_sink.clone(),
                 health_interval: self.health_interval,
                 upstream_allow_cidrs: self.upstream_allow_cidrs.clone(),
-                runtime: self.runtime.clone(),
+                runtime: self.runtime_service(),
             },
             supervisor_ct.clone(),
         ));
@@ -637,7 +660,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
             shared_client: client,
             allow_cidrs: &self.upstream_allow_cidrs,
             ct: session_ct.clone(),
-            runtime: Some(&self.runtime),
+            runtime: Some(&self.runtime_service()),
         })
         .await?;
         lock_recover(&self.sessions)
@@ -673,7 +696,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
                 .map_err(|e| UpstreamError::Config(e.to_string()))?,
             allow_cidrs: &self.upstream_allow_cidrs,
             ct: CancellationToken::new(),
-            runtime: Some(&self.runtime),
+            runtime: Some(&self.runtime_service()),
         })
         .await?;
         let outcome = tokio::time::timeout(Duration::from_millis(450), conn.call_tool(tool, args))

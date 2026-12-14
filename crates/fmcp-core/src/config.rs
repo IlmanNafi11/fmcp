@@ -156,7 +156,7 @@ impl Config {
             cfg.stdio_runtimes_enabled = file.stdio_runtimes_enabled.unwrap_or(true);
             cfg.stdio_runtime_dir = file.stdio_runtime_dir.clone();
             if let Some(dir) = &cfg.stdio_runtime_dir
-                && dir.as_os_str().is_empty()
+                && dir.to_str().is_some_and(|s| s.trim().is_empty())
             {
                 return Err(FmcpError::Config(
                     "stdio_runtime_dir must not be empty".into(),
@@ -269,13 +269,23 @@ fn parse_bool(value: &str) -> Result<bool, FmcpError> {
     }
 }
 
+/// Upper bound for a single runtime download: an absurd value would
+/// overflow the fetcher's deadline arithmetic and pin a supervisor.
+pub const MAX_STDIO_FETCH_TIMEOUT_SECS: u64 = 3600;
+
 /// A fetch timeout of zero would fail every download instantly; the file
-/// and env paths share this rejection so both fail the same way.
+/// and env paths share this rejection (and the upper bound) so both
+/// paths fail the same way.
 fn parse_positive_secs(secs: u64) -> Result<u64, FmcpError> {
     if secs == 0 {
         return Err(FmcpError::Config(
             "stdio_fetch_timeout_secs must be greater than 0".into(),
         ));
+    }
+    if secs > MAX_STDIO_FETCH_TIMEOUT_SECS {
+        return Err(FmcpError::Config(format!(
+            "stdio_fetch_timeout_secs must be at most {MAX_STDIO_FETCH_TIMEOUT_SECS}"
+        )));
     }
     Ok(secs)
 }

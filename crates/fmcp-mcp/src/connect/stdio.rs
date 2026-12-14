@@ -29,15 +29,18 @@ pub fn child_env_for(
         .cloned()
         .collect();
     // Managed defaults: prepend the runtime bin to PATH and isolate
-    // HOME/TMPDIR per server. record env below wins on conflict.
-    if let (Some(bin), Some(home)) = (managed_bin, per_server_home) {
-        let set = |out: &mut Vec<(String, String)>, k: &str, v: String| {
-            if let Some(slot) = out.iter_mut().find(|(ek, _)| ek == k) {
-                slot.1 = v;
-            } else {
-                out.push((k.to_string(), v));
-            }
-        };
+    // HOME/TMPDIR per server. The two are independent: a missing home
+    // (root-level runtime dir) must not silently drop the PATH prepend
+    // that lets managed siblings (npx -> node) find each other.
+    // record env below wins on conflict.
+    let set = |out: &mut Vec<(String, String)>, k: &str, v: String| {
+        if let Some(slot) = out.iter_mut().find(|(ek, _)| ek == k) {
+            slot.1 = v;
+        } else {
+            out.push((k.to_string(), v));
+        }
+    };
+    if let Some(bin) = managed_bin {
         let parent_path = out
             .iter()
             .find(|(k, _)| k == "PATH")
@@ -47,6 +50,8 @@ pub fn child_env_for(
             _ => bin.display().to_string(),
         };
         set(&mut out, "PATH", joined);
+    }
+    if let Some(home) = per_server_home {
         set(&mut out, "HOME", home.display().to_string());
         set(&mut out, "TMPDIR", home.join("tmp").display().to_string());
     }
@@ -95,7 +100,10 @@ pub async fn connect_wrapped(
     // Resolve BEFORE spawn; never fall through to spawning the bare
     // record command after a failed resolution.
     let resolved = match runtime {
-        Some(svc) => svc.resolve_command_scoped(command, Some(&rec.id)).await?,
+        Some(svc) => {
+            svc.resolve_command_scoped_ct(command, Some(&rec.id), ct.clone())
+                .await?
+        }
         None => resolve_host_only(command)?,
     };
 
@@ -112,7 +120,7 @@ pub async fn connect_wrapped(
             let home = svc.per_server_home(&rec.id);
             if let Some(home) = &home {
                 std::fs::create_dir_all(home.join("tmp")).map_err(|e| {
-                    UpstreamError::Config(format!("create stdio home {}: {e}", home.display()))
+                    UpstreamError::Unavailable(format!("create stdio home {}: {e}", home.display()))
                 })?;
             }
             child_env_for(Some(bin_dir), home.as_deref(), &parent, &rec.env)
@@ -123,7 +131,7 @@ pub async fn connect_wrapped(
     // TokioChildProcess::new installs piped stdin/stdout and inherited
     // stderr by default; no further wiring needed.
     let transport = TokioChildProcess::new(cmd)
-        .map_err(|e| UpstreamError::Config(format!("spawn {command}: {e}")))?;
+        .map_err(|e| UpstreamError::Unavailable(format!("spawn {command}: {e}")))?;
 
     match tokio::time::timeout(
         std::time::Duration::from_secs(10),

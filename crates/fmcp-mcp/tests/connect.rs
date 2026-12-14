@@ -626,3 +626,73 @@ async fn connector_fails_when_upstream_redirects() {
     );
     ct.cancel();
 }
+
+/// Managed spawn path end-to-end: a digest-verified cache seeded with
+/// the echo fixture as the `python` launcher (a uv-catalog launcher
+/// absent from typical host PATHs, so the Managed branch — not the
+/// host hit — resolves) must connect through `connect_wrapped`'s
+/// Managed branch (per-server home creation, env wiring, actual
+/// spawn) and answer tool calls. No network: the cache-hit resolve
+/// path never fetches. The host-arch catalog digest stands in for
+/// the marker (the fixture binary is not the real uv release, but
+/// the marker contract — 64-hex digest — is what the resolver checks).
+#[tokio::test]
+async fn managed_stdio_spawn_connects_and_calls_echo() {
+    use fmcp_mcp::connect::runtime::{RuntimeService, catalog, host_arch, host_libc};
+
+    let echo_bin = std::env::var("CARGO_BIN_EXE_fmcp-test-echo-mcp")
+        .expect("echo fixture binary built via test-fixtures dev-dependency");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("runtimes");
+    let svc = RuntimeService::for_test_enabled(&root);
+    let arch = host_arch().expect("test host has a catalog arch");
+    let libc = host_libc();
+    let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
+    let digest = rt
+        .asset(arch, libc)
+        .map(|a| a.sha256)
+        .expect("test host flavor has a uv asset");
+    let install = svc.install_dir(rt, arch, libc);
+    std::fs::create_dir_all(install.join("bin")).unwrap();
+    std::fs::copy(&echo_bin, install.join("bin").join("python")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(
+            install.join("bin").join("python"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    std::fs::write(install.join(".ok"), format!("{digest}\n")).unwrap();
+
+    let rec = McpServerRecord {
+        transport: Transport::Stdio,
+        url: None,
+        command: Some("python".into()),
+        ..record(Transport::Stdio, String::new())
+    };
+    let conn = Connector::connect_with(
+        &rec,
+        &AuthSecrets::default(),
+        CancellationToken::new(),
+        fmcp_mcp::connect::RelayClient::new(),
+        None,
+        &[],
+        Some(&svc),
+    )
+    .await
+    .expect("managed stdio connect");
+    let tools = conn.list_tools().await.expect("list tools");
+    assert!(tools.iter().any(|t| t.name == "echo"), "tools: {tools:?}");
+    let mut args = serde_json::Map::new();
+    args.insert("text".into(), serde_json::Value::String("hi".into()));
+    let out = conn.call_tool("echo", Some(args)).await.expect("call tool");
+    assert!(!out.is_error);
+    // Managed branch creates the per-server home before spawn.
+    let home = svc
+        .per_server_home(&rec.id)
+        .expect("managed service has per-server homes");
+    assert!(home.join("tmp").is_dir(), "stdio home created: {home:?}");
+    conn.close().await;
+}

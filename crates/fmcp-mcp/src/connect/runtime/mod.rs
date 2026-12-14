@@ -8,7 +8,7 @@
 
 pub mod fetch;
 
-pub use fetch::{FetchError, Fetcher, HttpFetcher, extract_archive};
+pub use fetch::{DisabledFetcher, FetchError, Fetcher, HttpFetcher, extract_archive};
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -370,6 +370,157 @@ fn sha256_hex_of(bytes: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// fsync a directory so a rename inside it is durable across power loss.
+fn sync_dir(dir: &Path) {
+    if let Ok(f) = std::fs::File::open(dir) {
+        let _ = f.sync_all();
+    }
+}
+
+/// Trash sibling for a swap: `<install>.old-<nonce>` as a sibling NAME
+/// suffix (never `with_extension`, which would mangle dotted versions
+/// like `0.13.15` into `0.13.old-…`).
+fn trash_path_for(install: &Path, nonce: &str) -> PathBuf {
+    let mut name = install
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    name.push_str(".old-");
+    name.push_str(nonce);
+    install.with_file_name(name)
+}
+
+/// Adopt or sweep a crash-orphaned install swap: a previous process may
+/// have died between `install -> <version>.old-<nonce>` and
+/// `staging -> install`, leaving no install and the good tree stranded
+/// in trash. When the install dir is missing and exactly one trash
+/// sibling exists, rename it back; otherwise remove stale trash dirs so
+/// they cannot accumulate. Best-effort: never fails the caller.
+fn recover_orphaned_swap(install: &Path) {
+    let Some(parent) = install.parent() else {
+        return;
+    };
+    let stem = install
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let mut trash: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&format!("{stem}.old-")))
+        })
+        .collect();
+    if trash.is_empty() {
+        return;
+    }
+    if !install.exists() && trash.len() == 1 {
+        let candidate = trash.pop().expect("len checked");
+        if std::fs::rename(&candidate, install).is_ok() {
+            sync_dir(parent);
+            return;
+        }
+    }
+    for p in trash {
+        let _ = std::fs::remove_dir_all(&p);
+    }
+}
+
+/// Tighten a directory to `0700` where the platform supports modes.
+fn restrict_dir_0700(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+}
+
+#[derive(Clone)]
+struct PendingInstall {
+    rt: &'static ManagedRuntime,
+    staging: PathBuf,
+    install: PathBuf,
+    expected: String,
+    format: ArchiveFormat,
+    trash_nonce: String,
+}
+
+fn finish_install(bytes: Vec<u8>, pending: PendingInstall) -> Result<usize, InstallError> {
+    let byte_len = bytes.len();
+    if let Err(e) = fetch::extract_archive(&bytes, pending.format, &pending.staging) {
+        return Err(InstallError::permanent(e));
+    }
+    drop(bytes);
+    if let Err(e) = normalize_layout(pending.rt, &pending.staging) {
+        return Err(InstallError::permanent(e));
+    }
+    if let Err(e) = write_python_shims(pending.rt, &pending.staging) {
+        return Err(InstallError::permanent(e));
+    }
+    if let Err(e) = std::fs::write(
+        pending.staging.join(".ok"),
+        format!("{}\n", pending.expected),
+    ) {
+        return Err(InstallError::permanent(format!("write .ok marker: {e}")));
+    }
+    sync_tree(&pending.staging);
+    let parent = pending
+        .install
+        .parent()
+        .expect("install parent")
+        .to_path_buf();
+    std::fs::create_dir_all(&parent)
+        .map_err(|e| InstallError::permanent(format!("create install dir: {e}")))?;
+    let trash = trash_path_for(&pending.install, &pending.trash_nonce);
+    let had_old = pending.install.exists();
+    if had_old {
+        let _ = std::fs::remove_dir_all(&trash);
+        std::fs::rename(&pending.install, &trash)
+            .map_err(|e| InstallError::permanent(format!("install swap aside: {e}")))?;
+    }
+    if let Err(e) = std::fs::rename(&pending.staging, &pending.install) {
+        if had_old {
+            let _ = std::fs::rename(&trash, &pending.install);
+        }
+        return Err(InstallError::permanent(format!("install swap in: {e}")));
+    }
+    // The swap-in must be durable before the old tree is dropped.
+    sync_dir(&parent);
+    if had_old {
+        let _ = std::fs::remove_dir_all(&trash);
+        sync_dir(&parent);
+    }
+    Ok(byte_len)
+}
+
+/// True when `path` is a regular file the process could exec: on unix
+/// an execute bit must be set, so a `0644` file probing as `Host`/
+/// `Managed` cannot later fail spawn and park. Non-unix falls back to
+/// regular-file existence (no mode bits to consult).
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        match std::fs::metadata(path) {
+            Ok(md) => md.is_file() && md.permissions().mode() & 0o111 != 0,
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
 impl RuntimeService {
     pub fn new(cfg: RuntimeConfig) -> Self {
         Self {
@@ -397,7 +548,7 @@ impl RuntimeService {
             fetch_timeout: Duration::from_secs(0),
             arch: host_arch(),
             libc: host_libc(),
-            fetcher: std::sync::Arc::new(HttpFetcher::new()),
+            fetcher: std::sync::Arc::new(DisabledFetcher),
             install_locks: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
@@ -442,15 +593,6 @@ impl RuntimeService {
     }
 
     pub fn with_event_sink(
-        mut self,
-        sink: std::sync::Arc<dyn fmcp_core::events::EventSink>,
-    ) -> Self {
-        self.event_sink = sink;
-        self
-    }
-
-    #[cfg(test)]
-    pub fn with_event_sink_for_test(
         mut self,
         sink: std::sync::Arc<dyn fmcp_core::events::EventSink>,
     ) -> Self {
@@ -508,38 +650,52 @@ impl RuntimeService {
     }
 
     fn is_installed(&self, rt: &'static ManagedRuntime, arch: Arch, libc: Libc) -> bool {
+        self.is_installed_for(rt, arch, libc, None)
+    }
+
+    /// Installed check, optionally pinned to one launcher the caller is
+    /// about to spawn. The `.ok` marker must carry the catalog digest
+    /// for this flavor: legacy `ok`/empty markers and digest mismatches
+    /// are NOT installed (no executable is trusted without verification),
+    /// so a tampered cache re-downloads instead of executing.
+    /// `for_test` overrides apply only when the catalog digest differs,
+    /// so test fixtures must write the digest of their fake archive
+    /// (see `expected_digest_for`).
+    fn is_installed_for(
+        &self,
+        rt: &'static ManagedRuntime,
+        arch: Arch,
+        libc: Libc,
+        launcher: Option<&str>,
+    ) -> bool {
         // No root (host-only service) means nothing can be installed: never
         // resolve relative paths against the process cwd.
         if self.root.is_none() {
             return false;
         }
         let dir = self.install_dir(rt, arch, libc);
-        let has_launcher = rt
-            .launchers
-            .iter()
-            .any(|l| dir.join("bin").join(l).is_file());
+        let has_launcher = match launcher {
+            Some(cmd) => is_executable_file(&dir.join("bin").join(cmd)),
+            None => rt
+                .launchers
+                .iter()
+                .any(|l| is_executable_file(&dir.join("bin").join(l))),
+        };
         if !has_launcher {
             return false;
         }
-        // `.ok` carries the archive SHA-256 that produced this install.
-        // A legacy `ok` file (pre-hardening caches) has no digest to
-        // compare against and is trusted as-is; a digest that names a
-        // different asset (tampered catalog/cache) is rejected and the
-        // runtime re-downloads. `for_test` overrides apply only when the
-        // catalog digest differs, so test fixtures must write the digest
-        // of their fake archive (see `expected_digest_for`).
         let marker = dir.join(".ok");
         let Ok(content) = std::fs::read_to_string(&marker) else {
             return false;
         };
         let trimmed = content.trim();
-        if trimmed == "ok" || trimmed.is_empty() {
-            return true;
+        if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
         }
         let expected = self.expected_digest_for(rt, arch, libc);
         match expected {
-            Some(exp) => !exp.is_empty() && trimmed == exp,
-            None => true,
+            Some(exp) => !exp.is_empty() && trimmed.eq_ignore_ascii_case(&exp),
+            None => false,
         }
     }
 
@@ -594,8 +750,28 @@ impl RuntimeService {
         libc: Libc,
         server_id: Option<&str>,
     ) -> Result<PathBuf, InstallError> {
+        self.ensure_runtime_scoped_ct(rt, arch, libc, server_id, None)
+            .await
+    }
+
+    /// [`ensure_runtime_scoped`] with cancellation: when `ct` fires,
+    /// the caller stops waiting immediately (the in-flight fetch task
+    /// is dropped; the per-runtime lock is released) instead of
+    /// blocking out the whole download timeout. A cancelled install
+    /// maps to `Transient` so the supervisor backs off and retries.
+    pub async fn ensure_runtime_scoped_ct(
+        &self,
+        rt: &'static ManagedRuntime,
+        arch: Arch,
+        libc: Libc,
+        server_id: Option<&str>,
+        ct: Option<tokio_util::sync::CancellationToken>,
+    ) -> Result<PathBuf, InstallError> {
         let label = format!("{}@{}", rt.id, rt.version);
-        match self.ensure_runtime_inner(rt, arch, libc, server_id).await {
+        match self
+            .ensure_runtime_inner(rt, arch, libc, server_id, ct)
+            .await
+        {
             Ok(p) => Ok(p),
             Err(e) => {
                 tracing::warn!(runtime = %label, server_id = ?server_id, detail = %e, "stdio runtime download failed");
@@ -616,8 +792,13 @@ impl RuntimeService {
         arch: Arch,
         libc: Libc,
         server_id: Option<&str>,
+        ct: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<PathBuf, InstallError> {
         let install = self.install_dir(rt, arch, libc);
+        // Adopt (or sweep) a tree stranded by a crashed earlier swap
+        // before any installed/disabled decision, so recovery works
+        // even with downloads disabled.
+        recover_orphaned_swap(&install);
         if self.is_installed(rt, arch, libc) {
             // Best-effort legacy shim backfill: skip when shims already
             // exist, tolerate a read-only pre-seeded cache on the hit path.
@@ -636,7 +817,24 @@ impl RuntimeService {
                 rt.id, rt.version
             )));
         }
-        let _guard = self.install_guard(rt, arch, libc).await;
+        if ct.as_ref().is_some_and(|t| t.is_cancelled()) {
+            return Err(InstallError::Transient("runtime install cancelled".into()));
+        }
+        let _guard = match &ct {
+            Some(token) => {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => {
+                        return Err(InstallError::Transient("runtime install cancelled".into()));
+                    }
+                    guard = self.install_guard(rt, arch, libc) => guard,
+                }
+            }
+            None => self.install_guard(rt, arch, libc).await,
+        };
+        // Adopt a tree stranded by a crashed earlier swap before
+        // deciding the cache is cold.
+        recover_orphaned_swap(&install);
         if self.is_installed(rt, arch, libc) {
             let _ = write_python_shims(rt, &install);
             return Ok(install);
@@ -650,30 +848,74 @@ impl RuntimeService {
         .await;
         let root = self.root.clone().expect("enabled implies a root");
         let flavor = root.join(format!("{arch}-{libc}"));
-        // Random suffix: two processes sharing a dir (against the
-        // single-writer rule) must not collide on a predictable name.
-        let nonce: u64 = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0)
-            ^ ((std::process::id() as u64) << 32);
-        let staging = flavor.join(format!(".staging-{}-{:x}", rt.id, nonce));
+        std::fs::create_dir_all(&flavor).map_err(|e| {
+            InstallError::permanent(format!("create flavor dir {}: {e}", flavor.display()))
+        })?;
+        restrict_dir_0700(&root);
+        restrict_dir_0700(&flavor);
+        // 128-bit random suffix + create_new: a pre-planted symlink or
+        // predictable name can never redirect staging writes.
+        use rand::RngCore as _;
+        let mut staging = PathBuf::new();
+        let mut trash_nonce = String::new();
+        let mut created = false;
+        for _ in 0..8 {
+            let mut raw = [0u8; 16];
+            rand::rng().fill_bytes(&mut raw);
+            let nonce: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+            let candidate = flavor.join(format!(".staging-{}-{nonce}", rt.id));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => {
+                    restrict_dir_0700(&candidate);
+                    staging = candidate;
+                    trash_nonce = nonce;
+                    created = true;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(InstallError::permanent(format!(
+                        "create staging dir {}: {e}",
+                        candidate.display()
+                    )));
+                }
+            }
+        }
+        if !created {
+            return Err(InstallError::permanent(
+                "create staging dir: name collisions exhausted",
+            ));
+        }
         let cleanup = |dir: &Path| {
             let _ = std::fs::remove_dir_all(dir);
         };
-        cleanup(&staging);
-        std::fs::create_dir_all(&staging).map_err(|e| {
-            InstallError::permanent(format!("create staging dir {}: {e}", staging.display()))
-        })?;
-        let fetched = self
-            .fetcher
-            .fetch(
-                asset.url,
-                asset.hosts,
-                fetch::MAX_ARCHIVE_BYTES,
-                self.fetch_timeout,
-            )
-            .await;
+        let fetched = match &ct {
+            Some(token) => {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => {
+                        cleanup(&staging);
+                        return Err(InstallError::Transient("runtime install cancelled".into()));
+                    }
+                    got = self.fetcher.fetch(
+                        asset.url,
+                        asset.hosts,
+                        fetch::MAX_ARCHIVE_BYTES,
+                        self.fetch_timeout,
+                    ) => got,
+                }
+            }
+            None => {
+                self.fetcher
+                    .fetch(
+                        asset.url,
+                        asset.hosts,
+                        fetch::MAX_ARCHIVE_BYTES,
+                        self.fetch_timeout,
+                    )
+                    .await
+            }
+        };
         let bytes = match fetched {
             Ok(bytes) => bytes,
             Err(FetchError::Transient(m)) => {
@@ -696,64 +938,30 @@ impl RuntimeService {
                 rt.id, rt.version
             )));
         }
-        if let Err(e) = fetch::extract_archive(&bytes, asset.format, &staging) {
-            cleanup(&staging);
-            return Err(InstallError::permanent(e));
-        }
-        if let Err(e) = normalize_layout(rt, &staging) {
-            cleanup(&staging);
-            return Err(InstallError::permanent(e));
-        }
-        if let Err(e) = write_python_shims(rt, &staging) {
-            cleanup(&staging);
-            return Err(InstallError::permanent(e));
-        }
-        // `.ok` carries the verified digest; legacy `ok` caches remain
-        // readable by `is_installed`.
-        if let Err(e) = std::fs::write(staging.join(".ok"), format!("{expected}\n")) {
-            cleanup(&staging);
-            return Err(InstallError::permanent(format!("write .ok marker: {e}")));
-        }
-        // Durability before the rename is visible: sync files + staging
-        // dir so a power loss cannot expose a torn `.ok` install.
-        sync_tree(&staging);
-        if let Err(e) = std::fs::create_dir_all(install.parent().expect("install parent")) {
-            cleanup(&staging);
-            return Err(InstallError::permanent(format!("create install dir: {e}")));
-        }
-        // Swap via a trash rename so a crash mid-swap never leaves the
-        // version dir half-deleted: rename old aside, rename staging in,
-        // then drop the old tree.
-        let trash = install.with_extension(format!("old-{:x}", nonce));
-        let _ = std::fs::remove_dir_all(&trash);
-        let had_old = install.exists();
-        if had_old && let Err(e) = std::fs::rename(&install, &trash) {
-            cleanup(&staging);
-            return Err(InstallError::permanent(format!(
-                "install {} {}: {e}",
-                rt.id, rt.version
-            )));
-        }
-        if let Err(e) = std::fs::rename(&staging, &install) {
-            if had_old {
-                let _ = std::fs::rename(&trash, &install);
-            }
-            cleanup(&staging);
-            return Err(InstallError::permanent(format!(
-                "install {} {}: {e}",
-                rt.id, rt.version
-            )));
-        }
-        if had_old {
-            let _ = std::fs::remove_dir_all(&trash);
-        }
+        let pending = PendingInstall {
+            rt,
+            staging: staging.clone(),
+            install: install.clone(),
+            expected,
+            format: asset.format,
+            trash_nonce,
+        };
+        let byte_len =
+            match tokio::task::spawn_blocking(move || finish_install(bytes, pending)).await {
+                Ok(Ok(len)) => len,
+                Ok(Err(e)) => {
+                    cleanup(&staging);
+                    return Err(e);
+                }
+                Err(e) => {
+                    cleanup(&staging);
+                    return Err(InstallError::permanent(format!("install task failed: {e}")));
+                }
+            };
         self.emit_runtime_event(
             fmcp_core::events::EventLevel::Info,
             server_id,
-            &format!(
-                "stdio runtime download installed: {label} ({})",
-                bytes.len()
-            ),
+            &format!("stdio runtime download installed: {label} ({byte_len})"),
         )
         .await;
         Ok(install)
@@ -794,17 +1002,23 @@ impl RuntimeService {
         };
 
         if command.contains('/') {
-            return if Path::new(command).is_file() {
+            // Status-only detail: never echo an operator path back —
+            // the probe is an admin-facing existence oracle and the
+            // raw path adds nothing the caller did not already type.
+            return if is_executable_file(Path::new(command)) {
                 CommandStatus {
                     status: CommandAvailability::Host,
-                    detail: format!("`{command}` found at the given path"),
+                    detail: "found at the given path".into(),
                 }
             } else {
-                missing(format!("`{command}` not found at the given path"))
+                missing("not found at the given path".into())
             };
         }
 
-        if path_dirs.iter().any(|d| d.join(command).is_file()) {
+        if path_dirs
+            .iter()
+            .any(|d| is_executable_file(&d.join(command)))
+        {
             return CommandStatus {
                 status: CommandAvailability::Host,
                 detail: format!("`{command}` found on host PATH"),
@@ -818,9 +1032,10 @@ impl RuntimeService {
         };
 
         // A cached install is honored even when fetching is disabled.
-        if let Some(dir) = self.cache_dir(rt)
-            && dir.join(".ok").is_file()
-            && dir.join("bin").join(command).is_file()
+        // Same predicate as resolve: digest-verified marker plus an
+        // executable launcher, so probe and spawn never disagree.
+        if let Some(arch) = self.arch
+            && self.is_installed_for(rt, arch, self.libc, Some(command))
         {
             return CommandStatus {
                 status: CommandAvailability::Managed,
@@ -866,7 +1081,7 @@ impl RuntimeService {
         &self,
         command: &str,
     ) -> Result<ResolvedCommand, crate::error::UpstreamError> {
-        self.resolve_command_scoped_in(command, &path_dirs(), None)
+        self.resolve_command_scoped_in(command, &path_dirs(), None, None)
             .await
     }
 
@@ -875,7 +1090,20 @@ impl RuntimeService {
         command: &str,
         server_id: Option<&str>,
     ) -> Result<ResolvedCommand, crate::error::UpstreamError> {
-        self.resolve_command_scoped_in(command, &path_dirs(), server_id)
+        self.resolve_command_scoped_in(command, &path_dirs(), server_id, None)
+            .await
+    }
+
+    /// [`resolve_command_scoped`] with cancellation threaded into the
+    /// managed install: cancelling the connect stops waiting on the
+    /// download instead of holding out the full fetch timeout.
+    pub async fn resolve_command_scoped_ct(
+        &self,
+        command: &str,
+        server_id: Option<&str>,
+        ct: tokio_util::sync::CancellationToken,
+    ) -> Result<ResolvedCommand, crate::error::UpstreamError> {
+        self.resolve_command_scoped_in(command, &path_dirs(), server_id, Some(ct))
             .await
     }
 
@@ -889,7 +1117,7 @@ impl RuntimeService {
         command: &str,
         path_dirs: &[PathBuf],
     ) -> Result<ResolvedCommand, crate::error::UpstreamError> {
-        self.resolve_command_scoped_in(command, path_dirs, None)
+        self.resolve_command_scoped_in(command, path_dirs, None, None)
             .await
     }
 
@@ -898,13 +1126,14 @@ impl RuntimeService {
         command: &str,
         path_dirs: &[PathBuf],
         server_id: Option<&str>,
+        ct: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<ResolvedCommand, crate::error::UpstreamError> {
         use crate::error::UpstreamError;
         let config = |detail: String| UpstreamError::Config(detail);
 
         if command.contains('/') {
             let p = PathBuf::from(command);
-            return if p.is_file() {
+            return if is_executable_file(&p) {
                 Ok(ResolvedCommand::HostPath(p))
             } else {
                 Err(config(format!(
@@ -916,7 +1145,7 @@ impl RuntimeService {
         if let Some(hit) = path_dirs
             .iter()
             .map(|d| d.join(command))
-            .find(|p| p.is_file())
+            .find(|p| is_executable_file(p))
         {
             return Ok(ResolvedCommand::HostPath(hit));
         }
@@ -929,14 +1158,14 @@ impl RuntimeService {
 
         // Managed cache hit (honored even when fetching is disabled).
         if let Some(arch) = self.arch
-            && let Some(dir) = self.cache_dir_for(rt, arch)
-            && self.is_installed(rt, arch, self.libc)
+            && self.is_installed_for(rt, arch, self.libc, Some(command))
         {
-            let bin_dir = dir.join("bin");
-            let program = bin_dir.join(command);
-            if program.is_file() {
-                return Ok(ResolvedCommand::Managed { program, bin_dir });
-            }
+            let bin_dir = self.cache_dir(rt).expect("installed implies root+arch");
+            let program = bin_dir.join("bin").join(command);
+            return Ok(ResolvedCommand::Managed {
+                program,
+                bin_dir: bin_dir.join("bin"),
+            });
         }
 
         let Some(arch) = self.arch else {
@@ -953,7 +1182,7 @@ impl RuntimeService {
         }
         let unavailable = |detail: String| UpstreamError::Unavailable(detail);
         let install = match self
-            .ensure_runtime_scoped(rt, arch, self.libc, server_id)
+            .ensure_runtime_scoped_ct(rt, arch, self.libc, server_id, ct)
             .await
         {
             Ok(dir) => dir,
@@ -972,7 +1201,7 @@ impl RuntimeService {
         };
         let bin_dir = install.join("bin");
         let program = bin_dir.join(command);
-        if !program.is_file() {
+        if !is_executable_file(&program) {
             return Err(config(format!(
                 "command '{command}' not provided by managed {} {}",
                 rt.id, rt.version
@@ -981,14 +1210,6 @@ impl RuntimeService {
         Ok(ResolvedCommand::Managed { program, bin_dir })
     }
 
-    fn cache_dir_for(&self, rt: &'static ManagedRuntime, arch: Arch) -> Option<PathBuf> {
-        let root = self.root.as_ref()?;
-        Some(
-            root.join(format!("{arch}-{}", self.libc))
-                .join(rt.id)
-                .join(rt.version),
-        )
-    }
 }
 /// Normalize an extracted runtime tree to the `bin/<launcher>` layout
 /// every resolution path requires. Node tarballs already ship `bin/`;
@@ -1007,6 +1228,13 @@ fn normalize_layout(rt: &ManagedRuntime, install: &Path) -> Result<(), String> {
         let at_bin = bin.join(launcher);
         let at_root = install.join(launcher);
         if at_bin.is_file() || at_bin.exists() {
+            // Already in bin (Node-shaped tree): still guarantee the
+            // execute bit, since archive modes may have been masked.
+            #[cfg(unix)]
+            if at_bin.is_file() && !at_bin.is_symlink() {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(&at_bin, std::fs::Permissions::from_mode(0o755));
+            }
             continue;
         }
         if at_root.is_file() {
@@ -1109,6 +1337,11 @@ mod tests {
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(path, b"x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+        }
     }
 
     fn service_in(root: &Path, enabled: bool, arch: Arch, libc: Libc) -> RuntimeService {
@@ -1234,19 +1467,26 @@ mod tests {
     }
 
     #[test]
-    fn probe_reports_managed_only_with_ok_marker_and_launcher() {
+    fn probe_reports_managed_only_with_digest_marker_and_launcher() {
         let dir = tempfile::tempdir().unwrap();
         let svc = service_in(dir.path(), true, Arch::X86_64, Libc::Musl);
         let install = dir.path().join("x86_64-musl").join("node").join("26.15.0");
         let launcher = install.join("bin").join("npx");
+        let digest = catalog()
+            .iter()
+            .find(|r| r.id == "node")
+            .unwrap()
+            .asset(Arch::X86_64, Libc::Musl)
+            .unwrap()
+            .sha256;
 
         // Launcher without .ok: not installed.
         write_file(&launcher);
         let st = svc.check_command_in("npx", &[]);
         assert_eq!(st.status, CommandAvailability::Missing, "{}", st.detail);
 
-        // .ok + launcher: managed.
-        write_file(&install.join(".ok"));
+        // Digest .ok + launcher: managed.
+        std::fs::write(install.join(".ok"), format!("{digest}\n")).unwrap();
         let st = svc.check_command_in("npx", &[]);
         assert_eq!(st.status, CommandAvailability::Managed, "{}", st.detail);
 
@@ -1272,7 +1512,10 @@ mod tests {
         let missing_path: PathBuf = dir.path().join("nope").join("npx");
         let st = svc.check_command_in(missing_path.to_str().unwrap(), &[]);
         assert_eq!(st.status, CommandAvailability::Missing, "{}", st.detail);
-        assert!(st.detail.contains("npx"), "{}", st.detail);
+        assert_eq!(
+            st.detail, "not found at the given path",
+            "path probes never echo the raw path"
+        );
     }
 
     #[test]
@@ -1293,19 +1536,7 @@ mod tests {
     }
 
     fn tiny_uv_tar_gz() -> Vec<u8> {
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        {
-            let mut tar = tar::Builder::new(&mut encoder);
-            for name in ["uv-x/uv", "uv-x/uvx"] {
-                let mut header = tar::Header::new_gnu();
-                header.set_size(2);
-                header.set_mode(0o755);
-                header.set_cksum();
-                tar.append_data(&mut header, name, &b"uv"[..]).unwrap();
-            }
-            tar.finish().unwrap();
-        }
-        encoder.finish().unwrap()
+        crate::connect::runtime::fetch::tiny_uv_tar_gz_for_test()
     }
 
     fn digest_hex(bytes: &[u8]) -> String {
@@ -1460,9 +1691,8 @@ mod tests {
         let install = svc.install_dir(rt, Arch::X86_64, Libc::Musl);
         std::fs::create_dir_all(install.join("bin")).unwrap();
         std::fs::write(install.join("bin").join("uv"), b"old").unwrap();
-        std::fs::write(install.join(".ok"), b"ok\n").unwrap();
-        // Legacy `ok` marker counts as installed, so ensure short-circuits;
-        // use a mismatched digest to force the fetch path.
+        // A mismatched digest forces the fetch path (legacy markers no
+        // longer count as installed either).
         std::fs::write(install.join(".ok"), format!("{}\n", "0".repeat(64))).unwrap();
         let err = svc
             .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
@@ -1520,7 +1750,8 @@ mod tests {
         let rt = catalog().iter().find(|r| r.id == "node").unwrap();
         let install = svc.install_dir(rt, Arch::X86_64, Libc::Musl);
         write_file(&install.join("bin").join("npx"));
-        std::fs::write(install.join(".ok"), b"ok\n").unwrap();
+        let digest = rt.asset(Arch::X86_64, Libc::Musl).unwrap().sha256;
+        std::fs::write(install.join(".ok"), format!("{digest}\n")).unwrap();
         let resolved = svc.resolve_command_in("npx", &[]).await.unwrap();
         assert!(
             matches!(resolved, ResolvedCommand::Managed { .. }),
@@ -1632,5 +1863,268 @@ mod tests {
         assert!(second.join("bin").join("uv").is_file());
         assert!(second.join("bin").join("python3").is_file());
         assert_eq!(fetcher.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[cfg(unix)]
+    fn write_non_executable(path: &Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, b"x").unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn probe_rejects_host_and_path_commands_without_exec_bit() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service_in(dir.path(), true, Arch::X86_64, Libc::Musl);
+        let bin = dir.path().join("hostbin");
+        write_non_executable(&bin.join("npx"));
+        let st = svc.check_command_in("npx", std::slice::from_ref(&bin));
+        assert_eq!(st.status, CommandAvailability::Missing, "{}", st.detail);
+        let st = svc.check_command_in(bin.join("npx").to_str().unwrap(), &[]);
+        assert_eq!(st.status, CommandAvailability::Missing, "{}", st.detail);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn probe_managed_requires_digest_marker_and_exec_launcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service_in(dir.path(), true, Arch::X86_64, Libc::Musl);
+        let rt = catalog().iter().find(|r| r.id == "node").unwrap();
+        let install = svc.install_dir(rt, Arch::X86_64, Libc::Musl);
+        let expected = rt.asset(Arch::X86_64, Libc::Musl).unwrap().sha256;
+        write_file(&install.join("bin").join("npx"));
+        // Legacy `ok` marker: not installed (digest required).
+        std::fs::write(install.join(".ok"), b"ok\n").unwrap();
+        assert_eq!(
+            svc.check_command_in("npx", &[]).status,
+            CommandAvailability::Missing
+        );
+        // Empty marker: not installed either.
+        std::fs::write(install.join(".ok"), b"").unwrap();
+        assert_eq!(
+            svc.check_command_in("npx", &[]).status,
+            CommandAvailability::Missing
+        );
+        // Wrong digest: probe must agree with resolve (not installed).
+        std::fs::write(install.join(".ok"), format!("{}\n", "0".repeat(64))).unwrap();
+        assert_eq!(
+            svc.check_command_in("npx", &[]).status,
+            CommandAvailability::Missing
+        );
+        // Correct digest but non-executable launcher: still not usable.
+        std::fs::write(install.join(".ok"), format!("{expected}\n")).unwrap();
+        write_non_executable(&install.join("bin").join("npx"));
+        assert_eq!(
+            svc.check_command_in("npx", &[]).status,
+            CommandAvailability::Missing
+        );
+        // Correct digest + executable launcher: managed.
+        write_file(&install.join("bin").join("npx"));
+        assert_eq!(
+            svc.check_command_in("npx", &[]).status,
+            CommandAvailability::Managed
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn resolve_host_path_beats_managed_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let host_bin = dir.path().join("hostbin");
+        write_file(&host_bin.join("uvx"));
+        let svc = service_in(dir.path(), false, Arch::X86_64, Libc::Musl);
+        let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
+        let install = svc.install_dir(rt, Arch::X86_64, Libc::Musl);
+        write_file(&install.join("bin").join("uvx"));
+        let expected = rt.asset(Arch::X86_64, Libc::Musl).unwrap().sha256;
+        std::fs::write(install.join(".ok"), format!("{expected}\n")).unwrap();
+        let resolved = svc
+            .resolve_command_scoped_in("uvx", std::slice::from_ref(&host_bin), None, None)
+            .await
+            .unwrap();
+        match resolved {
+            ResolvedCommand::HostPath(p) => assert_eq!(p, host_bin.join("uvx")),
+            other => panic!("host PATH must win over managed cache, got {other:?}"),
+        }
+        // Without the host hit, the managed cache resolves.
+        let resolved = svc
+            .resolve_command_scoped_in("uvx", &[], None, None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(resolved, ResolvedCommand::Managed { .. }),
+            "{resolved:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bun_zip_install_synthesizes_bunx_and_resolves_managed() {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default().unix_permissions(0o755);
+            zip.start_file("bun-linux-x64-musl/bun", opts).unwrap();
+            std::io::Write::write_all(&mut zip, b"bun").unwrap();
+            zip.finish().unwrap();
+        }
+        let body = buf.into_inner();
+        let dir = tempfile::tempdir().unwrap();
+        let fetcher = std::sync::Arc::new(CountingFetcher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            body: body.clone(),
+        });
+        let svc = service_in(dir.path(), true, Arch::X86_64, Libc::Musl).with_fetcher(fetcher);
+        svc.set_expected_sha256_for_test(digest_hex(&body));
+        for cmd in ["bun", "bunx"] {
+            let resolved = svc
+                .resolve_command_scoped_in(cmd, &[], None, None)
+                .await
+                .unwrap();
+            match &resolved {
+                ResolvedCommand::Managed { program, .. } => {
+                    assert!(program.is_file(), "{cmd} program {program:?}");
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        let mode = std::fs::metadata(program).unwrap().permissions().mode();
+                        assert_ne!(mode & 0o111, 0, "{cmd} must be executable: {mode:o}");
+                    }
+                }
+                other => panic!("expected Managed for {cmd}, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            svc.check_command_in("bunx", &[]).status,
+            CommandAvailability::Managed
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_runtime_rejects_truncated_archive_and_keeps_prior_install() {
+        let mut body = tiny_uv_tar_gz();
+        body.truncate(body.len() / 2);
+        let dir = tempfile::tempdir().unwrap();
+        let fetcher = std::sync::Arc::new(CountingFetcher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            body: body.clone(),
+        });
+        let svc = service_in(dir.path(), true, Arch::X86_64, Libc::Musl).with_fetcher(fetcher);
+        svc.set_expected_sha256_for_test(digest_hex(&body));
+        let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
+        let err = svc
+            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, InstallError::Permanent(_)), "{err:?}");
+        let install = svc.install_dir(rt, Arch::X86_64, Libc::Musl);
+        assert!(
+            !install.join(".ok").exists(),
+            "truncated install must not look installed"
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_recovers_tree_stranded_by_crashed_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service_in(dir.path(), false, Arch::X86_64, Libc::Musl);
+        let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
+        let install = svc.install_dir(rt, Arch::X86_64, Libc::Musl);
+        let digest = rt.asset(Arch::X86_64, Libc::Musl).unwrap().sha256;
+        let stranded = trash_path_for(&install, "deadbeef");
+        write_file(&stranded.join("bin").join("uv"));
+        std::fs::write(stranded.join(".ok"), format!("{digest}\n")).unwrap();
+        assert!(!install.exists());
+        let got = svc
+            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .await
+            .unwrap();
+        assert_eq!(got, install);
+        assert!(install.join("bin").join("uv").is_file());
+        assert!(!stranded.exists(), "trash adopted, not left behind");
+    }
+
+    #[tokio::test]
+    async fn ensure_sweeps_stale_trash_when_install_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service_in(dir.path(), false, Arch::X86_64, Libc::Musl);
+        let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
+        let install = svc.install_dir(rt, Arch::X86_64, Libc::Musl);
+        let digest = rt.asset(Arch::X86_64, Libc::Musl).unwrap().sha256;
+        write_file(&install.join("bin").join("uv"));
+        std::fs::write(install.join(".ok"), format!("{digest}\n")).unwrap();
+        let stale = trash_path_for(&install, "cafe");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("junk"), b"x").unwrap();
+        let got = svc
+            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .await
+            .unwrap();
+        assert_eq!(got, install);
+        assert!(install.join("bin").join("uv").is_file());
+        assert!(!stale.exists(), "stale trash swept on entry");
+    }
+
+    /// Fetcher that blocks until released, for cancellation tests.
+    struct GatedFetcher {
+        release: std::sync::Arc<tokio::sync::Notify>,
+        body: Vec<u8>,
+    }
+
+    #[async_trait::async_trait]
+    impl Fetcher for GatedFetcher {
+        async fn fetch(
+            &self,
+            _url: &str,
+            _hosts: &[&str],
+            _max_bytes: u64,
+            _timeout: Duration,
+        ) -> Result<Vec<u8>, FetchError> {
+            self.release.notified().await;
+            Ok(self.body.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_resolve_stops_waiting_on_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = tiny_uv_tar_gz();
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let svc = service_in(dir.path(), true, Arch::X86_64, Libc::Musl).with_fetcher(
+            std::sync::Arc::new(GatedFetcher {
+                release: gate.clone(),
+                body,
+            }),
+        );
+        let ct = tokio_util::sync::CancellationToken::new();
+        let svc = std::sync::Arc::new(svc);
+        let task_svc = svc.clone();
+        let task_ct = ct.clone();
+        let handle = tokio::spawn(async move {
+            task_svc
+                .resolve_command_scoped_in("uvx", &[], None, Some(task_ct))
+                .await
+        });
+        // Probe during the in-flight download: non-blocking, not Managed.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            svc.check_command_in("uvx", &[]).status,
+            CommandAvailability::Missing
+        );
+        ct.cancel();
+        let err = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("resolve returns promptly after cancel")
+            .expect("task completes")
+            .unwrap_err();
+        assert_eq!(
+            err.client_code(),
+            "upstream_unavailable",
+            "cancelled install must back off, not park: {err:?}"
+        );
+        gate.notify_waiters();
     }
 }

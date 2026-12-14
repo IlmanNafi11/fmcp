@@ -1513,34 +1513,33 @@ impl fmcp_mcp::connect::runtime::Fetcher for TransientFetchFail {
 #[tokio::test]
 async fn transient_runtime_fetch_backs_off_instead_of_parking() {
     // A stdio record whose launcher needs a managed download, with a
-    // fetcher that fails transiently: the supervisor must back off as
-    // Reconnecting, never Failed-park. On hosts where the launcher is
-    // already on PATH (dev machines), resolution short-circuits to the
-    // host binary and the fetch never happens — the deterministic
+    // fetcher that fails transiently: the supervisor must reach
+    // Reconnecting (backoff), never Failed-park. The deterministic
     // transient->Unavailable mapping is covered by the runtime unit
-    // test (`resolve_transient_fetch_maps_to_unavailable_not_config`).
-    // Either way the invariant under test holds: never Failed.
+    // test (`resolve_transient_fetch_maps_to_unavailable_not_config`);
+    // this test proves the supervisor arm consumes it as backoff.
+    // `python` is absent from typical host PATHs (unlike npx/uvx), so
+    // resolution reaches the fetcher; if a host does provide it, its
+    // spawn fails MCP init as Protocol/Unavailable, which also backs
+    // off — the Reconnecting assertion holds either way, but the
+    // initial `Connecting` state is never accepted as success.
     let dir = tempfile::tempdir().unwrap();
     let runtime = fmcp_mcp::connect::runtime::RuntimeService::for_test_enabled(dir.path())
         .with_fetcher(Arc::new(TransientFetchFail));
-    let rec = stdio_record("npx");
+    let rec = stdio_record("python");
     let mgr =
         UpstreamManager::new(MemRepo::with(rec.clone()), crypto(), oauth()).with_runtime(runtime);
     let ct = CancellationToken::new();
     mgr.start_all(ct).await;
-    let saw_retry_or_connected = wait_for(Duration::from_secs(10), || {
-        matches!(
-            mgr.status(&rec.id),
-            Some(
-                ServerStatus::Reconnecting { .. }
-                    | ServerStatus::Connected { .. }
-                    | ServerStatus::Connecting
-            )
-        )
+    let backed_off = wait_for(Duration::from_secs(10), || {
+        matches!(mgr.status(&rec.id), Some(ServerStatus::Reconnecting { .. }))
     })
     .await;
-    assert!(saw_retry_or_connected, "status: {:?}", mgr.status(&rec.id));
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        backed_off,
+        "transient fetch must back off as Reconnecting, got {:?}",
+        mgr.status(&rec.id)
+    );
     assert!(
         !matches!(mgr.status(&rec.id), Some(ServerStatus::Failed { .. })),
         "transient fetch must never park as Failed, got {:?}",

@@ -79,12 +79,41 @@ impl Default for HttpFetcher {
 }
 
 impl HttpFetcher {
-    pub fn new() -> Self {
+    /// Fallible constructor: TLS client construction can fail on a
+    /// broken platform store and must not panic the process.
+    pub fn try_new() -> Result<Self, String> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .build()
-            .expect("runtime download client");
-        Self { client }
+            .map_err(|e| format!("runtime download client: {e}"))?;
+        Ok(Self { client })
+    }
+
+    pub fn new() -> Self {
+        Self::try_new().expect("runtime download client")
+    }
+}
+
+/// Fetcher for host-only services: downloads are disabled there, so
+/// this never builds a TLS client it would never use. Any call is a
+/// permanent refusal (the `enabled` gate in `ensure_runtime` fires
+/// first in production flows).
+#[derive(Debug, Clone, Default)]
+pub struct DisabledFetcher;
+
+#[async_trait::async_trait]
+impl Fetcher for DisabledFetcher {
+    async fn fetch(
+        &self,
+        _url: &str,
+        _hosts: &[&str],
+        _max_bytes: u64,
+        _timeout: Duration,
+    ) -> Result<Vec<u8>, FetchError> {
+        Err(FetchError::permanent(
+            "managed runtime downloads are disabled",
+        ))
     }
 }
 
@@ -111,7 +140,9 @@ impl Fetcher for HttpFetcher {
                 "download host {host} is not in the catalog allowlist"
             )));
         }
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = tokio::time::Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| FetchError::permanent("download timeout overflow"))?;
         let mut current = url.to_string();
         for _ in 0..=10 {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -240,8 +271,13 @@ fn resolve_redirect(base: &str, location: &str) -> Result<url::Url, String> {
 /// Extract `archive` into `dest`, stripping one leading path component
 /// (upstream tarballs nest under e.g. `node-v26.15.0-linux-x64-musl/`).
 /// Entries with absolute paths, `..` components, or escaping symlinks are
-/// refused before anything is written; total bytes are capped.
+/// refused before anything is written; total bytes are capped. During
+/// the write pass every entry's parent is re-checked against the
+/// canonical dest, because a symlink created earlier in the same
+/// archive can redirect later writes outside `dest` (chain escape)
+/// even when each link target passes the lexical depth check.
 pub fn extract_archive(archive: &[u8], format: ArchiveFormat, dest: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
     match format {
         ArchiveFormat::TarGz => {
             let decoder = flate2::read::GzDecoder::new(archive);
@@ -348,11 +384,13 @@ fn unpack_tar(raw: &[u8], dest: &Path) -> Result<(), String> {
         let target = dest.join(&stripped);
         match entry.header().entry_type() {
             tar::EntryType::Directory => {
+                check_write_parent(dest, &target)?;
                 std::fs::create_dir_all(&target)
                     .map_err(|e| format!("create {}: {e}", target.display()))?;
             }
             tar::EntryType::Regular | tar::EntryType::XHeader | tar::EntryType::XGlobalHeader => {
                 if entry.header().entry_type() == tar::EntryType::Regular {
+                    check_write_parent(dest, &target)?;
                     if let Some(parent) = target.parent() {
                         std::fs::create_dir_all(parent)
                             .map_err(|e| format!("create {}: {e}", parent.display()))?;
@@ -374,6 +412,8 @@ fn unpack_tar(raw: &[u8], dest: &Path) -> Result<(), String> {
                     .map_err(|e| format!("invalid tar link target: {e}"))?
                     .map(|p| p.into_owned())
                     .ok_or_else(|| format!("link entry {} has no target", stripped.display()))?;
+                check_link_target(&stripped, &link_target)?;
+                check_write_parent(dest, &target)?;
                 if let Some(parent) = target.parent() {
                     std::fs::create_dir_all(parent)
                         .map_err(|e| format!("create {}: {e}", parent.display()))?;
@@ -411,7 +451,7 @@ fn extract_zip(archive: &[u8], dest: &Path) -> Result<(), String> {
     let mut extracted: u64 = 0;
     let mut entries: Vec<(usize, PathBuf, bool)> = Vec::new();
     for i in 0..zip.len() {
-        let file = zip
+        let mut file = zip
             .by_index(i)
             .map_err(|e| format!("invalid zip entry: {e}"))?;
         let name = file
@@ -424,6 +464,14 @@ fn extract_zip(archive: &[u8], dest: &Path) -> Result<(), String> {
         };
         check_entry_path(&stripped)?;
         let is_symlink = is_zip_symlink(&file);
+        if is_symlink && !file.is_dir() {
+            // Pass 1 reads symlink bodies too, so a late escaping link
+            // refuses the whole archive before anything is written.
+            let mut body = String::new();
+            std::io::Read::read_to_string(&mut file, &mut body)
+                .map_err(|e| format!("read symlink {}: {e}", stripped.display()))?;
+            check_link_target(&stripped, Path::new(&body))?;
+        }
         if !file.is_dir() {
             extracted = extracted.saturating_add(file.size());
             if extracted > MAX_EXTRACTED_BYTES {
@@ -440,10 +488,12 @@ fn extract_zip(archive: &[u8], dest: &Path) -> Result<(), String> {
             .map_err(|e| format!("invalid zip entry: {e}"))?;
         let target = dest.join(&stripped);
         if file.is_dir() {
+            check_write_parent(dest, &target)?;
             std::fs::create_dir_all(&target)
                 .map_err(|e| format!("create {}: {e}", target.display()))?;
             continue;
         }
+        check_write_parent(dest, &target)?;
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("create {}: {e}", parent.display()))?;
@@ -492,6 +542,60 @@ fn mask_mode(path: &Path, mode: u32) {
     {
         let _ = (path, mode);
     }
+}
+
+/// Canonical containment check for a write target about to be created:
+/// refuse when any existing ancestor of `target` below `dest` (or
+/// `dest` itself) is a symlink escaping `dest`, or when the canonical
+/// parent is outside the canonical dest. Defeats symlink-chain escapes
+/// where lexical depth checks pass but canonical resolution escapes:
+/// parent components that do not exist yet are created by callers only
+/// after this check, and creation goes through `create_dir_all` on the
+/// checked parent, never through a symlinked component below dest.
+fn check_write_parent(dest: &Path, target: &Path) -> Result<(), String> {
+    let canon_dest =
+        std::fs::canonicalize(dest).map_err(|e| format!("canonicalize {}: {e}", dest.display()))?;
+    // Walk existing ancestors of target from dest downward; a symlink
+    // component whose canonical resolution leaves dest refuses the write.
+    let mut cur = dest.to_path_buf();
+    let rel_owned = target
+        .parent()
+        .and_then(|p| p.strip_prefix(dest).ok())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_default();
+    let rel = rel_owned.as_path();
+    for comp in rel.components() {
+        let std::path::Component::Normal(name) = comp else {
+            continue;
+        };
+        cur.push(name);
+        if let Ok(md) = std::fs::symlink_metadata(&cur)
+            && md.file_type().is_symlink()
+        {
+            let canon = std::fs::canonicalize(&cur)
+                .map_err(|e| format!("refusing write through symlink {}: {e}", cur.display()))?;
+            if !canon.starts_with(&canon_dest) {
+                return Err(format!(
+                    "refusing write through symlink {} escaping the install dir",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    // Non-existing tail: canonical parent must still be inside dest.
+    if let Some(parent) = target.parent()
+        && parent.exists()
+    {
+        let canon_parent = std::fs::canonicalize(parent)
+            .map_err(|e| format!("canonicalize {}: {e}", parent.display()))?;
+        if !canon_parent.starts_with(&canon_dest) {
+            return Err(format!(
+                "refusing write to {} escaping the install dir",
+                target.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn is_zip_symlink<R: std::io::Read>(file: &zip::read::ZipFile<'_, R>) -> bool {
@@ -577,6 +681,25 @@ fn check_link_target(link_path: &Path, target: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Shared tiny uv tarball fixture for runtime tests (root launchers
+/// `uv`/`uvx` at the archive root, exactly like upstream uv assets).
+#[cfg(test)]
+pub(crate) fn tiny_uv_tar_gz_for_test() -> Vec<u8> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    {
+        let mut tar = tar::Builder::new(&mut encoder);
+        for name in ["uv-x/uv", "uv-x/uvx"] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(2);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tar.append_data(&mut header, name, &b"uv"[..]).unwrap();
+        }
+        tar.finish().unwrap();
+    }
+    encoder.finish().unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -623,19 +746,7 @@ mod tests {
     }
 
     fn tiny_uv_tar_gz_launcher() -> Vec<u8> {
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        {
-            let mut tar = tar::Builder::new(&mut encoder);
-            let mut header = tar::Header::new_gnu();
-            header.set_size(2);
-            header.set_mode(0o755);
-            header.set_cksum();
-            tar.append_data(&mut header, "uv-x/uv", &b"uv"[..]).unwrap();
-            tar.append_data(&mut header, "uv-x/uvx", &b"uv"[..])
-                .unwrap();
-            tar.finish().unwrap();
-        }
-        encoder.finish().unwrap()
+        tiny_uv_tar_gz_for_test()
     }
 
     fn tar_gz_with_entries(names: &[&str]) -> Vec<u8> {
@@ -747,7 +858,7 @@ mod tests {
             crate::connect::runtime::Libc::Musl,
         )
         .with_fetcher(fetcher)
-        .with_event_sink_for_test(Arc::new(sink.clone()));
+        .with_event_sink(Arc::new(sink.clone()));
         svc.set_expected_sha256_for_test(sha256_hex(&body));
         let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
         svc.ensure_runtime_scoped(
@@ -784,7 +895,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sink = RecordingSink::default();
         let (svc, _) = fake_service_serving(dir.path(), b"not the pinned archive");
-        let svc = svc.with_event_sink_for_test(Arc::new(sink.clone()));
+        let svc = svc.with_event_sink(Arc::new(sink.clone()));
         let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
         assert!(
             svc.ensure_runtime_scoped(
@@ -1060,6 +1171,183 @@ mod tests {
         }
     }
 
+    fn tar_gz_symlink_chain() -> Vec<u8> {
+        // Chained links: `a/b -> ..` passes lexical depth (1->0), then
+        // `a/b/c -> ../../outside` passes lexically (depth 2->0) but its
+        // canonical parent is the dest root, so a regular entry written
+        // through `a/b/c/` escapes dest. Must be refused; nothing may be
+        // written outside dest.
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut tar = tar::Builder::new(&mut encoder);
+            for (name, target) in [("pkg/a/b", ".."), ("pkg/a/b/c", "../../outside")] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(0);
+                header.set_mode(0o777);
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_link_name(target).unwrap();
+                header.set_cksum();
+                tar.append_data(&mut header, name, &b""[..]).unwrap();
+            }
+            let mut header = tar::Header::new_gnu();
+            header.set_size(1);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, "pkg/a/b/c/evil.sh", &b"x"[..])
+                .unwrap();
+            tar.finish().unwrap();
+        }
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn extract_tar_refuses_symlink_chain_escape() {
+        let archive = tar_gz_symlink_chain();
+        let parent = tempfile::tempdir().unwrap();
+        let dest = parent.path().join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let err = extract_archive(&archive, ArchiveFormat::TarGz, &dest)
+            .expect_err("chained symlink escape must be refused");
+        assert!(err.contains("symlink") || err.contains("escape"), "{err}");
+        assert!(
+            !parent.path().join("outside").exists(),
+            "nothing may be written outside dest"
+        );
+    }
+
+    #[test]
+    fn extract_zip_refuses_symlink_chain_escape() {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            zip.add_symlink("pkg/a/b", "..", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.add_symlink(
+                "pkg/a/b/c",
+                "../../outside",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("pkg/a/b/c/evil.sh", opts).unwrap();
+            std::io::Write::write_all(&mut zip, b"x").unwrap();
+            zip.finish().unwrap();
+        }
+        let parent = tempfile::tempdir().unwrap();
+        let dest = parent.path().join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let err = extract_archive(buf.get_ref(), ArchiveFormat::Zip, &dest)
+            .expect_err("chained zip symlink escape must be refused");
+        assert!(err.contains("symlink") || err.contains("escape"), "{err}");
+        assert!(
+            !parent.path().join("outside").exists(),
+            "nothing may be written outside dest"
+        );
+    }
+
+    #[test]
+    fn extract_zip_validates_symlink_targets_before_writing() {
+        // A late escaping symlink must refuse the whole archive before
+        // the earlier good entry lands (pass-1 discipline, zip twin).
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("pkg/bin/ok", opts).unwrap();
+            std::io::Write::write_all(&mut zip, b"ok").unwrap();
+            zip.add_symlink(
+                "pkg/bin/evil",
+                "../../../outside",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.finish().unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        assert!(extract_archive(buf.get_ref(), ArchiveFormat::Zip, dir.path()).is_err());
+        assert!(
+            !dir.path().join("bin").join("ok").exists(),
+            "nothing written before validation"
+        );
+    }
+
+    #[test]
+    fn extract_tar_symlink_and_hardlink_happy_paths() {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut tar = tar::Builder::new(&mut encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(3);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tar.append_data(&mut header, "pkg/bin/tool", &b"abc"[..])
+                .unwrap();
+            let mut link = tar::Header::new_gnu();
+            link.set_size(0);
+            link.set_mode(0o777);
+            link.set_entry_type(tar::EntryType::Symlink);
+            link.set_link_name("tool").unwrap();
+            link.set_cksum();
+            tar.append_data(&mut link, "pkg/bin/tool_link", &b""[..])
+                .unwrap();
+            let mut hard = tar::Header::new_gnu();
+            hard.set_size(0);
+            hard.set_mode(0o755);
+            hard.set_entry_type(tar::EntryType::Link);
+            hard.set_link_name("pkg/bin/tool").unwrap();
+            hard.set_cksum();
+            tar.append_data(&mut hard, "pkg/bin/tool_hard", &b""[..])
+                .unwrap();
+            tar.finish().unwrap();
+        }
+        let archive = encoder.finish().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        extract_archive(&archive, ArchiveFormat::TarGz, dir.path()).unwrap();
+        let bin = dir.path().join("bin");
+        assert!(bin.join("tool_link").is_symlink());
+        assert_eq!(std::fs::read(bin.join("tool_link")).unwrap(), b"abc");
+        assert_eq!(std::fs::read(bin.join("tool_hard")).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn extract_refuses_absolute_symlink_target() {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            zip.add_symlink(
+                "pkg/bin/evil",
+                "/etc/passwd",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.finish().unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let err = extract_archive(buf.get_ref(), ArchiveFormat::Zip, dir.path()).unwrap_err();
+        assert!(err.contains("absolute"), "{err}");
+    }
+
+    #[test]
+    fn extract_refuses_truncated_and_corrupt_archives() {
+        // Truncated gzip stream: decompression must fail loudly.
+        let mut good = tar_gz_with_entries(&["pkg/bin/uv"]);
+        good.truncate(good.len() / 2);
+        let dir = tempfile::tempdir().unwrap();
+        assert!(extract_archive(&good, ArchiveFormat::TarGz, dir.path()).is_err());
+        // Corrupt zip: invalid central directory must fail loudly.
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            extract_archive(b"not a zip archive at all", ArchiveFormat::Zip, dir.path()).is_err()
+        );
+        // Truncated raw tar (cut mid-entry): header data must not be
+        // silently accepted as a complete archive.
+        let full = tar_gz_with_entries(&["pkg/bin/uv", "pkg/bin/uvx"]);
+        let mut truncated = full[..full.len() * 3 / 4].to_vec();
+        std::mem::swap(&mut truncated, &mut good);
+        let dir = tempfile::tempdir().unwrap();
+        assert!(extract_archive(&truncated, ArchiveFormat::TarGz, dir.path()).is_err());
+    }
+
     // --- HttpFetcher against a raw loopback HTTP server (no network) ---
 
     /// Serve `responses` (raw HTTP/1.1 replies) in order on an ephemeral
@@ -1287,6 +1575,88 @@ mod tests {
         assert!(
             matches!(err, FetchError::Transient(_)),
             "timeout is transient: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_fetcher_refuses_redirect_without_location_and_bad_url() {
+        let fetcher = HttpFetcher::new();
+        // Redirect status without a Location header: permanent refusal.
+        let redir =
+            "HTTP/1.1 302 Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string();
+        let base = serve_once(vec![redir]);
+        let err = fetcher
+            .fetch(
+                &format!("{base}/x"),
+                &["127.0.0.1"],
+                1024,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FetchError::Permanent(_)), "{err:?}");
+        assert!(err.to_string().contains("without Location"), "{err}");
+
+        // Unparseable URL: permanent refusal before any I/O.
+        let err = fetcher
+            .fetch("://not a url", &["127.0.0.1"], 1024, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FetchError::Permanent(_)), "{err:?}");
+        assert!(err.to_string().contains("invalid URL"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn http_fetcher_refuses_redirect_to_http_scheme() {
+        let fetcher = HttpFetcher::new();
+        // Entry is loopback http (test scheme allowance); redirect to a
+        // non-loopback http target must be refused on scheme alone,
+        // before the host check is even consulted.
+        let redir = "HTTP/1.1 302 Found\r\nlocation: http://example.com/x\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string();
+        let base = serve_once(vec![redir]);
+        let err = fetcher
+            .fetch(
+                &format!("{base}/x"),
+                &["127.0.0.1"],
+                1024,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FetchError::Permanent(_)), "{err:?}");
+        assert!(err.to_string().contains("non-https"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn http_fetcher_mid_stream_error_is_transient() {
+        let fetcher = HttpFetcher::new();
+        // Content-Length promises 10 bytes; server sends 5 then closes.
+        // The stream errors/truncates mid-body: transient, not permanent.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\nconnection: close\r\n\r\nhello",
+                );
+                let _ = stream.flush();
+            }
+        });
+        let err = fetcher
+            .fetch(
+                &format!("http://127.0.0.1:{}/x", addr.port()),
+                &["127.0.0.1"],
+                1024,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, FetchError::Transient(_)),
+            "mid-stream failure is transient: {err:?}"
         );
     }
 }

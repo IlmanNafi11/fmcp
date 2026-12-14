@@ -291,3 +291,97 @@ describe("ServerForm command-status ok/failure paths", () => {
     expect(document.body.textContent).not.toContain("SECRET-DETAIL");
   });
 });
+
+describe("ServerForm probe freshness", () => {
+  test("managed probe renders ok tone with cached detail", async () => {
+    const { ServerForm, blankForm } = await import("../pages/views/ServerForm.tsx");
+    const stub = async (input: unknown) => {
+      const url = typeof input === "string" ? input : "";
+      if (url.startsWith("/api/mcp-servers/command-status")) {
+        return {
+          status: 200,
+          ok: true,
+          text: async () => JSON.stringify({ status: "managed", detail: "managed node 26.15.0 cached and ready" }),
+        };
+      }
+      if (url.startsWith("/api/catalog")) {
+        return { status: 200, ok: true, text: async () => JSON.stringify([]) };
+      }
+      return { status: 404, ok: false, text: async () => JSON.stringify({ error: { code: "x", message: "no" } }) };
+    };
+    Object.defineProperty(globalThis, "fetch", { value: stub, configurable: true, writable: true });
+    await render(
+      mounted,
+      <QueryClientProvider client={qc()}>
+        <ServerForm initial={blankForm({ transport: "stdio", command: "npx" })} submitLabel="Create server" pending={false} onSubmit={() => {}} />
+      </QueryClientProvider>,
+    );
+    expect(await waitFor(() => byTestId("server-form-command-status") !== null)).toBe(true);
+    const line = byTestId("server-form-command-status");
+    expect(line?.getAttribute("data-tone")).toBe("ok");
+    expect(line?.textContent).toContain("cached and ready");
+  });
+
+  test("changing command clears the previous probe line immediately", async () => {
+    const { ServerForm, blankForm } = await import("../pages/views/ServerForm.tsx");
+    const calls: ProbeCall[] = [];
+    stubFetch([], calls);
+    await render(
+      mounted,
+      <QueryClientProvider client={qc()}>
+        <ServerForm initial={blankForm({ transport: "stdio", command: "npx" })} submitLabel="Create server" pending={false} onSubmit={() => {}} />
+      </QueryClientProvider>,
+    );
+    expect(await waitFor(() => byTestId("server-form-command-status") !== null)).toBe(true);
+    await typeInto("server-form-command", "uvx");
+    // Before the new debounce fires, the npx line must already be gone.
+    expect(byTestId("server-form-command-status")).toBeNull();
+    expect(await waitFor(() => byTestId("server-form-command-status") !== null)).toBe(true);
+    expect(byTestId("server-form-command-status")?.textContent).toContain("will download");
+  });
+
+  test("slow stale probe never overwrites the current command line", async () => {
+    const { ServerForm, blankForm } = await import("../pages/views/ServerForm.tsx");
+    let resolveSlow: ((v: unknown) => void) | null = null;
+    const stub = async (input: unknown, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : "";
+      if (url.startsWith("/api/mcp-servers/command-status")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { command?: string };
+        if (body.command === "npx") {
+          return new Promise((resolve) => {
+            resolveSlow = resolve as (v: unknown) => void;
+          });
+        }
+        return {
+          status: 200,
+          ok: true,
+          text: async () => JSON.stringify({ status: "host", detail: "`uvx` found on host PATH" }),
+        };
+      }
+      if (url.startsWith("/api/catalog")) {
+        return { status: 200, ok: true, text: async () => JSON.stringify([]) };
+      }
+      return { status: 404, ok: false, text: async () => JSON.stringify({ error: { code: "x", message: "no" } }) };
+    };
+    Object.defineProperty(globalThis, "fetch", { value: stub, configurable: true, writable: true });
+    await render(
+      mounted,
+      <QueryClientProvider client={qc()}>
+        <ServerForm initial={blankForm({ transport: "stdio", command: "npx" })} submitLabel="Create server" pending={false} onSubmit={() => {}} />
+      </QueryClientProvider>,
+    );
+    // Slow npx probe is in flight (after debounce); switch to uvx.
+    expect(await waitFor(() => resolveSlow !== null)).toBe(true);
+    await typeInto("server-form-command", "uvx");
+    expect(await waitFor(() => byTestId("server-form-command-status")?.textContent.includes("uvx") ?? false)).toBe(true);
+    // The stale npx response lands late; it must not overwrite.
+    resolveSlow!({
+      status: 200,
+      ok: true,
+      text: async () => JSON.stringify({ status: "missing", detail: "`npx` STALE-DETAIL" }),
+    });
+    await settle(150);
+    expect(document.body.textContent).not.toContain("STALE-DETAIL");
+    expect(byTestId("server-form-command-status")?.textContent).toContain("uvx");
+  });
+});

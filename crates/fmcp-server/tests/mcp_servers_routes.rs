@@ -527,13 +527,13 @@ async fn test_state_with_runtime(
         cfg.public_base_url.clone(),
     ));
     let repo = fmcp_store::McpServersRepo::new(store.pool().clone(), crypto.clone());
-    let upstreams =
-        Arc::new(UpstreamManager::new(repo, crypto.clone(), oauth).with_runtime(runtime));
+    let upstreams = Arc::new(UpstreamManager::new(repo, crypto.clone(), oauth));
     let state = AppStateBuilder::new()
         .config(Arc::new(cfg))
         .crypto(crypto)
         .store(store)
         .upstreams(upstreams)
+        .runtime(runtime)
         .build()
         .unwrap();
     (dir, router(state))
@@ -632,6 +632,39 @@ async fn preview_probe_answers_without_downloading() {
         "detail names the command: {body}"
     );
     assert_eq!(counter.calls(), 0, "a probe must never spend bandwidth");
+}
+
+#[tokio::test]
+async fn preview_probe_requires_admin_auth() {
+    let (_dir, router) = test_state().await;
+    // No cookie at all: the probe endpoint is admin-gated like every
+    // other /api/mcp-servers route.
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/mcp-servers/command-status")
+                .header("content-type", "application/json")
+                .header("host", "127.0.0.1")
+                .body(Body::from(
+                    json!({"transport": "stdio", "command": "npx"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    // A garbage cookie is equally refused.
+    let (status, _) = req_json(
+        &router,
+        "fmcp_session=not-a-real-session",
+        "POST",
+        "/api/mcp-servers/command-status",
+        Some(json!({"transport": "stdio", "command": "npx"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

@@ -199,18 +199,23 @@ export function ServerForm({
   // Debounced STDIO resolvability probe (spec D14): stat/PATH only,
   // never downloads. Runs only for STDIO with a non-empty command;
   // a failed probe hides the line rather than showing raw errors.
-  const [commandProbe, setCommandProbe] = useState<CommandStatus | null>(null);
+  // Probe result is tagged with the command it answered for, so a
+  // slow stale response can never render under a newer command.
+  const [commandProbe, setCommandProbe] = useState<{ forCommand: string; result: CommandStatus } | null>(null);
   const trimmedCommand = form.command.trim();
   useEffect(() => {
+    // Changing command/transport clears the previous line immediately
+    // (no stale detail through the debounce window).
+    setCommandProbe((prev) => (prev && prev.forCommand === trimmedCommand && isStdio ? prev : null));
     if (!isStdio || trimmedCommand.length === 0) {
-      setCommandProbe(null);
       return;
     }
     let cancelled = false;
+    const asked = trimmedCommand;
     const timer = setTimeout(() => {
-      void probeCommandStatus({ transport: form.transport, command: trimmedCommand })
+      void probeCommandStatus({ transport: form.transport, command: asked })
         .then((result) => {
-          if (!cancelled) setCommandProbe(result);
+          if (!cancelled) setCommandProbe({ forCommand: asked, result });
         })
         .catch(() => {
           if (!cancelled) setCommandProbe(null);
@@ -221,7 +226,10 @@ export function ServerForm({
       clearTimeout(timer);
     };
   }, [isStdio, form.transport, trimmedCommand]);
-  const commandMessage = commandProbe ? commandStatusMessage(commandProbe.status, commandProbe.detail) : null;
+  const commandMessage =
+    commandProbe && commandProbe.forCommand === trimmedCommand && isStdio
+      ? commandStatusMessage(commandProbe.result.status, commandProbe.result.detail)
+      : null;
 
   return (
     <form

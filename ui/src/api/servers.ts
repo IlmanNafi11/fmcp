@@ -239,7 +239,7 @@ export function statusLabel(status: ServerStatus): string {
 export function commandStatusMessage(
   status: CommandAvailability,
   detail: string,
-): { tone: "ok" | "info" | "warn"; text: string } {
+): { tone: "ok" | "warn"; text: string } {
   return { tone: status === "missing" ? "warn" : "ok", text: detail };
 }
 

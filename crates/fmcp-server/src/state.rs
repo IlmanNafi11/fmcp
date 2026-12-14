@@ -69,6 +69,10 @@ pub struct AppStateBuilder {
     oauth_flow: Option<Arc<fmcp_mcp::auth::OAuthFlow>>,
     virtual_keys: Option<Arc<fmcp_auth::virtual_key::VirtualKeyAuth>>,
     events: Option<Arc<fmcp_store::EventsRepo>>,
+    /// Optional custom runtime service (tests with counting fetchers).
+    /// When absent, `build` always installs the Config-derived service,
+    /// including into a caller-injected manager.
+    runtime: Option<fmcp_mcp::connect::runtime::RuntimeService>,
 }
 
 impl AppStateBuilder {
@@ -129,6 +133,11 @@ impl AppStateBuilder {
         self
     }
 
+    pub fn runtime(mut self, rt: fmcp_mcp::connect::runtime::RuntimeService) -> Self {
+        self.runtime = Some(rt);
+        self
+    }
+
     /// Build the state; `store`, `crypto`, and `config` are required.
     ///
     /// `auth` and `throttle` default from the store, so tests and the binary
@@ -171,21 +180,35 @@ impl AppStateBuilder {
         let events = self
             .events
             .unwrap_or_else(|| Arc::new(fmcp_store::EventsRepo::new(store.pool().clone())));
+        // The Config-derived runtime service is always constructed and
+        // installed — including into a caller-injected manager — so
+        // stdio config can never be silently bypassed by injection.
+        // An injected manager that already carries a runtime (tests
+        // with a counting fetcher) keeps fetch behavior only when the
+        // builder is given one explicitly via `runtime()`; the default
+        // path always wins here.
+        let runtime = fmcp_mcp::connect::runtime::RuntimeService::new(
+            fmcp_mcp::connect::runtime::RuntimeConfig {
+                root: cfg
+                    .stdio_runtime_dir
+                    .clone()
+                    .unwrap_or_else(|| cfg.data_dir.join("runtimes")),
+                enabled: cfg.stdio_runtimes_enabled,
+                fetch_timeout: Duration::from_secs(cfg.stdio_fetch_timeout_secs),
+            },
+        )
+        .with_event_sink(events.clone());
         let upstreams = match self.upstreams {
-            Some(u) => u,
+            Some(u) => {
+                match self.runtime {
+                    Some(custom) => u.set_runtime(custom),
+                    None => u.set_runtime(runtime),
+                }
+                u
+            }
             None => {
                 let repo = fmcp_store::McpServersRepo::new(store.pool().clone(), crypto.clone());
-                let runtime = fmcp_mcp::connect::runtime::RuntimeService::new(
-                    fmcp_mcp::connect::runtime::RuntimeConfig {
-                        root: cfg
-                            .stdio_runtime_dir
-                            .clone()
-                            .unwrap_or_else(|| cfg.data_dir.join("runtimes")),
-                        enabled: cfg.stdio_runtimes_enabled,
-                        fetch_timeout: Duration::from_secs(cfg.stdio_fetch_timeout_secs),
-                    },
-                )
-                .with_event_sink(events.clone());
+                let runtime = self.runtime.unwrap_or(runtime);
                 Arc::new(
                     UpstreamManager::new(repo, crypto.clone(), oauth.clone())
                         .with_upstream_allow_cidrs(cfg.upstream_allow_cidrs.clone())
@@ -284,12 +307,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());
         let store = store(&dir).await;
+        let runtime_dir = dir.path().join("runtimes");
         let cfg = Arc::new(
             Config::from_parts(
                 None,
                 &[
                     ("FMCP_STDIO_FETCH_TIMEOUT_SECS", "45"),
                     ("FMCP_STDIO_RUNTIMES_ENABLED", "false"),
+                    ("FMCP_STDIO_RUNTIME_DIR", runtime_dir.to_str().unwrap()),
                 ],
             )
             .unwrap(),
@@ -302,13 +327,70 @@ mod tests {
             .unwrap();
         let runtime = state.upstreams.runtime();
         assert_eq!(runtime.fetch_timeout(), Duration::from_secs(45));
-        // Disabled + uncached: probe for a catalog launcher reports the
-        // disabled detail (host PATH miss assumed in CI container).
+        // Root wiring: install dirs resolve under the configured root,
+        // never the process cwd — a dropped clone would fall back to
+        // `./data/runtimes` and make this assertion machine-dependent.
+        let rt = fmcp_mcp::connect::runtime::catalog()
+            .iter()
+            .find(|r| r.id == "node")
+            .unwrap();
+        let install = runtime.install_dir(
+            rt,
+            fmcp_mcp::connect::runtime::Arch::X86_64,
+            fmcp_mcp::connect::runtime::Libc::Musl,
+        );
+        assert!(
+            install.starts_with(&runtime_dir),
+            "install dir {install:?} must be under configured root {runtime_dir:?}"
+        );
+        // Disabled + uncached (temp root is empty by construction):
+        // probe for a catalog launcher reports the disabled detail
+        // regardless of the host PATH (explicit empty search dirs).
         let probe = runtime.check_command_in_dirs("npx", &[]);
         assert_eq!(
             probe.status,
             fmcp_mcp::connect::runtime::CommandAvailability::Missing
         );
         assert!(probe.detail.contains("disabled"), "{}", probe.detail);
+    }
+
+    #[tokio::test]
+    async fn injected_upstreams_receive_config_runtime() {
+        // R4: a caller-injected manager must not bypass Config — the
+        // builder installs the Config-derived runtime service into it.
+        let dir = tempfile::tempdir().unwrap();
+        let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());
+        let store = store(&dir).await;
+        let runtime_dir = dir.path().join("runtimes");
+        let cfg = Arc::new(
+            Config::from_parts(
+                None,
+                &[
+                    ("FMCP_STDIO_FETCH_TIMEOUT_SECS", "99"),
+                    ("FMCP_STDIO_RUNTIME_DIR", runtime_dir.to_str().unwrap()),
+                ],
+            )
+            .unwrap(),
+        );
+        let repo = fmcp_store::McpServersRepo::new(store.pool().clone(), crypto.clone());
+        let oauth = Arc::new(fmcp_mcp::auth::OAuthFlow::with_allowlist(
+            Arc::new(fmcp_mcp::auth::InMemoryBackend::default()),
+            fmcp_mcp::auth::PendingAuthRegistry::new(),
+            None,
+            Vec::new(),
+        ));
+        let injected = Arc::new(UpstreamManager::new(repo, crypto.clone(), oauth));
+        let state = AppStateBuilder::new()
+            .store(store)
+            .crypto(crypto)
+            .config(cfg)
+            .upstreams(injected)
+            .build()
+            .unwrap();
+        assert_eq!(
+            state.upstreams.runtime().fetch_timeout(),
+            Duration::from_secs(99),
+            "injected manager must carry the Config runtime"
+        );
     }
 }
