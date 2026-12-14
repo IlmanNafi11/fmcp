@@ -368,7 +368,8 @@ pub struct RuntimeService {
     >,
     event_sink: std::sync::Arc<dyn fmcp_core::events::EventSink>,
     #[cfg(test)]
-    expected_sha256_override: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    expected_sha256_override:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
 }
 
 impl fmt::Debug for RuntimeService {
@@ -390,9 +391,19 @@ fn sha256_hex_of(bytes: &[u8]) -> String {
 }
 
 /// fsync a directory so a rename inside it is durable across power loss.
+/// Failures are logged (warn), never propagated: durability is
+/// best-effort here, but a silent failure would hide exactly the
+/// torn-write case the fsync exists to prevent.
 fn sync_dir(dir: &Path) {
-    if let Ok(f) = std::fs::File::open(dir) {
-        let _ = f.sync_all();
+    match std::fs::File::open(dir) {
+        Ok(f) => {
+            if let Err(e) = f.sync_all() {
+                tracing::warn!(path = %dir.display(), error = %e, "fsync of install dir failed");
+            }
+        }
+        Err(e) => {
+            tracing::warn!(path = %dir.display(), error = %e, "open install dir for fsync failed");
+        }
     }
 }
 
@@ -454,6 +465,86 @@ fn recover_orphaned_swap(install: &Path) {
     }
 }
 
+/// Cache-root trust verdict shared by every path that is about to
+/// trust cached bytes (ensure, resolve cache-hit, probe):
+/// `Trusted` only when the root exists as a NON-SYMLINK directory
+/// owned by the process euid with no group/other write bits
+/// (`mode & 0o022`). `NotInstalled` when the root simply does not
+/// exist yet (nothing to trust, nothing planted). `Refused` carries
+/// the curated reason and fails closed — tightening a loose root
+/// to 0700 would still bless binaries planted before startup,
+/// because the `.ok` marker is only a public-digest integrity
+/// check, never authenticity.
+#[derive(Debug, PartialEq, Eq)]
+enum RootTrust {
+    Trusted,
+    NotInstalled,
+    Refused(String),
+}
+
+/// Effective uid from `/proc/self/status` (Linux), avoiding an
+/// `unsafe` libc call. `None` where `/proc` is unavailable; callers
+/// keep the remaining trust gates active in that case.
+#[cfg(unix)]
+fn process_euid() -> Option<u32> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status.lines().find_map(|line| {
+        let rest = line.strip_prefix("Uid:")?;
+        // Effective uid is the second field of `Uid: real eff saved fs`.
+        rest.split_whitespace().nth(1)?.parse().ok()
+    })
+}
+
+fn cache_root_trust(root: &Path) -> RootTrust {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        match std::fs::symlink_metadata(root) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RootTrust::NotInstalled,
+            Err(e) => {
+                return RootTrust::Refused(format!(
+                    "stat runtime cache root {}: {e}",
+                    root.display()
+                ));
+            }
+            Ok(md) => {
+                if md.file_type().is_symlink() || !md.is_dir() {
+                    return RootTrust::Refused(format!(
+                        "runtime cache root {} is not a plain directory; refusing to trust it",
+                        root.display()
+                    ));
+                }
+                // Ownership check where the effective uid is
+                // discoverable without `unsafe` (Linux /proc). Where it
+                // is not (no /proc), the symlink and mode gates above
+                // still apply; ownership stays defense-in-depth.
+                if let Some(euid) = process_euid()
+                    && md.uid() != euid
+                {
+                    return RootTrust::Refused(format!(
+                        "runtime cache root {} is owned by uid {} (process euid {euid}); refusing to trust it",
+                        root.display(),
+                        md.uid()
+                    ));
+                }
+                let mode = md.permissions().mode();
+                if mode & 0o022 != 0 {
+                    return RootTrust::Refused(format!(
+                        "runtime cache root {} is group/other-writable (mode {mode:o}); refusing to trust it - tighten it to 0700 or remove write access for others",
+                        root.display()
+                    ));
+                }
+            }
+        }
+        RootTrust::Trusted
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        RootTrust::Trusted
+    }
+}
+
 /// Tighten a directory to `0700` where the platform supports modes.
 fn restrict_dir_0700(dir: &Path) {
     #[cfg(unix)]
@@ -467,44 +558,30 @@ fn restrict_dir_0700(dir: &Path) {
     }
 }
 
-/// Cache-root trust gate (F1): the `.ok` marker carries a *public*
-/// catalog digest, so it is an integrity check, not an authenticity
-/// check — anyone who can write the cache can forge it. The cache is
-/// therefore only trusted when its root is not writable by other users:
-/// an existing group/other-writable root (pre-seeded or volume-shared
-/// cache) is refused outright instead of being silently tightened
-/// (tightening would still trust binaries planted before the refusal
-/// window). Tightening to `0700` happens on every entry path via
-/// [`harden_runtime_root`]; this check runs *before* it so a loose
-/// root is never adopted. Windows (no mode bits) skips the gate.
-fn ensure_root_not_world_writable(root: &Path) -> Result<(), InstallError> {
+/// Test-only entry points: `tempfile` roots inherit the host umask
+/// (0775 under a permissive `0002` umask), which the F1 gate rightly
+/// refuses. Normalize an existing plain directory root to `0700` so
+/// fixtures model a trusted operator cache; tests that exercise
+/// refusal set their loose mode explicitly after seeding. Symlinks
+/// and non-directories are left untouched so refusal tests stay
+/// honest. Compiled unconditionally because `for_test_enabled` is a
+/// cross-crate test entry point (integration tests compile this lib
+/// without `cfg(test)`); it is only ever called from those entry
+/// points, never from production wiring.
+fn normalize_test_root(root: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        match std::fs::metadata(root) {
-            Ok(md) => {
-                let mode = md.permissions().mode();
-                if mode & 0o002 != 0 {
-                    return Err(InstallError::permanent(format!(
-                        "runtime cache root {} is world-writable (mode {mode:o}); refusing to trust it — tighten it to 0700 or remove write access for others",
-                        root.display()
-                    )));
-                }
-                Ok(())
-            }
-            // A missing root is created (and tightened) by the caller;
-            // other stat failures surface as permanent config errors.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(InstallError::permanent(format!(
-                "stat runtime cache root {}: {e}",
-                root.display()
-            ))),
+        if let Ok(md) = std::fs::symlink_metadata(root)
+            && md.is_dir()
+            && !md.file_type().is_symlink()
+        {
+            let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700));
         }
     }
     #[cfg(not(unix))]
     {
         let _ = root;
-        Ok(())
     }
 }
 
@@ -528,17 +605,36 @@ struct PendingInstall {
     trash_nonce: String,
 }
 
-fn finish_install(bytes: Vec<u8>, pending: PendingInstall) -> Result<usize, InstallError> {
+fn finish_install(
+    bytes: Vec<u8>,
+    pending: PendingInstall,
+    ct: Option<tokio_util::sync::CancellationToken>,
+) -> Result<usize, InstallError> {
+    // Cancellation between phases: the blocking task itself cannot
+    // be aborted mid-phase, but a cancelled install stops before the
+    // next phase (and crucially before the rename swap) so a caller
+    // that timed out never leaves a half-swapped tree that a retry
+    // then races. The staging dir is cleaned by the caller on error.
+    let cancelled = || InstallError::Transient("runtime install cancelled".into());
     let byte_len = bytes.len();
+    if ct.as_ref().is_some_and(|t| t.is_cancelled()) {
+        return Err(cancelled());
+    }
     if let Err(e) = fetch::extract_archive(&bytes, pending.format, &pending.staging) {
         return Err(InstallError::permanent(e));
     }
     drop(bytes);
+    if ct.as_ref().is_some_and(|t| t.is_cancelled()) {
+        return Err(cancelled());
+    }
     if let Err(e) = normalize_layout(pending.rt, &pending.staging) {
         return Err(InstallError::permanent(e));
     }
     if let Err(e) = write_python_shims(pending.rt, &pending.staging) {
         return Err(InstallError::permanent(e));
+    }
+    if ct.as_ref().is_some_and(|t| t.is_cancelled()) {
+        return Err(cancelled());
     }
     if let Err(e) = std::fs::write(
         pending.staging.join(".ok"),
@@ -580,6 +676,13 @@ fn finish_install(bytes: Vec<u8>, pending: PendingInstall) -> Result<usize, Inst
 /// an execute bit must be set, so a `0644` file probing as `Host`/
 /// `Managed` cannot later fail spawn and park. Non-unix falls back to
 /// regular-file existence (no mode bits to consult).
+/// Public(crate) spelling for `stdio::resolve_host_only`, which used
+/// to construct a throwaway host-only service per call just to
+/// borrow this predicate.
+pub(crate) fn is_executable_file_pub(path: &Path) -> bool {
+    is_executable_file(path)
+}
+
 fn is_executable_file(path: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -633,7 +736,9 @@ impl RuntimeService {
             )),
             event_sink: std::sync::Arc::new(fmcp_core::events::NoopSink),
             #[cfg(test)]
-            expected_sha256_override: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            expected_sha256_override: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
         }
     }
 
@@ -653,13 +758,16 @@ impl RuntimeService {
             )),
             event_sink: std::sync::Arc::new(fmcp_core::events::NoopSink),
             #[cfg(test)]
-            expected_sha256_override: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            expected_sha256_override: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
         }
     }
 
     /// Pin arch/libc instead of detecting the host's, for tests.
     #[cfg(test)]
     pub fn for_test(root: &Path, enabled: bool, arch: Arch, libc: Libc) -> Self {
+        normalize_test_root(root);
         Self {
             root: Some(root.to_path_buf()),
             enabled,
@@ -672,7 +780,9 @@ impl RuntimeService {
                 std::collections::HashMap::new(),
             )),
             event_sink: std::sync::Arc::new(fmcp_core::events::NoopSink),
-            expected_sha256_override: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            expected_sha256_override: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
         }
     }
 
@@ -680,19 +790,13 @@ impl RuntimeService {
     /// for cross-crate tests that inject a counting fetcher. Production
     /// wiring uses [`RuntimeService::new`] from `Config` (Task 6).
     pub fn for_test_enabled(root: impl AsRef<Path>) -> Self {
+        normalize_test_root(root.as_ref());
         Self::new(RuntimeConfig {
             root: root.as_ref().to_path_buf(),
             enabled: true,
             fetch_timeout: Duration::from_secs(300),
             fetch_permits: 2,
         })
-    }
-
-    /// Exec-bit-aware existence check shared by resolve paths (host-only
-    /// resolution in `stdio.rs` goes through here so its semantics can
-    /// never drift from probe/managed resolution again).
-    pub(crate) fn is_executable_path(&self, path: &Path) -> bool {
-        is_executable_file(path)
     }
 
     pub fn with_fetcher(mut self, fetcher: std::sync::Arc<dyn Fetcher>) -> Self {
@@ -731,12 +835,28 @@ impl RuntimeService {
     pub fn set_expected_sha256_for_test(&self, sha256: String) {
         // Test-only: lets a fake fetcher's tiny archive stand in for the
         // pinned release bytes. Production always uses the catalog digest.
-        *self.expected_sha256_override.lock().unwrap() = Some(sha256);
+        // Wildcard key: applies to every runtime (legacy single-body
+        // fixtures). Multi-runtime fixtures use the per-runtime setter.
+        self.expected_sha256_override
+            .lock()
+            .unwrap()
+            .insert("*".to_string(), sha256);
     }
 
     #[cfg(test)]
-    fn expected_sha256(&self) -> Option<String> {
-        self.expected_sha256_override.lock().unwrap().clone()
+    pub fn set_expected_sha256_for_runtime_for_test(&self, runtime_id: &str, sha256: String) {
+        self.expected_sha256_override
+            .lock()
+            .unwrap()
+            .insert(runtime_id.to_string(), sha256);
+    }
+
+    #[cfg(test)]
+    fn expected_sha256(&self, runtime_id: &str) -> Option<String> {
+        let map = self.expected_sha256_override.lock().unwrap();
+        map.get(runtime_id)
+            .cloned()
+            .or_else(|| map.get("*").cloned())
     }
 
     #[cfg(test)]
@@ -814,7 +934,7 @@ impl RuntimeService {
         libc: Libc,
     ) -> Option<String> {
         #[cfg(test)]
-        if let Some(ov) = self.expected_sha256() {
+        if let Some(ov) = self.expected_sha256(rt.id) {
             return Some(ov);
         }
         rt.asset(arch, libc).map(|a| a.sha256.to_string())
@@ -904,11 +1024,14 @@ impl RuntimeService {
     ) -> Result<PathBuf, InstallError> {
         let install = self.install_dir(rt, arch, libc);
         // F1 cache-trust gate on every entry (including cache hits and
-        // pre-seeded caches): refuse a world-writable root before any
+        // pre-seeded caches): refuse an untrusted root before any
         // trust decision, then tighten root+flavor to 0700. A missing
         // root simply means "not installed" and is created below.
         if let Some(root) = self.root.as_deref() {
-            ensure_root_not_world_writable(root)?;
+            match cache_root_trust(root) {
+                RootTrust::Refused(reason) => return Err(InstallError::permanent(reason)),
+                RootTrust::Trusted | RootTrust::NotInstalled => {}
+            }
             harden_runtime_root(root, arch, libc);
         }
         // Adopt (or sweep) a tree stranded by a crashed earlier swap
@@ -968,8 +1091,27 @@ impl RuntimeService {
             &format!("stdio runtime download started: {label}"),
         )
         .await;
-        let root = self.root.clone().expect("enabled implies a root");
+        let Some(root) = self.root.clone() else {
+            return Err(InstallError::permanent(
+                "managed runtime install requires a cache root",
+            ));
+        };
         let flavor = root.join(format!("{arch}-{libc}"));
+        // Create root/flavor already 0700 (subject to umask only
+        // narrowing it): on permissive-umask hosts `create_dir_all`
+        // would otherwise publish a group-writable root and the F1
+        // gate would refuse the cache we just created. Pre-existing
+        // loose roots were already refused above and never reach here.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(&flavor).map_err(|e| {
+                InstallError::permanent(format!("create flavor dir {}: {e}", flavor.display()))
+            })?;
+        }
+        #[cfg(not(unix))]
         std::fs::create_dir_all(&flavor).map_err(|e| {
             InstallError::permanent(format!("create flavor dir {}: {e}", flavor.display()))
         })?;
@@ -1012,11 +1154,14 @@ impl RuntimeService {
             let _ = std::fs::remove_dir_all(dir);
         };
         // F3: bound total in-memory download concurrency across
-        // runtimes. The permit is held only for the fetch itself
-        // (already under the per-runtime install lock), released
-        // before checksum/extract so a slow disk cannot starve other
-        // downloads. Cancellation while waiting for a permit maps to
-        // Transient like every other cancel point.
+        // runtimes. The permit is held through fetch AND extraction
+        // (already under the per-runtime install lock): extraction
+        // materializes the full decompressed stream (~1 GiB cap) on
+        // top of the compressed bytes, so releasing at fetch-enable
+        // would let N runtimes extract concurrently and OOM the
+        // host - the exact failure the semaphore exists to prevent.
+        // Cancellation while waiting for a permit maps to Transient
+        // like every other cancel point.
         let _permit = match &ct {
             Some(token) => {
                 tokio::select! {
@@ -1073,9 +1218,8 @@ impl RuntimeService {
                     .await
             }
         };
-        // Release before checksum + extraction: the archive bytes are
-        // the bounded resource this permit exists for.
-        drop(_permit);
+        // The permit stays held through checksum + extraction below;
+        // it is dropped when `ensure_runtime_inner` returns.
         let bytes = match fetched {
             Ok(bytes) => bytes,
             Err(FetchError::Transient(m)) => {
@@ -1106,8 +1250,11 @@ impl RuntimeService {
             format: asset.format,
             trash_nonce,
         };
+        let ct_clone = ct.clone();
         let byte_len =
-            match tokio::task::spawn_blocking(move || finish_install(bytes, pending)).await {
+            match tokio::task::spawn_blocking(move || finish_install(bytes, pending, ct_clone))
+                .await
+            {
                 Ok(Ok(len)) => len,
                 Ok(Err(e)) => {
                     cleanup(&staging);
@@ -1118,6 +1265,7 @@ impl RuntimeService {
                     return Err(InstallError::permanent(format!("install task failed: {e}")));
                 }
             };
+        drop(_permit);
         self.emit_runtime_event(
             fmcp_core::events::EventLevel::Info,
             server_id,
@@ -1194,9 +1342,20 @@ impl RuntimeService {
         // A cached install is honored even when fetching is disabled.
         // Same predicate as resolve: digest-verified marker plus an
         // executable launcher, so probe and spawn never disagree.
+        // The F1 trust gate runs HERE too: the cache-hit branch is
+        // the path that leads to exec, and it must never bless a
+        // group/other-writable, symlinked, or foreign-owned root.
         if let Some(arch) = self.arch
             && self.is_installed_for(rt, arch, self.libc, Some(command))
         {
+            if let Some(root) = self.root.as_deref()
+                && matches!(cache_root_trust(root), RootTrust::Refused(_))
+            {
+                return missing(format!(
+                    "`{command}` not on PATH; managed {} {} cache is not trusted (cache root permissions/ownership)",
+                    rt.id, rt.version
+                ));
+            }
             return CommandStatus {
                 status: CommandAvailability::Managed,
                 detail: format!("managed {} {} cached and ready", rt.id, rt.version),
@@ -1331,10 +1490,27 @@ impl RuntimeService {
         };
 
         // Managed cache hit (honored even when fetching is disabled).
+        // F1: the trust gate runs on this branch too — it is the
+        // exact path that leads to exec, so a group/other-writable,
+        // symlinked, or foreign-owned cache root refuses here and
+        // parks as Config instead of spawning planted binaries.
         if let Some(arch) = self.arch
             && self.is_installed_for(rt, arch, self.libc, Some(command))
         {
-            let bin_dir = self.cache_dir(rt).expect("installed implies root+arch");
+            if let Some(root) = self.root.as_deref()
+                && let RootTrust::Refused(reason) = cache_root_trust(root)
+            {
+                return Err(config(format!(
+                    "command '{command}' not on PATH; managed {} {} cache refused: {reason}",
+                    rt.id, rt.version
+                )));
+            }
+            let Some(bin_dir) = self.cache_dir(rt) else {
+                return Err(config(format!(
+                    "command '{command}' not on PATH; managed {} {} cache is unavailable (no cache root)",
+                    rt.id, rt.version
+                )));
+            };
             let program = bin_dir.join("bin").join(command);
             return Ok(ResolvedCommand::Managed {
                 program,
@@ -1403,10 +1579,12 @@ fn normalize_layout(rt: &ManagedRuntime, install: &Path) -> Result<(), String> {
         if at_bin.is_file() || at_bin.exists() {
             // Already in bin (Node-shaped tree): still guarantee the
             // execute bit, since archive modes may have been masked.
+            // A failed chmod must surface: swallowing it leaves a
+            // 0644 launcher that spawn-fails into an endless
+            // Unavailable retry loop instead of a diagnosable park.
             #[cfg(unix)]
             if at_bin.is_file() && !at_bin.is_symlink() {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = std::fs::set_permissions(&at_bin, std::fs::Permissions::from_mode(0o755));
+                set_exec_0755(&at_bin)?;
             }
             continue;
         }
@@ -1416,10 +1594,7 @@ fn normalize_layout(rt: &ManagedRuntime, install: &Path) -> Result<(), String> {
             std::fs::rename(&at_root, &at_bin)
                 .map_err(|e| format!("move {} into bin: {e}", launcher))?;
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = std::fs::set_permissions(&at_bin, std::fs::Permissions::from_mode(0o755));
-            }
+            set_exec_0755(&at_bin)?;
         }
     }
     // Bun's zip has no bunx: synthesize it as a copy of bun so
@@ -1432,13 +1607,21 @@ fn normalize_layout(rt: &ManagedRuntime, install: &Path) -> Result<(), String> {
                 .map_err(|e| format!("create bin dir {}: {e}", bin.display()))?;
             std::fs::copy(&bun_bin, &bunx).map_err(|e| format!("synthesize bunx: {e}"))?;
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = std::fs::set_permissions(&bunx, std::fs::Permissions::from_mode(0o755));
-            }
+            set_exec_0755(&bunx)?;
         }
     }
     Ok(())
+}
+
+/// Set mode 0755 on a launcher, propagating failure: a swallowed
+/// chmod error leaves a non-executable file that resolve then
+/// reports as installed-but-unspawnable (infinite backoff) instead
+/// of parking with a diagnosable Permanent install error.
+#[cfg(unix)]
+fn set_exec_0755(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("chmod 0755 {}: {e}", path.display()))
 }
 
 /// fsync every regular file and directory under `dir` (best-effort):
@@ -1446,8 +1629,15 @@ fn normalize_layout(rt: &ManagedRuntime, install: &Path) -> Result<(), String> {
 /// the `.ok` marker claims are complete.
 fn sync_tree(dir: &Path) {
     fn sync_one(path: &Path) {
-        if let Ok(f) = std::fs::File::open(path) {
-            let _ = f.sync_all();
+        match std::fs::File::open(path) {
+            Ok(f) => {
+                if let Err(e) = f.sync_all() {
+                    tracing::warn!(path = %path.display(), error = %e, "fsync of runtime file failed");
+                }
+            }
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "open runtime file for fsync failed");
+            }
         }
     }
     sync_one(dir);
@@ -1480,22 +1670,41 @@ fn write_python_shims(rt: &ManagedRuntime, install: &Path) -> Result<(), String>
     if !uv.is_file() {
         return Ok(());
     }
-    if bin.join("python3").is_file() && bin.join("python").is_file() {
+    // Exact current shim body: a cache-hit backfill rewrites only
+    // shims whose content differs (pre-upgrade caches still carry
+    // the downloads-enabled form and must gain the pinned form).
+    const SHIM_BODY: &str = "#!/bin/sh\nexec env UV_PYTHON_DOWNLOADS=never UV_NO_MANAGED_PYTHON=1 \"$(dirname \"$0\")/uv\" run --no-project --no-managed-python python3 \"$@\"\n";
+    let shim_current = |p: &Path| std::fs::read_to_string(p).is_ok_and(|c| c == SHIM_BODY);
+    if shim_current(&bin.join("python3")) && shim_current(&bin.join("python")) {
         return Ok(());
     }
     std::fs::create_dir_all(&bin).map_err(|e| format!("create bin dir {}: {e}", bin.display()))?;
     for name in ["python3", "python"] {
         let shim = bin.join(name);
-        if shim.is_file() {
+        if shim_current(&shim) {
             continue;
         }
-        let body = "#!/bin/sh\nexec \"$(dirname \"$0\")/uv\" run --no-project python3 \"$@\"\n";
-        std::fs::write(&shim, body).map_err(|e| format!("write {} shim: {e}", shim.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755));
+        // `UV_PYTHON_DOWNLOADS=never`: the pinned chain ends at the
+        // uv binary; letting uv fetch an unpinned CPython at spawn
+        // time would silently extend trust to a second, undigested
+        // release channel. The shim therefore uses only an already
+        // provisioned interpreter (host or pre-seeded uv cache) and
+        // fails closed otherwise. `UV_NO_MANAGED_PYTHON` is the
+        // belt-and-braces twin for `--managed-python` defaults.
+        if shim.is_dir() {
+            return Err(format!(
+                "python shim path {} is a directory",
+                shim.display()
+            ));
         }
+        if std::fs::symlink_metadata(&shim).is_ok_and(|md| md.file_type().is_symlink()) {
+            std::fs::remove_file(&shim)
+                .map_err(|e| format!("remove stale shim {}: {e}", shim.display()))?;
+        }
+        std::fs::write(&shim, SHIM_BODY)
+            .map_err(|e| format!("write {} shim: {e}", shim.display()))?;
+        #[cfg(unix)]
+        set_exec_0755(&shim)?;
     }
     Ok(())
 }
@@ -1761,11 +1970,19 @@ mod tests {
         assert_eq!(err.client_code(), "upstream_config_error");
         assert!(err.detail().contains("tool"), "{}", err.detail());
 
-        // Cached managed install (check_command_in bypasses real PATH;
-        // resolve uses real PATH where uvx may exist — seed cache and
-        // assert managed only when host lookup misses via a name that
-        // also maps to uv but is absent from PATH in practice).
-        write_file(&dir.path().join("bin").join("uvx"));
+        // Host-PATH hit wins over a managed cache hit (precedence is
+        // asserted properly in `resolve_host_path_beats_managed_cache`;
+        // here we only pin that a PATH hit short-circuits download).
+        let host_bin = dir.path().join("hostbin2");
+        write_file(&host_bin.join("uvx"));
+        let resolved = svc
+            .resolve_command_scoped_in("uvx", std::slice::from_ref(&host_bin), None, None)
+            .await
+            .unwrap();
+        match resolved {
+            ResolvedCommand::HostPath(got) => assert_eq!(got, host_bin.join("uvx")),
+            other => panic!("host PATH must win, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -1818,6 +2035,320 @@ mod tests {
         let err = svc.resolve_command_in("my-server", &[]).await.unwrap_err();
         assert_eq!(err.client_code(), "upstream_config_error");
         assert!(err.detail().contains("my-server"), "{}", err.detail());
+    }
+
+    #[test]
+    fn per_server_home_rejects_traversal_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("runtimes");
+        let svc = service_in(&root, true, Arch::X86_64, Libc::Musl);
+        for bad in ["..", "a/b", "", "a\\b", ".", "/abs"] {
+            assert_eq!(
+                svc.per_server_home(bad),
+                None,
+                "server id {bad:?} must be rejected before any path join"
+            );
+        }
+        assert_eq!(svc.per_server_home(&"x".repeat(129)), None);
+        assert!(
+            svc.per_server_home(&"x".repeat(128)).is_some(),
+            "128-char id is the accepted boundary"
+        );
+    }
+
+    #[cfg(test)]
+    fn service_without_arch(root: &Path) -> RuntimeService {
+        let mut svc = service_in(root, true, Arch::X86_64, Libc::Musl);
+        svc.arch = None;
+        svc
+    }
+
+    #[tokio::test]
+    async fn arch_none_probe_and_resolve_report_unavailable_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service_without_arch(dir.path());
+        let st = svc.check_command_in("npx", &[]);
+        assert_eq!(st.status, CommandAvailability::Missing, "{}", st.detail);
+        assert!(
+            st.detail
+                .contains("not available for this host architecture"),
+            "{}",
+            st.detail
+        );
+        let err = svc.resolve_command_in("npx", &[]).await.unwrap_err();
+        assert_eq!(err.client_code(), "upstream_config_error");
+        assert!(
+            err.detail()
+                .contains("not available for this host architecture"),
+            "{}",
+            err.detail()
+        );
+    }
+
+    #[cfg(unix)]
+    fn seed_valid_node_cache(svc: &RuntimeService) -> PathBuf {
+        let rt = catalog().iter().find(|r| r.id == "node").unwrap();
+        let install = svc.install_dir(rt, Arch::X86_64, Libc::Musl);
+        write_file(&install.join("bin").join("npx"));
+        let digest = rt.asset(Arch::X86_64, Libc::Musl).unwrap().sha256;
+        std::fs::write(install.join(".ok"), format!("{digest}\n")).unwrap();
+        // `write_file` creates root/flavor parents under the host
+        // umask; normalize the root so ordinary cache-hit tests model
+        // a trusted cache. Refusal tests chmod afterwards.
+        if let Some(root) = &svc.root {
+            normalize_test_root(root);
+        }
+        install
+    }
+
+    #[cfg(unix)]
+    fn chmod_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn world_writable_root_is_never_executed_from_cache_hit() {
+        // F1 regression: the cache-hit branch must enforce the trust
+        // gate BEFORE returning Managed — a 0777 root with a forged
+        // (public-digest) marker must not resolve for spawn, and the
+        // probe must not report it ready either.
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("runtimes");
+        let svc = service_in(&root, false, Arch::X86_64, Libc::Musl);
+        seed_valid_node_cache(&svc);
+        chmod_mode(&root, 0o777);
+        assert_eq!(
+            svc.check_command_in("npx", &[]).status,
+            CommandAvailability::Missing,
+            "probe must not bless an untrusted cache"
+        );
+        let err = svc.resolve_command_in("npx", &[]).await.unwrap_err();
+        assert_eq!(
+            err.client_code(),
+            "upstream_config_error",
+            "world-writable root must park, not spawn: {err:?}"
+        );
+        let _ = std::fs::metadata(&root).unwrap().permissions().mode();
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn group_writable_root_fails_closed_on_cache_hit_and_ensure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("runtimes");
+        let body = tiny_uv_tar_gz();
+        let fetcher = std::sync::Arc::new(CountingFetcher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            body: body.clone(),
+        });
+        let svc = service_in(&root, true, Arch::X86_64, Libc::Musl).with_fetcher(fetcher.clone());
+        // NOTE: no digest override on this service - the node cache
+        // seed carries the real catalog digest. Ensure-refusal is
+        // asserted on a second service with the uv override.
+        seed_valid_node_cache(&svc);
+        // 0775: group-writable must fail closed exactly like 0777 —
+        // tightening to 0700 would bless binaries planted earlier.
+        chmod_mode(&root, 0o775);
+        assert_eq!(
+            svc.check_command_in("npx", &[]).status,
+            CommandAvailability::Missing
+        );
+        let err = svc.resolve_command_in("npx", &[]).await.unwrap_err();
+        assert_eq!(err.client_code(), "upstream_config_error", "{err:?}");
+        assert_eq!(
+            fetcher.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "refused trust decision must not fetch"
+        );
+        // ensure path (fresh service so the override cannot poison
+        // the node-digest assertions above).
+        let root2 = dir.path().join("runtimes2");
+        let svc2 = service_in(&root2, true, Arch::X86_64, Libc::Musl).with_fetcher(fetcher.clone());
+        svc2.set_expected_sha256_for_test(digest_hex(&body));
+        std::fs::create_dir_all(&root2).unwrap();
+        chmod_mode(&root2, 0o775);
+        let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
+        let err = svc2
+            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, InstallError::Permanent(_)),
+            "0775 root must be refused permanently, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn symlinked_cache_root_is_refused_on_trust_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real-runtimes");
+        let svc_real = service_in(&real, false, Arch::X86_64, Libc::Musl);
+        seed_valid_node_cache(&svc_real);
+        chmod_mode(&real, 0o700);
+        let link = dir.path().join("runtimes-link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let svc = service_in(&link, false, Arch::X86_64, Libc::Musl);
+        assert_eq!(
+            svc.check_command_in("npx", &[]).status,
+            CommandAvailability::Missing,
+            "a symlinked cache root must never be trusted"
+        );
+        let err = svc.resolve_command_in("npx", &[]).await.unwrap_err();
+        assert_eq!(err.client_code(), "upstream_config_error", "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn ensure_with_prior_good_install_keeps_it_on_truncated_extract() {
+        // The name promises "keeps prior install": seed one first
+        // (broken-digest marker forces the fetch path), then fail the
+        // extract and assert the prior tree is byte-identical after.
+        let dir = tempfile::tempdir().unwrap();
+        let mut body = tiny_uv_tar_gz();
+        body.truncate(body.len() / 2);
+        let fetcher = std::sync::Arc::new(CountingFetcher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            body: body.clone(),
+        });
+        let svc = service_in(dir.path(), true, Arch::X86_64, Libc::Musl).with_fetcher(fetcher);
+        svc.set_expected_sha256_for_test(digest_hex(&body));
+        let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
+        let install = svc.install_dir(rt, Arch::X86_64, Libc::Musl);
+        std::fs::create_dir_all(install.join("bin")).unwrap();
+        std::fs::write(install.join("bin").join("uv"), b"prior-good").unwrap();
+        std::fs::write(install.join(".ok"), format!("{}\n", "0".repeat(64))).unwrap();
+        let err = svc
+            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, InstallError::Permanent(_)), "{err:?}");
+        assert_eq!(
+            std::fs::read(install.join("bin").join("uv")).unwrap(),
+            b"prior-good",
+            "failed extract must not disturb the prior install"
+        );
+        assert_eq!(
+            std::fs::read_to_string(install.join(".ok")).unwrap().trim(),
+            "0".repeat(64),
+            "prior marker untouched by a failed reinstall"
+        );
+    }
+
+    #[tokio::test]
+    async fn installed_archive_without_launcher_resolves_config() {
+        // A valid archive that does not provide the requested launcher:
+        // ensure succeeds and writes .ok, resolve must park Config
+        // ("not provided by managed"), never spawn a missing path.
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut tar = tar::Builder::new(&mut encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(2);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tar.append_data(&mut header, "other-bin/notuv", &b"uv"[..])
+                .unwrap();
+            tar.finish().unwrap();
+        }
+        let body = encoder.finish().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fetcher = std::sync::Arc::new(CountingFetcher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            body: body.clone(),
+        });
+        let svc = service_in(dir.path(), true, Arch::X86_64, Libc::Musl).with_fetcher(fetcher);
+        svc.set_expected_sha256_for_test(digest_hex(&body));
+        let err = svc.resolve_command_in("uvx", &[]).await.unwrap_err();
+        assert_eq!(err.client_code(), "upstream_config_error", "{err:?}");
+        assert!(
+            err.detail().contains("not provided by managed"),
+            "{}",
+            err.detail()
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_semaphore_with_one_permit_serializes_distinct_runtimes() {
+        // F3 regression: permits are held through extraction. With a
+        // single permit, a second DISTINCT runtime's fetch must not
+        // start until the first runtime's install fully completes.
+        let dir = tempfile::tempdir().unwrap();
+        let body = tiny_uv_tar_gz();
+        // Distinct runtimes have distinct archive formats (uv=TarGz,
+        // node=TarXz): serve per-URL bodies with per-runtime digests.
+        let node_body = {
+            let mut encoder = xz2::write::XzEncoder::new(Vec::new(), 6);
+            {
+                let mut tar = tar::Builder::new(&mut encoder);
+                let mut header = tar::Header::new_gnu();
+                header.set_size(2);
+                header.set_mode(0o755);
+                header.set_cksum();
+                tar.append_data(&mut header, "pkg/bin/node", &b"uv"[..])
+                    .unwrap();
+                tar.finish().unwrap();
+            }
+            encoder.finish().unwrap()
+        };
+        let fetcher = std::sync::Arc::new(GatedFetcher {
+            release: std::sync::Arc::new(tokio::sync::Notify::new()),
+            body: body.clone(),
+            by_url: vec![
+                ("nodejs.org".to_string(), node_body.clone()),
+                ("/uv-".to_string(), body.clone()),
+            ],
+        });
+        let gate = fetcher.release.clone();
+        let mut svc =
+            service_in(dir.path(), true, Arch::X86_64, Libc::Musl).with_fetcher(fetcher.clone());
+        svc.fetch_semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        svc.set_expected_sha256_for_runtime_for_test("uv", digest_hex(&body));
+        svc.set_expected_sha256_for_runtime_for_test("node", digest_hex(&node_body));
+        let svc = std::sync::Arc::new(svc);
+        let uv = catalog().iter().find(|r| r.id == "uv").unwrap();
+        let node = catalog().iter().find(|r| r.id == "node").unwrap();
+        let a = {
+            let s = svc.clone();
+            tokio::spawn(async move { s.ensure_runtime(uv, Arch::X86_64, Libc::Musl).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let b_started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let b = {
+            let s = svc.clone();
+            let flag = b_started.clone();
+            tokio::spawn(async move {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                s.ensure_runtime(node, Arch::X86_64, Libc::Musl).await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(b_started.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(
+            !b.is_finished(),
+            "second runtime must wait for the single fetch permit (held through extract)"
+        );
+        gate.notify_waiters();
+        // notify_waiters only wakes current waiters; loop-release so a
+        // waiter that registers late also passes.
+        for _ in 0..20 {
+            gate.notify_waiters();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if a.is_finished() && b.is_finished() {
+                break;
+            }
+        }
+        assert!(
+            a.await.expect("first install task").is_ok(),
+            "first runtime installs once the gate opens"
+        );
+        let b_out = b.await.expect("second install task");
+        assert!(
+            b_out.is_ok(),
+            "second runtime proceeds after the permit frees: {b_out:?}"
+        );
     }
 
     #[test]
@@ -1879,11 +2410,10 @@ mod tests {
             install.join("bin").join("uv").exists(),
             "good install untouched"
         );
-        assert!(
-            !install.join(".ok").exists()
-                || std::fs::read_to_string(install.join(".ok"))
-                    .unwrap()
-                    .contains("0000")
+        assert_eq!(
+            std::fs::read_to_string(install.join(".ok")).unwrap().trim(),
+            "0".repeat(64),
+            "prior marker untouched on fetch error"
         );
     }
 
@@ -1941,7 +2471,7 @@ mod tests {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         {
             let mut tar = tar::Builder::new(&mut encoder);
-            let script = b"#!/bin/sh\necho \"fake-uv:$@\"\n";
+            let script = b"#!/bin/sh\necho \"fake-uv:$@ downloads=$UV_PYTHON_DOWNLOADS\"\n";
             for (name, payload) in [("uv-x/uv", script.as_slice()), ("uv-x/uvx", &b"uv"[..])] {
                 let mut header = tar::Header::new_gnu();
                 header.set_size(payload.len() as u64);
@@ -1970,7 +2500,8 @@ mod tests {
         let text = String::from_utf8_lossy(&out.stdout).into_owned()
             + &String::from_utf8_lossy(&out.stderr);
         assert!(
-            text.contains("run --no-project python3"),
+            text.contains("run --no-project --no-managed-python python3")
+                && text.contains("downloads=never"),
             "shim must delegate to uv: {text} (status {:?})",
             out.status
         );
@@ -2252,18 +2783,26 @@ mod tests {
     struct GatedFetcher {
         release: std::sync::Arc<tokio::sync::Notify>,
         body: Vec<u8>,
+        /// Optional per-URL bodies (multi-runtime fixtures whose
+        /// assets have different archive formats).
+        by_url: Vec<(String, Vec<u8>)>,
     }
 
     #[async_trait::async_trait]
     impl Fetcher for GatedFetcher {
         async fn fetch(
             &self,
-            _url: &str,
+            url: &str,
             _hosts: &[&str],
             _max_bytes: u64,
             _timeout: Duration,
         ) -> Result<Vec<u8>, FetchError> {
             self.release.notified().await;
+            for (u, b) in &self.by_url {
+                if url.contains(u.as_str()) {
+                    return Ok(b.clone());
+                }
+            }
             Ok(self.body.clone())
         }
     }
@@ -2277,6 +2816,7 @@ mod tests {
             std::sync::Arc::new(GatedFetcher {
                 release: gate.clone(),
                 body,
+                by_url: Vec::new(),
             }),
         );
         let ct = tokio_util::sync::CancellationToken::new();

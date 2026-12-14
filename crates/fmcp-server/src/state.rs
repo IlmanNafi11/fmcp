@@ -180,36 +180,42 @@ impl AppStateBuilder {
         let events = self
             .events
             .unwrap_or_else(|| Arc::new(fmcp_store::EventsRepo::new(store.pool().clone())));
-        // The Config-derived runtime service is always constructed and
-        // installed — including into a caller-injected manager — so
-        // stdio config can never be silently bypassed by injection.
-        // An injected manager that already carries a runtime (tests
-        // with a counting fetcher) keeps fetch behavior only when the
-        // builder is given one explicitly via `runtime()`; the default
-        // path always wins here.
-        let runtime = fmcp_mcp::connect::runtime::RuntimeService::new(
-            fmcp_mcp::connect::runtime::RuntimeConfig {
-                root: cfg
-                    .stdio_runtime_dir
-                    .clone()
-                    .unwrap_or_else(|| cfg.data_dir.join("runtimes")),
-                enabled: cfg.stdio_runtimes_enabled,
-                fetch_timeout: Duration::from_secs(cfg.stdio_fetch_timeout_secs),
-                fetch_permits: 2,
-            },
-        )
-        .with_event_sink(events.clone());
+        // The Config-derived runtime service is constructed LAZILY:
+        // only on the path that actually installs it. Constructing
+        // (and discarding) one when a caller-injected custom runtime
+        // wins wasted a TLS client build and could log a spurious
+        // "downloads unavailable" degradation for a service that is
+        // never used. Injection still cannot bypass config: an
+        // injected manager without an explicit custom runtime gets
+        // the Config-derived default installed here.
+        let default_runtime = || {
+            fmcp_mcp::connect::runtime::RuntimeService::new(
+                fmcp_mcp::connect::runtime::RuntimeConfig {
+                    root: cfg
+                        .stdio_runtime_dir
+                        .clone()
+                        .unwrap_or_else(|| cfg.data_dir.join("runtimes")),
+                    enabled: cfg.stdio_runtimes_enabled,
+                    fetch_timeout: Duration::from_secs(cfg.stdio_fetch_timeout_secs),
+                    fetch_permits: 2,
+                },
+            )
+            .with_event_sink(events.clone())
+        };
         let upstreams = match self.upstreams {
             Some(u) => {
                 match self.runtime {
                     Some(custom) => u.set_runtime(custom),
-                    None => u.set_runtime(runtime),
+                    None => u.set_runtime(default_runtime()),
                 }
                 u
             }
             None => {
                 let repo = fmcp_store::McpServersRepo::new(store.pool().clone(), crypto.clone());
-                let runtime = self.runtime.unwrap_or(runtime);
+                let runtime = match self.runtime {
+                    Some(custom) => custom,
+                    None => default_runtime(),
+                };
                 Arc::new(
                     UpstreamManager::new(repo, crypto.clone(), oauth.clone())
                         .with_upstream_allow_cidrs(cfg.upstream_allow_cidrs.clone())

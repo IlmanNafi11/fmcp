@@ -111,13 +111,17 @@ so the first connect of a catalog STDIO record (`npx`, `uvx`, `python3`,
 …) downloads pinned, checksum-verified third-party code from official
 upstream release hosts and executes it — deliberate operator opt-out is
 `FMCP_STDIO_RUNTIMES_ENABLED=false` (cached installs still honored).
-One seam is outside the pinned chain: the `python`/`python3` shims
-delegate to the pinned `uv` binary (`uv run --no-project python3`), and
-`uv` then downloads a Python interpreter from Astral's
-python-build-standalone releases **without** a catalog-pinned checksum
-or host allowlist. Treat `python*` STDIO records as trusting Astral's
-release channel in addition to the pinned catalog; `--no-project`
-prevents project dependency resolution but not the interpreter fetch.
+The `python`/`python3` shims delegate to the pinned `uv` binary with
+interpreter downloads disabled (`UV_PYTHON_DOWNLOADS=never`,
+`--no-managed-python`): they use only an already-provisioned
+interpreter (host `python3` on PATH or a pre-seeded uv-managed
+interpreter in the per-server home) and fail closed (parked
+`Unavailable` backoff) when none exists. No unpinned interpreter is
+fetched at spawn time, so the pinned catalog remains the only code
+channel. The cache root must be a plain, euid-owned directory with no
+group/other write bits (refused otherwise - see the F1 gate in
+`crates/fmcp-mcp/src/connect/runtime/mod.rs`); per-server stdio homes
+are created `0700` and symlinked home components are refused.
 
 ### Bumping a pinned runtime catalog entry
 

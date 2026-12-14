@@ -1398,13 +1398,65 @@ async fn config_failure_parks_as_failed_and_wakes_on_command() {
         mgr.status(&rec.id)
     );
     let woken = tokio::time::timeout(Duration::from_secs(5), mgr.reconnect_now(&rec.id)).await;
-    assert!(woken.is_ok(), "parked supervisor must wake on command");
+    assert!(
+        matches!(woken, Ok(Ok(()))),
+        "parked supervisor must acknowledge reconnect promptly, got {woken:?}"
+    );
     assert!(
         wait_for(Duration::from_secs(10), || {
             matches!(mgr.status(&rec.id), Some(ServerStatus::Failed { .. }))
         })
         .await,
         "woken+still-broken server re-parks as Failed, got {:?}",
+        mgr.status(&rec.id)
+    );
+}
+
+#[tokio::test]
+async fn parked_server_wakes_to_connected_after_operator_fix() {
+    // Wake-to-success: a parked (Failed) supervisor whose operator
+    // fixes the cause must reconnect to Connected on ReconnectNow -
+    // not merely re-park. Uses the echo fixture binary path as a
+    // repair: the record starts pointing at a nonexistent path
+    // (Config park), then the fixture is copied into place.
+    let fixture = std::path::PathBuf::from(
+        std::env::var("CARGO_BIN_EXE_fmcp-test-echo-mcp")
+            .expect("echo fixture binary built via test-fixtures dev-dependency"),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("echo-mcp");
+    assert!(!bin.exists());
+    let mut rec = stdio_record(bin.to_str().unwrap());
+    rec.id = "wake-fix".into();
+    let mgr = UpstreamManager::new(MemRepo::with(rec.clone()), crypto(), oauth());
+    let ct = CancellationToken::new();
+    mgr.start_all(ct).await;
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            matches!(mgr.status(&rec.id), Some(ServerStatus::Failed { .. }))
+        })
+        .await,
+        "missing binary must park as Failed, got {:?}",
+        mgr.status(&rec.id)
+    );
+    // Operator fix: install the binary at the configured path.
+    std::fs::copy(&fixture, &bin).expect("install echo fixture at record path");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let woken = tokio::time::timeout(Duration::from_secs(15), mgr.reconnect_now(&rec.id)).await;
+    assert!(
+        matches!(woken, Ok(Ok(()))),
+        "reconnect after fix must be acknowledged, got {woken:?}"
+    );
+    assert!(
+        wait_for(Duration::from_secs(15), || {
+            matches!(mgr.status(&rec.id), Some(ServerStatus::Connected { .. }))
+        })
+        .await,
+        "fixed server must reach Connected, got {:?}",
         mgr.status(&rec.id)
     );
 }
@@ -1493,7 +1545,9 @@ async fn transient_failure_logs_raw_detail_to_tracing() {
     );
 }
 
-struct TransientFetchFail;
+struct TransientFetchFail {
+    calls: Arc<AtomicUsize>,
+}
 
 #[async_trait::async_trait]
 impl fmcp_mcp::connect::runtime::Fetcher for TransientFetchFail {
@@ -1504,6 +1558,7 @@ impl fmcp_mcp::connect::runtime::Fetcher for TransientFetchFail {
         _max_bytes: u64,
         _timeout: Duration,
     ) -> Result<Vec<u8>, fmcp_mcp::connect::runtime::FetchError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         Err(fmcp_mcp::connect::runtime::FetchError::transient(
             "simulated network failure",
         ))
@@ -1524,8 +1579,11 @@ async fn transient_runtime_fetch_backs_off_instead_of_parking() {
     // off — the Reconnecting assertion holds either way, but the
     // initial `Connecting` state is never accepted as success.
     let dir = tempfile::tempdir().unwrap();
+    let fetch_calls = Arc::new(AtomicUsize::new(0));
     let runtime = fmcp_mcp::connect::runtime::RuntimeService::for_test_enabled(dir.path())
-        .with_fetcher(Arc::new(TransientFetchFail));
+        .with_fetcher(Arc::new(TransientFetchFail {
+            calls: fetch_calls.clone(),
+        }));
     let rec = stdio_record("python");
     let mgr =
         UpstreamManager::new(MemRepo::with(rec.clone()), crypto(), oauth()).with_runtime(runtime);
@@ -1535,6 +1593,10 @@ async fn transient_runtime_fetch_backs_off_instead_of_parking() {
         matches!(mgr.status(&rec.id), Some(ServerStatus::Reconnecting { .. }))
     })
     .await;
+    assert!(
+        fetch_calls.load(Ordering::SeqCst) >= 1,
+        "the fetcher must actually run (host-python false-green guard)"
+    );
     assert!(
         backed_off,
         "transient fetch must back off as Reconnecting, got {:?}",
@@ -1599,16 +1661,19 @@ async fn probe_timeout_bounds_first_connect_download() {
         }));
     let mgr = UpstreamManager::new(MemRepo::with(rec), crypto(), oauth()).with_runtime(runtime);
     let t0 = std::time::Instant::now();
+    // Restore PATH immediately after the probe returns, BEFORE any
+    // assertion that could panic: a leaked empty PATH would poison
+    // every other test in this binary running in parallel.
     let result = tokio::time::timeout(
         Duration::from_secs(5),
         mgr.call_probe("probe-dl", "echo", None),
     )
-    .await
-    .expect("probe must return at its deadline, not hang on the download");
+    .await;
     match saved_path {
         Some(v) => unsafe { std::env::set_var("PATH", v) },
         None => unsafe { std::env::remove_var("PATH") },
     }
+    let result = result.expect("probe must return at its deadline, not hang on the download");
     assert!(
         t0.elapsed() < Duration::from_secs(4),
         "probe held open {:?} for a blocked download",

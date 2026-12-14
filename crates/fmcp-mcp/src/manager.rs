@@ -741,10 +741,21 @@ impl<R: ServerRepo> UpstreamManager<R> {
             .send(Command::ReconnectNow { reply: reply_tx })
             .await
             .map_err(|_| UpstreamError::Unavailable("supervisor stopped".into()))?;
-        reply_rx
-            .recv()
-            .await
-            .unwrap_or(Err(UpstreamError::Unavailable("supervisor stopped".into())))
+        // Bounded wait: the supervisor replies from its watch loop
+        // after a successful reconnect, from `park()` immediately
+        // when parked, or when a backoff sleep is cut short. Without
+        // this bound a request could hang on a supervisor stuck in
+        // a minutes-long first-connect download. 15 s comfortably
+        // exceeds a healthy reconnect's command acknowledgement
+        // while keeping HTTP handlers responsive; the supervisor
+        // still reconnects in the background either way.
+        match tokio::time::timeout(Duration::from_secs(15), reply_rx.recv()).await {
+            Ok(Some(result)) => result,
+            Ok(None) => Err(UpstreamError::Unavailable("supervisor stopped".into())),
+            Err(_) => Err(UpstreamError::Unavailable(
+                "reconnect acknowledgement timed out".into(),
+            )),
+        }
     }
 }
 
@@ -1018,7 +1029,7 @@ async fn supervisor_loop(
                     attempt,
                     last_error: e.client_code().to_string(),
                 });
-                if sleep_or_cancel(delay, &ct).await {
+                if sleep_backoff_or_reconnect(delay, &mut cmd_rx, &ct).await {
                     return;
                 }
                 continue;
@@ -1060,7 +1071,7 @@ async fn supervisor_loop(
                     attempt,
                     last_error: e.client_code().to_string(),
                 });
-                if sleep_or_cancel(backoff.next(attempt), &ct).await {
+                if sleep_backoff_or_reconnect(backoff.next(attempt), &mut cmd_rx, &ct).await {
                     return;
                 }
                 continue;
@@ -1105,7 +1116,7 @@ async fn supervisor_loop(
                     last_error: "upstream_unavailable".into(),
                 });
                 conn.close().await;
-                if sleep_or_cancel(backoff.next(attempt), &ct).await {
+                if sleep_backoff_or_reconnect(backoff.next(attempt), &mut cmd_rx, &ct).await {
                     return;
                 }
                 attempt = attempt.saturating_add(1);
@@ -1158,16 +1169,37 @@ async fn park(cmd_rx: &mut mpsc::Receiver<Command>, ct: &CancellationToken) -> P
     tokio::select! {
         _ = ct.cancelled() => Park::Cancelled,
         maybe = cmd_rx.recv() => match maybe {
-            Some(_) => Park::Command,
+            Some(Command::ReconnectNow { reply }) => {
+                // Acknowledge immediately: the caller (HTTP handler)
+                // must never wait on the *next* connect attempt to
+                // learn the command was accepted. The reconnect
+                // itself proceeds when the loop iterates.
+                let _ = reply.send(Ok(())).await;
+                Park::Command
+            }
             None => Park::Cancelled,
         },
     }
 }
 
-async fn sleep_or_cancel(delay: Duration, ct: &CancellationToken) -> bool {
+/// Backoff sleep that ALSO wakes early on a ReconnectNow command,
+/// acknowledging it at once so `reconnect_now` callers never wait
+/// out the remaining backoff. Returns `true` when cancelled.
+async fn sleep_backoff_or_reconnect(
+    delay: Duration,
+    cmd_rx: &mut mpsc::Receiver<Command>,
+    ct: &CancellationToken,
+) -> bool {
     tokio::select! {
         _ = ct.cancelled() => true,
-        _ = tokio::time::sleep(delay) => false,
+        maybe = cmd_rx.recv() => match maybe {
+            Some(Command::ReconnectNow { reply }) => {
+                let _ = reply.send(Ok(())).await;
+                false
+            }
+            None => true,
+        },
+        () = tokio::time::sleep(delay) => false,
     }
 }
 

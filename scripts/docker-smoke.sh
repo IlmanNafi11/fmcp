@@ -43,6 +43,9 @@ docker build -t "$TAG" .
 # Seed the admin on the throwaway volume (entrypoint writes the
 # default fmcp.toml on first boot; run as root so it also fixes the
 # volume ownership, exactly like a real first deploy would).
+# NOTE: smoke-password-123 below is a throwaway fixture for this
+# local smoke container only (fresh volume, loopback port) - never
+# a real credential; secret scanners: fixture, not a secret.
 seed_admin() {
   printf 'smoke-password-123\n' | docker run --rm -i \
     -v "$DATA:/data" "$TAG" \

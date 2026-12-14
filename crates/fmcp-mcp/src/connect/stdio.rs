@@ -87,9 +87,7 @@ fn managed_env(
 ) -> Result<Vec<(String, String)>, UpstreamError> {
     let home = svc.per_server_home(server_id);
     if let Some(home) = &home {
-        std::fs::create_dir_all(home.join("tmp")).map_err(|e| {
-            UpstreamError::Unavailable(format!("create stdio home {}: {e}", home.display()))
-        })?;
+        ensure_private_stdio_home(home)?;
     }
     Ok(child_env_for(
         Some(bin_dir),
@@ -97,6 +95,106 @@ fn managed_env(
         parent,
         rec_env,
     ))
+}
+
+/// Create (or verify) the per-server stdio home chain at mode 0700,
+/// refusing any symlinked component. The home is the child's
+/// `HOME`/`TMPDIR` and accumulates caches/credentials the child
+/// writes there; process-umask (typically 0755) would expose it to
+/// every other OS user on a multi-user host, and `create_dir_all`
+/// happily follows a pre-planted symlink out of the data dir.
+fn ensure_private_stdio_home(home: &std::path::Path) -> Result<(), UpstreamError> {
+    let unavailable = |e: std::io::Error| {
+        UpstreamError::Unavailable(format!("create stdio home {}: {e}", home.display()))
+    };
+    let tmp = home.join("tmp");
+    // Create missing ancestors one component at a time (starting at
+    // the first existing ancestor): a bare `create(home)` fails when
+    // `stdio-homes/` does not exist yet, and `create_dir_all` would
+    // follow a pre-planted symlink in any component.
+    let mut chain: Vec<&std::path::Path> = Vec::new();
+    let mut cursor: Option<&std::path::Path> = Some(home);
+    while let Some(p) = cursor {
+        chain.push(p);
+        cursor = p.parent();
+    }
+    chain.reverse();
+    // Refuse any existing symlinked (or non-directory) ancestor:
+    // creating below it would follow the link out of the data dir.
+    // (`exists()` follows links, so check with symlink_metadata.)
+    for p in &chain {
+        match std::fs::symlink_metadata(p) {
+            Ok(md) if md.file_type().is_symlink() || !md.is_dir() => {
+                return Err(UpstreamError::Unavailable(format!(
+                    "create stdio home {}: {} is not a plain directory; refusing to use it",
+                    home.display(),
+                    p.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(unavailable(e)),
+        }
+    }
+    // Skip the contiguous existing prefix (root down to the deepest
+    // existing ancestor); everything after it is missing and gets
+    // created below, one component at a time.
+    let start = chain
+        .iter()
+        .take_while(|p| std::fs::symlink_metadata(p).is_ok())
+        .count()
+        .min(chain.len());
+    for dir in &chain[start..] {
+        // A concurrent connect may have created this component after
+        // the prefix scan; EEXIST is fine, and an existing dir is
+        // verified by the loop below.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(unavailable(e)),
+            }
+        }
+        #[cfg(not(unix))]
+        match std::fs::create_dir(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(unavailable(e)),
+        }
+    }
+    for dir in [home, &tmp] {
+        match std::fs::symlink_metadata(dir) {
+            Ok(md) if md.file_type().is_symlink() || !md.is_dir() => {
+                return Err(UpstreamError::Unavailable(format!(
+                    "stdio home {} is not a plain directory; refusing to use it",
+                    dir.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt as _;
+                    std::fs::DirBuilder::new()
+                        .mode(0o700)
+                        .create(dir)
+                        .map_err(unavailable)?;
+                }
+                #[cfg(not(unix))]
+                std::fs::create_dir(dir).map_err(unavailable)?;
+            }
+            Err(e) => return Err(unavailable(e)),
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(unavailable)?;
+        }
+    }
+    Ok(())
 }
 
 // NOTE: there is deliberately no `connect` shortcut that passes
@@ -178,10 +276,9 @@ fn resolve_host_only(
     command: &str,
 ) -> Result<crate::connect::runtime::ResolvedCommand, UpstreamError> {
     use crate::connect::runtime::{ResolvedCommand, RuntimeService};
-    let svc = RuntimeService::host_only();
     if command.contains('/') {
         let p = std::path::PathBuf::from(command);
-        return if svc.is_executable_path(&p) {
+        return if crate::connect::runtime::is_executable_file_pub(&p) {
             Ok(ResolvedCommand::HostPath(p))
         } else {
             Err(UpstreamError::Config(format!(
@@ -193,7 +290,7 @@ fn resolve_host_only(
     if let Some(hit) = dirs
         .iter()
         .map(|d| d.join(command))
-        .find(|p| svc.is_executable_path(p))
+        .find(|p| crate::connect::runtime::is_executable_file_pub(p))
     {
         return Ok(ResolvedCommand::HostPath(hit));
     }

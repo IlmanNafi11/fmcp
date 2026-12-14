@@ -392,6 +392,17 @@ mod tests {
             Config::from_parts(None, &[("FMCP_STDIO_RUNTIME_DIR", "  ")]).is_err(),
             "a whitespace runtime dir is empty"
         );
+        assert!(
+            Config::from_parts(None, &[("FMCP_STDIO_FETCH_TIMEOUT_SECS", "3601")]).is_err(),
+            "a fetch timeout over the 3600 ceiling is a config error"
+        );
+        assert_eq!(
+            Config::from_parts(None, &[("FMCP_STDIO_FETCH_TIMEOUT_SECS", "3600")])
+                .unwrap()
+                .stdio_fetch_timeout_secs,
+            3600,
+            "3600 is the accepted ceiling"
+        );
     }
 
     #[test]
@@ -420,6 +431,11 @@ mod tests {
         assert!(
             Config::from_parts(Some(&path), &[]).is_err(),
             "file empty runtime dir rejected like env empty"
+        );
+        std::fs::write(&path, "stdio_fetch_timeout_secs = 3601\n").unwrap();
+        assert!(
+            Config::from_parts(Some(&path), &[]).is_err(),
+            "file timeout over the ceiling rejected like env"
         );
     }
     #[test]

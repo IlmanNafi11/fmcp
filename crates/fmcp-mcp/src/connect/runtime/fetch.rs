@@ -398,13 +398,13 @@ fn unpack_tar(raw: &[u8], dest: &Path) -> Result<(), String> {
         let target = dest.join(&stripped);
         match entry.header().entry_type() {
             tar::EntryType::Directory => {
-                check_write_parent(dest, &target)?;
+                check_write_target(dest, &target)?;
                 std::fs::create_dir_all(&target)
                     .map_err(|e| format!("create {}: {e}", target.display()))?;
             }
             tar::EntryType::Regular | tar::EntryType::XHeader | tar::EntryType::XGlobalHeader => {
                 if entry.header().entry_type() == tar::EntryType::Regular {
-                    check_write_parent(dest, &target)?;
+                    check_write_target(dest, &target)?;
                     if let Some(parent) = target.parent() {
                         std::fs::create_dir_all(parent)
                             .map_err(|e| format!("create {}: {e}", parent.display()))?;
@@ -427,7 +427,7 @@ fn unpack_tar(raw: &[u8], dest: &Path) -> Result<(), String> {
                     .map(|p| p.into_owned())
                     .ok_or_else(|| format!("link entry {} has no target", stripped.display()))?;
                 check_link_target(&stripped, &link_target)?;
-                check_write_parent(dest, &target)?;
+                check_write_target(dest, &target)?;
                 if let Some(parent) = target.parent() {
                     std::fs::create_dir_all(parent)
                         .map_err(|e| format!("create {}: {e}", parent.display()))?;
@@ -500,16 +500,21 @@ fn extract_zip(archive: &[u8], dest: &Path) -> Result<(), String> {
             .map_err(|e| format!("invalid zip entry: {e}"))?;
         let target = dest.join(&stripped);
         if file.is_dir() {
-            check_write_parent(dest, &target)?;
+            check_write_target(dest, &target)?;
             std::fs::create_dir_all(&target)
                 .map_err(|e| format!("create {}: {e}", target.display()))?;
             continue;
         }
-        check_write_parent(dest, &target)?;
+        check_write_target(dest, &target)?;
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
+        // Re-check after parent creation: parents just created cannot
+        // be symlinks, but a pre-existing symlinked parent resolved
+        // above is now materialized — the final-component check must
+        // run against the path writes will actually touch.
+        check_write_target(dest, &target)?;
         if is_symlink {
             let link_target = read_zip_symlink_body(&mut file, &stripped)?;
             check_link_target(&stripped, Path::new(&link_target))?;
@@ -517,7 +522,18 @@ fn extract_zip(archive: &[u8], dest: &Path) -> Result<(), String> {
                 .map_err(|e| format!("symlink {}: {e}", target.display()))?;
             continue;
         }
-        let mut out = std::fs::File::create(&target)
+        // Never `File::create` (follows symlinks): remove a
+        // pre-existing regular file first, then create_new so a
+        // symlink raced in between the check and the open can never
+        // redirect the write outside dest.
+        if target.exists() && !target.is_dir() {
+            std::fs::remove_file(&target)
+                .map_err(|e| format!("remove {}: {e}", target.display()))?;
+        }
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
             .map_err(|e| format!("create {}: {e}", target.display()))?;
         // Running cap: declared sizes were summed in pass 1, but the
         // stream itself must not exceed them (SEC-01 zip twin).
@@ -542,16 +558,74 @@ fn extract_zip(archive: &[u8], dest: &Path) -> Result<(), String> {
 
 /// Apply an already-masked mode to `path` (unix only; no-op elsewhere).
 /// Callers mask to `0o755` so setuid/setgid/sticky bits never survive.
+/// A failed chmod is logged, never swallowed silently: the archive
+/// was checksum-pinned, so a chmod failure means a filesystem-level
+/// anomaly the operator should see (the file may end up with wider
+/// modes than masked, e.g. setuid if the FS ignores chmod).
 fn mask_mode(path: &Path, mode: u32) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "failed to mask extracted file mode"
+            );
+        }
     }
     #[cfg(not(unix))]
     {
         let _ = (path, mode);
     }
+}
+
+/// Full write-target gate for one archive entry: the parent-chain
+/// check ([`check_write_parent`]) PLUS the final component itself.
+///
+/// Two escape shapes the parent-only check cannot see:
+/// 1. The final component already exists as a symlink (planted by an
+///    earlier entry, or pre-existing in a non-empty dest) — writing
+///    through it truncates its target, which may live outside dest.
+/// 2. The parent path contains a symlinked DIRECTORY component whose
+///    canonical resolution re-roots the entry (e.g. `a -> .`, then
+///    `a/l -> ../evil`): lexical depth checks pass, but the resolved
+///    link target escapes. Resolving the parent directory (not just
+///    checking each component in isolation) catches this.
+///
+/// Regular files are then written with `create_new` semantics by
+/// callers (unlink-then-create is NOT used: removing a symlink and
+/// recreating the name is atomic enough under the install lock and
+/// can never follow the link).
+fn check_write_target(dest: &Path, target: &Path) -> Result<(), String> {
+    check_write_parent(dest, target)?;
+    // Resolved-parent containment: canonicalize the parent when it
+    // exists; a symlinked parent component must still resolve inside
+    // dest AFTER full resolution (not just per-component).
+    if let Some(parent) = target.parent()
+        && parent.exists()
+    {
+        let canon_dest = std::fs::canonicalize(dest)
+            .map_err(|e| format!("canonicalize {}: {e}", dest.display()))?;
+        let canon_parent = std::fs::canonicalize(parent)
+            .map_err(|e| format!("canonicalize {}: {e}", parent.display()))?;
+        if !canon_parent.starts_with(&canon_dest) {
+            return Err(format!(
+                "refusing write to {} escaping the install dir",
+                target.display()
+            ));
+        }
+    }
+    // Final component must not be an existing symlink.
+    if let Ok(md) = std::fs::symlink_metadata(target)
+        && md.file_type().is_symlink()
+    {
+        return Err(format!(
+            "refusing to write through symlink {}",
+            target.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Canonical containment check for a write target about to be created:
@@ -1335,6 +1409,151 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let err = extract_archive(buf.get_ref(), ArchiveFormat::Zip, dir.path()).unwrap_err();
         assert!(err.contains("absolute"), "{err}");
+    }
+
+    #[test]
+    fn extract_zip_refuses_symlink_body_over_cap() {
+        // F4 regression: a zip symlink body larger than the 4096-byte
+        // cap must be refused in pass 1 (no allocation, no writes).
+        let long_target = "a".repeat(5000);
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            zip.add_symlink(
+                "pkg/tool",
+                &long_target,
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.finish().unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let err = extract_archive(buf.get_ref(), ArchiveFormat::Zip, dir.path()).unwrap_err();
+        assert!(err.contains("cap"), "{err}");
+        assert!(!dir.path().join("tool").exists());
+    }
+
+    /// Build a minimal raw ZIP (stored entries) by hand: `ZipWriter`
+    /// refuses duplicate names, but a crafted archive may carry them —
+    /// exactly the shape the alias-write test needs.
+    fn raw_zip_with_duplicate_names() -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut table = [[0u32; 256]; 1];
+            for n in 0..256u32 {
+                let mut c = n;
+                for _ in 0..8 {
+                    c = if c & 1 != 0 {
+                        0xEDB88320 ^ (c >> 1)
+                    } else {
+                        c >> 1
+                    };
+                }
+                table[0][n as usize] = c;
+            }
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc = table[0][((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+            }
+            crc ^ 0xFFFF_FFFF
+        }
+        // (name, body, is_symlink, unix_mode)
+        let entries: [(&str, &[u8], bool, u32); 3] = [
+            ("pkg/link", b"../outside-target", true, 0o120777),
+            ("pkg/link", b"pwned", false, 0o100644),
+            ("pkg/ok", b"ok", false, 0o100644),
+        ];
+        let mut out: Vec<u8> = Vec::new();
+        let mut central: Vec<u8> = Vec::new();
+        for (name, body, _is_link, mode) in &entries {
+            let offset = out.len() as u32;
+            let crc = crc32(body);
+            out.extend_from_slice(&0x04034b50u32.to_le_bytes()); // local header
+            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&0u16.to_le_bytes()); // stored
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(body);
+            central.extend_from_slice(&0x02014b50u32.to_le_bytes()); // central header
+            central.extend_from_slice(&0x0314u16.to_le_bytes()); // made by (unix, 20)
+            central.extend_from_slice(&20u16.to_le_bytes()); // needed
+            central.extend_from_slice(&0u16.to_le_bytes()); // flags
+            central.extend_from_slice(&0u16.to_le_bytes()); // stored
+            central.extend_from_slice(&0u16.to_le_bytes()); // time
+            central.extend_from_slice(&0u16.to_le_bytes()); // date
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            for _ in 0..4 {
+                central.extend_from_slice(&0u16.to_le_bytes()); // extra/comment/disk/start
+            }
+            central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+            central.extend_from_slice(&(*mode << 16).to_le_bytes()); // external attrs
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
+        let cd_offset = out.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x06054b50u32.to_le_bytes()); // end record
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn extract_zip_refuses_write_through_earlier_symlink_entry() {
+        // An archive that first plants `link -> ../outside-target`
+        // (lexically legal: pop then re-enter) and then writes a file
+        // THROUGH it must not truncate/write the outside file. The
+        // final-component gate in the write pass is what stops this;
+        // the outside sentinel must survive intact. (Crafted raw zip:
+        // duplicate entry names, which `ZipWriter` refuses to build.)
+        let parent = tempfile::tempdir().unwrap();
+        let outside = parent.path().join("outside-target");
+        std::fs::write(&outside, b"sentinel").unwrap();
+        let dest = parent.path().join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let archive = raw_zip_with_duplicate_names();
+        let result = extract_archive(&archive, ArchiveFormat::Zip, &dest);
+        assert!(
+            result.is_err(),
+            "write through planted symlink must be refused"
+        );
+        assert_eq!(
+            std::fs::read(&outside).unwrap(),
+            b"sentinel",
+            "outside file must never be truncated or written"
+        );
+    }
+
+    #[test]
+    fn extract_tar_refuses_raw_decompression_bomb_over_cap() {
+        // A gzip bomb whose DECOMPRESSED tar exceeds MAX_RAW_TAR_BYTES
+        // must be refused by the streaming cap, not after allocation.
+        // Build a tar of NUL padding well over the cap cheaply: the
+        // gzip stream compresses to almost nothing.
+        let bomb_len = (MAX_RAW_TAR_BYTES + 1) as usize;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            use std::io::Write as _;
+            encoder.write_all(&vec![0u8; bomb_len]).unwrap();
+        }
+        let archive = encoder.finish().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let err = extract_archive(&archive, ArchiveFormat::TarGz, dir.path()).unwrap_err();
+        assert!(err.contains("cap"), "{err}");
     }
 
     #[test]

@@ -121,7 +121,13 @@ directory: `node`/`npm`/`npx` → Node, `uv`/`uvx`/`python`/`python3` → uv,
 `bun`/`bunx` → Bun. The first connect therefore downloads (seconds to
 minutes, bounded by `stdio_fetch_timeout_secs`, default 300); later
 connects reuse the cache under `runtimes/` (default `<data_dir>/runtimes`,
-override with `FMCP_STDIO_RUNTIME_DIR`). Host-resolved commands keep
+override with `FMCP_STDIO_RUNTIME_DIR`). One caveat: the `python`/
+`python3` shims delegate to the pinned `uv` binary with interpreter
+downloads disabled (`UV_PYTHON_DOWNLOADS=never`), so they use only an
+already-provisioned interpreter (host or pre-seeded uv cache) and fail
+closed otherwise - no unpinned interpreter is ever fetched at spawn
+time (see "Defaults and residual trust" in
+[`docs/release.md`](docs/release.md)). Host-resolved commands keep
 today's environment unchanged; only managed spawns get a prepended
 runtime `bin/` on `PATH` and a per-server `HOME`/`TMPDIR` under
 `stdio-homes/<server_id>/`. Unknown bare names and commands containing
