@@ -61,7 +61,7 @@ graph TD
 
 - [x] Task 3: Download + verifikasi + ekstraksi + install atomik — DONE
 - [x] Task 4: Resolve sebelum spawn + environment child terkelola — DONE
-- [ ] Task 5: Park kegagalan `Config`; raw detail hanya ke tracing
+- [x] Task 5: Park kegagalan `Config`; raw detail hanya ke tracing — DONE
 
 ### Checkpoint: Core Runtime
 

@@ -158,6 +158,13 @@ fn record(url: String) -> McpServerRecord {
     }
 }
 
+fn stdio_record(command: &str) -> McpServerRecord {
+    let mut rec = record("http://127.0.0.1:1/mcp".into());
+    rec.transport = Transport::Stdio;
+    rec.url = None;
+    rec.command = Some(command.into());
+    rec
+}
 fn oauth() -> Arc<OAuthFlow> {
     Arc::new(OAuthFlow::new(
         InMemoryBackend::default(),
@@ -1323,5 +1330,165 @@ async fn disable_teardown_reports_disabled_not_frozen() {
         mgr.status("srv-1"),
         None,
         "disabled server has no live handle (read model falls back to Disabled)"
+    );
+}
+
+// --- Task 5: park Config failures; raw detail to tracing only ---------------
+
+/// Shared capture for supervisor `tracing` output (see `log_buffer`).
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("log lock").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+static LOG_BUFFER: std::sync::LazyLock<LogBuffer> = std::sync::LazyLock::new(|| {
+    let buffer = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(buffer.clone())
+        .with_ansi(false)
+        .finish();
+    let _ = tracing::subscriber::set_global_default(subscriber);
+    buffer
+});
+
+fn log_buffer() -> &'static LogBuffer {
+    &LOG_BUFFER
+}
+
+fn logged() -> String {
+    String::from_utf8_lossy(&log_buffer().0.lock().expect("log lock")).into_owned()
+}
+
+#[tokio::test]
+async fn config_failure_parks_as_failed_and_wakes_on_command() {
+    let rec = stdio_record("definitely-not-a-binary-xyz-t5");
+    let mgr = UpstreamManager::new(MemRepo::with(rec.clone()), crypto(), oauth());
+    let ct = CancellationToken::new();
+    mgr.start_all(ct).await;
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            matches!(mgr.status(&rec.id), Some(ServerStatus::Failed { .. }))
+        })
+        .await,
+        "config failure must park as Failed, got {:?}",
+        mgr.status(&rec.id)
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        matches!(mgr.status(&rec.id), Some(ServerStatus::Failed { .. })),
+        "a config error must not keep retrying, got {:?}",
+        mgr.status(&rec.id)
+    );
+    let woken = tokio::time::timeout(Duration::from_secs(5), mgr.reconnect_now(&rec.id)).await;
+    assert!(woken.is_ok(), "parked supervisor must wake on command");
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            matches!(mgr.status(&rec.id), Some(ServerStatus::Failed { .. }))
+        })
+        .await,
+        "woken+still-broken server re-parks as Failed, got {:?}",
+        mgr.status(&rec.id)
+    );
+}
+
+#[tokio::test]
+async fn transient_failure_still_backs_off_and_retries() {
+    let rec = record("http://127.0.0.1:1/mcp".into());
+    let mgr = UpstreamManager::new(MemRepo::with(rec.clone()), crypto(), oauth());
+    let ct = CancellationToken::new();
+    mgr.start_all(ct).await;
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            matches!(mgr.status(&rec.id), Some(ServerStatus::Reconnecting { .. }))
+        })
+        .await,
+        "transient failure must back off as Reconnecting, got {:?}",
+        mgr.status(&rec.id)
+    );
+}
+
+#[tokio::test]
+async fn config_failure_event_carries_stable_code_only() {
+    let sink = RecordingSink::default();
+    let rec = stdio_record("definitely-not-a-binary-xyz-t5-event");
+    let mgr = UpstreamManager::new(MemRepo::with(rec.clone()), crypto(), oauth())
+        .with_event_sink(Arc::new(sink.clone()));
+    let ct = CancellationToken::new();
+    mgr.start_all(ct).await;
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            sink.events.lock().expect("sink lock").iter().any(|e| {
+                e.level == EventLevel::Warn && e.detail.as_deref() == Some("upstream_config_error")
+            })
+        })
+        .await,
+        "expected a Warn event with the stable code: {:?}",
+        sink.events.lock().expect("sink lock")
+    );
+    let events = sink.events.lock().expect("sink lock").clone();
+    assert!(
+        events.iter().all(|e| e
+            .detail
+            .as_deref()
+            .is_none_or(|d| !d.contains("definitely-not-a-binary-xyz-t5-event"))),
+        "event detail must never carry raw error text: {events:?}"
+    );
+    assert!(
+        matches!(mgr.status(&rec.id), Some(ServerStatus::Failed { .. })),
+        "status last_error is the stable code too, got {:?}",
+        mgr.status(&rec.id)
+    );
+}
+
+#[tokio::test]
+async fn config_failure_logs_raw_detail_to_tracing() {
+    let _ = log_buffer();
+    let rec = stdio_record("definitely-not-a-binary-xyz-t5-trace");
+    let mgr = UpstreamManager::new(MemRepo::with(rec.clone()), crypto(), oauth());
+    let ct = CancellationToken::new();
+    mgr.start_all(ct).await;
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            logged().contains("definitely-not-a-binary-xyz-t5-trace")
+        })
+        .await,
+        "raw detail must reach tracing, got: {}",
+        logged()
+    );
+}
+
+#[tokio::test]
+async fn transient_failure_logs_raw_detail_to_tracing() {
+    let _ = log_buffer();
+    let rec = record("http://127.0.0.1:1/mcp".into());
+    let mgr = UpstreamManager::new(MemRepo::with(rec.clone()), crypto(), oauth());
+    let ct = CancellationToken::new();
+    mgr.start_all(ct).await;
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            let logs = logged();
+            logs.contains("connect failed, backing off") && logs.contains("127.0.0.1:1")
+        })
+        .await,
+        "backoff log line must carry the raw detail, got: {}",
+        logged()
     );
 }

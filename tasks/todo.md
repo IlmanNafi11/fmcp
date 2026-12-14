@@ -101,7 +101,7 @@ Aturan yang berlaku: `CONSTRAINTS.md` tidak dilemahkan; tanpa suppression commen
 
   **Estimated scope:** L (5 files)
 
-- [ ] Task 5: Park kegagalan `Config`; raw detail hanya ke tracing
+- [x] Task 5: Park kegagalan `Config`; raw detail hanya ke tracing — **DONE**
 
   **Description:** Supervisor memarkir kegagalan `Config` (binary hilang, runtime tak bisa diunduh) sebagai `ServerStatus::Failed` dan menunggu perintah operator, bukan retry 60 s selamanya; `detail` masuk tracing di semua jalur kegagalan, sementara event/API tetap hanya kode stabil.
 

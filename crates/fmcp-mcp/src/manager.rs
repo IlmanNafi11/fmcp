@@ -863,8 +863,9 @@ const SUPERVISOR_STALE_AFTER: Duration = Duration::from_secs(90);
 ///
 /// Waits on (a) cancellation, (b) health ping every 30 s, (c)
 /// `tools/list_changed` refresh signals, (d) a ReconnectNow command.
-/// Failures flip to `Reconnecting` and retry on the backoff schedule;
-/// `AuthRequired` parks in `NeedsReauth` until a reconnect command.
+/// Transient failures flip to `Reconnecting` and retry on the backoff
+/// schedule; `AuthRequired` parks in `NeedsReauth` and `Config` parks in
+/// `Failed` until a reconnect command (either never heals by waiting).
 struct SupervisorArgs {
     snapshots: Arc<std::sync::Mutex<HashMap<String, ToolSnapshot>>>,
     tool_versions: Arc<std::sync::Mutex<HashMap<String, u64>>>,
@@ -935,11 +936,34 @@ async fn supervisor_loop(
                     Park::Command => continue,
                 }
             }
+            Err(UpstreamError::Config(d)) => {
+                // A configuration error (missing binary, unresolvable
+                // command, runtime fetch refused) never heals by waiting:
+                // park as Failed until an operator command wakes the loop,
+                // exactly like the NeedsReauth arm. Raw detail goes to
+                // tracing only; status/event carry the stable code.
+                tracing::warn!(server_id = %rec.id, code = "upstream_config_error", detail = %d, "connect failed, parking as config error");
+                emit(
+                    &event_sink,
+                    EventLevel::Warn,
+                    &rec.id,
+                    "connect failed, configuration error",
+                    Some("upstream_config_error".to_string()),
+                )
+                .await;
+                status_tx.send_replace(ServerStatus::Failed {
+                    last_error: "upstream_config_error".into(),
+                });
+                match park(&mut cmd_rx, &ct).await {
+                    Park::Cancelled => return,
+                    Park::Command => continue,
+                }
+            }
             Err(e) => {
                 let delay = backoff.next(attempt);
                 attempt = attempt.saturating_add(1);
                 tracing::warn!(server_id = %rec.id, delay_ms = delay.as_millis() as u64,
-                               code = %e.client_code(), "connect failed, backing off");
+                               code = %e.client_code(), detail = %e.detail(), "connect failed, backing off");
                 emit(
                     &event_sink,
                     EventLevel::Warn,
@@ -981,6 +1005,7 @@ async fn supervisor_loop(
             Err(e) => {
                 conn.close().await;
                 attempt = attempt.saturating_add(1);
+                tracing::warn!(server_id = %rec.id, code = %e.client_code(), detail = %e.detail(), "tool discovery failed, reconnecting");
                 emit(
                     &event_sink,
                     EventLevel::Warn,
