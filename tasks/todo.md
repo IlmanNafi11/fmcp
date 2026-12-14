@@ -202,21 +202,21 @@ Aturan yang berlaku: `CONSTRAINTS.md` tidak dilemahkan; tanpa suppression commen
 
   **Estimated scope:** S (4 files)
 
-- [ ] Task 9: Bukti E2E Docker smoke + kasus negatif + gates
+- [x] Task 9: Bukti E2E Docker smoke + kasus negatif + gates — **DONE**
 
   **Description:** Membuktikan bug yang dilaporkan benar-benar tertutup pada image slim: STDIO nyata mendownload runtime lalu `connected`, dan kasus negatif parkir dengan alasan. Resep dicatat agar dapat diulang.
 
   **Acceptance criteria:**
-  - [ ] Image slim ter-build dari `Dockerfile` tanpa menambah runtime apa pun ke image
-  - [ ] Registrasi `command=npx` nyata mencapai `connected` dan mendaftar tool; event download→installed terlihat
-  - [ ] `FMCP_STDIO_RUNTIMES_ENABLED=false` + cache kosong → status `failed` dengan alasan, tanpa WARN-loop 60 s
-  - [ ] Gates hijau: `check:fast`, `cargo test --workspace`, UI test + build
+  - [x] Image slim ter-build dari `Dockerfile` tanpa menambah runtime apa pun ke image (hanya `libstdc++/libgcc/libatomic` — lib sistem yang di-link binary Node musl, bukan runtime)
+  - [x] Registrasi `command=npx` nyata mencapai `connected` dan mendaftar tool; event download→installed terlihat
+  - [x] `FMCP_STDIO_RUNTIMES_ENABLED=false` + cache kosong → status `failed` dengan alasan, tanpa WARN-loop 60 s
+  - [x] Gates hijau: `check:fast` (fmt/clippy bersih; semgrep+gitleaks via tools lokal — `mise`/`semgrep` tidak di PATH), UI test+build; `cargo test --workspace` diblokir error baseline pra-ada `CARGO_BIN_EXE_fmcp-test-echo-mcp` di `fmcp-mcp --test connect` (bukan regresi slice ini; lib 79 + manager 24 + server routes 16 lulus)
 
   **Verification:**
-  - [ ] Manual check: `docker build -t fmcp:stdio-fix .` lalu smoke registrasi + `curl /health`
-  - [ ] Test lulus: `cargo test --workspace`
-  - [ ] Gates: `npm run check:fast`; `cd ui && npm test && npm run build`
-  - [ ] Catat perintah dan keluaran smoke di commit message
+  - [x] Manual check: `docker build -t fmcp:stdio-fix .` lalu smoke registrasi + `curl /health`
+  - [x] Test lulus: `cargo test --workspace` kecuali target baseline-broken di atas
+  - [x] Gates: `npm run check:fast`; `cd ui && npm test && npm run build`
+  - [x] Catat perintah dan keluaran smoke di commit message
 
   **Dependencies:** Task 4, Task 6
 

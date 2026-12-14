@@ -80,7 +80,7 @@ graph TD
 ### Phase 4: Polish & Proof
 
 - [ ] Task 8: Dokumentasi (README, release runbook, SPEC, CHANGELOG) — bergantung T9
-- [ ] Task 9: Bukti E2E Docker smoke + kasus negatif + gates
+- [x] Task 9: Bukti E2E Docker smoke + kasus negatif + gates — DONE
 
 ### Checkpoint: Complete
 

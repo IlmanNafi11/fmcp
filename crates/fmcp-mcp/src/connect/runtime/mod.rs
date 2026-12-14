@@ -697,6 +697,7 @@ impl RuntimeService {
     /// `PATH` search list (tests avoid mutating the process env).
     /// A miss is always `UpstreamError::Config` naming the command —
     /// never a bare-name fallthrough to spawn.
+    #[cfg(test)]
     pub(crate) async fn resolve_command_in(
         &self,
         command: &str,
