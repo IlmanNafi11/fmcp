@@ -1,153 +1,231 @@
-# FMCP V1 — Task List (ordered; per `planning-and-task-breakdown`)
+# FMCP STDIO Runtime — Task List (per `planning-and-task-breakdown`)
 
-- [x] T1 Plan-01 Workspace skeleton, CI check, config/error types
-  - Depends on: —
-  - Files: root `Cargo.toml`, `mise.toml`, `.gitignore`, `LICENSE`, `README.md`, `.github/workflows/ci.yml`, `crates/fmcp*/Cargo.toml`, `crates/*/src/lib.rs`, `crates/fmcp/src/main.rs`
-  - Acceptance: workspace builds; CI workflow exists; `Config::load` from `fmcp.toml` + `FMCP_*` env; `FmcpError` + `ApiError` taxonomy compiles
-  - Verify: `cargo build --workspace`; `cargo test -p fmcp-core config`; `npm run check:fast`
-- [x] T2 Plan-01 Crypto — secret key, AES-256-GCM, argon2 password
-  - Depends on: T1
-  - Files: `crates/fmcp-core/src/crypto.rs`
-  - Acceptance: encrypt/decrypt roundtrip with unique nonce; bad base64 32-byte secret rejected; missing secret file created 0600; password hash/verify correct and `verify_password` never panics
-  - Verify: `cargo test -p fmcp-core crypto`
-- [x] T3 Plan-01 Store — migrations, app_meta, admin_users, sessions
-  - Depends on: T1, T2
-  - Files: `crates/fmcp-store/src/lib.rs`, `crates/fmcp-store/migrations/0001_init.sql`, `0002_session_indexes.sql`
-  - Acceptance: reopen idempotent; admin email lowercased+unique; expired sessions counted and deleted
-  - Verify: `cargo test -p fmcp-store`
-- [x] T4 Plan-01 Auth service — login, sessions, login throttle
-  - Depends on: T3
-  - Files: `crates/fmcp-auth/src/lib.rs`, `password.rs`, `session.rs`, `throttle.rs`
-  - Acceptance: locks after max attempts per (ip,email) only; window expiry unlocks; login failure indistinguishable for unknown email vs wrong password (always runs argon2 verify)
-  - Verify: `cargo test -p fmcp-auth`
-- [x] T5 Plan-01 HTTP server — router, middleware, admin endpoints
-  - Depends on: T4
-  - Files: `crates/fmcp-server/src/lib.rs`, `api_error.rs`, `state.rs`, `handlers/admin.rs`, `handlers/health.rs`, `middleware.rs`
-  - Acceptance: login sets cookie; `/api/me` reads it; unknown/wrong login → 401 identical; throttle → 429; logout invalidates; no session → 401
-  - Verify: `cargo test -p fmcp-server`
-- [x] T6 Plan-01 Binary `fmcp` — serve, admin create, boot seeding
-  - Depends on: T5
-  - Files: `crates/fmcp/src/main.rs`, `cli.rs`, `crates/fmcp-server/src/boot.rs`
-  - Acceptance: `admin create` with `--password-stdin` succeeds; `serve` binds, prints listening line, `/health` 200; boot seeding with `FMCP_ADMIN_EMAIL/PASSWORD` only when zero admins
-  - Verify: `cargo test -p fmcp` (assert_cmd + predicates)
-- [x] T7 Plan-02 `fmcp-mcp` crate — domain types, traits, error mapping
-  - Depends on: T1
-  - Files: `crates/fmcp-mcp/Cargo.toml`, `src/lib.rs`, `error.rs`, `types.rs`, `crates/fmcp-server/tests/no_rmcp_outside_mcp_crate.rs`
-  - Acceptance: transport/auth-mode serde roundtrip; slug validation; `UpstreamError::Protocol("secret detail")` → `FmcpError` whose `to_string()` omits the secret; `rmcp::` forbidden outside `fmcp-mcp` (source scan test)
-  - Verify: `cargo test -p fmcp-mcp` and `-p fmcp-server --test no_rmcp_outside_mcp_crate`
-- [x] T8 Plan-02 Store registry — mcp_servers CRUD, secrets encrypted
-  - Depends on: T7 (types), T3 (store patterns)
-  - Files: `crates/fmcp-store/migrations/0003_mcp_servers.sql`, `crates/fmcp-store/src/mcp_servers.rs`
-  - Acceptance: full roundtrip; `redacted()` never carries secret values; slug duplicate → Conflict; unknown id → NotFound; DB column `auth_config_enc` contains ciphertext, not plaintext
-  - Verify: `cargo test -p fmcp-store`
-- [x] T9 Plan-02 Connectors — streamable HTTP, SSE, STDIO
-  - Depends on: T8
-  - Files: `crates/fmcp-mcp/src/connect.rs`, `connect/{streamable,sse,stdio}.rs`, `crates/fmcp-mcp/src/bin/fmcp-test-echo-mcp.rs`, `crates/fmcp-mcp/tests/connect.rs`
-  - Acceptance: three transports each list and call tools against in-process upstreams; STDIO child death → `UpstreamError::Unavailable` within 2 s; `RelayHandle` exposes sampling/elicitation/roots/notifications; all with JSON-own types
-  - Verify: `cargo test -p fmcp-mcp --test connect`
-- [x] T10 Plan-02 OAuth2 — client credentials + code/PKCE, encrypted credential store
-  - Depends on: T9, T8
-  - Files: `crates/fmcp-mcp/src/auth.rs`, `crates/fmcp-store/src/oauth_credentials.rs`, `migrations/0004_oauth_credentials.sql`
-  - Acceptance: code flow persists credentials (S256 challenge present); mock `/token` refresh returns new token without re-auth; client credentials persists; missing `public_base_url` → `UpstreamError::Config`
-  - Verify: `cargo test -p fmcp-mcp --test auth` (mock OAuth server router)
-- [x] T11 Plan-02 Supervisor — status, health, reconnect, tool cache
-  - Depends on: T9, T10
-  - Files: `crates/fmcp-mcp/src/manager.rs`, `manager/backoff.rs`
-  - Acceptance: connect → Reconnecting → Connected cycle keeps exactly one discovery connection; tools served from cache while down (`stale=true`); `tools/list_changed` refreshes ≤1 s; layer-2 `session()` per call reuses HTTP pool; backoff exponential with jitter
-  - Verify: `cargo test -p fmcp-mcp --test manager`
-- [x] T12 Plan-02 REST mcp-servers — CRUD, test, status, oauth routes
-  - Depends on: T11
-  - Files: `crates/fmcp-server/src/handlers/mcp_servers.rs`, `state.rs`, `lib.rs`
-  - Acceptance: create/list/update/delete roundtrip (secrets never returned); update without secret keeps previous key; stdio without command → 400; `POST /:id/test` reports tool count; disable reflects in status; write succeeds then `apply_change` failure → 500 `saved_not_applied`
-  - Verify: `cargo test -p fmcp-server --test mcp_servers_routes`
-- [x] T13 Plan-02 Built-in catalog — 6 entries seeded
-  - Depends on: T12
-  - Files: `crates/fmcp-store/src/catalog.rs`, `migrations/0005_catalog.sql`, `crates/fmcp-server/src/handlers/catalog.rs`
-  - Acceptance: seeding idempotent (6 rows, not 12); existing rows untouched; all entries carry `verified_at`; `GET /api/catalog` lists entries + `configured` flag
-  - Verify: `cargo test -p fmcp-store catalog` + `-p fmcp-server --test catalog_routes`
-- [x] T14 Plan-03 Store — virtual MCP + virtual keys + grants tables
-  - Depends on: T3
-  - Files: `crates/fmcp-store/migrations/0006_virtual_mcp.sql`, `0007_virtual_keys.sql`, `crates/fmcp-store/src/virtual.rs`
-  - Acceptance: FK cascade on VMCP/server delete; key create returns 47-char `fmk_` token once and DB stores hash only; `get_key_by_token_hash` finds; revoke keeps record with `revoked_at`; grants unique per (key,target,pattern,mode)
-  - Verify: `cargo test -p fmcp-store virtual`
-- [x] T15 Plan-03 Pure matcher + tool view resolution
-  - Depends on: T14 (types), T1
-  - Files: `crates/fmcp-core/src/grants.rs`, `crates/fmcp-core/Cargo.toml` (add `glob`)
-  - Acceptance: table-driven cases for grants/VMCP rules; `exclude_never_hidden_by_key_grant`; `direct_grant_is_union`; `include_beats_exclude`; `escaped_names_roundtrip` (`__x` → `_u_x` → parse back)
-  - Verify: `cargo test -p fmcp-core grants`
-- [x] T16 Plan-03 Virtual key auth + admin routes
-  - Depends on: T14, T15
-  - Files: `crates/fmcp-auth/src/virtual_key.rs`, `crates/fmcp-server/src/handlers/virtual_keys.rs`, `handlers/virtual_mcp.rs`, `lib.rs`
-  - Acceptance: token appears only in create response; revoked/expired/malformed → 401 `invalid_api_key` identical; two conflicting headers → 401; grants persisted and read back; `preview-tools` uses the same `visible_tools` as MCP path
-  - Verify: `cargo test -p fmcp-server --test virtual_keys_routes`
-- [x] T17 Plan-03 Inbound MCP — Streamable HTTP + legacy SSE (union + per-slug)
-  - Depends on: T16, T11
-  - Files: `crates/fmcp-mcp/src/inbound/{mod,handler,sse}.rs`, `crates/fmcp-server/src/lib.rs`
-  - Acceptance: `union_lists_only_granted_tools`; `per_slug_lists_vmcp_tools`; `call_unlisted_tool_is_method_not_found` (−32601); `sse_endpoint_event_then_message_works` (event `endpoint` then `message`, POST `?sessionId=`); `sse_disconnect_closes_session` (`sessions_active` → 0 ≤2 s); stateful mode, keep-alive 15 s
-  - Verify: `cargo test -p fmcp-mcp --test inbound_http`
-- [x] T18 Plan-03 Client error abstraction (keyed-token filter)
-  - Depends on: T17
-  - Files: `crates/fmcp-server/src/handlers/mcp_errormap.rs`, `crates/fmcp-server/tests/mcp_error_abstraction.rs`
-  - Acceptance: 4 categories map to fixed JSON-RPC messages, no `data`, no internal detail; source scan fails if any other module constructs `McpError` on the client path or formats `{e}` into a client message
-  - Verify: `cargo test -p fmcp-server --test mcp_error_abstraction`
-- [x] T19 Plan-03 Relay server-initiated (sampling/elicitation/roots/notifications)
-  - Depends on: T17
-  - Files: `crates/fmcp-mcp/src/inbound/handler.rs` (modify), `inbound/relay.rs`, `crates/fmcp-mcp/tests/relay.rs`
-  - Acceptance: one upstream sampling reaches client; two upstreams sampling same session both answered with remap; client without capability gets clean error (no hang); `tools/list_changed` forwarded; progress token not remapped
-  - Verify: `cargo test -p fmcp-mcp --test relay`
-- [x] T20 Plan-03 STDIO bridge subcommand
-  - Depends on: T17
-  - Files: `crates/fmcp-mcp/src/stdio_bridge.rs`, `crates/fmcp/src/cli.rs`, `main.rs`, `crates/fmcp/tests/stdio_bridge.rs`
-  - Acceptance: `bridge_lists_and_calls`; `bridge_relays_sampling_request`; `Mcp-Session-Id` stored from initialize and reused; EOF stdin → DELETE session → exit 0
-  - Verify: `cargo test -p fmcp --test stdio_bridge`
-- [x] T21 Plan-03 End-to-end acceptance (success criteria 1–2)
-  - Depends on: T20
-  - Files: `crates/fmcp/tests/acceptance_v1.rs`, `docs/manual/acceptance-v1.md`
-  - Acceptance: 2 upstream echo mocks; keyed grant to one; union `tools/list` only granted; granted call succeeds, non-granted call → −32601; per-slug include-subset honored
-  - Verify: `cargo test --workspace` full green; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo fmt --all -- --check`
-- [x] T22 Plan-03 Benchmark — proxy overhead
-  - Depends on: T11, T17
-  - Files: `crates/fmcp-mcp/benches/proxy_overhead.rs`, `Cargo.toml` (criterion dev-dep), `README.md`
-  - Acceptance: mean < 2 ms over layer-2 `session()+call_tool` path with in-process echo; README records date/commit/median/mean
-  - Verify: `cargo bench -p fmcp-mcp --bench proxy_overhead`
-- [x] T23 Plan-04 UI scaffold + auth flow
-  - Depends on: T6, T16 (API consumed)
-  - Files: `ui/*` scaffold, `crates/fmcp-server/src/lib.rs` (embed feature flag)
-  - Acceptance: login page posts `/api/login`; `/api/me` guards routes; `/workspace` serves SPA shell; build passes with `npm ci` exact-pinned deps
-  - Verify: `cd ui && npm ci && npm run build`; `cargo build -p fmcp --features embed-ui`
-- [x] T24 Plan-04 Servers page
-  - Depends on: T23, T12
-  - Files: `ui/src/pages/Servers.tsx`, `views/ServerForm.tsx`, `views/ServerStatusBadge.tsx`, `ui/src/api/servers.ts`
-  - Acceptance: table with status badge (connected/reconnecting/needs_reauth/failed/disabled); Add-from-catalog modal; Test connection shows tool count; OAuth Authorize opens flow
-  - Verify: `npm run build`; manual against in-process upstream
-- [x] T25 Plan-04 Virtual MCP + Virtual Keys pages
-  - Depends on: T23, T16
-  - Files: `ui/src/pages/VirtualMcp.tsx`, `views/VmcpForm.tsx`, `ui/src/pages/VirtualKeys.tsx`, `views/KeyCreatedDialog.tsx`, `views/GrantsEditor.tsx`, `ui/src/api/virtual.ts`
-  - Acceptance: token shown once with copy + warning; revoke shows badge; grants editor (target + mode + pattern); VMCP exclude reflected in preview
-  - Verify: `npm run build`; manual
-- [x] T26 Plan-04 Logs + Health page
-  - Depends on: T23, T11
-  - Files: `crates/fmcp-store/migrations/0008_event_log.sql`, `crates/fmcp-store/src/events.rs`, `crates/fmcp-server/src/handlers/events.rs`, `ui/src/pages/Logs.tsx`, `crates/fmcp-mcp/src/manager.rs` (append events)
-  - Acceptance: append/list/filter/retention (>10 000 rows pruned); UI table with server+level filter and 10 s auto-refresh
-  - Verify: `cargo test -p fmcp-store events`
-- [x] T27 Plan-04 Embed + SPA fallback + Makefile
-  - Depends on: T23
-  - Files: `crates/fmcp-server/src/lib.rs`, `crates/fmcp-server/tests/embed_ui.rs`, `Makefile`
-  - Acceptance: unknown `/api/*` → JSON 404 not index; `/workspace/*` → 200 HTML; `/assets/*` correct content-type + cache headers; Makefile targets work
-  - Verify: `cargo test -p fmcp-server --test embed_ui`
-- [x] T28 Plan-04 Docker image
-  - Depends on: T27
-  - Files: `Dockerfile`, `.dockerignore`, `docker/entrypoint.sh`, `Makefile`
-  - Acceptance: multi-stage musl build; first `docker run` creates DB + secret in `/data` volume; `/health` 200 ≤10 s
-  - Verify: `make docker-build`; `docker run` + curl
-- [x] T29 Plan-04 Release pipeline (beta/stable)
-  - Depends on: T28
-  - Files: `.github/workflows/release.yml`, `docker.yml`, `docs/release.md`
-  - Acceptance: push staging → beta binaries + docker; push main / tag `v*` → stable + GHCR + GitHub Release with changelog; checksums attached
-  - Verify: actionlint or manual review; dry-run docker build from T28
-  - Notes: actionlint 1.7.7 clean (0 errors); structure guarded by `scripts/check-release-workflows.mjs` (RED first, 30 failures → GREEN); pinned action tags verified to exist via GitHub API; Docker build itself not re-run locally (no docker binary in this env — covered by T28's verified image and CI's build-push).
-- [x] T30 Plan-04 Final V1 acceptance checklist
-  - Depends on: T24, T25, T26, T29
-  - Files: `docs/manual/acceptance-final.md`
-  - Acceptance: manual checklist per spec success criteria 1–3 (GitHub/Notion/Context7 onboarding, key scope, docker run, channel pull) — owner-credential steps flagged
-  - Verify: run locally-runnable steps; full green `npm run check:full`
+Plan: `tasks/plan.md`. Rujukan: `docs/superpowers/specs/2026-12-14-fmcp-stdio-runtime-design.md` (spec menang bila konflik) dan `docs/superpowers/plans/2026-12-14-fmcp-stdio-runtime-plan.md` (interface/aset/checksum).
+
+Aturan yang berlaku: `CONSTRAINTS.md` tidak dilemahkan; tanpa suppression comment, stub, atau test yang di-skip; detail upstream hanya ke tracing (event/API hanya kode stabil); dependensi baru ter-pin exact dan `cargo deny` hijau; unit test tidak menyentuh jaringan.
+
+## Phase 1: Foundation
+
+- [x] Task 1: Config keys untuk runtime cache — **DONE, commit `c48f720`**
+
+  **Description:** Menambah tiga knob konfigurasi yang dipakai seluruh fitur: aktif/tidaknya managed runtime, lokasi cache, dan batas waktu fetch.
+
+  **Acceptance criteria:**
+  - [x] `stdio_runtimes_enabled` default `true`; file lalu env `FMCP_STDIO_RUNTIMES_ENABLED` override; nilai bool invalid → `FmcpError::Config`
+  - [x] `stdio_runtime_dir` default `None` (caller me-resolve `<data_dir>/runtimes`); env `FMCP_STDIO_RUNTIME_DIR`
+  - [x] `stdio_fetch_timeout_secs` default `300`; `0` ditolak sebagai config error di jalur file maupun env
+
+  **Verification:**
+  - [x] Test lulus: `cargo test -p fmcp-core config::tests::stdio_runtime_defaults_and_overrides`
+  - [x] Build sukses: `cargo build -p fmcp-core`
+  - [x] Suite paket: `cargo test -p fmcp-core` → 52 passed; `cargo clippy -p fmcp-core --all-targets -- -D warnings` bersih
+
+  **Dependencies:** None
+
+  **Files likely touched:** `crates/fmcp-core/src/config.rs`
+
+  **Estimated scope:** S (1 file)
+
+- [ ] Task 2: Katalog runtime + deteksi arch/libc + probe non-fetching
+
+  **Description:** Modul `connect::runtime` yang memegang katalog ter-pin (node/uv/bun dengan URL dan SHA-256 per `(arch, libc)`), deteksi arch+libc host, pemetaan nama launcher ke runtime, dan probe `check_command` yang melaporkan `host`/`managed`/`missing` tanpa pernah mengunduh.
+
+  **Acceptance criteria:**
+  - [ ] Katalog ter-pin persis spec: node `26.15.0`, uv `0.13.15`, bun `1.4.5`; setiap aset punya URL `https://` resmi + SHA-256 64 heksadesimal + host allowlist + format arsip
+  - [ ] Tidak ada entri node `aarch64`+`musl` (upstream tidak menyediakannya); tidak ada entri deno (gnu-only)
+  - [ ] `runtime_for_command` memetakan `npx`/`npm`/`node`→node, `uv`/`uvx`/`python`/`python3`→uv, `bun`/`bunx`→bun; command ber-`/` atau nama tak dikenal → `None`
+  - [ ] `check_command` melaporkan `managed` hanya bila `.ok` + launcher ada di cache; `host` bila ada di `PATH`; selain itu `missing` dengan detail terkurasi yang menyebut command/runtime/versi dan menyebut celah `(arch, libc)` bila asetnya tidak ada — tanpa OS error mentah dan tanpa panggilan fetch
+  - [ ] `RuntimeService::host_only()` tersedia sebagai default aman untuk test/bench
+
+  **Verification:**
+  - [ ] Test lulus: `cargo test -p fmcp-mcp connect::runtime` (katalog pinned/official, node-tanpa-arm64-musl, pemetaan launcher, probe missing-arch)
+  - [ ] Build sukses: `cargo build -p fmcp-mcp`
+  - [ ] Manual check: `check_command("npx")` pada host musl tidak pernah menyentuh jaringan (fetcher belum ada di tipe ini)
+
+  **Dependencies:** Task 1
+
+  **Files likely touched:** `crates/fmcp-mcp/src/connect/runtime.rs` (create), `crates/fmcp-mcp/src/connect.rs` (modul), test di file yang sama
+
+  **Estimated scope:** M (3 files)
+
+### Checkpoint: Foundation
+
+- [ ] Test T1 dan T2 hijau; build bersih
+- [ ] Katalog ter-pin persis spec, termasuk tidak adanya entri arm64-musl Node dan tidak adanya deno
+- [ ] Review dengan human sebelum Phase 2
+
+## Phase 2: Core Runtime
+
+- [ ] Task 3: Download + verifikasi + ekstraksi + install atomik
+
+  **Description:** Pipeline yang mengambil arsip resmi, memverifikasi SHA-256, mengekstrak dengan penolakan traversal/oversize, dan memasangnya secara atomik (`.tmp` → verify → ekstrak → `.ok` → rename) di bawah satu lock proses, sehingga N server yang connect bersamaan memicu satu download.
+
+  **Acceptance criteria:**
+  - [ ] Dependensi baru ter-pin exact (`tar`, `flate2`, `xz2`, `zip`); `cargo deny check` hijau; bila `zip` gagal lisensi → Bun dibuang dari katalog, `deny.toml` tidak disentuh
+  - [ ] Concurrent first-connect (dua `ensure_runtime` paralel) memicu tepat satu panggilan fetcher dan menghasilkan satu pohon terpasang ber-`.ok`
+  - [ ] Checksum mismatch / unduhan rusak meninggalkan direktori tanpa `.ok` sehingga `check_command` tetap `missing`
+  - [ ] Ekstraksi menolak entri path absolut dan `..` sebelum menulis apa pun; total ukuran ekstraksi dibatasi
+  - [ ] Fetcher adalah trait ter-injeksi; test memakai arsip kecil buatan sendiri, tanpa jaringan
+  - [ ] Spike tervalidasi: shim `python3` via uv menyelesaikan handshake STDIO di musl x64; gagal → STOP & lapor sebelum wiring
+
+  **Verification:**
+  - [ ] Test lulus: `cargo test -p fmcp-mcp connect::runtime::fetch`
+  - [ ] Dependency gate: `cargo deny check`
+  - [ ] Manual check: hasil spike tercatat di commit message (perintah + keluaran handshake)
+
+  **Dependencies:** Task 2
+
+  **Files likely touched:** `Cargo.toml`, `crates/fmcp-mcp/Cargo.toml`, `crates/fmcp-mcp/src/connect/runtime/mod.rs`, `crates/fmcp-mcp/src/connect/runtime/fetch.rs`
+
+  **Estimated scope:** M (4 files)
+
+- [ ] Task 4: Resolve sebelum spawn + environment child terkelola
+
+  **Description:** Connector STDIO me-resolve command sebelum `Command::new` (path → host `PATH` → cache terkelola → fetch → `Config`), memetakan spawn yang gagal ke `Config`, dan menyiapkan environment child: prepend `bin/` runtime terkelola ke `PATH`, `HOME`/`TMPDIR` per-server untuk spawn terkelola saja, dengan record env tetap menang dan whitelist tidak berubah.
+
+  **Acceptance criteria:**
+  - [ ] Command hasil resolusi host menjaga environment persis hari ini (tanpa per-server home, `PATH` apa adanya) — binary mode tidak berubah perilakunya
+  - [ ] Spawn terkelola: `PATH` diawali `bin/` runtime, `HOME`/`TMPDIR` menunjuk `stdio-homes/<server_id>/` (+ `tmp/` dibuat); record env tetap menang; `FMCP_SECRET_KEY` tidak pernah ada di env child
+  - [ ] Tidak pernah jatuh ke spawn nama bare setelah resolusi gagal; kegagalan resolusi/spawn → `UpstreamError::Config` dengan detail yang menyebut command
+  - [ ] `RuntimeService` dapat dijangkau dari semua jalur connect (`Connector::connect_with`, `stdio::connect_wrapped`, `connect_with_oauth`, `session`, `call_probe`), dengan `host_only()` sebagai default `UpstreamManager::new` agar test/bench tak pernah fetch
+  - [ ] `cargo test -p fmcp-mcp` hijau setelah call site di-thread (bench dan `tests/connect.rs` memakai `None`)
+
+  **Verification:**
+  - [ ] Test lulus: `cargo test -p fmcp-mcp connect::stdio`
+  - [ ] Suite paket: `cargo test -p fmcp-mcp`
+  - [ ] Build sukses: `cargo build --workspace --all-targets`
+
+  **Dependencies:** Task 1, Task 2, Task 3
+
+  **Files likely touched:** `crates/fmcp-mcp/src/connect/stdio.rs`, `connect.rs`, `manager.rs`, `benches/proxy_overhead.rs`, `tests/connect.rs`
+
+  **Estimated scope:** L (5 files)
+
+- [ ] Task 5: Park kegagalan `Config`; raw detail hanya ke tracing
+
+  **Description:** Supervisor memarkir kegagalan `Config` (binary hilang, runtime tak bisa diunduh) sebagai `ServerStatus::Failed` dan menunggu perintah operator, bukan retry 60 s selamanya; `detail` masuk tracing di semua jalur kegagalan, sementara event/API tetap hanya kode stabil.
+
+  **Acceptance criteria:**
+  - [ ] `Err(UpstreamError::Config)` → status `Failed`, event `Warn` dengan detail = `upstream_config_error`, log tracing memuat `detail`, lalu `park()`; bangun lagi hanya via `ReconnectNow`/edit/enable
+  - [ ] `Unavailable`/`Protocol` tetap backoff-retry seperti hari ini dan mendapat `detail` di tracing
+  - [ ] Kegagalan tool-discovery tetap retry dan mendapat `detail` di tracing
+  - [ ] Event `detail` tidak pernah memuat teks mentah (hanya kode stabil)
+  - [ ] Tidak ada hang/panic: server terparkir tetap bisa di-wake, dan status tidak berubah sendiri setelah melewati satu langkah backoff
+
+  **Verification:**
+  - [ ] Test lulus: `cargo test -p fmcp-mcp --test manager config_failure`
+  - [ ] Test backoff transient dan test event-stable-code lulus
+  - [ ] Suite paket: `cargo test -p fmcp-mcp`
+
+  **Dependencies:** Task 4
+
+  **Files likely touched:** `crates/fmcp-mcp/src/manager.rs`, `crates/fmcp-mcp/tests/manager.rs`
+
+  **Estimated scope:** S (2 files)
+
+### Checkpoint: Core Runtime
+
+- [ ] `cargo deny check` hijau dengan dependensi baru
+- [ ] Concurrent first-connect terbukti satu download; checksum mismatch & traversal ditolak
+- [ ] Host-resolved STDIO tidak berubah; command hilang parkir sebagai `failed` dan bangun via `ReconnectNow`
+- [ ] Review dengan human sebelum Phase 3
+
+## Phase 3: Exposure (API + UI)
+
+- [ ] Task 6: Wiring `RuntimeService` + field `command_status` + endpoint preview
+
+  **Description:** `AppStateBuilder` membangun service dari `Config`; `ServerView` mendapat field aditif `command_status`/`command_detail` khusus STDIO; endpoint preview menjawab untuk form yang belum tersimpan, semuanya tanpa download.
+
+  **Acceptance criteria:**
+  - [ ] Service dibangun dari `Config` (`stdio_runtime_dir` atau `<data_dir>/runtimes`, `stdio_runtimes_enabled`, `stdio_fetch_timeout_secs`) dan dipasang ke manager
+  - [ ] `ServerView` STDIO memuat `command_status` (`host`/`managed`/`missing`) + `command_detail`; record HTTP/SSE tidak memuat field itu sama sekali
+  - [ ] `POST /api/mcp-servers/command-status` menjawab status untuk input belum tersimpan; STDIO tanpa command → 400 `validation_error`
+  - [ ] Probe tidak pernah memanggil fetcher (dibuktikan dengan counting fetcher = 0)
+  - [ ] `validate_wiring` tetap permisif: menyimpan `command=npx` saat belum tersedia tidak ditolak
+
+  **Verification:**
+  - [ ] Test lulus: `cargo test -p fmcp-server --test mcp_servers_routes` (stdio vs http view, preview-never-downloads, create-stdio-tanpa-command tetap 400)
+  - [ ] Suite workspace: `cargo test --workspace`
+
+  **Dependencies:** Task 2, Task 5
+
+  **Files likely touched:** `crates/fmcp-server/src/state.rs`, `handlers/mcp_servers.rs`, `crates/fmcp-server/src/lib.rs`, `crates/fmcp-server/tests/mcp_servers_routes.rs`
+
+  **Estimated scope:** M (4 files)
+
+- [ ] Task 7: UI status line form + alasan baris terparkir
+
+  **Description:** Form server menampilkan status resolusi command (host/cached/akan diunduh/hilang) untuk STDIO, dan daftar server menampilkan alasan pada baris yang parkir, tanpa pernah menampilkan detail mentah.
+
+  **Acceptance criteria:**
+  - [ ] `commandStatusMessage` memetakan `host`/`managed` → `ok`, `missing` → `warn`, teks = detail terkurasi apa adanya
+  - [ ] Form memanggil probe ter-debounce hanya saat transport STDIO dan merender di `server-form-command-status`
+  - [ ] Baris `failed` menampilkan alasan di `server-row-status-detail`
+  - [ ] Test-connection tidak pernah mengklaim `connected` palsu dan tidak menampilkan raw detail
+
+  **Verification:**
+  - [ ] Test lulus: `cd ui && npm test`
+  - [ ] Build sukses: `cd ui && npm run build`
+
+  **Dependencies:** Task 6
+
+  **Files likely touched:** `ui/src/api/servers.ts`, `ui/src/pages/views/ServerForm.tsx`, `ui/src/pages/views/Servers.tsx`, `ui/src/api/servers.test.ts`
+
+  **Estimated scope:** S (4 files)
+
+### Checkpoint: Exposure
+
+- [ ] `cargo test --workspace` hijau; UI test + build hijau
+- [ ] Probe terbukti tidak pernah memanggil fetcher; field HTTP/SSE tidak berubah
+- [ ] Review dengan human sebelum Phase 4
+
+## Phase 4: Polish & Proof
+
+- [ ] Task 8: Dokumentasi (README, release runbook, SPEC, CHANGELOG)
+
+  **Description:** Menulis mekanisme yang sudah terbukti di smoke: cara kerja managed runtime, escape hatch dan resep pre-seed offline, celah aset (Node arm64-musl, Deno host-only), aturan backup cache, prosedur bump pin katalog, dan perubahan perilaku yang terlihat.
+
+  **Acceptance criteria:**
+  - [ ] README: first-connect download, `FMCP_STDIO_RUNTIMES_ENABLED=false`, resep pre-seed (`cp -a runtimes/ <volume>/`), celah arm64-musl Node dan Deno host-only di Alpine
+  - [ ] `docs/release.md`: `runtimes/` + `stdio-homes/` adalah cache yang dapat diregenerasi dan di luar unit backup; prosedur bump satu entri katalog (versi + checksum per arch + `cargo deny check`)
+  - [ ] `SPEC.md`: klaim kemampuan "docker run works" menyebut mekanisme runtime secara jujur
+  - [ ] `CHANGELOG.md`: bug, fix, tiga config key, dan perubahan perilaku (command hilang parkir `failed`, bukan reconnect selamanya)
+  - [ ] Tidak ada klaim "STDIO langsung jalan di Docker" tanpa menyebut mekanisme
+
+  **Verification:**
+  - [ ] Manual check: `grep` kata kunci (`FMCP_STDIO_RUNTIMES_ENABLED`, `runtimes/`, `arm64`, `parked`) ada di keempat file
+  - [ ] Build sukses: tidak ada perubahan kode, `cargo build --workspace` tetap bersih
+
+  **Dependencies:** Task 9
+
+  **Files likely touched:** `README.md`, `docs/release.md`, `SPEC.md`, `CHANGELOG.md`
+
+  **Estimated scope:** S (4 files)
+
+- [ ] Task 9: Bukti E2E Docker smoke + kasus negatif + gates
+
+  **Description:** Membuktikan bug yang dilaporkan benar-benar tertutup pada image slim: STDIO nyata mendownload runtime lalu `connected`, dan kasus negatif parkir dengan alasan. Resep dicatat agar dapat diulang.
+
+  **Acceptance criteria:**
+  - [ ] Image slim ter-build dari `Dockerfile` tanpa menambah runtime apa pun ke image
+  - [ ] Registrasi `command=npx` nyata mencapai `connected` dan mendaftar tool; event download→installed terlihat
+  - [ ] `FMCP_STDIO_RUNTIMES_ENABLED=false` + cache kosong → status `failed` dengan alasan, tanpa WARN-loop 60 s
+  - [ ] Gates hijau: `check:fast`, `cargo test --workspace`, UI test + build
+
+  **Verification:**
+  - [ ] Manual check: `docker build -t fmcp:stdio-fix .` lalu smoke registrasi + `curl /health`
+  - [ ] Test lulus: `cargo test --workspace`
+  - [ ] Gates: `npm run check:fast`; `cd ui && npm test && npm run build`
+  - [ ] Catat perintah dan keluaran smoke di commit message
+
+  **Dependencies:** Task 4, Task 6
+
+  **Files likely touched:** — (verifikasi saja)
+
+  **Estimated scope:** XS (0 files)
+
+### Checkpoint: Complete
+
+- [ ] Semua acceptance T1–T9 terpenuhi; T1 tetap `[x]`
+- [ ] Docker smoke hijau dan kasus negatif terbukti; perintah tercatat
+- [ ] Review dengan human sebelum merge; tanpa push/merge tanpa izin eksplisit

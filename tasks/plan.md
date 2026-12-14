@@ -1,92 +1,112 @@
-# FMCP Plan — Vertical Slicing of SPEC V1
+# Implementation Plan: FMCP STDIO Runtime — Managed On-Demand Runtimes
 
-Source of truth: `SPEC.md`, `docs/superpowers/specs/2026-12-09-fmcp-design.md`, `docs/superpowers/plans/2026-12-09-fmcp-plan-series.md`, `docs/superpowers/plans/2026-12-09-fmcp-plan-01-foundations.md`, `docs/superpowers/plans/2026-12-09-fmcp-plan-02-upstreams.md`, `docs/superpowers/plans/2026-12-09-fmcp-plan-03-virtual-mcp-inbound.md`, `docs/superpowers/plans/2026-12-09-fmcp-plan-04-ui-packaging-release.md`, `CONSTRAINTS.md`.
+## Overview
 
-Rules that apply: no new suppression comments; no unimplemented stubs; no skipped/deleted tests without a reason; no secrets in source; do not weaken `CONSTRAINTS.md`; changing a pinned dependency (`rmcp`, `sse-stream`, `reqwest`, …) requires user confirmation.
+STDIO upstreams fail permanently in the slim `fmcp:beta` image because the Alpine runtime has no Node, Python, uv, Git, or Bash for FMCP to spawn. This plan makes a single `docker run` work by resolving each STDIO `command` through a pinned, checksum-verified, on-demand managed runtime cache stored in the data directory — no sidecar per upstream, no bloated image, non-root preserved. It also fixes the hazards that hid the bug: spawn failures map to `Config` and park as `failed` instead of retrying every 60 s forever, raw detail goes to tracing only, and the API/UI probe reports whether a command is resolvable (`host` / `managed` / `missing`) without ever downloading.
 
-Scope decision (read-only plan, no code written): the repo is scaffolding only (empty crate skeletons). The four plans are the blueprint. No issue tracker is designated in the project rules, so the task list target is `tasks/todo.md`.
+Rujukan: `docs/superpowers/specs/2026-12-14-fmcp-stdio-runtime-design.md` (keputusan D1–D14) dan `docs/superpowers/plans/2026-12-14-fmcp-stdio-runtime-plan.md` (interface, aset, checksum). Bila keduanya konflik, spec yang mengikat.
 
-## Dependency graph (high level)
+Setiap task adalah vertical slice yang dapat diamati operator sendiri-sendiri: config yang bisa disetel, command yang bisa di-probe, runtime yang terinstall, proses yang ter-spawn, kegagalan yang parkir dengan alasan, kejujuran API/UI, dokumentasi, dan bukti Docker. Tidak ada layer horizontal yang dibangun membabi buta sebelum jalur pengguna bekerja.
+
+## Architecture Decisions
+
+- **Pendekatan B (managed on-demand) dipilih; A (image gemuk) dan C (container per upstream via Docker socket) ditolak** — hanya B yang memenuhi sekaligus: user-friendly tanpa sidecar, model non-root `USER fmcp` utuh, dan semangat single-binary. (Spec D1, §Approaches.)
+- **Katalog ter-pin, bukan installer generik.** Hanya nama launcher yang dikenal (node/npm/npx, uv/uvx/python, bun/bunx) yang boleh diunduh; URL resmi + SHA-256 per `(arch, libc)`. Command tak dikenal hanya lewat path/host `PATH`. (Spec D2.)
+- **Aset dikunci per `(arch, libc)`.** Terverifikasi 2026-12-14: Node tidak punya build `linux-arm64-musl`, Deno tidak punya build musl sama sekali — keduanya parkir dengan alasan tepat pada kombinasi yang tidak ada asetnya, bukan fetch yang 404.
+- **Python lewat uv** (keputusan owner, spec Q2): katalog hanya menambah uv; mekanisme shim `python3` dipin oleh spike di T3. Gagal spike → STOP & lapor, fallback entri CPython standalone, bukan diam-diam memperluas scope.
+- **Dependensi arsip baru disetujui owner** (spec Q1): `tar`, `flate2`, `xz2`, `zip` ter-pin exact. Bila `zip` gagal `cargo deny`, Bun dibuang dari katalog — `deny.toml` tidak dilemahkan.
+- **Park berdasarkan varian error, bukan transport.** `UpstreamError::Config` dari transport mana pun parkir sebagai `ServerStatus::Failed` via `park()` yang sudah ada (pola `NeedsReauth`); tidak ada varian status atau kode wire baru. (Spec D3/D12.)
+- **Raw detail hanya ke tracing.** Kontrak terverifikasi: `Event.detail` "stable codes only" (`events.rs:68`), SPEC melarang detail internal ke client/key holder. Event/API hanya membawa kode stabil dan teks terkurasi bebas rahasia. (Spec D10.)
+- **Probe tidak pernah download.** Status adalah cek stat/`PATH` non-fetching; download hanya terjadi di jalur connect. (Spec D14.)
+- **`HOME`/`TMPDIR` per-server hanya untuk spawn terkelola.** Command hasil resolusi host menjaga environment persis hari ini — binary mode tidak berubah. (Spec D8.)
+- **Runtime adalah cache yang dapat diregenerasi** di `<data_dir>/runtimes`, single-writer, di luar unit backup, tidak pernah dihapus otomatis siklus ini. (Spec D6/D11.)
+
+## Dependency Graph
 
 ```mermaid
 graph TD
-    T1[Plan 01 foundations] --> T2 --> T3 --> T4 --> T5 --> T6
-    T7 --> T8 --> T9 --> T10 --> T11 --> T12 --> T13
-    T14 --> T15 --> T16
-    T9 --> T17
-    T16 --> T17
-    T17 --> T18, T19, T20
-    T21 --> T22
-    T23 --> T24, T25, T26, T27 --> T28 --> T29
+    T1[T1 Config DONE] --> T2[T2 Catalog + probe]
+    T2 --> T3[T3 Fetch/install]
+    T1 --> T4
+    T2 --> T4
+    T3 --> T4
+    T4 --> T5[T5 Park Config]
+    T2 --> T6[T6 API probe]
+    T5 --> T6
+    T6 --> T7[T7 UI status]
+    T4 --> T9[T9 Docker smoke + gates]
+    T6 --> T9
+    T9 -.-> T8[T8 Docs]
 ```
 
-Task-level edges (task depends on the tasks its plan lists as files/Modify, plus plan order):
+- T2 → T3 (katalog & probe mendefinisikan apa yang diunduh dan layout cache)
+- T1, T2, T3 → T4 (config root/enabled/timeout, katalog, pipeline install dipakai resolusi spawn)
+- T4 → T5 (mapping spawn `Config` adalah pemicu park)
+- T2, T5 → T6 (probe untuk field API; perilaku park menentukan status yang dilaporkan)
+- T6 → T7 (kontrak `command_status` dipakai UI)
+- T4, T6 → T9 (smoke butuh spawn + API); T9 → T8 (dokumentasi menulis mekanisme yang terbukti)
 
-- T1 → T2 (store patterns from foundation first)
-- T2 → T3 (store patterns from foundation first)
-- T3 → T4 (store migrations used by later tasks)
-- T4 → T5 (auth/session used by HTTP server)
-- T5 → T6 (server endpoints used by binary)
-- T7 → T8 (domain types from fmcp-mcp)
-- T8 → T9 (store registry used by connectors)
-- T9 → T10 (connectors used by OAuth)
-- T10 → T11 (oauth creds used by supervisor)
-- T9, T10, T11 → T12 (upstream runtime used by REST)
-- T12 → T13 (catalog entries reference server slugs)
-- T14 → T15 (schema types from store)
-- T15 → T16 (pure matcher used by auth/routes)
-- T14, T15 → T16 (virtual key store + matcher used by auth)
-- T11, T16, T14 → T17 (inbound tools need upstream connections + key scope)
-- T17 → T18, T19 (client error abstraction + relay depend on inbound handler)
-- T17 → T20 (stdio bridge uses key auth + union)
-- T20 → T21 (end-to-end criteria 1–2 need virtual MCP + key scope + stdio)
-- T11, T17 → T22 (benchmark measures layer-2 proxy path)
-- T6, T16 → T23 (UI consumes admin API + virtual key auth)
-- T23 → T24, T25, T26, T27
-- T27 → T28 (Docker image needs embed + Makefile)
-- T28 → T29 (release needs docker)
+## Task List
 
-## Task List (ordered index)
+### Phase 1: Foundation
 
-Index of tasks; full detail (files, acceptance criteria, verification steps) is in `tasks/todo.md`.
+- [x] Task 1: Config keys untuk runtime cache — DONE `c48f720`
+- [ ] Task 2: Katalog runtime + deteksi arch/libc + probe non-fetching
 
-| ID | Task | Depends on |
-|----|------|------------|
-| T1 | Workspace skeleton, CI check, config/error types | — |
-| T2 | Crypto — secret key, AES-256-GCM, argon2 | T1 |
-| T3 | Store — migrations, app_meta, admin_users, sessions | T1, T2 |
-| T4 | Auth service — login, sessions, login throttle | T3 |
-| T5 | HTTP server — router, middleware, admin endpoints | T4 |
-| T6 | Binary `fmcp` — serve, admin create, boot seeding | T5 |
-| T7 | `fmcp-mcp` crate — domain types, traits, error mapping | T1 |
-| T8 | Store registry — mcp_servers CRUD, secrets encrypted | T7 |
-| T9 | Connectors — streamable HTTP, SSE, STDIO | T8 |
-| T10 | OAuth2 — client credentials & code+PKCE, encrypted store | T9, T8 |
-| T11 | Supervisor — status, health, reconnect, tool cache | T9, T10 |
-| T12 | REST mcp-servers — CRUD, test, status, oauth routes | T11 |
-| T13 | Built-in catalog — 6 entries seeded | T12 |
-| T14 | Store — virtual MCP, virtual keys, grants tables | T3 |
-| T15 | Pure matcher + tool view resolution | T14, T1 |
-| T16 | Virtual key auth + key/vmcp admin routes | T14, T15 |
-| T17 | Inbound MCP — Streamable HTTP + SSE (union & per-slug) | T11, T16 |
-| T18 | Client error abstraction (keyed-token filter) | T17 |
-| T19 | Relay server-initiated (sampling/elicitation/roots/notifications) | T17 |
-| T20 | STDIO bridge subcommand | T17 |
-| T21 | End-to-end acceptance (success criteria 1–2) | T20 |
-| T22 | Benchmark — proxy overhead | T11, T17 |
-| T23 | UI scaffold + auth flow | T6, T16 |
-| T24 | Servers page | T23, T12 |
-| T25 | Virtual MCP + Virtual Keys pages | T23, T16 |
-| T26 | Logs + Health page | T23, T11 |
-| T27 | Embed + SPA fallback + Makefile | T23 |
-| T28 | Docker image | T27 |
-| T29 | Release pipeline (beta/stable) | T28 |
-| T30 | Final V1 acceptance checklist | T24, T25, T26, T29 |
+### Checkpoint: Foundation
 
-## Checkpoints (between phases)
+- [ ] Test T1 + T2 hijau; build bersih; katalog ter-pin persis spec (termasuk tidak adanya entri arm64-musl Node)
 
-- Checkpoint 1 — after T6 (foundations complete): binary boots, admin create/login work, `/health` serves, secrets boot correctly.
-- Checkpoint 2 — after T13 (upstream phase complete): registry CRUD, three transport connectors, OAuth2, supervisor status/reconnect, and built-in catalog all work against in-process mock upstreams.
-- Checkpoint 3 — after T20 (virtual phase complete): virtual MCP per key scope, inbound Streamable HTTP + legacy SSE, sampling/elicitation/roots relay, client error abstraction, and stdio bridge are testable end to end.
-- Checkpoint 4 — after T22 (benchmark): proxy-overhead bench exists and README records results; layer-2 overhead target (< 5 ms p99, mean < 2 ms) is documented.
-- Checkpoint 5 — after T30 (final V1 acceptance): full manual checklist (GitHub/Notion/Context7 onboarding, key scope, docker run, release channels) is recorded.
+### Phase 2: Core Runtime
+
+- [ ] Task 3: Download + verifikasi + ekstraksi + install atomik
+- [ ] Task 4: Resolve sebelum spawn + environment child terkelola
+- [ ] Task 5: Park kegagalan `Config`; raw detail hanya ke tracing
+
+### Checkpoint: Core Runtime
+
+- [ ] `cargo deny check` hijau; concurrent first-connect = 1 download; host-resolved STDIO tidak berubah; command hilang parkir sebagai `failed` dan bangun via `ReconnectNow`
+- [ ] Review dengan human sebelum Phase 3
+
+### Phase 3: Exposure (API + UI)
+
+- [ ] Task 6: Wiring `RuntimeService` + field `command_status` + endpoint preview
+- [ ] Task 7: UI status line form + alasan baris terparkir
+
+### Checkpoint: Exposure
+
+- [ ] `cargo test --workspace` hijau; UI test + build hijau; probe terbukti tidak pernah memanggil fetcher
+
+### Phase 4: Polish & Proof
+
+- [ ] Task 8: Dokumentasi (README, release runbook, SPEC, CHANGELOG) — bergantung T9
+- [ ] Task 9: Bukti E2E Docker smoke + kasus negatif + gates
+
+### Checkpoint: Complete
+
+- [ ] Semua acceptance T1–T9 terpenuhi; T1 tetap `[x]`
+- [ ] Docker smoke: STDIO nyata `connected` + tools terdaftar; kasus negatif parkir dengan alasan, tanpa WARN-loop
+- [ ] Review dengan human sebelum merge; tanpa push/merge tanpa izin eksplisit
+
+Detail per task (acceptance criteria, verification, dependencies, files, scope) ada di `tasks/todo.md`.
+
+## Risks and Mitigations
+
+| Risk | Impact | Mitigation |
+|------|--------|------------|
+| Shim `python3`-via-uv gagal handshake STDIO di musl | High | Spike di awal T3 sebelum wiring; gagal → STOP & lapor, fallback entri CPython standalone (spec Q2) |
+| Celah katalog: Node tanpa `arm64-musl`, Deno gnu-only | Med | Kunci aset per `(arch, libc)` di T2; kombinasi tanpa aset parkir dengan alasan, bukan fetch 404 |
+| Lisensi crate `zip` gagal `cargo deny` | Med | Gate di T3: buang Bun dari katalog, jangan lemahkan `deny.toml` |
+| Deployment offline tidak bisa fetch saat connect pertama kali | Med | State parkir eksplisit dengan alasan (T5); resep pre-seed didokumentasikan (T8) |
+| Raw detail bocor ke event/API/client | High | Kontrak stable-code di T5/T6; dijaga test `mcp_error_abstraction` yang sudah ada |
+| Dua proses `fmcp serve` berbagi satu runtime dir | Low | Single-writer didokumentasikan (D11); `.ok` + checksum membuat kegagalan terburuk hanya download redundan |
+
+## Open Questions
+
+Tidak ada yang memblokir. Q1 (dependensi arsip baru) dan Q2 (Python via uv) diputuskan owner 2026-12-14; Q3 (carrier probe) dan Q4 (bun di katalog, deno host-only di Alpine) dipin builder di spec; Q5 (scope remap spawn-error) terverifikasi tertutup.
+
+## Parallelization Opportunities
+
+- **Aman paralel:** T8 (dokumentasi draf) bersama T9; penulisan test untuk T7 setelah kontrak T6 beku.
+- **Harus sekuensial:** T2 → T3 → T4 → T5 → T6 → T7 (rantai interface `RuntimeService`).
+- **Perlu koordinasi:** T6 ↔ T7 berbagi kontrak `command_status`/`command_detail` — definisikan dulu di T6, lalu paralelkan.
