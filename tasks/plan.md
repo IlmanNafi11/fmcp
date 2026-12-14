@@ -51,7 +51,7 @@ graph TD
 ### Phase 1: Foundation
 
 - [x] Task 1: Config keys untuk runtime cache — DONE `c48f720`
-- [ ] Task 2: Katalog runtime + deteksi arch/libc + probe non-fetching
+- [x] Task 2: Katalog runtime + deteksi arch/libc + probe non-fetching — DONE
 
 ### Checkpoint: Foundation
 

@@ -6,7 +6,7 @@
 //!
 //! Transports live in [`sse`], [`stdio`], [`streamable`]. Every failure
 //! maps to the `UpstreamError` taxonomy; raw detail is for logs only.
-
+pub mod runtime;
 pub mod sse;
 pub mod stdio;
 pub mod streamable;

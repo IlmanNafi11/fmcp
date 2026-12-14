@@ -26,21 +26,21 @@ Aturan yang berlaku: `CONSTRAINTS.md` tidak dilemahkan; tanpa suppression commen
 
   **Estimated scope:** S (1 file)
 
-- [ ] Task 2: Katalog runtime + deteksi arch/libc + probe non-fetching
+- [x] Task 2: Katalog runtime + deteksi arch/libc + probe non-fetching — **DONE**
 
   **Description:** Modul `connect::runtime` yang memegang katalog ter-pin (node/uv/bun dengan URL dan SHA-256 per `(arch, libc)`), deteksi arch+libc host, pemetaan nama launcher ke runtime, dan probe `check_command` yang melaporkan `host`/`managed`/`missing` tanpa pernah mengunduh.
 
   **Acceptance criteria:**
-  - [ ] Katalog ter-pin persis spec: node `26.15.0`, uv `0.13.15`, bun `1.4.5`; setiap aset punya URL `https://` resmi + SHA-256 64 heksadesimal + host allowlist + format arsip
-  - [ ] Tidak ada entri node `aarch64`+`musl` (upstream tidak menyediakannya); tidak ada entri deno (gnu-only)
-  - [ ] `runtime_for_command` memetakan `npx`/`npm`/`node`→node, `uv`/`uvx`/`python`/`python3`→uv, `bun`/`bunx`→bun; command ber-`/` atau nama tak dikenal → `None`
-  - [ ] `check_command` melaporkan `managed` hanya bila `.ok` + launcher ada di cache; `host` bila ada di `PATH`; selain itu `missing` dengan detail terkurasi yang menyebut command/runtime/versi dan menyebut celah `(arch, libc)` bila asetnya tidak ada — tanpa OS error mentah dan tanpa panggilan fetch
-  - [ ] `RuntimeService::host_only()` tersedia sebagai default aman untuk test/bench
+  - [x] Katalog ter-pin persis spec: node `26.15.0`, uv `0.13.15`, bun `1.4.5`; setiap aset punya URL `https://` resmi + SHA-256 64 heksadesimal + host allowlist + format arsip
+  - [x] Tidak ada entri node `aarch64`+`musl` (upstream tidak menyediakannya); tidak ada entri deno (gnu-only)
+  - [x] `runtime_for_command` memetakan `npx`/`npm`/`node`→node, `uv`/`uvx`/`python`/`python3`→uv, `bun`/`bunx`→bun; command ber-`/` atau nama tak dikenal → `None`
+  - [x] `check_command` melaporkan `managed` hanya bila `.ok` + launcher ada di cache; `host` bila ada di `PATH`; selain itu `missing` dengan detail terkurasi yang menyebut command/runtime/versi dan menyebut celah `(arch, libc)` bila asetnya tidak ada — tanpa OS error mentah dan tanpa panggilan fetch
+  - [x] `RuntimeService::host_only()` tersedia sebagai default aman untuk test/bench
 
   **Verification:**
-  - [ ] Test lulus: `cargo test -p fmcp-mcp connect::runtime` (katalog pinned/official, node-tanpa-arm64-musl, pemetaan launcher, probe missing-arch)
-  - [ ] Build sukses: `cargo build -p fmcp-mcp`
-  - [ ] Manual check: `check_command("npx")` pada host musl tidak pernah menyentuh jaringan (fetcher belum ada di tipe ini)
+  - [x] Test lulus: `cargo test -p fmcp-mcp --lib connect::runtime` → 10 passed
+  - [x] Build sukses: `cargo build -p fmcp-mcp`
+  - [x] Manual check: `check_command("npx")` pada host musl tidak pernah menyentuh jaringan (fetcher belum ada di tipe ini)
 
   **Dependencies:** Task 1
 
