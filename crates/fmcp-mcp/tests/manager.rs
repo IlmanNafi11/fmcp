@@ -1546,3 +1546,121 @@ async fn transient_runtime_fetch_backs_off_instead_of_parking() {
         mgr.status(&rec.id)
     );
 }
+
+/// Fetcher that announces entry then blocks forever, so a probe's
+/// first-connect download stays in flight until the deadline kills it.
+struct BlockingProbeFetcher {
+    started: Arc<tokio::sync::Notify>,
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl fmcp_mcp::connect::runtime::Fetcher for BlockingProbeFetcher {
+    async fn fetch(
+        &self,
+        _url: &str,
+        _hosts: &[&str],
+        _max_bytes: u64,
+        _timeout: Duration,
+    ) -> Result<Vec<u8>, fmcp_mcp::connect::runtime::FetchError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.started.notify_waiters();
+        std::future::pending::<()>().await;
+        unreachable!("pending forever")
+    }
+}
+
+#[tokio::test]
+async fn probe_timeout_bounds_first_connect_download() {
+    // A first-connect STDIO probe would download node; the 450 ms
+    // budget must cancel the install instead of holding the probe
+    // open for the fetch timeout. Pins the deadline-token wiring in
+    // `call_probe` (lines covered: spawn/cancel, connect, error arm)
+    // that the happy-path probe never exercises.
+    // `npx`/`uvx`/`python3` exist on many dev hosts and would resolve
+    // as HostPath, never reaching the fetcher. Empty PATH forces the
+    // managed path deterministically; restored right after the probe
+    // (only this test is PATH-sensitive for spawns: the other stdio
+    // tests use missing binaries or HTTP upstreams).
+    let saved_path = std::env::var_os("PATH");
+    // SAFETY: PATH is restored below before this test returns, and no
+    // other test in this binary spawns via PATH while it runs (HTTP
+    // upstreams and missing-binary records only).
+    unsafe { std::env::set_var("PATH", "") };
+    let dir = tempfile::tempdir().unwrap();
+    let mut rec = stdio_record("npx");
+    rec.id = "probe-dl".into();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let runtime = fmcp_mcp::connect::runtime::RuntimeService::for_test_enabled(dir.path())
+        .with_fetcher(Arc::new(BlockingProbeFetcher {
+            started: started.clone(),
+            calls: calls.clone(),
+        }));
+    let mgr = UpstreamManager::new(MemRepo::with(rec), crypto(), oauth()).with_runtime(runtime);
+    let t0 = std::time::Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        mgr.call_probe("probe-dl", "echo", None),
+    )
+    .await
+    .expect("probe must return at its deadline, not hang on the download");
+    match saved_path {
+        Some(v) => unsafe { std::env::set_var("PATH", v) },
+        None => unsafe { std::env::remove_var("PATH") },
+    }
+    assert!(
+        t0.elapsed() < Duration::from_secs(4),
+        "probe held open {:?} for a blocked download",
+        t0.elapsed()
+    );
+    // The download really started (so the deadline, not an early
+    // config error, is what ended the probe).
+    let _ = tokio::time::timeout(Duration::from_secs(2), started.notified()).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "one download attempt");
+    let err = result.expect_err("blocked download probe must fail");
+    assert_eq!(
+        err.client_code(),
+        "upstream_unavailable",
+        "deadline-cancelled install must back off, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn probe_happy_path_returns_tool_outcome() {
+    // In-process streamable echo upstream: the probe connects, calls
+    // echo, closes, and returns the outcome content.
+    let up = ToggleUpstream::start().await;
+    let mgr = UpstreamManager::new(MemRepo::with(record(up.url.clone())), crypto(), oauth());
+    let mut args = serde_json::Map::new();
+    args.insert("text".into(), serde_json::Value::String("probe-ok".into()));
+    let outcome = mgr
+        .call_probe("srv-1", "echo", Some(args))
+        .await
+        .expect("probe against live echo upstream");
+    assert!(!outcome.is_error, "outcome: {outcome:?}");
+    let text = outcome
+        .content
+        .iter()
+        .filter_map(|v| v.get("text").and_then(|t| t.as_str()))
+        .collect::<Vec<_>>()
+        .join("");
+    assert!(text.contains("probe-ok"), "echoed probe text, got {text:?}");
+}
+
+#[tokio::test]
+async fn probe_disabled_server_is_unavailable() {
+    let mut rec = record("http://127.0.0.1:1/mcp".into());
+    rec.enabled = false;
+    let mgr = UpstreamManager::new(MemRepo::with(rec), crypto(), oauth());
+    let err = mgr
+        .call_probe("srv-1", "echo", None)
+        .await
+        .expect_err("disabled server probe must fail");
+    assert_eq!(
+        err.client_code(),
+        "upstream_unavailable",
+        "disabled probe must be Unavailable, got {err:?}"
+    );
+    assert!(err.detail().contains("disabled"), "{}", err.detail());
+}

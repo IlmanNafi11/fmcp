@@ -988,27 +988,20 @@ pub(crate) fn apply_query_api_key(
 pub struct Connector;
 
 impl Connector {
-    pub async fn connect(
-        rec: &McpServerRecord,
-        secrets: &AuthSecrets,
-        ct: CancellationToken,
-        allow_cidrs: &[(std::net::IpAddr, u8)],
-    ) -> Result<UpstreamConnection, UpstreamError> {
-        Self::connect_with(
-            rec,
-            secrets,
-            ct,
-            RelayClient::new(),
-            None,
-            allow_cidrs,
-            None,
-        )
-        .await
-    }
-
+    // NOTE: there is deliberately no `connect` shortcut without a
+    // runtime argument — STDIO records must always name their
+    // `RuntimeService` (host-only via `RuntimeService::host_only()`)
+    // so managed-runtime resolution can never be silently bypassed
+    // by a future caller forgetting the parameter.
     /// Connect with a caller-provided relay (so the supervisor's
     /// `tools/list_changed` hook is the live one) and an optional shared
     /// `reqwest` client (connection pooling across layer-2 sessions).
+    /// `runtime` is required-by-value for STDIO resolution semantics:
+    /// pass `Some(&svc)` for managed resolution or
+    /// `Some(&RuntimeService::host_only())` equivalents via a kept
+    /// service for host-only; `None` is only for non-STDIO transports
+    /// (where it is ignored) and tests that explicitly drive host-only
+    /// resolution through `connect_wrapped`.
     pub async fn connect_with(
         rec: &McpServerRecord,
         secrets: &AuthSecrets,

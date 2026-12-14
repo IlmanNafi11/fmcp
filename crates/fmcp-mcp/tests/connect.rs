@@ -18,7 +18,38 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+use fmcp_mcp::connect::runtime::RuntimeService;
 use fmcp_mcp::connect::{AuthSecrets, Connector};
+
+/// Host-only service kept alive for the scope of a test that connects
+/// non-STDIO transports (runtime is ignored there) — tests must name
+/// a runtime explicitly since the no-runtime `connect` shortcut was
+/// removed.
+fn host_only() -> RuntimeService {
+    RuntimeService::host_only()
+}
+
+/// `Connector::connect_with` with a fresh relay, no shared client, and
+/// an explicit host-only runtime — the migrated form of the removed
+/// `Connector::connect` shortcut for HTTP/SSE tests.
+async fn connect_host_only(
+    rec: &McpServerRecord,
+    secrets: &AuthSecrets,
+    ct: CancellationToken,
+    allow_cidrs: &[(std::net::IpAddr, u8)],
+) -> Result<fmcp_mcp::connect::UpstreamConnection, fmcp_mcp::error::UpstreamError> {
+    let svc = host_only();
+    Connector::connect_with(
+        rec,
+        secrets,
+        ct,
+        fmcp_mcp::connect::RelayClient::new(),
+        None,
+        allow_cidrs,
+        Some(&svc),
+    )
+    .await
+}
 use fmcp_mcp::types::{AuthConfig, AuthMode, McpServerRecord, Transport};
 
 /// Echo upstream used for streamable HTTP and SSE tests.
@@ -160,7 +191,7 @@ async fn streamable_http_lists_and_calls() {
     let url = spawn_streamable_upstream(ct.clone()).await;
 
     let rec = record(Transport::StreamableHttp, url);
-    let conn = Connector::connect(&rec, &AuthSecrets::default(), CancellationToken::new(), &[])
+    let conn = connect_host_only(&rec, &AuthSecrets::default(), CancellationToken::new(), &[])
         .await
         .expect("connect streamable http");
 
@@ -188,7 +219,7 @@ async fn sse_lists_and_calls() {
     let url = spawn_sse_upstream(ct.clone()).await;
 
     let rec = record(Transport::Sse, url);
-    let conn = Connector::connect(&rec, &AuthSecrets::default(), CancellationToken::new(), &[])
+    let conn = connect_host_only(&rec, &AuthSecrets::default(), CancellationToken::new(), &[])
         .await
         .expect("connect sse");
 
@@ -226,7 +257,7 @@ async fn stdio_child_death_is_unavailable() {
         ),
         ..record(Transport::Stdio, String::new())
     };
-    let conn = Connector::connect(&rec, &AuthSecrets::default(), CancellationToken::new(), &[])
+    let conn = connect_host_only(&rec, &AuthSecrets::default(), CancellationToken::new(), &[])
         .await
         .expect("connect stdio");
 
@@ -272,7 +303,7 @@ async fn relay_handle_surface_exists() {
     let url = spawn_streamable_upstream(ct.clone()).await;
 
     let rec = record(Transport::StreamableHttp, url);
-    let conn = Connector::connect(&rec, &AuthSecrets::default(), CancellationToken::new(), &[])
+    let conn = connect_host_only(&rec, &AuthSecrets::default(), CancellationToken::new(), &[])
         .await
         .expect("connect");
 
@@ -338,7 +369,7 @@ async fn upstream_death_mid_call_maps_to_unavailable_not_hang() {
         let _ = axum::serve(listener, router).await;
     });
     let rec = record(Transport::StreamableHttp, format!("http://{addr}/mcp"));
-    let conn = Connector::connect(&rec, &AuthSecrets::default(), CancellationToken::new(), &[])
+    let conn = connect_host_only(&rec, &AuthSecrets::default(), CancellationToken::new(), &[])
         .await
         .expect("connect");
 
@@ -442,7 +473,7 @@ async fn api_key_auth_maps_401_to_auth_required() {
         api_key: Some("sekret".into()),
         ..Default::default()
     };
-    let conn = Connector::connect(&rec, &secrets, CancellationToken::new(), &[])
+    let conn = connect_host_only(&rec, &secrets, CancellationToken::new(), &[])
         .await
         .expect("connect with api key");
     conn.close().await;
@@ -452,7 +483,7 @@ async fn api_key_auth_maps_401_to_auth_required() {
         api_key: Some("nope".into()),
         ..Default::default()
     };
-    let err = Connector::connect(&rec, &wrong, CancellationToken::new(), &[])
+    let err = connect_host_only(&rec, &wrong, CancellationToken::new(), &[])
         .await
         .expect_err("must fail with wrong key");
     assert!(
@@ -470,7 +501,7 @@ async fn image_content_survives_call_tool_outcome() {
     let ct = CancellationToken::new();
     let url = spawn_streamable_upstream(ct.clone()).await;
     let rec = record(Transport::StreamableHttp, url);
-    let conn = Connector::connect(&rec, &AuthSecrets::default(), CancellationToken::new(), &[])
+    let conn = connect_host_only(&rec, &AuthSecrets::default(), CancellationToken::new(), &[])
         .await
         .expect("connect");
     assert!(
@@ -601,7 +632,7 @@ async fn connector_fails_when_upstream_redirects() {
     let started = std::time::Instant::now();
     let result = tokio::time::timeout(
         Duration::from_secs(10),
-        Connector::connect(&rec, &AuthSecrets::default(), CancellationToken::new(), &[]),
+        connect_host_only(&rec, &AuthSecrets::default(), CancellationToken::new(), &[]),
     )
     .await;
     assert!(started.elapsed() < Duration::from_secs(10));

@@ -4,7 +4,7 @@ use rmcp::transport::TokioChildProcess;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use super::{AuthSecrets, RelayClient, UpstreamConnection, map_init_error};
+use super::{RelayClient, UpstreamConnection, map_init_error};
 use crate::error::UpstreamError;
 use crate::types::McpServerRecord;
 
@@ -72,17 +72,45 @@ pub fn child_env(
     child_env_for(None, None, parent, rec_env)
 }
 
-pub async fn connect(
-    rec: &McpServerRecord,
-    _secrets: &AuthSecrets,
-    ct: CancellationToken,
-) -> Result<UpstreamConnection, UpstreamError> {
-    connect_wrapped(rec, ct, RelayClient::new(), None).await
+/// Managed-spawn environment: create the per-server home (failure is
+/// `Unavailable`, so the supervisor backs off instead of spawning
+/// with a broken `HOME`) and layer the managed defaults over the
+/// parent environment. Pulled out of `connect_wrapped` so the
+/// home-create failure and the sibling-preserving prepend are
+/// unit-testable without a real spawn.
+fn managed_env(
+    svc: &crate::connect::runtime::RuntimeService,
+    server_id: &str,
+    bin_dir: &std::path::Path,
+    parent: &[(String, String)],
+    rec_env: &std::collections::BTreeMap<String, String>,
+) -> Result<Vec<(String, String)>, UpstreamError> {
+    let home = svc.per_server_home(server_id);
+    if let Some(home) = &home {
+        std::fs::create_dir_all(home.join("tmp")).map_err(|e| {
+            UpstreamError::Unavailable(format!("create stdio home {}: {e}", home.display()))
+        })?;
+    }
+    Ok(child_env_for(
+        Some(bin_dir),
+        home.as_deref(),
+        parent,
+        rec_env,
+    ))
 }
+
+// NOTE: there is deliberately no `connect` shortcut that passes
+// `runtime: None` here — callers must name a `RuntimeService`
+// (host-only when that is the intent) so managed resolution cannot
+// be silently bypassed. Reach this module through
+// `Connector::connect_with`, which threads the service through.
 
 // Caller-supplied relay (layer-1 wiring): the caller installs the
 // `tools/list_changed` hook on this relay. `runtime` resolves the
-// command before spawn (None = host/PATH only, still Config on miss).
+// command before spawn. `None` is host/PATH-only resolution (still
+// `Config` on miss) and is reserved for in-crate/test paths that
+// explicitly want host-only semantics; production entry points pass
+// `Some(&svc)`.
 pub async fn connect_wrapped(
     rec: &McpServerRecord,
     ct: CancellationToken,
@@ -117,13 +145,7 @@ pub async fn connect_wrapped(
     let parent: Vec<(String, String)> = std::env::vars().collect();
     let env = match (&resolved, runtime) {
         (ResolvedCommand::Managed { bin_dir, .. }, Some(svc)) => {
-            let home = svc.per_server_home(&rec.id);
-            if let Some(home) = &home {
-                std::fs::create_dir_all(home.join("tmp")).map_err(|e| {
-                    UpstreamError::Unavailable(format!("create stdio home {}: {e}", home.display()))
-                })?;
-            }
-            child_env_for(Some(bin_dir), home.as_deref(), &parent, &rec.env)
+            managed_env(svc, &rec.id, bin_dir, &parent, &rec.env)?
         }
         _ => child_env(&parent, &rec.env),
     };
@@ -148,13 +170,18 @@ pub async fn connect_wrapped(
 /// Host-only resolution for callers without a `RuntimeService`:
 /// operator path as-is, else first `PATH` hit. A miss is `Config`
 /// naming the command — the bare name is never spawned unchecked.
+/// Exec-bit semantics match the managed/probe paths (`is_executable_file`
+/// via a host-only service): a non-executable file is *not* a hit, so
+/// it parks as `Config` instead of spawn-failing into an
+/// `Unavailable` retry loop.
 fn resolve_host_only(
     command: &str,
 ) -> Result<crate::connect::runtime::ResolvedCommand, UpstreamError> {
-    use crate::connect::runtime::ResolvedCommand;
+    use crate::connect::runtime::{ResolvedCommand, RuntimeService};
+    let svc = RuntimeService::host_only();
     if command.contains('/') {
         let p = std::path::PathBuf::from(command);
-        return if p.is_file() {
+        return if svc.is_executable_path(&p) {
             Ok(ResolvedCommand::HostPath(p))
         } else {
             Err(UpstreamError::Config(format!(
@@ -162,10 +189,12 @@ fn resolve_host_only(
             )))
         };
     }
-    let dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
-    if let Some(hit) = dirs.iter().map(|d| d.join(command)).find(|p| p.is_file()) {
+    let dirs = RuntimeService::host_path_dirs();
+    if let Some(hit) = dirs
+        .iter()
+        .map(|d| d.join(command))
+        .find(|p| svc.is_executable_path(p))
+    {
         return Ok(ResolvedCommand::HostPath(hit));
     }
     Err(UpstreamError::Config(format!(
@@ -297,5 +326,116 @@ mod tests {
         let err = resolve_host_only("definitely-not-a-binary-xyz-abc").unwrap_err();
         assert_eq!(err.client_code(), "upstream_config_error");
         assert!(err.detail().contains("not on PATH"), "{}", err.detail());
+    }
+
+    #[test]
+    fn child_env_for_bin_without_home_keeps_sibling_prepend() {
+        // Managed bin, no home (root-level service): the PATH prepend
+        // must survive — npx -> node sibling lookup depends on it.
+        let parent = vec![("PATH".into(), "/usr/bin".into())];
+        let env = child_env_for(
+            Some(std::path::Path::new("/rt/bin")),
+            None,
+            &parent,
+            &std::collections::BTreeMap::new(),
+        );
+        assert_eq!(get(&env, "PATH"), Some("/rt/bin:/usr/bin"));
+        assert_eq!(get(&env, "HOME"), None);
+        assert_eq!(get(&env, "TMPDIR"), None);
+    }
+
+    #[test]
+    fn child_env_for_home_without_bin_isolates_home_only() {
+        // Home isolated, no managed bin: PATH stays the parent's, but
+        // HOME/TMPDIR still point at the per-server home.
+        let parent = vec![
+            ("PATH".into(), "/usr/bin".into()),
+            ("HOME".into(), "/home/op".into()),
+        ];
+        let env = child_env_for(
+            None,
+            Some(std::path::Path::new("/data/stdio-homes/srv-1")),
+            &parent,
+            &std::collections::BTreeMap::new(),
+        );
+        assert_eq!(get(&env, "PATH"), Some("/usr/bin"));
+        assert_eq!(get(&env, "HOME"), Some("/data/stdio-homes/srv-1"));
+        assert_eq!(get(&env, "TMPDIR"), Some("/data/stdio-homes/srv-1/tmp"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resolve_host_only_hits_executable_and_rejects_non_executable() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("tool");
+        std::fs::write(&bin, b"x").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // Operator path without the exec bit: Config, not a bare
+        // spawn that would fail into an Unavailable retry loop.
+        let err = resolve_host_only(bin.to_str().unwrap()).unwrap_err();
+        assert_eq!(err.client_code(), "upstream_config_error");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        match resolve_host_only(bin.to_str().unwrap()).unwrap() {
+            crate::connect::runtime::ResolvedCommand::HostPath(p) => assert_eq!(p, bin),
+            other => panic!("executable path must resolve HostPath, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_command_is_config_everywhere() {
+        // An empty record command must park as Config via every
+        // resolution surface — never spawn an empty program name.
+        let err = resolve_host_only("").unwrap_err();
+        assert_eq!(err.client_code(), "upstream_config_error");
+        assert!(err.detail().contains("not on PATH"), "{}", err.detail());
+    }
+
+    #[tokio::test]
+    async fn empty_command_via_service_is_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = crate::connect::runtime::RuntimeService::for_test_enabled(dir.path());
+        let err = svc.resolve_command("").await.unwrap_err();
+        assert_eq!(err.client_code(), "upstream_config_error");
+        assert!(err.detail().contains("not on PATH"), "{}", err.detail());
+    }
+
+    #[test]
+    fn managed_env_home_create_failure_is_unavailable() {
+        // Parent of the runtime root is a regular file: per-server
+        // homes live under that parent (`stdio-homes/<id>` sibling of
+        // the root), so `create_dir_all` must fail, and managed_env
+        // surfaces Unavailable (back off) — not a silent host HOME
+        // fallback and not a panic. This is the same seam
+        // `connect_wrapped` uses for managed spawns.
+        let dir = tempfile::tempdir().unwrap();
+        let file_parent = dir.path().join("data-file");
+        std::fs::write(&file_parent, b"x").unwrap();
+        let file_root = file_parent.join("runtimes");
+        let svc = crate::connect::runtime::RuntimeService::for_test(
+            &file_root,
+            true,
+            crate::connect::runtime::Arch::X86_64,
+            crate::connect::runtime::Libc::Musl,
+        );
+        let parent = vec![("PATH".into(), "/usr/bin".into())];
+        let err = managed_env(
+            &svc,
+            "srv-1",
+            std::path::Path::new("/rt/bin"),
+            &parent,
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.client_code(),
+            "upstream_unavailable",
+            "home-create failure must back off, got {err:?}"
+        );
+        assert!(
+            err.detail().contains("create stdio home"),
+            "{}",
+            err.detail()
+        );
     }
 }

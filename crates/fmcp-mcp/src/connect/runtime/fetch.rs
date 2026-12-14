@@ -19,6 +19,32 @@ pub const MAX_EXTRACTED_BYTES: u64 = 1024 * 1024 * 1024;
 /// expand unboundedly in memory before header validation runs.
 const MAX_RAW_TAR_BYTES: u64 = MAX_EXTRACTED_BYTES + 64 * 1024 * 1024;
 
+/// Symlink targets are short paths; bound the body read so a crafted
+/// zip (post-checksum this needs a compromised pinned asset) cannot
+/// force a large allocation before any size accounting runs (F4).
+const MAX_SYMLINK_BODY_BYTES: u64 = 4096;
+
+/// Read a zip symlink body with a hard byte cap: at most
+/// `MAX_SYMLINK_BODY_BYTES` are read; anything longer (or non-UTF-8)
+/// is refused instead of allocating the full entry.
+fn read_zip_symlink_body(
+    file: &mut (impl std::io::Read + ?Sized),
+    entry: &Path,
+) -> Result<String, String> {
+    let mut limited = std::io::Read::take(file, MAX_SYMLINK_BODY_BYTES + 1);
+    let mut body = Vec::new();
+    limited
+        .read_to_end(&mut body)
+        .map_err(|e| format!("read symlink {}: {e}", entry.display()))?;
+    if body.len() as u64 > MAX_SYMLINK_BODY_BYTES {
+        return Err(format!(
+            "symlink {} exceeds the {MAX_SYMLINK_BODY_BYTES}-byte target cap",
+            entry.display()
+        ));
+    }
+    String::from_utf8(body).map_err(|_| format!("symlink {} is not valid UTF-8", entry.display()))
+}
+
 /// Download failure kind. `Transient` failures (network, timeout, 5xx)
 /// may heal by waiting, so callers map them to retry-with-backoff;
 /// `Permanent` failures (bad asset, unapproved redirect, cap, 4xx)
@@ -72,15 +98,11 @@ pub struct HttpFetcher {
     client: reqwest::Client,
 }
 
-impl Default for HttpFetcher {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl HttpFetcher {
     /// Fallible constructor: TLS client construction can fail on a
-    /// broken platform store and must not panic the process.
+    /// broken platform store and must not panic the process. Production
+    /// wiring uses this and degrades to [`DisabledFetcher`] on error;
+    /// there is deliberately no panicking constructor and no `Default`.
     pub fn try_new() -> Result<Self, String> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -88,10 +110,6 @@ impl HttpFetcher {
             .build()
             .map_err(|e| format!("runtime download client: {e}"))?;
         Ok(Self { client })
-    }
-
-    pub fn new() -> Self {
-        Self::try_new().expect("runtime download client")
     }
 }
 
@@ -245,20 +263,16 @@ impl Fetcher for HttpFetcher {
 /// URLs are `https`-pinned at compile time, so this never widens
 /// production reachability.
 fn scheme_allowed(url: &url::Url) -> bool {
-    if url.scheme() == "https" {
-        return true;
-    }
+    let https = url.scheme() == "https";
     #[cfg(test)]
-    {
-        if url.scheme() == "http"
-            && let Some(host) = url.host()
-        {
-            return matches!(host, url::Host::Ipv4(ip) if ip.is_loopback())
-                || matches!(host, url::Host::Ipv6(ip) if ip.is_loopback())
-                || matches!(host, url::Host::Domain(d) if *d == *"localhost");
-        }
-    }
-    false
+    let https = https
+        || (url.scheme() == "http"
+            && url.host().is_some_and(|host| {
+                matches!(host, url::Host::Ipv4(ip) if ip.is_loopback())
+                    || matches!(host, url::Host::Ipv6(ip) if ip.is_loopback())
+                    || matches!(host, url::Host::Domain(d) if *d == *"localhost")
+            }));
+    https
 }
 
 fn resolve_redirect(base: &str, location: &str) -> Result<url::Url, String> {
@@ -467,9 +481,7 @@ fn extract_zip(archive: &[u8], dest: &Path) -> Result<(), String> {
         if is_symlink && !file.is_dir() {
             // Pass 1 reads symlink bodies too, so a late escaping link
             // refuses the whole archive before anything is written.
-            let mut body = String::new();
-            std::io::Read::read_to_string(&mut file, &mut body)
-                .map_err(|e| format!("read symlink {}: {e}", stripped.display()))?;
+            let body = read_zip_symlink_body(&mut file, &stripped)?;
             check_link_target(&stripped, Path::new(&body))?;
         }
         if !file.is_dir() {
@@ -499,9 +511,7 @@ fn extract_zip(archive: &[u8], dest: &Path) -> Result<(), String> {
                 .map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
         if is_symlink {
-            let mut link_target = String::new();
-            std::io::Read::read_to_string(&mut file, &mut link_target)
-                .map_err(|e| format!("read symlink {}: {e}", stripped.display()))?;
+            let link_target = read_zip_symlink_body(&mut file, &stripped)?;
             check_link_target(&stripped, Path::new(&link_target))?;
             std::os::unix::fs::symlink(&link_target, &target)
                 .map_err(|e| format!("symlink {}: {e}", target.display()))?;
@@ -1381,7 +1391,7 @@ mod tests {
 
     #[tokio::test]
     async fn http_fetcher_returns_body_and_enforces_caps() {
-        let fetcher = HttpFetcher::new();
+        let fetcher = HttpFetcher::try_new().expect("test TLS client");
         let base = serve_once(vec![http_ok("hello")]);
         let got = fetcher
             .fetch(
@@ -1425,7 +1435,7 @@ mod tests {
 
     #[tokio::test]
     async fn http_fetcher_refuses_redirect_to_unapproved_host() {
-        let fetcher = HttpFetcher::new();
+        let fetcher = HttpFetcher::try_new().expect("test TLS client");
         // Entry host 127.0.0.1 is allowlisted; redirect target uses a
         // different loopback hostname (`localhost`) that is not.
         let other = serve_once(vec![http_ok("nope")]);
@@ -1462,7 +1472,7 @@ mod tests {
 
     #[tokio::test]
     async fn http_fetcher_maps_status_codes_to_kinds() {
-        let fetcher = HttpFetcher::new();
+        let fetcher = HttpFetcher::try_new().expect("test TLS client");
         let base = serve_once(vec![
             "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
         ]);
@@ -1501,7 +1511,7 @@ mod tests {
 
     #[tokio::test]
     async fn http_fetcher_follows_allowlisted_redirect_and_refuses_loop() {
-        let fetcher = HttpFetcher::new();
+        let fetcher = HttpFetcher::try_new().expect("test TLS client");
         let redir =
             "HTTP/1.1 302 Found\r\nlocation: /y\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
                 .to_string();
@@ -1535,7 +1545,7 @@ mod tests {
 
     #[tokio::test]
     async fn http_fetcher_rejects_non_https_and_times_out() {
-        let fetcher = HttpFetcher::new();
+        let fetcher = HttpFetcher::try_new().expect("test TLS client");
         // Plain http to a non-loopback host is refused before any I/O.
         let err = fetcher
             .fetch(
@@ -1580,7 +1590,7 @@ mod tests {
 
     #[tokio::test]
     async fn http_fetcher_refuses_redirect_without_location_and_bad_url() {
-        let fetcher = HttpFetcher::new();
+        let fetcher = HttpFetcher::try_new().expect("test TLS client");
         // Redirect status without a Location header: permanent refusal.
         let redir =
             "HTTP/1.1 302 Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string();
@@ -1608,7 +1618,7 @@ mod tests {
 
     #[tokio::test]
     async fn http_fetcher_refuses_redirect_to_http_scheme() {
-        let fetcher = HttpFetcher::new();
+        let fetcher = HttpFetcher::try_new().expect("test TLS client");
         // Entry is loopback http (test scheme allowance); redirect to a
         // non-loopback http target must be refused on scheme alone,
         // before the host check is even consulted.
@@ -1629,7 +1639,7 @@ mod tests {
 
     #[tokio::test]
     async fn http_fetcher_mid_stream_error_is_transient() {
-        let fetcher = HttpFetcher::new();
+        let fetcher = HttpFetcher::try_new().expect("test TLS client");
         // Content-Length promises 10 bytes; server sends 5 then closes.
         // The stream errors/truncates mid-body: transient, not permanent.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

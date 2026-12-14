@@ -101,7 +101,7 @@ Two compounding facts make a partial fix dishonest:
 - Stack unchanged: Rust workspace (already-pinned deps only; **no new crate** — download + tar/zip
  extraction must use what `Cargo.toml` already resolves, or stop and ask per `SPEC.md` "Ask first").
   Specifically: `reqwest` (rustls) is already a workspace dep for downloading; archive handling is
-  the open dependency question (see §Open questions Q1). No `#[allow]`, no stubs, no skipped tests
+  the open dependency question (see §Open questions Q1). No allow-attributes, no stubs, no skipped tests
   (CONSTRAINTS floor).
 - Architecture rule: `rmcp` stays confined to `fmcp-mcp` (`scripts/check-arch.sh`). Runtime
   management lives in `fmcp-mcp` (it is a connect concern) or `fmcp-core` (if pure config/path

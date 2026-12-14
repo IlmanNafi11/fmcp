@@ -163,7 +163,7 @@ pub struct UpstreamManager<R: ServerRepo> {
     /// builder can inject the Config-derived service into an
     /// already-built manager (`set_runtime`) instead of silently
     /// bypassing config for injected managers. Clone the Arc out
-    /// via `runtime_service()`; never hold the read lock across await.
+    /// via `runtime()`; never hold the read lock across await.
     runtime: std::sync::RwLock<Arc<crate::connect::runtime::RuntimeService>>,
 }
 
@@ -293,18 +293,13 @@ impl<R: ServerRepo> UpstreamManager<R> {
         *self.runtime.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rt);
     }
 
-    /// Clone out the current managed-runtime service (probe path,
-    /// Task 6). Never hold the read lock across an await point.
-    pub fn runtime_service(&self) -> Arc<crate::connect::runtime::RuntimeService> {
+    /// Clone out the current managed-runtime service (probe/connect
+    /// paths, Task 6). Never hold the read lock across an await point.
+    pub fn runtime(&self) -> Arc<crate::connect::runtime::RuntimeService> {
         self.runtime
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
-    }
-
-    /// The manager's managed-runtime service (probe path, Task 6).
-    pub fn runtime(&self) -> Arc<crate::connect::runtime::RuntimeService> {
-        self.runtime_service()
     }
 
     /// Pooled client carrying this record's static auth headers (api key +
@@ -454,7 +449,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
                 event_sink: self.event_sink.clone(),
                 health_interval: self.health_interval,
                 upstream_allow_cidrs: self.upstream_allow_cidrs.clone(),
-                runtime: self.runtime_service(),
+                runtime: self.runtime(),
             },
             supervisor_ct.clone(),
         ));
@@ -660,7 +655,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
             shared_client: client,
             allow_cidrs: &self.upstream_allow_cidrs,
             ct: session_ct.clone(),
-            runtime: Some(&self.runtime_service()),
+            runtime: Some(&self.runtime()),
         })
         .await?;
         lock_recover(&self.sessions)
@@ -671,6 +666,15 @@ impl<R: ServerRepo> UpstreamManager<R> {
     }
 
     /// UI "Test connection" probe: fresh session, one call, hard timeout.
+    ///
+    /// The 450 ms budget covers the *whole* probe — connect included.
+    /// Threading the deadline as a cancellation token (not a timeout
+    /// around only `call_tool`) is what bounds a first-connect STDIO
+    /// managed download: the runtime install observes `ct` at every
+    /// wait point (lock, permit, fetch) and aborts as Transient
+    /// instead of holding the HTTP request open for the full fetch
+    /// timeout. A spawn already in flight when the deadline fires is
+    /// torn down via the same token the connection owns.
     pub async fn call_probe(
         &self,
         server_id: &str,
@@ -686,24 +690,39 @@ impl<R: ServerRepo> UpstreamManager<R> {
             .secrets(&rec)
             .await
             .map_err(|e| UpstreamError::Config(e.to_string()))?;
-        let conn = connect_with_oauth(ConnectOauthArgs {
-            rec: &rec,
-            secrets: &secrets,
-            oauth: &self.oauth,
-            relay: RelayClient::new(),
-            shared_client: self
-                .client_for_static(&rec, &secrets)
-                .map_err(|e| UpstreamError::Config(e.to_string()))?,
-            allow_cidrs: &self.upstream_allow_cidrs,
-            ct: CancellationToken::new(),
-            runtime: Some(&self.runtime_service()),
-        })
-        .await?;
-        let outcome = tokio::time::timeout(Duration::from_millis(450), conn.call_tool(tool, args))
-            .await
-            .map_err(|_| UpstreamError::Unavailable("probe timed out".into()))?;
-        conn.close().await;
-        outcome
+        let timeout = Duration::from_millis(450);
+        let ct = CancellationToken::new();
+        let deadline = tokio::spawn({
+            let ct = ct.clone();
+            async move {
+                tokio::time::sleep(timeout).await;
+                ct.cancel();
+            }
+        });
+        let probe = async {
+            let conn = connect_with_oauth(ConnectOauthArgs {
+                rec: &rec,
+                secrets: &secrets,
+                oauth: &self.oauth,
+                relay: RelayClient::new(),
+                shared_client: self
+                    .client_for_static(&rec, &secrets)
+                    .map_err(|e| UpstreamError::Config(e.to_string()))?,
+                allow_cidrs: &self.upstream_allow_cidrs,
+                ct: ct.clone(),
+                runtime: Some(&self.runtime()),
+            })
+            .await?;
+            let outcome = conn.call_tool(tool, args).await;
+            conn.close().await;
+            outcome
+        };
+        let result = tokio::time::timeout(timeout, probe).await;
+        deadline.abort();
+        match result {
+            Ok(outcome) => outcome,
+            Err(_) => Err(UpstreamError::Unavailable("probe timed out".into())),
+        }
     }
 
     /// Force an immediate reconnect attempt.

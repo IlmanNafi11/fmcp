@@ -100,8 +100,24 @@ populated `runtimes/` into the volume (`cp -a runtimes/ <volume>/`,
 (`0700`) — write access to the cache can substitute binaries. Per-server
 `HOME`/`TMPDIR` prevents accidental cross-talk between children, not a
 malicious child running as the same user. The cache is single-writer:
-run one `fmcp serve` per runtimes dir (two writers can at worst
-re-download).
+run one `fmcp serve` per runtimes dir. Install locks are in-process
+only, so a second writer on the same dir is **unsupported** — its
+swap/sweep can race the first writer's rename and corrupt the cache,
+not merely cause a re-download.
+
+**Defaults and residual trust (accepted at ship):** managed downloads
+are **on by default** (`stdio_runtimes_enabled` / `FMCP_STDIO_RUNTIMES_ENABLED`),
+so the first connect of a catalog STDIO record (`npx`, `uvx`, `python3`,
+…) downloads pinned, checksum-verified third-party code from official
+upstream release hosts and executes it — deliberate operator opt-out is
+`FMCP_STDIO_RUNTIMES_ENABLED=false` (cached installs still honored).
+One seam is outside the pinned chain: the `python`/`python3` shims
+delegate to the pinned `uv` binary (`uv run --no-project python3`), and
+`uv` then downloads a Python interpreter from Astral's
+python-build-standalone releases **without** a catalog-pinned checksum
+or host allowlist. Treat `python*` STDIO records as trusting Astral's
+release channel in addition to the pinned catalog; `--no-project`
+prevents project dependency resolution but not the interpreter fetch.
 
 ### Bumping a pinned runtime catalog entry
 

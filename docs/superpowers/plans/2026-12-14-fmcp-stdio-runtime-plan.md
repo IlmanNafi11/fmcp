@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- No new suppression comments (`#[allow]`, `eslint-disable`, `noqa`); no stubs (`todo!()`, `unimplemented!()`); no skipped/deleted tests without a reason in the commit message.
+- No new suppression comments (Rust allow attributes, ESLint disables, noqa); no stubs (Rust unimplemented macros); no skipped/deleted tests without a reason in the commit message.
 - `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` clean.
 - `rmcp::` stays out of every crate except `fmcp-mcp` (`scripts/check-arch.sh`).
 - Raw upstream error detail reaches **tracing only**; events carry stable `client_code` strings; API responses carry curated, secret-free text (`Event.detail` doc: `crates/fmcp-core/src/events.rs:68`).

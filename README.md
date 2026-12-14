@@ -140,8 +140,9 @@ first start, e.g. `cp -a runtimes/ <volume>/` (preserving the
 `<arch>-<libc>/<runtime>/<version>/` layout and its `.ok` markers), then
 run with downloads disabled if desired. The `.ok` marker carries the
 archive SHA-256 that produced the install; a marker naming a different
-digest is ignored and the runtime re-downloads (legacy `ok` markers
-from older builds are still honored). Keep the runtime dir private
+digest — including legacy `ok`/empty markers from older builds — is
+ignored and the runtime re-downloads (or parks when downloads are
+disabled). Keep the runtime dir private
 (`0700`): anything that can write the cache can substitute binaries,
 and the per-server `HOME`/`TMPDIR` isolation does not protect against
 a malicious stdio child running as the same user. Without network and
