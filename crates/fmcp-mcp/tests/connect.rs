@@ -738,7 +738,12 @@ async fn managed_stdio_spawn_connects_and_calls_echo() {
         .expect("echo fixture binary built via test-fixtures dev-dependency");
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("runtimes");
-    let svc = RuntimeService::for_test_enabled(&root);
+    // Pin the PATH search list empty: a host `python` that exists on
+    // the runner's PATH would win resolution (documented precedence:
+    // PATH hit beats managed) and spawn the real interpreter instead
+    // of the fixture, hanging until the connect timeout. Pinning the
+    // list keeps this test about the managed branch on every host.
+    let svc = RuntimeService::for_test_enabled(&root).with_path_dirs(Vec::new());
     let arch = host_arch().expect("test host has a catalog arch");
     let libc = host_libc();
     let rt = catalog().iter().find(|r| r.id == "uv").unwrap();

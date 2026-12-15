@@ -1586,14 +1586,13 @@ async fn transient_runtime_fetch_backs_off_instead_of_parking() {
     // transient->Unavailable mapping is covered by the runtime unit
     // test (`resolve_transient_fetch_maps_to_unavailable_not_config`);
     // this test proves the supervisor arm consumes it as backoff.
-    // `python` is absent from typical host PATHs (unlike npx/uvx), so
-    // resolution reaches the fetcher; if a host does provide it, its
-    // spawn fails MCP init as Protocol/Unavailable, which also backs
-    // off — the Reconnecting assertion holds either way, but the
-    // initial `Connecting` state is never accepted as success.
+    // Path search is pinned empty (`with_path_dirs`) so resolution always
+    // reaches the fetcher: CI runners DO ship `python` on PATH, and a host
+    // hit would spawn the real interpreter and skip the fetch entirely.
     let dir = tempfile::tempdir().unwrap();
     let fetch_calls = Arc::new(AtomicUsize::new(0));
     let runtime = fmcp_mcp::connect::runtime::RuntimeService::for_test_enabled(dir.path())
+        .with_path_dirs(Vec::new())
         .with_fetcher(Arc::new(TransientFetchFail {
             calls: fetch_calls.clone(),
         }));
