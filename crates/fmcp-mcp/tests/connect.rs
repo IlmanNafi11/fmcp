@@ -713,6 +713,12 @@ async fn managed_stdio_spawn_connects_and_calls_echo() {
         .unwrap();
     }
     std::fs::write(install.join(".ok"), format!("{digest}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(install.join(".ok"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+    }
 
     let rec = McpServerRecord {
         transport: Transport::Stdio,

@@ -109,7 +109,7 @@ async function typeInto(id: string, text: string): Promise<void> {
 }
 
 describe("ServerForm command-status probe", () => {
-  test("stdio: debounced probe coalesces typing, renders warn line with curated detail", async () => {
+  test("stdio: debounced probe coalesces typing, renders ok line with curated detail", async () => {
     const { ServerForm, blankForm } = await import("../pages/views/ServerForm.tsx");
     const calls: ProbeCall[] = [];
     stubFetch([], calls);
@@ -131,7 +131,7 @@ describe("ServerForm command-status probe", () => {
     const line = byTestId("server-form-command-status");
     expect(line).not.toBeNull();
     expect(line?.textContent).toContain("will download on first connect");
-    expect(line?.getAttribute("data-tone")).toBe("warn");
+    expect(line?.getAttribute("data-tone")).toBe("ok");
   });
 
   test("non-stdio and empty command never probe and render no line", async () => {

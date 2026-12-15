@@ -453,7 +453,16 @@ impl OAuthFlow {
             http: crate::connect::guarded_client_builder(&allow_cidrs)
                 .timeout(Duration::from_secs(30))
                 .build()
-                .expect("static oauth http client"),
+                .unwrap_or_else(|e| {
+                    tracing::error!(error = %e, "oauth http client build failed; falling back to default builder");
+                    reqwest::Client::builder()
+                        .timeout(Duration::from_secs(30))
+                        .build()
+                        .unwrap_or_else(|e2| {
+                            tracing::error!(error = %e2, "oauth fallback client build failed; using bare client");
+                            reqwest::Client::new()
+                        })
+                }),
         }
     }
 
@@ -701,11 +710,21 @@ impl OAuthFlow {
         rec: &McpServerRecord,
         ct: &tokio_util::sync::CancellationToken,
     ) -> Result<String, UpstreamError> {
-        let creds = self
-            .backend
-            .load(&rec.id)
-            .await?
-            .ok_or_else(|| UpstreamError::AuthRequired("no oauth credentials".into()))?;
+        // Bound the initial load by `ct` too: an unbounded DB read
+        // here would outlive the probe/supervisor deadline about
+        // which `refresh_ct` can do nothing. Cancellation maps to
+        // `Unavailable` (retryable timeout semantics), never
+        // `AuthRequired`, mirroring `refresh_ct`.
+        let creds = tokio::select! {
+            biased;
+            _ = ct.cancelled() => {
+                return Err(UpstreamError::Unavailable(
+                    "oauth credential load cancelled".into(),
+                ));
+            }
+            r = self.backend.load(&rec.id) => r?,
+        }
+        .ok_or_else(|| UpstreamError::AuthRequired("no oauth credentials".into()))?;
         if !creds.is_expired(&fmcp_core::datetime::now_rfc3339()) {
             return Ok(creds.access_token.clone());
         }
@@ -902,6 +921,74 @@ mod prune_tests {
         assert!(
             reg.inner.lock().await.get("srv").is_none(),
             "expired entry is removed by the take attempt"
+        );
+    }
+
+    fn oauth_rec() -> McpServerRecord {
+        use crate::types::{AuthConfig, AuthMode, Transport};
+        McpServerRecord {
+            id: "srv-oauth".into(),
+            slug: "oauth".into(),
+            name: "OAuth".into(),
+            transport: Transport::StreamableHttp,
+            url: Some("https://example.invalid/mcp".into()),
+            command: None,
+            args: vec![],
+            env: std::collections::BTreeMap::new(),
+            auth_mode: AuthMode::OAuth2Code,
+            auth_config: AuthConfig {
+                api_key: None,
+                oauth2: None,
+                headers: std::collections::BTreeMap::new(),
+            },
+            enabled: true,
+            created_at: "2026-12-09T00:00:00Z".into(),
+            updated_at: "2026-12-09T00:00:00Z".into(),
+            verified_at: None,
+        }
+    }
+
+    /// CT bound on the initial load: a cancelled token must surface
+    /// `Unavailable` promptly, never hang on the backend read and
+    /// never masquerade as `AuthRequired`.
+    #[tokio::test]
+    async fn get_valid_token_ct_cancelled_maps_to_unavailable() {
+        let flow = OAuthFlow::from_backend(
+            Arc::new(InMemoryBackend::default()),
+            PendingAuthRegistry::new(),
+            None,
+        );
+        let ct = tokio_util::sync::CancellationToken::new();
+        ct.cancel();
+        let err = flow
+            .get_valid_token_ct(&oauth_rec(), &ct)
+            .await
+            .expect_err("cancelled CT must fail");
+        assert!(
+            matches!(err, UpstreamError::Unavailable(_)),
+            "expected Unavailable, got {err:?}"
+        );
+    }
+
+    /// CT bound on refresh (the 401-retry path in `manager.rs` calls
+    /// `refresh_ct`): cancelled → `Unavailable`, so the supervisor
+    /// retries with backoff instead of parking in NeedsReauth.
+    #[tokio::test]
+    async fn refresh_ct_cancelled_maps_to_unavailable() {
+        let flow = OAuthFlow::from_backend(
+            Arc::new(InMemoryBackend::default()),
+            PendingAuthRegistry::new(),
+            None,
+        );
+        let ct = tokio_util::sync::CancellationToken::new();
+        ct.cancel();
+        let err = flow
+            .refresh_ct(&oauth_rec(), &ct)
+            .await
+            .expect_err("cancelled CT must fail");
+        assert!(
+            matches!(err, UpstreamError::Unavailable(_)),
+            "expected Unavailable, got {err:?}"
         );
     }
 

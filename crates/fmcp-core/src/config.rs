@@ -200,7 +200,7 @@ impl Config {
                             "FMCP_STDIO_RUNTIME_DIR must not be empty".into(),
                         ));
                     }
-                    cfg.stdio_runtime_dir = Some(PathBuf::from(value));
+                    cfg.stdio_runtime_dir = Some(PathBuf::from(value.trim()));
                 }
                 "FMCP_STDIO_FETCH_TIMEOUT_SECS" => {
                     cfg.stdio_fetch_timeout_secs = parse_secs_str(value)?;

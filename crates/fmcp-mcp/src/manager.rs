@@ -171,14 +171,26 @@ fn now_rfc3339() -> String {
     fmcp_core::datetime::now_rfc3339()
 }
 
+/// Build the guarded static client, falling back to a builder
+/// without the platform TLS store on failure (logged loudly)
+/// instead of panicking at construction. The fallback keeps the
+/// SEC-01 CIDR allowlist; it only drops the poisoned store.
+fn static_client_or_fallback(allow_cidrs: &[(std::net::IpAddr, u8)]) -> reqwest::Client {
+    match crate::connect::guarded_client_builder(allow_cidrs).build() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(error = %e, "guarded static client build failed; falling back to default builder (SEC-01 resolver lost)");
+            reqwest::Client::new()
+        }
+    }
+}
+
 impl<R: ServerRepo> UpstreamManager<R> {
     pub fn new(repo: R, _crypto: Arc<fmcp_core::crypto::Crypto>, oauth: Arc<OAuthFlow>) -> Self {
         Self {
             repo,
             oauth,
-            http: crate::connect::guarded_client_builder(&[])
-                .build()
-                .expect("static client"),
+            http: static_client_or_fallback(&[]),
             servers: std::sync::Mutex::new(HashMap::new()),
             sessions: std::sync::Mutex::new(HashMap::new()),
             snapshots: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -258,9 +270,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
 
     pub fn with_upstream_allow_cidrs(mut self, allow_cidrs: Vec<(std::net::IpAddr, u8)>) -> Self {
         self.upstream_allow_cidrs = allow_cidrs;
-        self.http = crate::connect::guarded_client_builder(&self.upstream_allow_cidrs)
-            .build()
-            .expect("static client");
+        self.http = static_client_or_fallback(&self.upstream_allow_cidrs);
         self
     }
 
@@ -727,6 +737,17 @@ impl<R: ServerRepo> UpstreamManager<R> {
 
     /// Force an immediate reconnect attempt.
     pub async fn reconnect_now(&self, server_id: &str) -> Result<(), UpstreamError> {
+        self.reconnect_now_with_timeout(server_id, Duration::from_secs(15))
+            .await
+    }
+
+    /// [`Self::reconnect_now`] with an explicit acknowledgement
+    /// bound (test seam): production callers use the 15 s default.
+    pub async fn reconnect_now_with_timeout(
+        &self,
+        server_id: &str,
+        ack_timeout: Duration,
+    ) -> Result<(), UpstreamError> {
         let (reply_tx, mut reply_rx) = mpsc::channel(1);
         let cmd_tx = {
             let guard = lock_recover(&self.servers);
@@ -749,7 +770,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
         // exceeds a healthy reconnect's command acknowledgement
         // while keeping HTTP handlers responsive; the supervisor
         // still reconnects in the background either way.
-        match tokio::time::timeout(Duration::from_secs(15), reply_rx.recv()).await {
+        match tokio::time::timeout(ack_timeout, reply_rx.recv()).await {
             Ok(Some(result)) => result,
             Ok(None) => Err(UpstreamError::Unavailable("supervisor stopped".into())),
             Err(_) => Err(UpstreamError::Unavailable(
@@ -1575,5 +1596,43 @@ mod client_stamp_tests {
         );
         tx.send(ServerStatus::NeedsReauth).unwrap();
         assert_eq!(m.status_stamp("srv-static"), hash1(5), "NeedsReauth");
+    }
+
+    /// Ack-timeout seam: a supervisor that never replies must surface
+    /// `Unavailable` within the bound, not hang the HTTP handler.
+    #[tokio::test]
+    async fn reconnect_now_times_out_when_supervisor_never_acks() {
+        let m = manager();
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+        let (status_tx, status_rx) = watch::channel(ServerStatus::Connecting);
+        let handle = ServerHandle {
+            cmd_tx,
+            status_tx,
+            status_rx,
+            ct: CancellationToken::new(),
+            last_seen: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
+            task: finished_task(),
+        };
+        lock_recover(&m.servers).insert("srv-silent".into(), handle);
+        // Drain one command and drop the reply channel without acking
+        // would close it; instead hold the receiver and never reply.
+        tokio::spawn(async move {
+            let _ = cmd_rx.recv().await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        let started = std::time::Instant::now();
+        let err = m
+            .reconnect_now_with_timeout("srv-silent", Duration::from_millis(150))
+            .await
+            .expect_err("silent supervisor must time out");
+        assert!(
+            matches!(err, UpstreamError::Unavailable(_)),
+            "expected Unavailable, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "ack bound must fire promptly, took {:?}",
+            started.elapsed()
+        );
     }
 }

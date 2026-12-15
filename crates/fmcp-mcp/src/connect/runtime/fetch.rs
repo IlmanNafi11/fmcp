@@ -158,6 +158,11 @@ impl Fetcher for HttpFetcher {
                 "download host {host} is not in the catalog allowlist"
             )));
         }
+        if !port_allowed(&started) {
+            return Err(FetchError::permanent(format!(
+                "download URL {url} uses a non-443 port"
+            )));
+        }
         let deadline = tokio::time::Instant::now()
             .checked_add(timeout)
             .ok_or_else(|| FetchError::permanent("download timeout overflow"))?;
@@ -203,6 +208,12 @@ impl Fetcher for HttpFetcher {
                 if !hosts.contains(&host.as_str()) {
                     return Err(FetchError::permanent(format!(
                         "redirect to unapproved host {host} refused"
+                    )));
+                }
+                if !port_allowed(&next) {
+                    return Err(FetchError::permanent(format!(
+                        "redirect to non-443 port {} refused",
+                        next.port().map(|p| p.to_string()).unwrap_or_default()
                     )));
                 }
                 current = next.to_string();
@@ -273,6 +284,33 @@ fn scheme_allowed(url: &url::Url) -> bool {
                     || matches!(host, url::Host::Domain(d) if *d == *"localhost")
             }));
     https
+}
+
+/// Only the scheme's default port (443 for https, or whatever
+/// port a test loopback server listens on in `#[cfg(test)]`) is
+/// allowed: a catalog host on a nonstandard port is a different
+/// service. Returns `true` for the default port (`None` in
+/// `url::Url`) and for the test-allowed loopback case.
+fn port_allowed(url: &url::Url) -> bool {
+    match url.port() {
+        // `url::Url::port()` returns `None` when the port equals the
+        // scheme default (443 https / 80 http), so `None` is the
+        // allowlisted default. Any explicit non-default port fails.
+        None => true,
+        Some(_) => {
+            #[cfg(test)]
+            {
+                // Test-only: loopback servers bind ephemeral ports.
+                // Production (and any https URL) still refuses every
+                // explicit non-default port via the `not(test)` arm.
+                url.scheme() == "http" && scheme_allowed(url)
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        }
+    }
 }
 
 fn resolve_redirect(base: &str, location: &str) -> Result<url::Url, String> {
@@ -401,6 +439,10 @@ fn unpack_tar(raw: &[u8], dest: &Path) -> Result<(), String> {
                 check_write_target(dest, &target)?;
                 std::fs::create_dir_all(&target)
                     .map_err(|e| format!("create {}: {e}", target.display()))?;
+                // Re-check after creation (uniform discipline with the
+                // Regular branch): `create_dir_all` on a path whose
+                // ancestor was just materialized must land inside dest.
+                check_write_target(dest, &target)?;
             }
             tar::EntryType::Regular | tar::EntryType::XHeader | tar::EntryType::XGlobalHeader => {
                 if entry.header().entry_type() == tar::EntryType::Regular {
@@ -438,6 +480,10 @@ fn unpack_tar(raw: &[u8], dest: &Path) -> Result<(), String> {
                     std::fs::create_dir_all(parent)
                         .map_err(|e| format!("create {}: {e}", parent.display()))?;
                 }
+                // Re-check after parent creation, mirroring Regular:
+                // the link itself must never be planted through a
+                // symlinked parent materialized by `create_dir_all`.
+                check_write_target(dest, &target)?;
                 if entry_type == tar::EntryType::Link {
                     let rel = strip_first_component(&link_target).ok_or_else(|| {
                         format!(
@@ -532,6 +578,7 @@ fn extract_zip(archive: &[u8], dest: &Path) -> Result<(), String> {
             check_write_target(dest, &target)?;
             std::fs::create_dir_all(&target)
                 .map_err(|e| format!("create {}: {e}", target.display()))?;
+            check_write_target(dest, &target)?;
             continue;
         }
         check_write_target(dest, &target)?;
@@ -1337,6 +1384,41 @@ mod tests {
             !parent.path().join("outside").exists(),
             "nothing may be written outside dest"
         );
+    }
+
+    #[test]
+    fn extract_tar_refuses_symlink_parent_escape_on_link_entry() {
+        // G2/W2: the symlink's own parent is planted by an earlier
+        // entry (`pkg/a` -> `..` outside dest root), then a symlink
+        // entry through it must be refused by the post-parent-creation
+        // re-check — the final component must land inside dest.
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut tar = tar::Builder::new(&mut encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(0);
+            header.set_mode(0o777);
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_link_name("..").unwrap();
+            header.set_cksum();
+            tar.append_data(&mut header, "pkg/a", &b""[..]).unwrap();
+            let mut header = tar::Header::new_gnu();
+            header.set_size(0);
+            header.set_mode(0o777);
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_link_name("target").unwrap();
+            header.set_cksum();
+            tar.append_data(&mut header, "pkg/a/evil-link", &b""[..])
+                .unwrap();
+            tar.finish().unwrap();
+        }
+        let archive = encoder.finish().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let dest = parent.path().join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let err = extract_archive(&archive, ArchiveFormat::TarGz, &dest)
+            .expect_err("symlink planted through symlinked parent must be refused");
+        assert!(err.contains("escape") || err.contains("symlink"), "{err}");
     }
 
     #[test]
@@ -2154,6 +2236,25 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, FetchError::Permanent(_)), "{err:?}");
         assert!(err.to_string().contains("timeout overflow"), "{err}");
+    }
+
+    #[test]
+    fn port_allowed_refuses_nondefault_redirect() {
+        let allowed = |s: &str| port_allowed(&url::Url::parse(s).unwrap());
+        assert!(allowed("https://nodejs.org/x"));
+        // In tests, loopback http on a dynamic port is allowed (the
+        // existing fetcher tests bind ephemeral ports); production
+        // code follows `#[cfg(not(test))]` and refuses any
+        // explicit non-default port.
+        assert!(allowed("http://127.0.0.1:54321/x"));
+        assert!(
+            !allowed("https://nodejs.org:8443/x"),
+            "nondefault https port refused"
+        );
+        assert!(
+            !allowed("https://nodejs.org:80/x"),
+            "http-default port on https refused"
+        );
     }
 
     #[test]
