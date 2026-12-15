@@ -851,6 +851,12 @@ struct PendingInstall {
     /// window. Production construction always leaves this `None`.
     #[cfg(test)]
     plant_before_sweep: Option<(String, String)>,
+    /// Test seam: `(link name, link target)` planted after the staging
+    /// sweep and before the rename, standing in for a planter that
+    /// wins the sweep→rename window. Pins the post-swap re-verify of
+    /// the FINAL artifact. Production construction always `None`.
+    #[cfg(test)]
+    plant_after_sweep: Option<(String, String)>,
 }
 
 fn finish_install(
@@ -924,6 +930,16 @@ fn finish_install(
     if let Err(e) = fetch::sweep_symlink_containment(&pending.staging) {
         return Err(InstallError::permanent(e));
     }
+    #[cfg(test)]
+    if let Some((name, target)) = &pending.plant_after_sweep {
+        let link = pending.staging.join(name);
+        if let Some(parent) = link.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| InstallError::permanent(format!("plant parent: {e}")))?;
+        }
+        std::os::unix::fs::symlink(target, &link)
+            .map_err(|e| InstallError::permanent(format!("plant link: {e}")))?;
+    }
     sync_tree(&pending.staging);
     let parent = pending
         .install
@@ -972,6 +988,14 @@ fn finish_install(
                 "forced post-swap restrict failure (test seam)",
             ));
         }
+        // The staging sweep ran BEFORE the rename, so a link planted
+        // in the sweep→rename window would survive into the installed
+        // tree unchecked. Re-verify the FINAL artifact — the tree this
+        // process will later trust — so that window is detected and
+        // rolled back instead of merely narrowed (ship #8 Important).
+        // Use-time gates remain the backstop for anything raced in
+        // after this point, which no in-process check can cover.
+        fetch::sweep_symlink_containment(&pending.install).map_err(InstallError::permanent)?;
         restrict(&pending.install)?;
         // `bin/` may legitimately be absent (an archive without
         // launchers installs fine and parks Config at resolve); only
@@ -991,15 +1015,37 @@ fn finish_install(
     if let Err(e) = restrict_result {
         // Roll back: park the unverifiable new tree under a fresh
         // trash name, restore the prior tree (if any), and drop the
-        // new tree. Best-effort renames: if restoring the prior
-        // fails, `recover_orphaned_swap` adopts the lone trash
-        // sibling on the next locked ensure.
+        // new tree.
+        //
+        // The install path must be CLEAR before the restore, or the
+        // restore collides and the prior — possibly only — good tree
+        // stays in trash, where `recover_orphaned_swap` will not
+        // adopt it (that needs a MISSING install) and will sweep it
+        // with everything else. So a failed park falls back to
+        // deleting the unverifiable new tree in place; only then does
+        // the restore run. Both failures are logged: either leaves a
+        // state the next ensure can recover from, but silently is
+        // exactly how a good tree got swept before (ship #8
+        // Important).
         let new_trash = trash_path_for(&pending.install, &format!("{}-rb", pending.trash_nonce));
-        let _ = std::fs::rename(&pending.install, &new_trash);
-        if had_old {
-            let _ = std::fs::rename(&trash, &pending.install);
-            sync_dir(&parent);
+        if std::fs::rename(&pending.install, &new_trash).is_err()
+            && let Err(drop_err) = std::fs::remove_dir_all(&pending.install)
+        {
+            tracing::warn!(
+                install = %pending.install.display(),
+                error = %drop_err,
+                "rollback could not park or drop the unverifiable new tree"
+            );
         }
+        if had_old && let Err(restore_err) = std::fs::rename(&trash, &pending.install) {
+            tracing::warn!(
+                prior = %trash.display(),
+                install = %pending.install.display(),
+                error = %restore_err,
+                "rollback could not restore the prior install; it stays in trash for recover_orphaned_swap"
+            );
+        }
+        sync_dir(&parent);
         let _ = std::fs::remove_dir_all(&new_trash);
         sync_dir(&parent);
         return Err(e);
@@ -1891,6 +1937,8 @@ impl RuntimeService {
             fail_post_swap_restrict: false,
             #[cfg(test)]
             plant_before_sweep: None,
+            #[cfg(test)]
+            plant_after_sweep: None,
         };
         let ct_clone = ct.clone();
         // The semaphore permit and this runtime's install lock move
@@ -4890,6 +4938,7 @@ mod tests {
             trash_nonce: "testnonce".into(),
             fail_post_swap_restrict: false,
             plant_before_sweep: None,
+            plant_after_sweep: None,
         };
         finish_install(body, pending, None).expect("launcher-less install must succeed");
         assert!(!install.join("bin").exists(), "no bin/ synthesized");
@@ -5801,6 +5850,7 @@ mod tests {
             trash_nonce: "testnonce".into(),
             fail_post_swap_restrict: true,
             plant_before_sweep: None,
+            plant_after_sweep: None,
         };
         let err = finish_install(body, pending, None)
             .expect_err("restrict failure must fail the install");
@@ -5822,6 +5872,63 @@ mod tests {
             "trash must be consumed by the rollback"
         );
         let _ = std::fs::metadata(&install);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn finish_install_rollback_survives_a_failed_park() {
+        // Ship #8 Important: the rollback parked the unverifiable new
+        // tree with `let _ = rename(install, new_trash)`. If that park
+        // FAILS, the restore below collides with the still-present new
+        // tree, so the prior — possibly only — good tree stays in
+        // trash, where `recover_orphaned_swap` never adopts it (that
+        // needs a MISSING install) and the next sweep deletes it.
+        //
+        // The park is forced to fail with real filesystem semantics:
+        // rename onto a NON-EMPTY directory is ENOTEMPTY, and the park
+        // name is derived from the nonce this test controls. Mutant:
+        // dropping the `remove_dir_all` fallback leaves the prior tree
+        // stranded and the sentinel assertion fails.
+        let body = tiny_uv_tar_gz();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        restrict_dir_0700(&root).unwrap();
+        let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
+        let id_dir = root
+            .join(format!("{}-{}", Arch::X86_64, Libc::Musl))
+            .join("uv");
+        let install = id_dir.join(rt.version);
+        let prior = install.join("bin").join("uv");
+        write_file(&prior);
+        std::fs::write(&prior, b"prior-good-uv").unwrap();
+        // Occupy the park destination so the rollback's rename collides.
+        let blocker = id_dir.join(format!("{}.old-testnonce-rb", rt.version));
+        std::fs::create_dir_all(blocker.join("occupied")).unwrap();
+        let staging = root.join("staging-failed-park");
+        std::fs::create_dir_all(&staging).unwrap();
+        let pending = PendingInstall {
+            rt,
+            staging,
+            install: install.clone(),
+            expected: "0".repeat(64),
+            format: ArchiveFormat::TarGz,
+            trash_nonce: "testnonce".into(),
+            fail_post_swap_restrict: true,
+            plant_before_sweep: None,
+            plant_after_sweep: None,
+        };
+        let err = finish_install(body, pending, None)
+            .expect_err("restrict failure must fail the install");
+        assert!(
+            matches!(err, InstallError::Permanent(_)),
+            "restrict failure is deterministic, got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&prior).unwrap(),
+            b"prior-good-uv",
+            "a failed park must not cost the prior tree: it has to be restored"
+        );
     }
 
     #[test]
@@ -5852,6 +5959,7 @@ mod tests {
             trash_nonce: "testnonce".into(),
             fail_post_swap_restrict: true,
             plant_before_sweep: None,
+            plant_after_sweep: None,
         };
         let err = finish_install(body, pending, None)
             .expect_err("restrict failure must fail the first install");
@@ -5906,6 +6014,7 @@ mod tests {
         // leaves dest), so ONLY the create-new writer can stop the
         // marker write from truncating `bin/uv` — the launcher.
         std::os::unix::fs::symlink(Path::new("bin").join("uv"), staging.join(".ok")).unwrap();
+        let staging_check = staging.clone();
         let pending = PendingInstall {
             rt,
             staging,
@@ -5915,6 +6024,7 @@ mod tests {
             trash_nonce: "oklink".into(),
             fail_post_swap_restrict: false,
             plant_before_sweep: None,
+            plant_after_sweep: None,
         };
         let err = finish_install(body, pending, None)
             .expect_err("a planted .ok symlink must fail the install, never be followed");
@@ -5928,8 +6038,12 @@ mod tests {
             err.to_string().contains(".ok"),
             "refusal must name the marker write: {err}"
         );
+        // The write that would truncate lands in STAGING (`bin/uv`,
+        // the link's target), and the failed install means no
+        // installed tree exists to inspect — so this must read the
+        // staging tree, not the install path.
         assert!(
-            staging_launcher_is_intact(&install),
+            staging_launcher_is_intact(&staging_check),
             "a followed marker write would truncate bin/uv with the digest"
         );
     }
@@ -5967,6 +6081,7 @@ mod tests {
             trash_nonce: "planted".into(),
             fail_post_swap_restrict: false,
             plant_before_sweep: Some(("bin/esc".into(), "../../../victim".into())),
+            plant_after_sweep: None,
         };
         let err = finish_install(body, pending, None)
             .expect_err("a link planted after extraction must be refused before the swap");
@@ -5985,15 +6100,73 @@ mod tests {
         );
     }
 
-    /// True when the (failed) install's launcher still holds the
-    /// archive payload rather than the 64-hex digest the `.ok` write
-    /// carries — i.e. the marker write did not follow a planted link.
+    #[cfg(unix)]
+    #[test]
+    fn finish_install_reverifies_the_swapped_in_tree() {
+        // Ship #8 Important: the staging sweep runs BEFORE the rename,
+        // so a link planted in that window used to survive into the
+        // installed tree. The final re-verify runs on the SWAPPED-IN
+        // tree; this seam plants exactly in that window. Mutant:
+        // deleting the `sweep_symlink_containment(&pending.install)`
+        // call lets the install succeed with an escaping link inside.
+        let body = tiny_uv_tar_gz();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        restrict_dir_0700(&root).unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"SAFE").unwrap();
+        let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
+        let install = root
+            .join(format!("{}-{}", Arch::X86_64, Libc::Musl))
+            .join("uv")
+            .join(rt.version);
+        let staging = root.join("staging-post-sweep");
+        std::fs::create_dir_all(&staging).unwrap();
+        let pending = PendingInstall {
+            rt,
+            staging,
+            install: install.clone(),
+            expected: "0".repeat(64),
+            format: ArchiveFormat::TarGz,
+            trash_nonce: "postsweep".into(),
+            fail_post_swap_restrict: false,
+            plant_before_sweep: None,
+            plant_after_sweep: Some(("bin/esc".into(), "../../../victim".into())),
+        };
+        let err = finish_install(body, pending, None)
+            .expect_err("a link planted in the sweep→rename window must be refused");
+        assert!(
+            matches!(err, InstallError::Permanent(_)),
+            "containment refusal is permanent, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("escaping the install dir"),
+            "refusal must come from the final re-verify: {err}"
+        );
+        assert!(
+            !install.exists(),
+            "the poisoned tree must be rolled back, never left installed"
+        );
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"SAFE",
+            "outside victim must never be touched"
+        );
+    }
+
+    /// True when the launcher in `install` still holds the archive
+    /// payload rather than the 64-hex digest the `.ok` write carries,
+    /// i.e. the marker write did not follow a planted link. A missing
+    /// launcher proves nothing either way, so it is NOT treated as
+    /// intact: that made the assertion tautological on a path where
+    /// the install never happened.
     #[cfg(unix)]
     fn staging_launcher_is_intact(install: &Path) -> bool {
-        let Ok(body) = std::fs::read(install.join("bin").join("uv")) else {
-            return true; // no install at all: nothing was truncated
-        };
-        body != b"0".repeat(64)
+        match std::fs::read(install.join("bin").join("uv")) {
+            Ok(body) => body != b"0".repeat(64),
+            Err(_) => false,
+        }
     }
 
     #[cfg(unix)]

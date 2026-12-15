@@ -708,13 +708,6 @@ impl<R: ServerRepo> UpstreamManager<R> {
         // Unavailable (back off), never as misleading detail.
         let timeout = Duration::from_millis(450);
         let ct = CancellationToken::new();
-        let deadline = tokio::spawn({
-            let ct = ct.clone();
-            async move {
-                tokio::time::sleep(timeout).await;
-                ct.cancel();
-            }
-        });
         let loads = async {
             let rec = self.load_record(server_id).await.map_err(upstream_of)?;
             if !rec.enabled {
@@ -750,25 +743,26 @@ impl<R: ServerRepo> UpstreamManager<R> {
         // `tokio::time::timeout`: a timeout DROPS the probe future
         // at the deadline, detaching the in-flight spawn/install
         // the token exists to tear down (install guards live in a
-        // blocking task that outlives a dropped caller) and making
-        // cancel-before-abort unobservable. `select!` on
+        // blocking task that outlives a dropped caller). `select!` on
         // `&mut probe` leaves the future alive: the timeout arm
         // fires `ct.cancel()` first, then keeps awaiting the SAME
         // future through a bounded grace so the token — not our
         // drop — tears the probe down. Only a wedged await that
         // ignores ct entirely exhausts the grace and is dropped.
+        //
+        // The deadline is the `select!` arm's own sleep, NOT a
+        // spawned timer task: a spawned timer must be aborted on the
+        // success path (or it outlives the probe and cancels a token
+        // its caller already dropped), and that abort was unobservable
+        // in every test. No task, no orphan, nothing to abort.
         let mut probe: std::pin::Pin<
             Box<dyn Future<Output = Result<CallToolOutcome, UpstreamError>> + Send + '_>,
         > = Box::pin(probe);
         tokio::select! {
             biased;
-            outcome = &mut probe => {
-                deadline.abort();
-                outcome
-            }
+            outcome = &mut probe => outcome,
             _ = tokio::time::sleep(timeout) => {
                 ct.cancel();
-                let _ = deadline.await;
                 match tokio::time::timeout(Duration::from_secs(1), &mut probe).await {
                     Ok(outcome) => outcome,
                     Err(_) => {
