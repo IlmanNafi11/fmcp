@@ -33,6 +33,22 @@ pub fn child_env_for(
     // (root-level runtime dir) must not silently drop the PATH prepend
     // that lets managed siblings (npx -> node) find each other.
     // record env below wins on conflict.
+    //
+    // Empty PATH components are dropped from the inherited parent
+    // PATH (ship #5): resolve already refuses them, but forwarding
+    // them verbatim lets a child's own execvp lookups treat empty
+    // as cwd. Record-env PATH is administrator-authored, wins last
+    // below, and is intentionally not filtered here.
+    for slot in out.iter_mut() {
+        if slot.0 == "PATH" {
+            slot.1 = slot
+                .1
+                .split(':')
+                .filter(|c| !c.is_empty())
+                .collect::<Vec<_>>()
+                .join(":");
+        }
+    }
     let set = |out: &mut Vec<(String, String)>, k: &str, v: String| {
         if let Some(slot) = out.iter_mut().find(|(ek, _)| ek == k) {
             slot.1 = v;
@@ -423,6 +439,35 @@ mod tests {
         let err = resolve_host_only("definitely-not-a-binary-xyz-abc").unwrap_err();
         assert_eq!(err.client_code(), "upstream_config_error");
         assert!(err.detail().contains("not on PATH"), "{}", err.detail());
+    }
+
+    #[test]
+    fn child_env_filters_empty_path_components() {
+        // Ship #5: resolve drops empty PATH components, but the
+        // inherited parent PATH was forwarded verbatim to the
+        // child, whose own execvp lookups treat empty as cwd.
+        // The assembled child PATH must never carry one.
+        let parent = vec![("PATH".into(), ":/usr/bin::/bin:".into())];
+        let env = child_env_for(None, None, &parent, &std::collections::BTreeMap::new());
+        assert_eq!(get(&env, "PATH"), Some("/usr/bin:/bin"));
+        let env = child_env_for(
+            Some(std::path::Path::new("/rt/bin")),
+            None,
+            &parent,
+            &std::collections::BTreeMap::new(),
+        );
+        assert_eq!(get(&env, "PATH"), Some("/rt/bin:/usr/bin:/bin"));
+        // A PATH of only separators collapses to nothing (no entry
+        // may survive as an empty component); with a managed bin
+        // the prepend alone remains.
+        let only = vec![("PATH".into(), "::".into())];
+        let env = child_env_for(
+            Some(std::path::Path::new("/rt/bin")),
+            None,
+            &only,
+            &std::collections::BTreeMap::new(),
+        );
+        assert_eq!(get(&env, "PATH"), Some("/rt/bin"));
     }
 
     #[test]

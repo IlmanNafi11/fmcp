@@ -382,6 +382,9 @@ impl InstallError {
     fn permanent(msg: impl Into<String>) -> Self {
         InstallError::Permanent(msg.into())
     }
+    fn transient(msg: impl Into<String>) -> Self {
+        InstallError::Transient(msg.into())
+    }
     fn is_transient(&self) -> bool {
         matches!(self, InstallError::Transient(_))
     }
@@ -721,6 +724,11 @@ fn install_chain_trust(
     let version_rel = Path::new(&format!("{arch}-{libc}"))
         .join(rt.id)
         .join(rt.version);
+    // `bin` is part of the directory chain whenever a launcher is
+    // named. The pre-backfill verdict in `cache_hit` also needs
+    // `bin` checked (a planted symlinked `bin` must refuse before
+    // any backfill write), so `launcher=None` takes an explicit
+    // `include_bin` opt-in via the sentinel below.
     let include_bin = launcher.is_some();
     let rel = if include_bin {
         version_rel.join("bin")
@@ -741,7 +749,9 @@ fn install_chain_trust(
         RootTrust::Trusted => {}
         other => return other,
     }
-    if let Some(cmd) = launcher {
+    if let Some(cmd) = launcher
+        && cmd != "__pre_backfill__"
+    {
         match file_trust(&install.join("bin").join(cmd), "runtime launcher", euid) {
             RootTrust::Trusted => {}
             other => return other,
@@ -1276,14 +1286,45 @@ impl RuntimeService {
         install: PathBuf,
         backfill: bool,
     ) -> Result<PathBuf, InstallError> {
-        // Directory chain + `.ok` gate FIRST: an untrusted tree is
-        // refused before any backfill write touches it. The
-        // per-launcher file gate runs AFTER backfill so a healable
-        // in-tree symlink launcher (upstream Node shape, installed
-        // before materialization existed) is copied plain under the
-        // lock and then validated — never spawned as a link.
-        if let RootTrust::Refused(reason) = self.chain_trust_verdict(rt, arch, libc, None) {
+        // Directory chain + `bin` + `.ok` gate FIRST: an untrusted
+        // tree is refused before any backfill write touches it. The
+        // `bin` directory verdict rides the `__pre_backfill__`
+        // sentinel launcher: the directory chain includes `bin`, and
+        // the sentinel's file check is skipped below (no such file
+        // exists, and a planted `bin/__pre_backfill__` symlink is
+        // still refused by the per-launcher gates after backfill —
+        // backfill only writes through `bin` when the directory
+        // itself passed `dir_trust`, i.e. is a plain owned dir).
+        // The per-launcher file gate runs AFTER
+        // backfill so a healable in-tree symlink launcher
+        // (upstream Node shape, installed before materialization
+        // existed) is copied plain under the lock and then
+        // validated — never spawned as a link.
+        //
+        // Contended hits (`backfill=false`) skip the heal: a tree
+        // whose launchers are still symlinked must surface as
+        // Transient here, not Permanent — the lock holder's
+        // backfill/rematerialization lands momentarily and the
+        // caller retries, instead of parking Config on a healthy
+        // but mid-refresh cache. (A no-backfill caller that is
+        // NOT contended against a peer — disabled-recovery — always
+        // passes `backfill=true` under the lock, so Permanent
+        // there stays correct.)
+        if let RootTrust::Refused(reason) =
+            self.chain_trust_verdict(rt, arch, libc, Some("__pre_backfill__"))
+        {
             return Err(InstallError::permanent(reason));
+        }
+        if !backfill {
+            for launcher in rt.launchers {
+                if *launcher == "python" || *launcher == "python3" {
+                    continue;
+                }
+                let link = install.join("bin").join(launcher);
+                if link.is_symlink() && in_tree_symlink_target(&install, &link).is_some() {
+                    return Err(InstallError::transient("runtime launcher awaiting refresh"));
+                }
+            }
         }
         if backfill {
             let install_c = install.clone();
@@ -1533,6 +1574,11 @@ impl RuntimeService {
             Ok(p) => Ok(p),
             Err(e) => {
                 tracing::warn!(runtime = %label, server_id = ?server_id, detail = %e, "stdio runtime download failed");
+                // Awaited: the install has already failed, so the
+                // sink's up-to-5 s wait cannot delay a success path —
+                // and awaiting keeps the event observable (and the
+                // failure-path tests deterministic) instead of racing
+                // a spawned task against the caller's return.
                 self.emit_runtime_event(
                     fmcp_core::events::EventLevel::Warn,
                     server_id,
@@ -1855,12 +1901,26 @@ impl RuntimeService {
                 return Err(InstallError::permanent(format!("install task failed: {e}")));
             }
         };
-        self.emit_runtime_event(
-            fmcp_core::events::EventLevel::Info,
-            server_id,
-            &format!("stdio runtime download installed: {label} ({byte_len})"),
-        )
-        .await;
+        // Completion event spawned, not awaited — same discipline as
+        // the "started" and "failed" events: the sink may wait up
+        // to 5 s and must not add that latency to the resolve once
+        // the install itself has already succeeded.
+        {
+            let sink = self.event_sink.clone();
+            let event = fmcp_core::events::NewEvent {
+                level: fmcp_core::events::EventLevel::Info,
+                server_id: server_id.map(str::to_owned),
+                message: format!("stdio runtime download installed: {label} ({byte_len})"),
+                detail: None,
+            };
+            tokio::spawn(async move {
+                match tokio::time::timeout(Duration::from_secs(5), sink.append(event)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => tracing::warn!(error = %e, "runtime event sink failed"),
+                    Err(_) => tracing::warn!("runtime event sink timed out; dropping event"),
+                }
+            });
+        }
         Ok(install)
     }
 
@@ -1948,6 +2008,21 @@ impl RuntimeService {
                 self.chain_trust_verdict(rt, arch, self.libc, Some(command)),
                 RootTrust::Refused(_)
             ) {
+                // Healable in-tree symlink (upstream Node shape on a
+                // pre-upgrade cache): resolve falls through to the
+                // locked ensure and materializes it on first
+                // connect — report the refresh like stale shims
+                // below, not an untrusted cache the operator must
+                // delete by hand.
+                let install_dir = self.install_dir(rt, arch, self.libc);
+                if in_tree_symlink_target(&install_dir, &install_dir.join("bin").join(command))
+                    .is_some()
+                {
+                    return missing(format!(
+                        "`{command}` not on PATH; managed {} {} cache needs a launcher refresh on first connect",
+                        rt.id, rt.version
+                    ));
+                }
                 return missing(format!(
                     "`{command}` not on PATH; managed {} {} cache is not trusted (cache root permissions/ownership)",
                     rt.id, rt.version
@@ -2268,9 +2343,12 @@ fn materialize_in_tree_symlink(install: &Path, link: &Path) -> Result<bool, Stri
     let body = std::fs::read(&target_canon)
         .map_err(|e| format!("read {}: {e}", target_canon.display()))?;
     let bin = link.parent().unwrap_or(install);
+    // Unpredictable temp name (128-bit nonce, mirroring staging):
+    // a pid-only suffix would let a same-uid planter predict and
+    // pre-plant the temp path inside the 0700 bin dir.
     let tmp = bin.join(format!(
         ".tmp-{}-{}",
-        std::process::id(),
+        uuid::Uuid::new_v4().simple(),
         link.file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default()
@@ -2328,15 +2406,7 @@ fn normalize_layout(rt: &ManagedRuntime, install: &Path) -> Result<(), String> {
     // Bun's zip has no bunx: synthesize it as a copy of bun so
     // `command=bunx` resolves exactly like `command=bun`.
     if rt.id == "bun" {
-        let bun_bin = bin.join("bun");
-        let bunx = bin.join("bunx");
-        if bun_bin.is_file() && !bunx.exists() {
-            std::fs::create_dir_all(&bin)
-                .map_err(|e| format!("create bin dir {}: {e}", bin.display()))?;
-            std::fs::copy(&bun_bin, &bunx).map_err(|e| format!("synthesize bunx: {e}"))?;
-            #[cfg(unix)]
-            set_exec_0755(&bunx)?;
-        }
+        synthesize_bunx(install)?;
     }
     Ok(())
 }
@@ -2414,15 +2484,55 @@ fn backfill_bunx(rt: &ManagedRuntime, install: &Path) -> Result<(), String> {
     if rt.id != "bun" {
         return Ok(());
     }
+    synthesize_bunx(install)
+}
+
+/// Synthesize `<install>/bin/bunx` as a copy of `bin/bun`, shared by
+/// the fresh-install (`normalize_layout`) and cache-backfill paths.
+/// No-op when `bun` is missing or a *plain file* `bunx` already
+/// exists. The copy goes through a sibling temp + rename (mirroring
+/// the python shims): `std::fs::copy` follows a symlinked
+/// destination, so a planted `bin/bunx` symlink would get its
+/// TARGET truncated with the bun binary before any trust gate
+/// runs, and a contended reader could observe a half-copied
+/// non-executable. Rename replaces the link itself atomically.
+fn synthesize_bunx(install: &Path) -> Result<(), String> {
     let bin = install.join("bin");
     let bun_bin = bin.join("bun");
     let bunx = bin.join("bunx");
-    if !bun_bin.is_file() || bunx.exists() {
+    if !bun_bin.is_file() {
         return Ok(());
     }
-    std::fs::copy(&bun_bin, &bunx).map_err(|e| format!("synthesize bunx: {e}"))?;
+    if let Ok(md) = std::fs::symlink_metadata(&bunx)
+        && md.is_file()
+        && !md.file_type().is_symlink()
+    {
+        return Ok(());
+    }
+    if bunx.is_dir() {
+        return Err(format!("bunx path {} is a directory", bunx.display()));
+    }
+    std::fs::create_dir_all(&bin).map_err(|e| format!("create bin dir {}: {e}", bin.display()))?;
+    let tmp = bin.join(format!(
+        ".bunx.tmp-{}-{:x}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let cleanup = |e: String| {
+        let _ = std::fs::remove_file(&tmp);
+        e
+    };
+    std::fs::copy(&bun_bin, &tmp).map_err(|e| cleanup(format!("synthesize bunx: {e}")))?;
     #[cfg(unix)]
-    set_exec_0755(&bunx)?;
+    if let Err(e) = set_exec_0755(&tmp) {
+        return Err(cleanup(e));
+    }
+    std::fs::rename(&tmp, &bunx)
+        .map_err(|e| cleanup(format!("install bunx {}: {e}", bunx.display())))?;
+    sync_dir(&bin);
     Ok(())
 }
 
@@ -3274,6 +3384,179 @@ mod tests {
             svc.check_command_in("npm", &[]).status,
             CommandAvailability::Managed,
             "probe must bless the healed launcher"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn bunx_backfill_replaces_planted_symlink_without_writing_through() {
+        // Ship #5: `std::fs::copy` follows a symlinked destination,
+        // so backfill could truncate/overwrite the link TARGET
+        // (arbitrary local file) before the per-launcher gate ran.
+        // The synthesis must replace the link itself (temp+rename)
+        // and leave the target bytes untouched.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("runtimes");
+        let svc = service_in(&root, false, Arch::X86_64, Libc::Musl);
+        let rt = catalog().iter().find(|r| r.id == "bun").unwrap();
+        let install = svc.install_dir(rt, Arch::X86_64, Libc::Musl);
+        write_file(&install.join("bin").join("bun"));
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, b"do-not-touch").unwrap();
+        std::os::unix::fs::symlink(&victim, install.join("bin").join("bunx")).unwrap();
+        write_ok_marker(
+            &install.join(".ok"),
+            rt.asset(Arch::X86_64, Libc::Musl).unwrap().sha256,
+        );
+        normalize_test_root(&root);
+        let got = svc
+            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .await
+            .expect("backfill must heal a planted bunx symlink");
+        assert_eq!(got, install);
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"do-not-touch",
+            "bunx synthesis must never write through a symlink"
+        );
+        let bunx = install.join("bin").join("bunx");
+        assert!(
+            !std::fs::symlink_metadata(&bunx)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "bunx must be a plain file after backfill"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn probe_reports_healable_symlink_cache_as_refresh_not_untrusted() {
+        // Ship #5: probe and resolve disagreed on a pre-upgrade
+        // Node cache with in-tree symlinks — resolve heals via the
+        // locked ensure, but probe reported "not trusted", scaring
+        // the operator about a cache first connect will fix. The
+        // probe detail must name the refresh instead.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("runtimes");
+        let svc = service_in(&root, false, Arch::X86_64, Libc::Musl);
+        let rt = catalog().iter().find(|r| r.id == "node").unwrap();
+        let install = svc.install_dir(rt, Arch::X86_64, Libc::Musl);
+        write_file(&install.join("bin").join("node"));
+        let payload = install
+            .join("lib")
+            .join("node_modules")
+            .join("npm")
+            .join("bin")
+            .join("npx-cli.js");
+        write_file(&payload);
+        std::os::unix::fs::symlink(
+            "../lib/node_modules/npm/bin/npx-cli.js",
+            install.join("bin").join("npx"),
+        )
+        .unwrap();
+        write_ok_marker(
+            &install.join(".ok"),
+            rt.asset(Arch::X86_64, Libc::Musl).unwrap().sha256,
+        );
+        normalize_test_root(&root);
+        let status = svc.check_command_in("npx", &[]);
+        assert_eq!(status.status, CommandAvailability::Missing);
+        assert!(
+            status.detail.contains("refresh"),
+            "healable cache must be reported as refresh-on-connect: {}",
+            status.detail
+        );
+        assert!(
+            !status.detail.contains("not trusted"),
+            "healable cache must not read as untrusted: {}",
+            status.detail
+        );
+    }
+
+    #[test]
+    fn legacy_ok_marker_is_not_installed() {
+        // Ship #5: README promises legacy `ok`/empty `.ok` markers
+        // are ignored and the runtime re-downloads; pin the
+        // literal marker so the claim cannot rot.
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service_in(dir.path(), true, Arch::X86_64, Libc::Musl);
+        let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
+        let install = svc.install_dir(rt, Arch::X86_64, Libc::Musl);
+        write_file(&install.join("bin").join("uv"));
+        for marker in ["ok\n", "ok", "\n", ""] {
+            std::fs::write(install.join(".ok"), marker).unwrap();
+            assert!(
+                !svc.is_installed_for(rt, Arch::X86_64, Libc::Musl, Some("uv")),
+                "legacy marker {marker:?} must not count as installed"
+            );
+        }
+        // Second layer: a well-formed 64-hex marker whose digest
+        // simply differs from the catalog must also refuse (the
+        // length/hex gate alone cannot catch it).
+        std::fs::write(install.join(".ok"), "0".repeat(64)).unwrap();
+        assert!(
+            !svc.is_installed_for(rt, Arch::X86_64, Libc::Musl, Some("uv")),
+            "64-hex mismatch marker must not count as installed"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn resolve_fast_path_heals_in_tree_symlink_without_prior_ensure() {
+        // Ship #5 test gap: the healable fallthrough in the resolve
+        // fast path (bricked pre-fix cache -> locked ensure -> heal)
+        // was unpinned — the heal test above calls ensure_runtime
+        // first, so deleting the fallthrough branch left it green
+        // while real second-connect resolves parked Config forever.
+        // Seed the bricked cache and resolve DIRECTLY.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("runtimes");
+        let svc = service_in(&root, false, Arch::X86_64, Libc::Musl);
+        let rt = catalog().iter().find(|r| r.id == "node").unwrap();
+        let install = svc.install_dir(rt, Arch::X86_64, Libc::Musl);
+        write_file(&install.join("bin").join("node"));
+        let payload = install
+            .join("lib")
+            .join("node_modules")
+            .join("npm")
+            .join("bin")
+            .join("npx-cli.js");
+        write_file(&payload);
+        std::fs::write(&payload, b"#!/bin/sh\necho payload\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&payload, std::fs::Permissions::from_mode(0o755));
+        }
+        std::os::unix::fs::symlink(
+            "../lib/node_modules/npm/bin/npx-cli.js",
+            install.join("bin").join("npx"),
+        )
+        .unwrap();
+        write_ok_marker(
+            &install.join(".ok"),
+            rt.asset(Arch::X86_64, Libc::Musl).unwrap().sha256,
+        );
+        normalize_test_root(&root);
+        let resolved = svc.resolve_command_in("npx", &[]).await.unwrap();
+        match resolved {
+            ResolvedCommand::Managed { program, .. } => {
+                assert_eq!(program, install.join("bin").join("npx"));
+            }
+            other => panic!("fast-path heal must resolve Managed, got {other:?}"),
+        }
+        let launcher = install.join("bin").join("npx");
+        assert!(
+            !std::fs::symlink_metadata(&launcher)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "fallthrough heal must materialize a plain file"
+        );
+        assert_eq!(
+            std::fs::read(&launcher).unwrap(),
+            b"#!/bin/sh\necho payload\n"
         );
     }
 
@@ -5088,6 +5371,59 @@ mod tests {
         }
     }
 
+    /// Sink that hangs: a spawned completion event must not gate
+    /// the resolve that already installed successfully.
+    struct SlowSink;
+
+    impl fmcp_core::events::EventSink for SlowSink {
+        fn append(
+            &self,
+            _event: fmcp_core::events::NewEvent,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<(), fmcp_core::error::FmcpError>> + Send + '_>,
+        > {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_event_sink_does_not_delay_install() {
+        // Ship #5 Minor: the "download installed" event was awaited
+        // after the install completed, so a slow sink added its
+        // full timeout to resolve latency. The event is spawned
+        // like "started"/"failed"; resolve must return promptly.
+        let dir = tempfile::tempdir().unwrap();
+        let body = tiny_uv_tar_gz();
+        let fetcher = std::sync::Arc::new(CountingFetcher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            body: body.clone(),
+        });
+        let svc = service_in(dir.path(), true, Arch::X86_64, Libc::Musl)
+            .with_fetcher(fetcher)
+            .with_event_sink(std::sync::Arc::new(SlowSink));
+        svc.set_expected_sha256_for_test(digest_hex(&body));
+        let t0 = std::time::Instant::now();
+        let resolved = tokio::time::timeout(
+            Duration::from_secs(10),
+            svc.resolve_command_in("python3", &[]),
+        )
+        .await
+        .expect("slow sink must not gate resolve")
+        .unwrap();
+        assert!(
+            matches!(resolved, ResolvedCommand::Managed { .. }),
+            "slow sink must not fail the install: {resolved:?}"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "resolve waited on the event sink for {:?}",
+            t0.elapsed()
+        );
+    }
+
     #[tokio::test]
     async fn failing_event_sink_does_not_fail_install() {
         let dir = tempfile::tempdir().unwrap();
@@ -5166,6 +5502,140 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn contended_resolve_refuses_unhealed_symlink_launcher() {
+        // Ship #5 test gap: the post-ensure `program.is_symlink()`
+        // recheck had no pin — its shim twin is covered above, but
+        // under contention the locked backfill that materializes
+        // in-tree symlinks never runs, so a contended resolve could
+        // spawn through the unhealed link. Hold the lock, seed an
+        // unhealed in-tree symlink, expect Unavailable.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("runtimes");
+        let svc = service_in(&root, true, Arch::X86_64, Libc::Musl);
+        let rt = catalog().iter().find(|r| r.id == "node").unwrap();
+        let install = svc.install_dir(rt, Arch::X86_64, Libc::Musl);
+        write_file(&install.join("bin").join("node"));
+        let payload = install
+            .join("lib")
+            .join("node_modules")
+            .join("npm")
+            .join("bin")
+            .join("npx-cli.js");
+        write_file(&payload);
+        std::fs::write(&payload, b"#!/bin/sh\necho payload\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&payload, std::fs::Permissions::from_mode(0o755));
+        }
+        std::os::unix::fs::symlink(
+            "../lib/node_modules/npm/bin/npx-cli.js",
+            install.join("bin").join("npx"),
+        )
+        .unwrap();
+        write_ok_marker(
+            &install.join(".ok"),
+            rt.asset(Arch::X86_64, Libc::Musl).unwrap().sha256,
+        );
+        normalize_test_root(&root);
+        let svc = std::sync::Arc::new(svc);
+        let _peer_guard = svc
+            .install_lock_arc(rt, Arch::X86_64, Libc::Musl)
+            .lock_owned()
+            .await;
+        // The fast path sees a healable symlink and falls through to
+        // ensure; ensure takes the contended hit (lock held) and
+        // must refuse to spawn through the still-symlinked program.
+        let err = svc.resolve_command_in("npx", &[]).await.unwrap_err();
+        drop(_peer_guard);
+        assert_eq!(
+            err.client_code(),
+            "upstream_unavailable",
+            "contended unhealed symlink must back off, never spawn: {err:?}"
+        );
+        assert!(
+            install.join("bin").join("npx").is_symlink(),
+            "contended resolve must not heal without the lock"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn fresh_install_materializes_in_tree_symlink_launchers() {
+        // Ship #5 test gap: normalize_layout's fresh-install
+        // materialization (tarball bin/npm|npx|corepack symlinks ->
+        // plain copies pre-swap) had no automated pin — only the
+        // unwired docker-smoke script exercised it. Feed a real
+        // xz tarball with symlinked launchers through
+        // fetch -> extract -> normalize -> swap, then resolve.
+        let mut encoder = xz2::write::XzEncoder::new(Vec::new(), 6);
+        {
+            let mut tar = tar::Builder::new(&mut encoder);
+            let node = b"#!/bin/sh\necho node\n";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(node.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tar.append_data(&mut header, "pkg/bin/node", node.as_slice())
+                .unwrap();
+            let payload = b"#!/bin/sh\necho npm-payload\n";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tar.append_data(
+                &mut header,
+                "pkg/lib/node_modules/npm/bin/npx-cli.js",
+                payload.as_slice(),
+            )
+            .unwrap();
+            for name in ["npm", "npx", "corepack"] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(0);
+                header.set_mode(0o777);
+                header.set_entry_type(tar::EntryType::Symlink);
+                header
+                    .set_link_name(format!("../lib/node_modules/npm/bin/{name}-cli.js"))
+                    .unwrap();
+                header.set_cksum();
+                tar.append_data(&mut header, format!("pkg/bin/{name}"), &b""[..])
+                    .unwrap();
+            }
+            tar.finish().unwrap();
+        }
+        let body = encoder.finish().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fetcher = std::sync::Arc::new(CountingFetcher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            body: body.clone(),
+        });
+        let svc = service_in(dir.path(), true, Arch::X86_64, Libc::Musl).with_fetcher(fetcher);
+        svc.set_expected_sha256_for_test(digest_hex(&body));
+        let resolved = svc.resolve_command_in("npx", &[]).await.unwrap();
+        let ResolvedCommand::Managed { program, .. } = resolved else {
+            panic!("fresh node install must resolve npx Managed, got {resolved:?}");
+        };
+        let md = std::fs::symlink_metadata(&program).unwrap();
+        assert!(
+            !md.file_type().is_symlink(),
+            "fresh install must materialize bin/npx as a plain file pre-swap"
+        );
+        assert_eq!(
+            std::fs::read(&program).unwrap(),
+            b"#!/bin/sh\necho npm-payload\n",
+            "materialized npx must be the payload copy"
+        );
+        // Second resolve exercises the trust-gated cache-hit path
+        // (the original brick): must still resolve Managed.
+        let again = svc.resolve_command_in("npx", &[]).await.unwrap();
+        assert!(
+            matches!(again, ResolvedCommand::Managed { .. }),
+            "warm-cache second connect must not brick: {again:?}"
+        );
+    }
+
     #[test]
     #[cfg(unix)]
     fn finish_install_restrict_failure_rolls_back_to_prior_tree() {
@@ -5220,6 +5690,60 @@ mod tests {
             "trash must be consumed by the rollback"
         );
         let _ = std::fs::metadata(&install);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn finish_install_restrict_failure_without_prior_tree_leaves_no_install() {
+        // Ship #5: the `had_old=false` rollback arm was untested —
+        // a first install whose post-swap restrict fails must
+        // error Permanent and strand neither an install dir nor
+        // a trash sibling behind.
+        let body = tiny_uv_tar_gz();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        restrict_dir_0700(&root).unwrap();
+        let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
+        let install = root
+            .join(format!("{}-{}", Arch::X86_64, Libc::Musl))
+            .join("uv")
+            .join(rt.version);
+        let staging = root.join("staging-no-prior");
+        std::fs::create_dir_all(&staging).unwrap();
+        let pending = PendingInstall {
+            rt,
+            staging,
+            install: install.clone(),
+            expected: "0".repeat(64),
+            format: ArchiveFormat::TarGz,
+            trash_nonce: "testnonce".into(),
+            fail_post_swap_restrict: true,
+        };
+        let err = finish_install(body, pending, None)
+            .expect_err("restrict failure must fail the first install");
+        assert!(
+            matches!(err, InstallError::Permanent(_)),
+            "restrict failure is deterministic, got {err:?}"
+        );
+        assert!(
+            !install.exists(),
+            "rolled-back first install must not strand an install dir"
+        );
+        let id_dir = root
+            .join(format!("{}-{}", Arch::X86_64, Libc::Musl))
+            .join("uv");
+        let stranded: Vec<String> = std::fs::read_dir(&id_dir)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            stranded.iter().all(|n| !n.contains(".old-")),
+            "no trash sibling may survive the rollback: {stranded:?}"
+        );
     }
 
     #[tokio::test]

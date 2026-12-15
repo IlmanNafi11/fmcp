@@ -224,6 +224,10 @@ pub fn is_global_ip(ip: IpAddr) -> bool {
             // global unicast: a 6to4/NAT64/Teredo translator on the path
             // could reach the embedded (possibly private) IPv4. Reject the
             // whole range regardless of the embedded address (SEC-A2).
+            // Discard-only 100::/64: packets to it are dropped by
+            // design (RFC 6666); it is not a reachable global
+            // unicast target, so the resolver must never dial it.
+            let discard_only = s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0;
             let embedded_v4_range = s[0] == 0x2002 // 6to4 2002::/16
                 // NAT64: the prefix test rejects the entire 64:ff9b::/32,
                 // broader than the well-known 64:ff9b::/96 (and covering
@@ -231,7 +235,8 @@ pub fn is_global_ip(ip: IpAddr) -> bool {
                 || (s[0] == 0x0064 && s[1] == 0xff9b)
                 || (s[0] == 0x2001 && s[1] == 0x0000) // Teredo 2001::/32
                 || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0020); // ORCHIDv2 2001:20::/28
-            !(embedded_v4_range
+            !(discard_only
+                || embedded_v4_range
                 || v6.is_loopback()
                 || v6.is_unspecified()
                 || (s[0] & 0xffc0) == 0xfe80
@@ -339,6 +344,13 @@ mod tests {
             ("2001:30::1", true),         // just above ORCHIDv2 /28
             ("::ffff:10.0.0.5", false),   // v4-mapped private
             ("::ffff:93.184.216.34", true),
+            ("100::1", false),         // discard-only 100::/64 low edge
+            ("100::ffff:ffff", false), // discard-only interior (host bits free)
+            ("100:0:0:0:ffff:ffff:ffff:ffff", false), // /64 high edge
+            ("100:0:1::1", true),      // just above 100::/64
+            ("2001:2::1", true),       // 2001::/23 member but neither Teredo nor ORCHID
+            ("2001:1ff::1", true),     // APNIC lab 2001:1f8::/29 neighbor (global)
+            ("2001:480::1", true),     // just above 2001:400::/28 range in 2001::/23
         ];
         for (ip, want) in cases {
             let parsed: IpAddr = ip.parse().expect("test ip literal");

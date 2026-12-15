@@ -542,12 +542,52 @@ fn unpack_tar(raw: &[u8], dest: &Path) -> Result<(), String> {
                     // entry, then mask setuid/setgid/sticky bits (SEC-05):
                     // archive metadata must never grant privilege.
                     let mode = entry.header().mode().unwrap_or(0o644) & 0o755;
-                    entry
-                        .unpack(&target)
-                        .map_err(|e| format!("unpack {}: {e}", target.display()))?;
+                    // Write via create_new + masked mode at creation
+                    // (zip-pass parity): never `entry.unpack`, which
+                    // applies the raw header mode first — a crash
+                    // between unpack and the masking chmod would
+                    // leave setuid bits in staging — and never an
+                    // open that follows a symlink raced in after the
+                    // checks above.
+                    let declared = entry.header().size().unwrap_or(0);
+                    {
+                        let mut out = std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&target)
+                            .map_err(|e| format!("create {}: {e}", target.display()))?;
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt as _;
+                            out.set_permissions(std::fs::Permissions::from_mode(mode))
+                                .map_err(|e| {
+                                    format!("mask mode {mode:o} on {}: {e}", target.display())
+                                })?;
+                        }
+                        let mut limited = std::io::Read::take(&mut entry, declared + 1);
+                        let written = match std::io::copy(&mut limited, &mut out) {
+                            Ok(n) => n,
+                            Err(e) => {
+                                drop(out);
+                                let _ = std::fs::remove_file(&target);
+                                return Err(format!("unpack {}: {e}", target.display()));
+                            }
+                        };
+                        drop(out);
+                        if written > declared {
+                            let _ = std::fs::remove_file(&target);
+                            return Err(format!(
+                                "extracted entry {} exceeds its declared size",
+                                target.display()
+                            ));
+                        }
+                    }
                     // Mode masking is load-bearing (setuid bits must
                     // never survive): a failed chmod fails the install
                     // instead of leaving privilege bits in the tree.
+                    // Re-assert after the copy so the final mode is
+                    // the masked header mode even where the creation
+                    // chmod was a no-op (non-unix).
                     mask_mode(&target, mode)?;
                 }
             }
@@ -568,6 +608,14 @@ fn unpack_tar(raw: &[u8], dest: &Path) -> Result<(), String> {
                 // the link itself must never be planted through a
                 // symlinked parent materialized by `create_dir_all`.
                 check_write_target(dest, &target)?;
+                if entry_type == tar::EntryType::Symlink {
+                    // Canonical target containment (ship #5): the
+                    // lexical depth check misses chain escapes whose
+                    // parent traverses an earlier in-dest symlink, so
+                    // the resolved target itself must stay in dest —
+                    // otherwise the escaping link survives the swap.
+                    check_link_target_canonical(dest, &stripped, &link_target)?;
+                }
                 if entry_type == tar::EntryType::Link {
                     let rel = strip_first_component(&link_target).ok_or_else(|| {
                         format!(
@@ -683,6 +731,10 @@ fn extract_zip(archive: &[u8], dest: &Path) -> Result<(), String> {
         if is_symlink {
             let link_target = read_zip_symlink_body(&mut file, &stripped)?;
             check_link_target(&stripped, Path::new(&link_target))?;
+            // Canonical target containment (ship #5, zip twin of the
+            // tar check): refuse chain escapes that the lexical
+            // depth check passes but canonical resolution escapes.
+            check_link_target_canonical(dest, &stripped, Path::new(&link_target))?;
             std::os::unix::fs::symlink(&link_target, &target)
                 .map_err(|e| format!("symlink {}: {e}", target.display()))?;
             continue;
@@ -898,6 +950,58 @@ fn check_entry_path(path: &Path) -> Result<(), String> {
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+/// Canonical containment for an about-to-be-created symlink at
+/// `dest/link_rel` pointing at `target`: resolve the link's parent
+/// (which may itself traverse symlinks planted by earlier entries)
+/// and fold the target's components against that canonical parent,
+/// refusing when the resolution leaves canonical `dest`. The
+/// lexical depth check alone misses chain escapes: `x/y/linkdir ->
+/// ..` stays inside dest, then `x/y/linkdir/bin/esc ->
+/// ../../../outside` passes lexically but resolves one level above
+/// dest from its canonical parent `x/bin`. Dangling final
+/// components are folded lexically against the canonical parent —
+/// the filesystem resolves exactly those `..` steps at use time.
+fn check_link_target_canonical(dest: &Path, link_rel: &Path, target: &Path) -> Result<(), String> {
+    let canon_dest =
+        std::fs::canonicalize(dest).map_err(|e| format!("canonicalize {}: {e}", dest.display()))?;
+    let parent = dest.join(link_rel.parent().unwrap_or(Path::new("")));
+    let canon_parent = std::fs::canonicalize(&parent)
+        .map_err(|e| format!("canonicalize link parent {}: {e}", parent.display()))?;
+    let mut resolved: Vec<std::ffi::OsString> = canon_parent
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(name) => Some(name.to_os_string()),
+            Component::RootDir => Some(std::ffi::OsString::from("/")),
+            _ => None,
+        })
+        .collect();
+    for comp in target.components() {
+        match comp {
+            Component::Normal(name) => resolved.push(name.to_os_string()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "refusing absolute symlink target {} for {}",
+                    target.display(),
+                    link_rel.display()
+                ));
+            }
+        }
+    }
+    let resolved_path: PathBuf = resolved.iter().collect();
+    let contained = resolved_path == canon_dest || resolved_path.starts_with(&canon_dest);
+    if !contained {
+        return Err(format!(
+            "refusing symlink {} escaping the install dir (canonical target outside dest)",
+            link_rel.display()
+        ));
     }
     Ok(())
 }
@@ -1125,7 +1229,19 @@ mod tests {
         )
         .await
         .unwrap();
-        let events = sink.events.lock().unwrap().clone();
+        // The "installed" event is spawned (a slow sink must not
+        // add its latency to resolve); poll briefly for the spawned
+        // task to land instead of assuming it beat the return.
+        let events = {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let snapshot = sink.events.lock().unwrap().clone();
+                if snapshot.len() >= 2 || std::time::Instant::now() >= deadline {
+                    break snapshot;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
         assert_eq!(events.len(), 2, "{events:?}");
         assert_eq!(
             events[0].message,
@@ -1472,6 +1588,42 @@ mod tests {
     }
 
     #[test]
+    fn extract_tar_refuses_surviving_chain_escape_symlink() {
+        // Ship #5: `x/y/linkdir -> ..` stays inside dest, so the
+        // parent walk passes; `x/y/linkdir/bin/esc -> ../../../outside`
+        // passes the lexical depth check (parent depth 4, minus 3)
+        // but canonically resolves from `x/bin/esc` one level above
+        // dest. No later write re-triggers a canonical check, so
+        // without a canonical containment check on the symlink
+        // target itself the escaping link survives into the
+        // installed tree.
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut tar = tar::Builder::new(&mut encoder);
+            for (name, target) in [
+                ("pkg/x/y/linkdir", ".."),
+                ("pkg/x/y/linkdir/bin/esc", "../../../outside"),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(0);
+                header.set_mode(0o777);
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_link_name(target).unwrap();
+                header.set_cksum();
+                tar.append_data(&mut header, name, &b""[..]).unwrap();
+            }
+            tar.finish().unwrap();
+        }
+        let archive = encoder.finish().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let dest = parent.path().join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let err = extract_archive(&archive, ArchiveFormat::TarGz, &dest)
+            .expect_err("chain-escaping symlink must be refused");
+        assert!(err.contains("escape") || err.contains("symlink"), "{err}");
+    }
+
+    #[test]
     fn extract_tar_refuses_symlink_parent_escape_on_link_entry() {
         // G2/W2: the symlink's own parent is planted by an earlier
         // entry (`pkg/a` -> `..` outside dest root), then a symlink
@@ -1579,6 +1731,36 @@ mod tests {
             !parent.path().join("b").exists(),
             "nothing may be materialized outside dest"
         );
+    }
+
+    #[test]
+    fn extract_zip_refuses_surviving_chain_escape_symlink() {
+        // Zip twin of the tar surviving-chain case: the escaping
+        // link is the last entry, so no later write re-triggers a
+        // canonical check.
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            zip.add_symlink(
+                "pkg/x/y/linkdir",
+                "..",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.add_symlink(
+                "pkg/x/y/linkdir/bin/esc",
+                "../../../outside",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.finish().unwrap();
+        }
+        let parent = tempfile::tempdir().unwrap();
+        let dest = parent.path().join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let err = extract_archive(buf.get_ref(), ArchiveFormat::Zip, &dest)
+            .expect_err("chain-escaping zip symlink must be refused");
+        assert!(err.contains("escape") || err.contains("symlink"), "{err}");
     }
 
     #[test]

@@ -746,21 +746,33 @@ impl<R: ServerRepo> UpstreamManager<R> {
             conn.close().await;
             outcome
         };
-        let result = tokio::time::timeout(timeout, probe).await;
-        match result {
-            Ok(outcome) => {
+        // `select!` against the deadline instead of an outer
+        // `tokio::time::timeout`: a timeout DROPS the probe future
+        // at the deadline, detaching the in-flight spawn/install
+        // the token exists to tear down (install guards live in a
+        // blocking task that outlives a dropped caller) and making
+        // cancel-before-abort unobservable. `select!` on
+        // `&mut probe` leaves the future alive: the timeout arm
+        // fires `ct.cancel()` first, then keeps awaiting the SAME
+        // future through a bounded grace so the token — not our
+        // drop — tears the probe down. Only a wedged await that
+        // ignores ct entirely exhausts the grace and is dropped.
+        let mut probe: std::pin::Pin<
+            Box<dyn Future<Output = Result<CallToolOutcome, UpstreamError>> + Send + '_>,
+        > = Box::pin(probe);
+        tokio::select! {
+            biased;
+            outcome = &mut probe => {
                 deadline.abort();
                 outcome
             }
-            Err(_) => {
-                // Cancel explicitly BEFORE aborting the deadline
-                // task: aborting first could win the race against
-                // the scheduled `ct.cancel()` and detach the
-                // in-flight spawn/install the token was meant to
-                // tear down.
+            _ = tokio::time::sleep(timeout) => {
                 ct.cancel();
-                deadline.abort();
-                Err(UpstreamError::Unavailable("probe timed out".into()))
+                let _ = deadline.await;
+                match tokio::time::timeout(Duration::from_secs(1), &mut probe).await {
+                    Ok(outcome) => outcome,
+                    Err(_) => Err(UpstreamError::Unavailable("probe timed out".into())),
+                }
             }
         }
     }

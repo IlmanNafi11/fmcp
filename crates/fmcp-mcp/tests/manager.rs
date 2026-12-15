@@ -1622,6 +1622,85 @@ async fn transient_runtime_fetch_backs_off_instead_of_parking() {
     );
 }
 
+/// Fetcher that announces entry, then blocks until its future is
+/// dropped — recording that the probe deadline's cancellation
+/// (ct.cancel() before deadline.abort()) actually tore the
+/// in-flight install down, not merely that the outer timeout fired.
+struct CancellingProbeFetcher {
+    started: Arc<tokio::sync::Notify>,
+    dropped: Arc<AtomicUsize>,
+}
+
+struct DropGuard(Arc<AtomicUsize>);
+
+impl Drop for DropGuard {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait::async_trait]
+impl fmcp_mcp::connect::runtime::Fetcher for CancellingProbeFetcher {
+    async fn fetch(
+        &self,
+        _url: &str,
+        _hosts: &[&str],
+        _max_bytes: u64,
+        _timeout: Duration,
+    ) -> Result<Vec<u8>, fmcp_mcp::connect::runtime::FetchError> {
+        self.started.notify_waiters();
+        let _guard = DropGuard(self.dropped.clone());
+        std::future::pending::<()>().await;
+        unreachable!("pending until cancellation drops the future")
+    }
+}
+
+#[tokio::test]
+async fn probe_timeout_cancels_in_flight_download() {
+    // Ship #5: the cancel-before-abort ordering in `call_probe` had
+    // no pin — an abort-first mutant detached the in-flight fetch
+    // (future dropped late or never) while the happy-path deadline
+    // asserts still passed. The fetcher's future must be dropped
+    // promptly once the 450 ms deadline fires.
+    let dir = tempfile::tempdir().unwrap();
+    let mut rec = stdio_record("npx");
+    rec.id = "probe-cancel".into();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let runtime = fmcp_mcp::connect::runtime::RuntimeService::for_test_enabled(dir.path())
+        .with_path_dirs(Vec::new())
+        .with_fetcher(Arc::new(CancellingProbeFetcher {
+            started: started.clone(),
+            dropped: dropped.clone(),
+        }));
+    let mgr =
+        test_support::upstream_manager(MemRepo::with(rec), crypto(), oauth()).with_runtime(runtime);
+    let started_fut = started.notified();
+    tokio::pin!(started_fut);
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        mgr.call_probe("probe-cancel", "echo", None),
+    )
+    .await;
+    let result = result.expect("probe must return at its deadline");
+    let err = result.expect_err("deadline-cancelled probe must fail");
+    assert_eq!(err.client_code(), "upstream_unavailable", "{err:?}");
+    tokio::time::timeout(Duration::from_secs(2), &mut started_fut)
+        .await
+        .expect("download must have started before the deadline");
+    // The in-flight fetch future must be torn down promptly — give
+    // the task machinery a bounded window, then require the grade.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while dropped.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        dropped.load(Ordering::SeqCst),
+        1,
+        "probe deadline must cancel the in-flight download future"
+    );
+}
+
 /// Fetcher that announces entry then blocks forever, so a probe's
 /// first-connect download stays in flight until the deadline kills it.
 struct BlockingProbeFetcher {
