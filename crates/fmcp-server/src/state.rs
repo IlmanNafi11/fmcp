@@ -165,12 +165,15 @@ impl AppStateBuilder {
         });
         let oauth = match self.oauth_flow {
             Some(f) => f,
-            None => Arc::new(fmcp_mcp::auth::OAuthFlow::with_allowlist(
-                Arc::new(fmcp_mcp::auth::InMemoryBackend::default()),
-                fmcp_mcp::auth::PendingAuthRegistry::new(),
-                cfg.public_base_url.clone(),
-                cfg.upstream_allow_cidrs.clone(),
-            )),
+            None => Arc::new(
+                fmcp_mcp::auth::OAuthFlow::try_with_allowlist(
+                    Arc::new(fmcp_mcp::auth::InMemoryBackend::default()),
+                    fmcp_mcp::auth::PendingAuthRegistry::new(),
+                    cfg.public_base_url.clone(),
+                    cfg.upstream_allow_cidrs.clone(),
+                )
+                .map_err(FmcpError::Config)?,
+            ),
         };
         let virtual_keys = self.virtual_keys.unwrap_or_else(|| {
             Arc::new(fmcp_auth::virtual_key::VirtualKeyAuth::new(Arc::new(
@@ -217,8 +220,10 @@ impl AppStateBuilder {
                     None => default_runtime(),
                 };
                 Arc::new(
-                    UpstreamManager::new(repo, crypto.clone(), oauth.clone())
-                        .with_upstream_allow_cidrs(cfg.upstream_allow_cidrs.clone())
+                    UpstreamManager::try_new(repo, crypto.clone(), oauth.clone())
+                        .map_err(FmcpError::Config)?
+                        .try_with_upstream_allow_cidrs(cfg.upstream_allow_cidrs.clone())
+                        .map_err(FmcpError::Config)?
                         .with_event_sink(events.clone())
                         .with_runtime(runtime),
                 )

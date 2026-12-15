@@ -359,7 +359,10 @@ async fn code_flow_persists_credentials_and_refreshes() {
     expired.expires_at = "2000-01-01T00:00:00Z".into();
     repo.save("srv-oauth", &expired).await.unwrap();
 
-    let fresh = flow.get_valid_token(&rec).await.unwrap();
+    let fresh = flow
+        .get_valid_token_ct(&rec, &tokio_util::sync::CancellationToken::new())
+        .await
+        .unwrap();
     assert_eq!(fresh, "tok-2");
     assert_eq!(refresh_count.load(Ordering::SeqCst), 1);
     let after = repo.load("srv-oauth").await.unwrap().unwrap();
@@ -377,7 +380,12 @@ async fn client_credentials_persists() {
     let stored = repo.load("srv-oauth").await.unwrap().expect("persisted");
     assert_eq!(stored.access_token, "cc-tok-1");
     assert_eq!(stored.refresh_token, None);
-    assert_eq!(flow.get_valid_token(&rec).await.unwrap(), "cc-tok-1");
+    assert_eq!(
+        flow.get_valid_token_ct(&rec, &tokio_util::sync::CancellationToken::new())
+            .await
+            .unwrap(),
+        "cc-tok-1"
+    );
 }
 
 #[tokio::test]
@@ -447,7 +455,10 @@ async fn db_credential_store_roundtrips_and_ciphertext_hides_token() {
 async fn get_valid_token_without_credentials_is_auth_required() {
     let (_dir, _repo, flow) = setup(None).await;
     let rec = record("http://127.0.0.1:1/mcp", AuthMode::OAuth2Code);
-    let err = flow.get_valid_token(&rec).await.unwrap_err();
+    let err = flow
+        .get_valid_token_ct(&rec, &tokio_util::sync::CancellationToken::new())
+        .await
+        .unwrap_err();
     assert!(matches!(
         err,
         fmcp_mcp::error::UpstreamError::AuthRequired(_)
@@ -474,7 +485,10 @@ async fn expired_token_without_refresh_token_is_auth_required() {
     // rmcp's refresh errors with TokenRefreshFailed when no refresh token
     // is stored; it must map to AuthRequired (a token problem, not a
     // protocol problem), never leaking internals.
-    let err = flow.get_valid_token(&rec).await.unwrap_err();
+    let err = flow
+        .get_valid_token_ct(&rec, &tokio_util::sync::CancellationToken::new())
+        .await
+        .unwrap_err();
     assert!(matches!(
         err,
         fmcp_mcp::error::UpstreamError::AuthRequired(_)
@@ -485,7 +499,10 @@ async fn expired_token_without_refresh_token_is_auth_required() {
     // success path returns the mock's refreshed token.
     creds.refresh_token = Some("refresh-1".into());
     repo.save("srv-oauth", &creds).await.unwrap();
-    let fresh = flow.refresh(&rec).await.unwrap();
+    let fresh = flow
+        .refresh_ct(&rec, &tokio_util::sync::CancellationToken::new())
+        .await
+        .unwrap();
     assert_eq!(fresh, "tok-2");
 }
 
@@ -553,7 +570,10 @@ async fn refresh_invalid_grant_is_auth_required_and_keeps_stored() {
     };
     repo.save("srv-oauth", &creds).await.unwrap();
 
-    let err = flow.get_valid_token(&rec).await.unwrap_err();
+    let err = flow
+        .get_valid_token_ct(&rec, &tokio_util::sync::CancellationToken::new())
+        .await
+        .unwrap_err();
     assert!(
         matches!(err, fmcp_mcp::error::UpstreamError::AuthRequired(_)),
         "invalid_grant must map to AuthRequired, got {err:?}"
@@ -964,7 +984,9 @@ async fn concurrent_refreshes_both_land_gracefully() {
         token_type: Some("Bearer".into()),
     };
     repo.save("srv-oauth", &creds).await.unwrap();
-    let (r1, r2) = tokio::join!(flow.refresh(&rec), flow.refresh(&rec));
+    let ct1 = tokio_util::sync::CancellationToken::new();
+    let ct2 = tokio_util::sync::CancellationToken::new();
+    let (r1, r2) = tokio::join!(flow.refresh_ct(&rec, &ct1), flow.refresh_ct(&rec, &ct2));
     let t1 = r1.unwrap();
     let t2 = r2.unwrap();
     assert_eq!(t1, "tok-2");
@@ -985,7 +1007,10 @@ async fn concurrent_refreshes_both_land_gracefully() {
 async fn authorized_record_without_stored_credentials_is_auth_required() {
     let (_dir, _repo, flow) = setup(None).await;
     let rec = record("http://127.0.0.1:1/mcp", AuthMode::OAuth2ClientCredentials);
-    let err = flow.get_valid_token(&rec).await.unwrap_err();
+    let err = flow
+        .get_valid_token_ct(&rec, &tokio_util::sync::CancellationToken::new())
+        .await
+        .unwrap_err();
     assert!(
         matches!(err, fmcp_mcp::error::UpstreamError::AuthRequired(_)),
         "missing stored credentials must be AuthRequired, got {err:?}"

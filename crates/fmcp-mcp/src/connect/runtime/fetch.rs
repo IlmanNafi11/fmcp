@@ -2353,6 +2353,48 @@ mod tests {
     }
 
     #[test]
+    fn extract_tar_refuses_entry_count_over_cap_without_writing() {
+        // Tar twin of the zip cap pin: MAX_ARCHIVE_ENTRIES+1 tiny
+        // entries must refuse in validate pass 1 before anything is
+        // written. Deleting the count check in `validate_tar`
+        // turns this red (the zip pin cannot catch it).
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut tar = tar::Builder::new(&mut encoder);
+            for i in 0..=MAX_ARCHIVE_ENTRIES {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(0);
+                header.set_mode(0o644);
+                header.set_cksum();
+                tar.append_data(&mut header, format!("pkg/f{i}"), &[][..])
+                    .unwrap();
+            }
+            tar.finish().unwrap();
+        }
+        let body = encoder.finish().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let err = extract_archive(&body, ArchiveFormat::TarGz, dir.path())
+            .expect_err("entry-count cap must refuse");
+        assert!(err.contains("entry cap"), "{err}");
+        assert!(
+            !dir.path().join("f0").exists(),
+            "pass-1 refusal writes nothing"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn mask_mode_chmod_failure_propagates() {
+        // A chmod failure inside `mask_mode` must surface as Err:
+        // swallowing it could leave setuid bits in the installed
+        // tree. A path that does not exist fails deterministically.
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist");
+        let err = mask_mode(&missing, 0o755).expect_err("chmod on missing path must fail");
+        assert!(err.contains("mask mode"), "{err}");
+    }
+
+    #[test]
     fn extract_zip_refuses_entry_count_over_cap_without_writing() {
         // 100_001 zero-byte entries: byte caps pass, entry cap must
         // refuse in pass 1 before anything is written.

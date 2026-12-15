@@ -1656,6 +1656,11 @@ async fn probe_timeout_bounds_first_connect_download() {
             calls: calls.clone(),
         }));
     let mgr = UpstreamManager::new(MemRepo::with(rec), crypto(), oauth()).with_runtime(runtime);
+    // Register the waiter BEFORE the probe runs: `notify_waiters`
+    // stores no permit, so a `notified()` created after the fetch
+    // already fired would wait forever.
+    let started_fut = started.notified();
+    tokio::pin!(started_fut);
     let t0 = std::time::Instant::now();
     let result = tokio::time::timeout(
         Duration::from_secs(5),
@@ -1669,8 +1674,12 @@ async fn probe_timeout_bounds_first_connect_download() {
         t0.elapsed()
     );
     // The download really started (so the deadline, not an early
-    // config error, is what ended the probe).
-    let _ = tokio::time::timeout(Duration::from_secs(2), started.notified()).await;
+    // config error, is what ended the probe). Assert the signal
+    // actually arrived — discarding the timeout result would let a
+    // never-started download pass silently.
+    tokio::time::timeout(Duration::from_secs(2), &mut started_fut)
+        .await
+        .expect("download must have started before the deadline");
     assert_eq!(calls.load(Ordering::SeqCst), 1, "one download attempt");
     let err = result.expect_err("blocked download probe must fail");
     assert_eq!(

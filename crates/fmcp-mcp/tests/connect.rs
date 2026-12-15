@@ -608,6 +608,64 @@ async fn guarded_client_never_follows_upstream_redirect() {
     ct.cancel();
 }
 
+/// Spawn a counting OK server bound to loopback; returns its URL
+/// under the given host label (`localhost` exercises the resolver
+/// name path; the literal dial path bypasses custom resolvers).
+async fn spawn_counting_ok(
+    ct: CancellationToken,
+    host_label: &str,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let router = axum::Router::new().fallback(move || {
+        let counter = counter.clone();
+        async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            "ok"
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move { ct.cancelled_owned().await })
+            .await;
+    });
+    (format!("http://{host_label}:{port}/mcp"), hits)
+}
+
+/// A name-based dial through the guarded client must be resolved by
+/// the SEC-01 resolver and reach the server: `localhost` is a DNS
+/// *name* (reqwest consults the custom resolver; IP literals bypass
+/// it), resolving to loopback on every host, which the policy
+/// always permits ("loopback upstreams are legitimate"). The
+/// resolver-in-the-dial-path discriminator (its "dns lookup failed"
+/// prefix on unresolvable names) is pinned in `connect.rs`
+/// `guarded_client_tests`; the refusal arm for non-global answers
+/// stays pinned at the resolver level there too — staging it
+/// end-to-end needs controlled DNS.
+#[tokio::test]
+async fn guarded_client_resolver_gates_name_dials() {
+    use std::sync::atomic::Ordering;
+    let ct = CancellationToken::new();
+    let (url, hits) = spawn_counting_ok(ct.clone(), "localhost").await;
+
+    let resp = fmcp_mcp::connect::guarded_client(&[])
+        .expect("guarded client builds")
+        .get(&url)
+        .send()
+        .await
+        .expect("loopback name must connect through the resolver");
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "dial through the resolver must reach the server exactly once"
+    );
+    ct.cancel();
+}
+
 /// End-to-end: connecting to an upstream that always 307s must fail
 /// (the MCP initialize POST gets a redirect, not a session) and the
 /// redirect target must receive zero connections.

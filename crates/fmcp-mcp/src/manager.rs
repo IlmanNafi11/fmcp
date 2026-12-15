@@ -172,19 +172,37 @@ fn now_rfc3339() -> String {
 }
 
 /// Build the pooled static client through the fail-closed SEC-01
-/// seam ([`crate::connect::guarded_client_or_refuse`]): a platform
-/// store failure retries the guarded builder without it, and a
-/// double failure refuses to start. Never an unguarded client.
-fn static_client_or_fallback(allow_cidrs: &[(std::net::IpAddr, u8)]) -> reqwest::Client {
-    crate::connect::guarded_client_or_refuse(allow_cidrs)
+/// seam ([`crate::connect::guarded_client`]): a platform store
+/// failure retries the guarded builder without it, and a double
+/// failure is an `Err`. Never an unguarded client.
+fn static_client_checked(
+    allow_cidrs: &[(std::net::IpAddr, u8)],
+) -> Result<reqwest::Client, String> {
+    crate::connect::guarded_client(allow_cidrs)
 }
 
 impl<R: ServerRepo> UpstreamManager<R> {
+    /// Fail-fast wrapper over [`Self::try_new`]: production boot
+    /// paths use `try_new`/`try_with_upstream_allow_cidrs` and
+    /// propagate the refusal as a config error; this wrapper remains
+    /// for test/bench wiring that cannot thread a `Result`.
     pub fn new(repo: R, _crypto: Arc<fmcp_core::crypto::Crypto>, oauth: Arc<OAuthFlow>) -> Self {
-        Self {
+        Self::try_new(repo, _crypto, oauth).unwrap_or_else(|e| {
+            panic!("SEC-01 guarded upstream client must build; refusing to start without the SSRF guard: {e}")
+        })
+    }
+
+    /// Fallible [`Self::new`]: `Err` only when the guarded pooled
+    /// client cannot build even without the platform TLS store.
+    pub fn try_new(
+        repo: R,
+        _crypto: Arc<fmcp_core::crypto::Crypto>,
+        oauth: Arc<OAuthFlow>,
+    ) -> Result<Self, String> {
+        Ok(Self {
             repo,
             oauth,
-            http: static_client_or_fallback(&[]),
+            http: static_client_checked(&[])?,
             servers: std::sync::Mutex::new(HashMap::new()),
             sessions: std::sync::Mutex::new(HashMap::new()),
             snapshots: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -199,7 +217,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
                 crate::connect::runtime::RuntimeService::host_only(),
             )),
             view_stamps: std::sync::Mutex::new(HashMap::new()),
-        }
+        })
     }
 
     /// The manager's root cancellation token: cancelling it stops
@@ -262,10 +280,23 @@ impl<R: ServerRepo> UpstreamManager<R> {
         &self.upstream_allow_cidrs
     }
 
-    pub fn with_upstream_allow_cidrs(mut self, allow_cidrs: Vec<(std::net::IpAddr, u8)>) -> Self {
+    /// Fail-fast wrapper over [`Self::try_with_upstream_allow_cidrs`].
+    pub fn with_upstream_allow_cidrs(self, allow_cidrs: Vec<(std::net::IpAddr, u8)>) -> Self {
+        self.try_with_upstream_allow_cidrs(allow_cidrs).unwrap_or_else(|e| {
+            panic!("SEC-01 guarded upstream client must build; refusing to start without the SSRF guard: {e}")
+        })
+    }
+
+    /// Fallible [`Self::with_upstream_allow_cidrs`]: on `Err` the
+    /// manager is consumed and the caller must not proceed —
+    /// continuing without the SSRF guard is never an option.
+    pub fn try_with_upstream_allow_cidrs(
+        mut self,
+        allow_cidrs: Vec<(std::net::IpAddr, u8)>,
+    ) -> Result<Self, String> {
+        self.http = static_client_checked(&allow_cidrs)?;
         self.upstream_allow_cidrs = allow_cidrs;
-        self.http = static_client_or_fallback(&self.upstream_allow_cidrs);
-        self
+        Ok(self)
     }
 
     /// Wire the lifecycle event sink (production: the store events repo).

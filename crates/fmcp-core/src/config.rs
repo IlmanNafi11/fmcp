@@ -392,6 +392,17 @@ mod tests {
             Config::from_parts(None, &[("FMCP_STDIO_RUNTIME_DIR", "  ")]).is_err(),
             "a whitespace runtime dir is empty"
         );
+        // Padded valid value: surrounding whitespace is trimmed, not
+        // kept (a kept-padded path would silently resolve under a
+        // wrong directory). Removing `.trim()` turns this red.
+        assert_eq!(
+            Config::from_parts(None, &[("FMCP_STDIO_RUNTIME_DIR", "  /srv/rt  ")])
+                .unwrap()
+                .stdio_runtime_dir
+                .as_deref(),
+            Some(std::path::Path::new("/srv/rt")),
+            "padded runtime dir must be stored trimmed"
+        );
         assert!(
             Config::from_parts(None, &[("FMCP_STDIO_FETCH_TIMEOUT_SECS", "3601")]).is_err(),
             "a fetch timeout over the 3600 ceiling is a config error"

@@ -12,7 +12,7 @@
 //! - persistence: [`DbCredentialStore`] adapts the store to rmcp's
 //!   `CredentialStore` trait, so rmcp's token-exchange/refresh paths save
 //!   into our encrypted table instead of the in-memory default.
-//! - token vending: [`OAuthFlow::get_valid_token`] returns a live access
+//! - token vending: [`OAuthFlow::get_valid_token_ct`] returns a live access
 //!   token (refreshing when expired). Refresh needs the discovered token
 //!   endpoint, so it takes the server record; the supervisor (task 5)
 //!   calls it when the record is known. A stale-but-unexpired token that
@@ -424,54 +424,86 @@ impl std::fmt::Debug for OAuthFlow {
 }
 
 impl OAuthFlow {
+    /// Fail-fast wrapper over [`Self::try_new`]: a double guarded-build
+    /// failure (broken TLS stack) refuses to construct loudly rather
+    /// than run without the SEC-01 resolver. Production boot paths
+    /// use `try_*` and propagate the refusal as a config error;
+    /// this wrapper remains for test/CLI wiring that cannot thread
+    /// a `Result`.
     pub fn new<B: CredentialBackend + 'static>(
         backend: B,
         pending: PendingAuthRegistry,
         public_base_url: Option<String>,
     ) -> Self {
-        Self::from_backend(Arc::new(backend), pending, public_base_url)
+        Self::try_new(backend, pending, public_base_url).unwrap_or_else(|e| {
+            panic!("SEC-01 guarded OAuth client must build; refusing to start without the SSRF guard: {e}")
+        })
     }
 
+    /// Fallible [`Self::new`]: `Err` only when the guarded client
+    /// cannot build even without the platform TLS store.
+    pub fn try_new<B: CredentialBackend + 'static>(
+        backend: B,
+        pending: PendingAuthRegistry,
+        public_base_url: Option<String>,
+    ) -> Result<Self, String> {
+        Self::try_from_backend(Arc::new(backend), pending, public_base_url)
+    }
+
+    /// Fail-fast wrapper over [`Self::try_from_backend`]; see [`Self::new`].
     pub fn from_backend(
         backend: Arc<dyn CredentialBackend>,
         pending: PendingAuthRegistry,
         public_base_url: Option<String>,
     ) -> Self {
-        Self::with_allowlist(backend, pending, public_base_url, Vec::new())
+        Self::try_from_backend(backend, pending, public_base_url).unwrap_or_else(|e| {
+            panic!("SEC-01 guarded OAuth client must build; refusing to start without the SSRF guard: {e}")
+        })
     }
 
-    /// [`Self::from_backend`] with the SEC-01 connect-time SSRF allowlist
-    /// applied to the discovery/token client.
+    /// Fallible [`Self::from_backend`].
+    pub fn try_from_backend(
+        backend: Arc<dyn CredentialBackend>,
+        pending: PendingAuthRegistry,
+        public_base_url: Option<String>,
+    ) -> Result<Self, String> {
+        Self::try_with_allowlist(backend, pending, public_base_url, Vec::new())
+    }
+
+    /// Fail-fast wrapper over [`Self::try_with_allowlist`]; see [`Self::new`].
     pub fn with_allowlist(
         backend: Arc<dyn CredentialBackend>,
         pending: PendingAuthRegistry,
         public_base_url: Option<String>,
         allow_cidrs: Vec<(std::net::IpAddr, u8)>,
     ) -> Self {
-        Self {
+        Self::try_with_allowlist(backend, pending, public_base_url, allow_cidrs)
+            .unwrap_or_else(|e| {
+                panic!("SEC-01 guarded OAuth client must build; refusing to start without the SSRF guard: {e}")
+            })
+    }
+
+    /// [`Self::from_backend`] with the SEC-01 connect-time SSRF allowlist
+    /// applied to the discovery/token client. Fallible: this client POSTs
+    /// client_secret to discovery-derived token endpoints, so it must
+    /// never silently drop the CIDR resolver — a double build failure
+    /// is an `Err` the caller surfaces, never an unguarded client.
+    pub fn try_with_allowlist(
+        backend: Arc<dyn CredentialBackend>,
+        pending: PendingAuthRegistry,
+        public_base_url: Option<String>,
+        allow_cidrs: Vec<(std::net::IpAddr, u8)>,
+    ) -> Result<Self, String> {
+        Ok(Self {
             backend,
             pending,
             public_base_url,
             allow_cidrs: allow_cidrs.clone(),
-            // Fail-closed SEC-01 seam: this client POSTs client_secret to
-            // discovery-derived token endpoints, so it must never
-            // silently drop the CIDR resolver. Double build failure
-            // refuses to construct (see guarded_client_or_refuse).
-            http: crate::connect::guarded_client_builder(&allow_cidrs)
-                .timeout(Duration::from_secs(30))
-                .build()
-                .unwrap_or_else(|_| {
-                    crate::connect::guarded_client_builder(&allow_cidrs)
-                        .timeout(Duration::from_secs(30))
-                        .tls_built_in_root_certs(false)
-                        .build()
-                        .expect(
-                            "SEC-01 guarded OAuth client must build (with and \
-                             without platform TLS store); refusing to start \
-                             without the SSRF guard",
-                        )
-                }),
-        }
+            http: crate::connect::guarded_client_with_timeout(
+                &allow_cidrs,
+                Some(Duration::from_secs(30)),
+            )?,
+        })
     }
 
     /// The SEC-01 CIDR allowlist this flow was wired with.
@@ -676,33 +708,10 @@ impl OAuthFlow {
         Ok(())
     }
 
-    /// Live access token for the server in `rec`: returns the stored token,
-    /// refreshing first when expired. Missing credentials → AuthRequired.
-    ///
-    /// Unbounded twin — production connect paths must use
-    /// [`Self::get_valid_token_ct`] (CT-bounded); this remains for
-    /// non-deadline callers (tests, CLI helpers) where no probe or
-    /// supervisor deadline applies.
-    pub async fn get_valid_token(&self, rec: &McpServerRecord) -> Result<String, UpstreamError> {
-        let creds = self
-            .backend
-            .load(&rec.id)
-            .await?
-            .ok_or_else(|| UpstreamError::AuthRequired("no oauth credentials".into()))?;
-        if !creds.is_expired(&fmcp_core::datetime::now_rfc3339()) {
-            return Ok(creds.access_token.clone());
-        }
-        self.refresh(rec).await
-    }
-
-    /// Refresh the stored token via rmcp (which persists the new token
-    /// through [`DbCredentialStore`]). Returns the new access token.
-    ///
-    /// Unbounded twin — production paths must use [`Self::refresh_ct`].
-    pub async fn refresh(&self, rec: &McpServerRecord) -> Result<String, UpstreamError> {
-        self.refresh_inner(rec).await
-    }
-
+    /// Unbounded refresh core: refreshes the stored token via rmcp
+    /// (which persists the new token through [`DbCredentialStore`])
+    /// and returns the new access token. Only ever called behind
+    /// the CT bound in [`Self::refresh_ct`].
     async fn refresh_inner(&self, rec: &McpServerRecord) -> Result<String, UpstreamError> {
         let placeholder_redirect = Self::server_url(rec)?;
         let (manager, _metadata) = self.configured_manager(rec, &placeholder_redirect).await?;
@@ -746,7 +755,7 @@ impl OAuthFlow {
         self.refresh_ct(rec, ct).await
     }
 
-    /// [`Self::refresh`] bounded by `ct`; see [`Self::get_valid_token_ct`].
+    /// Bounded refresh core; see [`Self::get_valid_token_ct`].
     pub async fn refresh_ct(
         &self,
         rec: &McpServerRecord,
