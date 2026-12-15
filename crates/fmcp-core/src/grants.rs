@@ -971,4 +971,62 @@ mod tests {
             "invalid rule glob must expose nothing"
         );
     }
+
+    /// Count pin for the `visible_tools` bench medium shape, shrunk to
+    /// N=2 tools per upstream (same cyclic naming: `get_0`,
+    /// `admin_reset_0`). Hand computation:
+    /// - Direct: svc-0 `All` (2) + svc-1 `All` (2) + svc-2 scoped
+    ///   `get_*` (1 of 2) = 5 distinct exposed names.
+    /// - VMCP `bench-vmcp`: grants `All` minus `admin_*` exclude;
+    ///   rules include-all on svc-0/svc-2 and `*`+exclude `admin_*`
+    ///   on svc-1 → only `get_0` survives on each of svc-0/svc-1/svc-2,
+    ///   deduped VMCP-wins to 1 exposed name.
+    /// - Total = 5 + 1 = 6.
+    #[test]
+    fn bench_medium_shape_exposed_count() {
+        let names = ["get_0", "admin_reset_0"];
+        let upstreams: Vec<UpstreamTools> = (0..6)
+            .map(|n| {
+                let id = format!("svc-{n}");
+                upstream(&id, &id, &names)
+            })
+            .collect();
+        let grants = vec![
+            grant(Server("svc-0".to_owned()), None, All),
+            grant(Server("svc-1".to_owned()), None, All),
+            grant_scoped(Server("svc-2".to_owned()), "svc-2", Some("get_*"), Include),
+            grant(Vmcp("bench-vmcp".to_owned()), None, All),
+            grant(Vmcp("bench-vmcp".to_owned()), Some("admin_*"), Exclude),
+        ];
+        let star = Some("*");
+        let rules = vec![
+            rule("bench-vmcp", "bench-vmcp", "svc-0", star, Include),
+            rule("bench-vmcp", "bench-vmcp", "svc-1", star, Include),
+            rule(
+                "bench-vmcp",
+                "bench-vmcp",
+                "svc-1",
+                Some("admin_*"),
+                Exclude,
+            ),
+            rule("bench-vmcp", "bench-vmcp", "svc-2", star, Include),
+        ];
+        let out = visible_tools(&grants, &rules, &upstreams);
+        assert_eq!(
+            out.len(),
+            6,
+            "medium shape shrunk to N=2: 5 direct + 1 VMCP (deduped)"
+        );
+        assert_eq!(
+            sorted(&out),
+            [
+                "__bench-vmcp__get_u_0",
+                "__svc-0__admin_u_reset_u_0",
+                "__svc-0__get_u_0",
+                "__svc-1__admin_u_reset_u_0",
+                "__svc-1__get_u_0",
+                "__svc-2__get_u_0",
+            ]
+        );
+    }
 }

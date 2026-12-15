@@ -27,7 +27,7 @@ Commands are the de facto tools; scope each to the diff (changed files), not the
 | Architecture | Zero `rmcp` use outside crate `fmcp-mcp` (production `src/` strictly; test/bench/example files scanned too, guard-test file excluded) | `sh scripts/check-arch.sh` (CI `check` job + `check:full`) | review/CI | Design constraint: "test larangan rmcp:: di luar fmcp-mcp"; the script is the enforcer — `deny.toml` target rules do not cover this boundary |
 | Coverage (changed lines) | Changed lines ≥ 80% covered | `cargo llvm-cov --workspace --lcov --output-path target/coverage.lcov` + intersect with `git diff` | task end | Skill default; 80% forces tests on new code without constraining config lines |
 | Tests | All tests pass | `cargo test --workspace` | task end | Existing plan 01 command |
-| Bench (perf) | Not enforced: spec says forward tool-call overhead < 5 ms p99. A benchmark target exists (`crates/fmcp-mcp/benches/proxy_overhead.rs`) and fails loudly above the spec line when run, but it is **measured-only** — it runs via manual `workflow_dispatch` (`.github/workflows/bench.yml`), never as a CI gate, because criterion numbers are runner-noise-sensitive. Recorded as measured-only perf metric below. |
+| Bench (perf) | Not enforced: spec says forward tool-call overhead < 5 ms p99. Four benchmark targets exist (`proxy_overhead`, `visible_tools`, `inbound_e2e`, `concurrency`); `proxy_overhead` fails loudly above the spec line when run, but all four are **measured-only** — they run via manual `workflow_dispatch` (`.github/workflows/bench.yml`), never as CI gates, because criterion numbers are runner-noise-sensitive. Recorded as measured-only perf metric below. |
 
 Notes:
 - Semgrep must stay before `&&` so a failed scan stops the chain.
@@ -38,7 +38,7 @@ Notes:
 | Metric | Today | Direction | Reason |
 |--------|-------|-----------|--------|
 | Project test coverage (when suite exists) | n/a (no Rust code yet) | must not fall; set from first measured value | No code yet, so no value to hold |
-| Forward tool-call p99 overhead | n/a | not enforced (spec: < 5 ms p99) | Design Goal 8; unverifiable until a bench exists |
+| Forward tool-call p99 overhead | n/a (first measured paired value recorded in README) | not enforced (spec: < 5 ms p99) | Design Goal 8; unverifiable until a bench exists |
 | Bundle size (main) | n/a | not enforced (no web build yet) | UI arrives in plan 04 |
 
 ## Exceptions

@@ -46,6 +46,14 @@ uuid = { workspace = true }
 name = "proxy_overhead"
 harness = false
 
+[[bench]]
+name = "inbound_e2e"
+harness = false
+
+[[bench]]
+name = "concurrency"
+harness = false
+
 [dev-dependencies]
 tracing-subscriber = { workspace = true }
 fmcp-store = { workspace = true }

@@ -4,6 +4,7 @@
 //! and a cancellation token. The optional required header lets tests verify
 //! that stored API keys are actually sent (401 → `needs_reauth`).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Request, State};
@@ -11,7 +12,11 @@ use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{Content, CreateMessageRequestParam, ErrorData, Role, SamplingMessage};
+use rmcp::model::{
+    CallToolRequestParam, CallToolResult, Content, CreateMessageRequestParam, ErrorData,
+    JsonObject, ListToolsResult, PaginatedRequestParam, Role, SamplingMessage, Tool,
+};
+use rmcp::service::RequestContext;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
@@ -103,6 +108,103 @@ pub async fn spawn_echo_http(
             require_header,
         ));
     }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move { ct.cancelled_owned().await })
+            .await;
+    });
+    format!("http://{addr}/mcp")
+}
+
+/// Echo upstream serving a fixed set of tool names (bench scale);
+/// manual `ServerHandler` — dynamic names cannot use `#[tool]` statics.
+/// Each tool echoes its `text` argument back; unknown names get
+/// `method_not_found`.
+#[derive(Clone)]
+pub struct EchoN {
+    names: Vec<String>,
+}
+
+impl EchoN {
+    pub fn new(names: Vec<String>) -> Self {
+        Self { names }
+    }
+}
+
+impl rmcp::ServerHandler for EchoN {
+    fn get_info(&self) -> rmcp::model::ServerInfo {
+        rmcp::model::ServerInfo {
+            capabilities: rmcp::model::ServerCapabilities::builder()
+                .enable_tools()
+                .build(),
+            ..Default::default()
+        }
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParam>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        let schema: JsonObject = serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+        }))
+        .expect("static schema literal");
+        let tools = self
+            .names
+            .iter()
+            .map(|name| Tool {
+                name: name.clone().into(),
+                title: None,
+                description: None,
+                input_schema: Arc::new(schema.clone()),
+                output_schema: None,
+                annotations: None,
+                icons: None,
+                meta: None,
+            })
+            .collect();
+        Ok(ListToolsResult::with_all_items(tools))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParam,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if !self.names.iter().any(|n| n == request.name.as_ref()) {
+            return Err(ErrorData::method_not_found::<
+                rmcp::model::CallToolRequestMethod,
+            >());
+        }
+        let text = request
+            .arguments
+            .as_ref()
+            .and_then(|a| a.get("text"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        Ok(CallToolResult::success(vec![Content::text(text)]))
+    }
+}
+
+/// Bind an in-process Streamable HTTP echo-N upstream on an ephemeral
+/// port. Binding mirrors `spawn_echo_http`: stateful Streamable HTTP,
+/// `sse_keep_alive` 15 s, nested `/mcp`, graceful shutdown on `ct`.
+pub async fn spawn_echo_n_http(ct: CancellationToken, names: Vec<String>) -> String {
+    let service: StreamableHttpService<EchoN, LocalSessionManager> = StreamableHttpService::new(
+        move || Ok(EchoN::new(names.clone())),
+        Default::default(),
+        StreamableHttpServerConfig {
+            stateful_mode: true,
+            sse_keep_alive: Some(Duration::from_secs(15)),
+        },
+    );
+    let router = axum::Router::new().nest_service("/mcp", service);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {

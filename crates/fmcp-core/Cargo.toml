@@ -26,3 +26,8 @@ time = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+criterion = { workspace = true }
+
+[[bench]]
+name = "visible_tools"
+harness = false

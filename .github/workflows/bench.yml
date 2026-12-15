@@ -12,6 +12,8 @@ permissions:
 jobs:
   bench:
     runs-on: ubuntu-latest
+    # A wedged bench hangs until this caps it, not the 6 h platform default.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -24,12 +26,30 @@ jobs:
         # the measured-only contract in CONSTRAINTS.md.
         shell: bash -o pipefail -e -c
         run: cargo bench -p fmcp-mcp --bench proxy_overhead 2>&1 | tee bench-output.txt
+      - name: Visible-tools matcher bench (visible_tools, criterion)
+        shell: bash -o pipefail -e -c
+        run: cargo bench -p fmcp-core --bench visible_tools 2>&1 | tee bench-visible-tools.txt
+      - name: Inbound e2e bench (inbound_e2e, criterion)
+        shell: bash -o pipefail -e -c
+        run: cargo bench -p fmcp-mcp --bench inbound_e2e 2>&1 | tee bench-inbound-e2e.txt
+      - name: Concurrency bench (concurrency, closed-loop)
+        shell: bash -o pipefail -e -c
+        run: cargo bench -p fmcp-mcp --bench concurrency 2>&1 | tee bench-concurrency.txt
       - name: Publish summary
         if: always()
+        # A bench that died before `tee` created its file must not fail the
+        # summary step too: name the missing output instead of `cat`-ing a
+        # path that does not exist.
         run: |
+          section() {
+            echo "## Bench: $1 (manual, non-gating)"
+            echo '```'
+            if [ -f "$2" ]; then cat "$2"; else echo "no output ($2 missing: the bench step failed before writing it)"; fi
+            echo '```'
+          }
           {
-            echo '## Bench: proxy_overhead (manual, non-gating)'
-            echo '```'
-            cat bench-output.txt
-            echo '```'
+            section proxy_overhead bench-output.txt
+            section visible_tools bench-visible-tools.txt
+            section inbound_e2e bench-inbound-e2e.txt
+            section concurrency bench-concurrency.txt
           } >> "$GITHUB_STEP_SUMMARY"
