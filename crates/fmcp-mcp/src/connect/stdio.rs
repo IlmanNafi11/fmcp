@@ -17,6 +17,21 @@ const ENV_WHITELIST: [&str; 6] = ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "T
 /// per-server `HOME`/`TMPDIR`) + record env entries, which win last.
 /// Parent vars are injected so tests can assert filtering without
 /// mutating process env; production passes `std::env::vars().collect()`.
+/// Drop empty PATH components: an empty component means the
+/// child's cwd to execvp-style lookups, silently widening command
+/// resolution to the working directory. Applied to BOTH the
+/// inherited parent PATH and record-env PATH (ship #6 round 2):
+/// `record env wins last` must not reintroduce the cwd hole the
+/// parent filter closes — an administrator-authored `"::"` PATH
+/// is still a cwd lookup for the child.
+fn filter_path_components(value: &str) -> String {
+    value
+        .split(':')
+        .filter(|c| !c.is_empty())
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
 pub fn child_env_for(
     managed_bin: Option<&std::path::Path>,
     per_server_home: Option<&std::path::Path>,
@@ -33,20 +48,9 @@ pub fn child_env_for(
     // (root-level runtime dir) must not silently drop the PATH prepend
     // that lets managed siblings (npx -> node) find each other.
     // record env below wins on conflict.
-    //
-    // Empty PATH components are dropped from the inherited parent
-    // PATH (ship #5): resolve already refuses them, but forwarding
-    // them verbatim lets a child's own execvp lookups treat empty
-    // as cwd. Record-env PATH is administrator-authored, wins last
-    // below, and is intentionally not filtered here.
     for slot in out.iter_mut() {
         if slot.0 == "PATH" {
-            slot.1 = slot
-                .1
-                .split(':')
-                .filter(|c| !c.is_empty())
-                .collect::<Vec<_>>()
-                .join(":");
+            slot.1 = filter_path_components(&slot.1);
         }
     }
     let set = |out: &mut Vec<(String, String)>, k: &str, v: String| {
@@ -72,10 +76,18 @@ pub fn child_env_for(
         set(&mut out, "TMPDIR", home.join("tmp").display().to_string());
     }
     for (k, v) in rec_env {
-        if let Some(slot) = out.iter_mut().find(|(ek, _)| ek == k) {
-            slot.1.clone_from(v);
+        // Record-env PATH gets the same empty-component filter as
+        // the parent PATH (ship #6 round 2): admin-authored, but an
+        // empty component is still a cwd lookup for the child.
+        let v = if k == "PATH" {
+            filter_path_components(v)
         } else {
-            out.push((k.clone(), v.clone()));
+            v.clone()
+        };
+        if let Some(slot) = out.iter_mut().find(|(ek, _)| ek == k) {
+            slot.1 = v;
+        } else {
+            out.push((k.clone(), v));
         }
     }
     out
@@ -468,6 +480,17 @@ mod tests {
             &std::collections::BTreeMap::new(),
         );
         assert_eq!(get(&env, "PATH"), Some("/rt/bin"));
+        // Ship #6 round 2: only-separators WITHOUT a managed bin
+        // collapses to an empty PATH slot — no residual empty
+        // component may survive as a cwd lookup.
+        let env = child_env_for(None, None, &only, &std::collections::BTreeMap::new());
+        assert_eq!(get(&env, "PATH"), Some(""));
+        // Record-env PATH is filtered identically (ship #6 round
+        // 2): `record wins last` must not reintroduce cwd.
+        let mut rec_env = std::collections::BTreeMap::new();
+        rec_env.insert("PATH".to_string(), ":/opt/tool::/usr/bin:".to_string());
+        let env = child_env_for(None, None, &parent, &rec_env);
+        assert_eq!(get(&env, "PATH"), Some("/opt/tool:/usr/bin"));
     }
 
     #[test]

@@ -235,8 +235,14 @@ pub fn is_global_ip(ip: IpAddr) -> bool {
                 || (s[0] == 0x0064 && s[1] == 0xff9b)
                 || (s[0] == 0x2001 && s[1] == 0x0000) // Teredo 2001::/32
                 || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0020); // ORCHIDv2 2001:20::/28
+            // Deprecated site-local fec0::/10 and the benchmarking
+            // range 2001:2::/48 (RFC 5180, inside 2001::/23) are
+            // not globally reachable unicast targets either; the
+            // dial guard must fail closed for them (ship #6 round 2).
+            let non_global_legacy = (s[0] & 0xffc0) == 0xfec0 || (s[0] == 0x2001 && s[1] == 0x0002);
             !(discard_only
                 || embedded_v4_range
+                || non_global_legacy
                 || v6.is_loopback()
                 || v6.is_unspecified()
                 || (s[0] & 0xffc0) == 0xfe80
@@ -326,7 +332,8 @@ mod tests {
             ("fe80::1", false),
             ("fe81::1", false),
             ("febf:ffff::1", false), // link-local /10 high edge
-            ("fec0::1", true),       // site-local deprecated, NOT in fe80/10
+            ("fec0::1", false),      // site-local deprecated fec0::/10 (ship #6 r2)
+            ("feff:ffff::1", false), // fec0::/10 high edge
             ("fc00::1", false),      // ULA low
             ("fdff:ffff::1", false), // ULA high
             ("fe00::1", true),
@@ -348,7 +355,11 @@ mod tests {
             ("100::ffff:ffff", false), // discard-only interior (host bits free)
             ("100:0:0:0:ffff:ffff:ffff:ffff", false), // /64 high edge
             ("100:0:1::1", true),      // just above 100::/64
-            ("2001:2::1", true),       // 2001::/23 member but neither Teredo nor ORCHID
+            ("100:1::1", true),        // s[1]!=0: outside 100::/64 (mutant pin)
+            ("100:0:0:1::1", true),    // s[3]!=0: outside 100::/64 (mutant pin)
+            ("2001:2::1", false),      // benchmarking 2001:2::/48 (ship #6 r2)
+            ("2001:2:ffff::1", false), // benchmarking /48 high edge
+            ("2001:3::1", true),       // just above 2001:2::/48
             ("2001:1ff::1", true),     // APNIC lab 2001:1f8::/29 neighbor (global)
             ("2001:480::1", true),     // just above 2001:400::/28 range in 2001::/23
         ];

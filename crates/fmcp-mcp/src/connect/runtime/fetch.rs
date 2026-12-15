@@ -253,7 +253,12 @@ impl Fetcher for HttpFetcher {
                 .get(&current)
                 .timeout(remaining)
                 .build()
-                .map_err(|e| FetchError::permanent(format!("build request for {current}: {e}")))?;
+                .map_err(|e| {
+                    FetchError::permanent(format!(
+                        "build request for {}: {e}",
+                        url_host_label(&current)
+                    ))
+                })?;
             let resp = tokio::time::timeout_at(deadline, self.client.execute(request))
                 .await
                 .map_err(|_| FetchError::transient(format!("download of {url} timed out")))?
@@ -262,7 +267,8 @@ impl Fetcher for HttpFetcher {
             if status.is_redirection() {
                 let Some(location) = resp.headers().get(reqwest::header::LOCATION) else {
                     return Err(FetchError::permanent(format!(
-                        "redirect from {current} without Location"
+                        "redirect from {} without Location",
+                        url_host_label(&current)
                     )));
                 };
                 let location = location.to_str().map_err(|_| {
@@ -387,11 +393,27 @@ fn port_allowed(url: &url::Url) -> bool {
     }
 }
 
+/// Host-only label for error text: a redirect `Location` may carry
+/// a signed query string, and the full URL would leak it into logs
+/// via the error detail (ship #6 round 2, security Info). Errors
+/// name scheme + host (+ port when explicit), never path/query.
+fn url_host_label(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(u) => match (u.host_str(), u.port()) {
+            (Some(host), Some(port)) => format!("{}://{host}:{port}", u.scheme()),
+            (Some(host), None) => format!("{}://{host}", u.scheme()),
+            _ => u.scheme().to_string(),
+        },
+        Err(_) => "<unparseable url>".to_string(),
+    }
+}
+
 fn resolve_redirect(base: &str, location: &str) -> Result<url::Url, String> {
-    let base_url = url::Url::parse(base).map_err(|e| format!("invalid URL {base}: {e}"))?;
+    let base_url =
+        url::Url::parse(base).map_err(|e| format!("invalid URL {}: {e}", url_host_label(base)))?;
     base_url
         .join(location)
-        .map_err(|e| format!("invalid redirect {location}: {e}"))
+        .map_err(|e| format!("invalid redirect to {}: {e}", url_host_label(location)))
 }
 
 /// Extract `archive` into `dest`, stripping one leading path component
@@ -404,7 +426,7 @@ fn resolve_redirect(base: &str, location: &str) -> Result<url::Url, String> {
 /// even when each link target passes the lexical depth check.
 pub fn extract_archive(archive: &[u8], format: ArchiveFormat, dest: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
-    match format {
+    let result = match format {
         ArchiveFormat::TarGz => {
             let decoder = flate2::read::GzDecoder::new(archive);
             extract_tar(decoder, dest)
@@ -414,7 +436,13 @@ pub fn extract_archive(archive: &[u8], format: ArchiveFormat, dest: &Path) -> Re
             extract_tar(decoder, dest)
         }
         ArchiveFormat::Zip => extract_zip(archive, dest),
-    }
+    };
+    result?;
+    // Final tree, final verdict (ship #6 round 2): creation-time
+    // checks cannot see an intermediate symlink planted later in
+    // the archive. The sweep re-validates every planted link
+    // against the finished tree before the swap trusts it.
+    sweep_symlink_containment(dest)
 }
 
 fn extract_tar<R: std::io::Read>(reader: R, dest: &Path) -> Result<(), String> {
@@ -957,53 +985,137 @@ fn check_entry_path(path: &Path) -> Result<(), String> {
 /// Canonical containment for an about-to-be-created symlink at
 /// `dest/link_rel` pointing at `target`: resolve the link's parent
 /// (which may itself traverse symlinks planted by earlier entries)
-/// and fold the target's components against that canonical parent,
-/// refusing when the resolution leaves canonical `dest`. The
-/// lexical depth check alone misses chain escapes: `x/y/linkdir ->
-/// ..` stays inside dest, then `x/y/linkdir/bin/esc ->
-/// ../../../outside` passes lexically but resolves one level above
-/// dest from its canonical parent `x/bin`. Dangling final
-/// components are folded lexically against the canonical parent —
-/// the filesystem resolves exactly those `..` steps at use time.
+/// and resolve the target kernel-faithfully against that canonical
+/// parent, refusing when the resolution leaves canonical `dest`.
+/// The lexical depth check alone misses chain escapes:
+/// `x/y/linkdir -> ..` stays inside dest, then
+/// `x/y/linkdir/bin/esc -> ../../../outside` passes lexically but
+/// resolves one level above dest from its canonical parent
+/// `x/bin`. Ship #6 round 2: folding the target lexically against
+/// the canonical parent STILL misses escapes whose intermediate
+/// components traverse a planted symlink (`bin/linkdir -> ../sub`,
+/// then `bin/esc -> linkdir/../../outside` folds to
+/// `dest/outside` lexically but the kernel expands `linkdir`
+/// first, landing one level above dest). The target is therefore
+/// resolved the way the kernel resolves it (see
+/// [`resolve_link_target`]); dangling tail components fold
+/// lexically only after the longest existing prefix resolves.
 fn check_link_target_canonical(dest: &Path, link_rel: &Path, target: &Path) -> Result<(), String> {
     let canon_dest =
         std::fs::canonicalize(dest).map_err(|e| format!("canonicalize {}: {e}", dest.display()))?;
     let parent = dest.join(link_rel.parent().unwrap_or(Path::new("")));
     let canon_parent = std::fs::canonicalize(&parent)
         .map_err(|e| format!("canonicalize link parent {}: {e}", parent.display()))?;
-    let mut resolved: Vec<std::ffi::OsString> = canon_parent
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(name) => Some(name.to_os_string()),
-            Component::RootDir => Some(std::ffi::OsString::from("/")),
-            _ => None,
-        })
-        .collect();
-    for comp in target.components() {
-        match comp {
-            Component::Normal(name) => resolved.push(name.to_os_string()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            Component::RootDir | Component::Prefix(_) => {
-                return Err(format!(
-                    "refusing absolute symlink target {} for {}",
-                    target.display(),
-                    link_rel.display()
-                ));
-            }
-        }
+    if target.is_absolute() {
+        return Err(format!(
+            "refusing absolute symlink target {} for {}",
+            target.display(),
+            link_rel.display()
+        ));
     }
-    let resolved_path: PathBuf = resolved.iter().collect();
-    let contained = resolved_path == canon_dest || resolved_path.starts_with(&canon_dest);
-    if !contained {
+    let Some(joined) = resolve_link_target(&canon_parent, target) else {
+        return Err(format!(
+            "refusing symlink {} escaping the install dir (link loop in target resolution)",
+            link_rel.display()
+        ));
+    };
+    if joined != canon_dest && !joined.starts_with(&canon_dest) {
         return Err(format!(
             "refusing symlink {} escaping the install dir (canonical target outside dest)",
             link_rel.display()
         ));
     }
     Ok(())
+}
+
+/// Kernel-faithful resolution of `canon_parent.join(target)`: every
+/// existing prefix component that is a symlink is expanded (its
+/// body spliced ahead of the remaining tail, exactly like kernel
+/// namei, so a following `..` lands on the EXPANDED location),
+/// restarts are bounded (kernel MAXSYMLINKS = 40; a loop refuses
+/// with `None`), and the nonexistent tail folds lexically — no
+/// expansion is possible below a path that does not exist. An
+/// absolute symlink body restarts from the filesystem root; the
+/// containment verdict stays with the caller.
+fn resolve_link_target(canon_parent: &Path, target: &Path) -> Option<PathBuf> {
+    const MAX_EXPANSIONS: usize = 40;
+    fn body_queue(body: &Path) -> std::collections::VecDeque<std::ffi::OsString> {
+        body.components()
+            .filter_map(|c| match c {
+                Component::Normal(name) => Some(name.to_os_string()),
+                Component::ParentDir => Some(std::ffi::OsString::from("..")),
+                Component::CurDir | Component::RootDir | Component::Prefix(_) => None,
+            })
+            .collect()
+    }
+    let mut resolved: PathBuf = canon_parent.to_path_buf();
+    let mut queue = body_queue(target);
+    let mut expansions = 0usize;
+    while let Some(comp) = queue.pop_front() {
+        if comp == ".." {
+            resolved.pop();
+            continue;
+        }
+        let candidate = resolved.join(&comp);
+        let Ok(md) = std::fs::symlink_metadata(&candidate) else {
+            resolved.push(comp);
+            for rest in queue {
+                if rest == ".." {
+                    resolved.pop();
+                } else {
+                    resolved.push(rest);
+                }
+            }
+            break;
+        };
+        if md.file_type().is_symlink() {
+            expansions += 1;
+            if expansions > MAX_EXPANSIONS {
+                return None;
+            }
+            let body = std::fs::read_link(&candidate).ok()?;
+            if body.is_absolute() {
+                resolved = PathBuf::from(std::ffi::OsStr::new("/"));
+            }
+            let mut spliced = body_queue(&body);
+            spliced.append(&mut queue);
+            queue = spliced;
+        } else {
+            resolved.push(comp);
+        }
+    }
+    Some(resolved)
+}
+
+/// Post-extraction sweep (ship #6 round 2): re-validate every
+/// symlink in the extracted tree with kernel-faithful resolution.
+/// A creation-time check cannot catch an escaping link whose
+/// intermediate symlink was planted LATER in the archive (the
+/// check ran before the intermediate existed). The sweep sees the
+/// final tree; directory symlinks are recorded, never descended.
+fn sweep_symlink_containment(dest: &Path) -> Result<(), String> {
+    fn walk(dir: &Path, canon_dest: &Path) -> Result<(), String> {
+        let read = std::fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
+        for entry in read {
+            let entry = entry.map_err(|e| format!("read entry in {}: {e}", dir.display()))?;
+            let path = entry.path();
+            let md = std::fs::symlink_metadata(&path)
+                .map_err(|e| format!("stat {}: {e}", path.display()))?;
+            if md.file_type().is_symlink() {
+                let body = std::fs::read_link(&path)
+                    .map_err(|e| format!("read link {}: {e}", path.display()))?;
+                let rel = path.strip_prefix(canon_dest).unwrap_or(&path);
+                check_link_target_canonical(canon_dest, rel, &body)
+                    .map_err(|e| format!("post-extraction sweep: {e}"))?;
+            } else if md.is_dir() {
+                walk(&path, canon_dest)?;
+            }
+        }
+        Ok(())
+    }
+    let canon_dest =
+        std::fs::canonicalize(dest).map_err(|e| format!("canonicalize {}: {e}", dest.display()))?;
+    walk(&canon_dest, &canon_dest)
 }
 
 fn check_link_target(link_path: &Path, target: &Path) -> Result<(), String> {
@@ -1621,6 +1733,87 @@ mod tests {
         let err = extract_archive(&archive, ArchiveFormat::TarGz, &dest)
             .expect_err("chain-escaping symlink must be refused");
         assert!(err.contains("escape") || err.contains("symlink"), "{err}");
+        assert!(
+            !parent.path().join("outside").exists(),
+            "nothing may be written outside dest"
+        );
+    }
+
+    #[test]
+    fn extract_tar_refuses_intermediate_symlink_target_chain_escape() {
+        // Ship #6 blocker (round 2): the escaping link's TARGET
+        // traverses an intermediate symlink. `bin/linkdir -> ../sub`
+        // stays inside dest and the lexical fold of
+        // `linkdir/../../outside` from canonical parent `dest/bin`
+        // computes `dest/outside` (contained), but the kernel
+        // expands `linkdir` first (`dest/sub`), so `../..` lands
+        // one level ABOVE dest. The escaping link is the last
+        // entry, so no later write check catches it.
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut tar = tar::Builder::new(&mut encoder);
+            for (name, target) in [
+                ("pkg/bin/linkdir", "../sub"),
+                ("pkg/bin/esc", "linkdir/../../outside"),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(0);
+                header.set_mode(0o777);
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_link_name(target).unwrap();
+                header.set_cksum();
+                tar.append_data(&mut header, name, &b""[..]).unwrap();
+            }
+            tar.finish().unwrap();
+        }
+        let archive = encoder.finish().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let dest = parent.path().join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let err = extract_archive(&archive, ArchiveFormat::TarGz, &dest)
+            .expect_err("intermediate-symlink target chain escape must be refused");
+        assert!(err.contains("escape") || err.contains("symlink"), "{err}");
+        assert!(
+            !parent.path().join("outside").exists(),
+            "nothing may be written outside dest"
+        );
+    }
+
+    #[test]
+    fn extract_tar_refuses_intermediate_chain_created_before_linkdir() {
+        // Order twin: the escaping link is planted BEFORE its
+        // intermediate symlink exists, so the creation-time check
+        // cannot see the expansion. Only the post-extraction sweep
+        // (kernel-faithful re-validation of every planted link)
+        // catches this order.
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut tar = tar::Builder::new(&mut encoder);
+            for (name, target) in [
+                ("pkg/esc", "x/y/linkdir/../../outside"),
+                ("pkg/x/y/linkdir", ".."),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(0);
+                header.set_mode(0o777);
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_link_name(target).unwrap();
+                header.set_cksum();
+                tar.append_data(&mut header, name, &b""[..]).unwrap();
+            }
+            tar.finish().unwrap();
+        }
+        let archive = encoder.finish().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let dest = parent.path().join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let err = extract_archive(&archive, ArchiveFormat::TarGz, &dest)
+            .expect_err("order-independent intermediate chain escape must be refused");
+        assert!(err.contains("escape") || err.contains("symlink"), "{err}");
+        assert!(
+            !parent.path().join("outside").exists(),
+            "nothing may be written outside dest"
+        );
     }
 
     #[test]
@@ -1761,6 +1954,91 @@ mod tests {
         let err = extract_archive(buf.get_ref(), ArchiveFormat::Zip, &dest)
             .expect_err("chain-escaping zip symlink must be refused");
         assert!(err.contains("escape") || err.contains("symlink"), "{err}");
+        assert!(
+            !parent.path().join("outside").exists(),
+            "nothing may be written outside dest"
+        );
+    }
+
+    #[test]
+    fn extract_zip_refuses_intermediate_symlink_target_chain_escape() {
+        // Zip twin of the tar intermediate-target chain: a symlink
+        // target that traverses an earlier in-dest symlink and then
+        // climbs out must be refused even though its lexical fold
+        // stays inside dest.
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            zip.add_symlink(
+                "pkg/bin/linkdir",
+                "../sub",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.add_symlink(
+                "pkg/bin/esc",
+                "linkdir/../../outside",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.finish().unwrap();
+        }
+        let parent = tempfile::tempdir().unwrap();
+        let dest = parent.path().join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let err = extract_archive(buf.get_ref(), ArchiveFormat::Zip, &dest)
+            .expect_err("intermediate-symlink zip chain escape must be refused");
+        assert!(err.contains("escape") || err.contains("symlink"), "{err}");
+        assert!(
+            !parent.path().join("outside").exists(),
+            "nothing may be written outside dest"
+        );
+    }
+
+    #[test]
+    fn extract_tar_refuses_write_through_final_component_symlink() {
+        // Tar twin of the zip write-through pin: a regular entry
+        // whose final component is an earlier symlink must refuse
+        // (create_new), never truncate the link target outside dest.
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut tar = tar::Builder::new(&mut encoder);
+            {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(0);
+                header.set_mode(0o777);
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_link_name("../outside/victim").unwrap();
+                header.set_cksum();
+                tar.append_data(&mut header, "pkg/bin/tool", &b""[..])
+                    .unwrap();
+            }
+            {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(3);
+                header.set_mode(0o644);
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_cksum();
+                tar.append_data(&mut header, "pkg/bin/tool", &b"BAD"[..])
+                    .unwrap();
+            }
+            tar.finish().unwrap();
+        }
+        let archive = encoder.finish().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let dest = parent.path().join("dest");
+        let outside = parent.path().join("outside");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("victim"), b"SAFE").unwrap();
+        let err = extract_archive(&archive, ArchiveFormat::TarGz, &dest)
+            .expect_err("tar write through final-component symlink must be refused");
+        assert!(err.contains("symlink") || err.contains("escape"), "{err}");
+        assert_eq!(
+            std::fs::read(outside.join("victim")).unwrap(),
+            b"SAFE",
+            "outside sentinel must be untouched"
+        );
     }
 
     #[test]
@@ -2461,6 +2739,23 @@ mod tests {
             matches!(err, FetchError::Transient(_)),
             "timeout is transient: {err:?}"
         );
+    }
+
+    #[test]
+    fn url_host_label_strips_path_and_query() {
+        // Ship #6 round 2 (security Info): error text must never
+        // carry a signed redirect query into logs.
+        let label = url_host_label("https://cdn.example.com/a/b.tar.xz?sig=SECRET&exp=1");
+        assert_eq!(label, "https://cdn.example.com");
+        assert!(!label.contains("SECRET"), "{label}");
+        let label = url_host_label("http://127.0.0.1:8123/x?y=1");
+        assert_eq!(label, "http://127.0.0.1:8123");
+        assert_eq!(url_host_label("not a url"), "<unparseable url>");
+        // Relative redirect locations have no host: label degrades
+        // to the scheme, never echoing the raw (possibly signed)
+        // value.
+        let label = url_host_label("/signed/path?sig=SECRET");
+        assert!(!label.contains("SECRET"), "{label}");
     }
 
     #[tokio::test]

@@ -707,11 +707,18 @@ fn flavor_trust(_root: &Path, _arch: Arch, _libc: Libc) -> RootTrust {
 }
 
 /// Full chain trust for one cached install about to be executed:
-/// root + flavor + id + version (+ `bin` when a launcher is named)
-/// as plain directories, then the launcher and `.ok` marker as
-/// plain euid-owned files. Any deviation refuses — the `.ok`
-/// digest is public, so component trust is the only barrier
-/// against binaries planted under a trusted root.
+/// root + flavor + id + version (+ `bin` when `include_bin`) as
+/// plain directories, then the `.ok` marker and (when named) the
+/// launcher as plain euid-owned files. Any deviation refuses —
+/// the `.ok` digest is public, so component trust is the only
+/// barrier against binaries planted under a trusted root.
+///
+/// `include_bin` is explicit rather than derived from `launcher`:
+/// the pre-backfill verdict in `cache_hit` needs `bin` checked
+/// (a planted symlinked `bin` must refuse before any backfill
+/// write) WITHOUT naming a launcher file. A boolean cannot be
+/// smuggled past by a future caller passing a user command name
+/// the way a string sentinel could (ship #6 round 2).
 #[cfg(unix)]
 fn install_chain_trust(
     root: &Path,
@@ -719,17 +726,12 @@ fn install_chain_trust(
     arch: Arch,
     libc: Libc,
     launcher: Option<&str>,
+    include_bin: bool,
 ) -> RootTrust {
     let euid = process_euid();
     let version_rel = Path::new(&format!("{arch}-{libc}"))
         .join(rt.id)
         .join(rt.version);
-    // `bin` is part of the directory chain whenever a launcher is
-    // named. The pre-backfill verdict in `cache_hit` also needs
-    // `bin` checked (a planted symlinked `bin` must refuse before
-    // any backfill write), so `launcher=None` takes an explicit
-    // `include_bin` opt-in via the sentinel below.
-    let include_bin = launcher.is_some();
     let rel = if include_bin {
         version_rel.join("bin")
     } else {
@@ -749,9 +751,7 @@ fn install_chain_trust(
         RootTrust::Trusted => {}
         other => return other,
     }
-    if let Some(cmd) = launcher
-        && cmd != "__pre_backfill__"
-    {
+    if let Some(cmd) = launcher {
         match file_trust(&install.join("bin").join(cmd), "runtime launcher", euid) {
             RootTrust::Trusted => {}
             other => return other,
@@ -767,6 +767,7 @@ fn install_chain_trust(
     _arch: Arch,
     _libc: Libc,
     _launcher: Option<&str>,
+    _include_bin: bool,
 ) -> RootTrust {
     RootTrust::Trusted
 }
@@ -1255,11 +1256,12 @@ impl RuntimeService {
         arch: Arch,
         libc: Libc,
         launcher: Option<&str>,
+        include_bin: bool,
     ) -> RootTrust {
         let Some(root) = self.root.as_deref() else {
             return RootTrust::Trusted;
         };
-        install_chain_trust(root, rt, arch, libc, launcher)
+        install_chain_trust(root, rt, arch, libc, launcher, include_bin)
     }
 
     /// One cache-hit stanza shared by the pre-lock, locked, and
@@ -1288,13 +1290,11 @@ impl RuntimeService {
     ) -> Result<PathBuf, InstallError> {
         // Directory chain + `bin` + `.ok` gate FIRST: an untrusted
         // tree is refused before any backfill write touches it. The
-        // `bin` directory verdict rides the `__pre_backfill__`
-        // sentinel launcher: the directory chain includes `bin`, and
-        // the sentinel's file check is skipped below (no such file
-        // exists, and a planted `bin/__pre_backfill__` symlink is
-        // still refused by the per-launcher gates after backfill —
-        // backfill only writes through `bin` when the directory
-        // itself passed `dir_trust`, i.e. is a plain owned dir).
+        // `bin` directory verdict rides the explicit `include_bin`
+        // flag with no launcher named: backfill only writes through
+        // `bin` when the directory itself passed `dir_trust` (a
+        // plain owned dir), and a planted `bin/<launcher>` symlink
+        // is still refused by the per-launcher gates after backfill.
         // The per-launcher file gate runs AFTER
         // backfill so a healable in-tree symlink launcher
         // (upstream Node shape, installed before materialization
@@ -1310,9 +1310,7 @@ impl RuntimeService {
         // NOT contended against a peer — disabled-recovery — always
         // passes `backfill=true` under the lock, so Permanent
         // there stays correct.)
-        if let RootTrust::Refused(reason) =
-            self.chain_trust_verdict(rt, arch, libc, Some("__pre_backfill__"))
-        {
+        if let RootTrust::Refused(reason) = self.chain_trust_verdict(rt, arch, libc, None, true) {
             return Err(InstallError::permanent(reason));
         }
         if !backfill {
@@ -1352,7 +1350,7 @@ impl RuntimeService {
         // (out-of-tree) symlink still refuses here.
         for launcher in rt.launchers {
             if let RootTrust::Refused(reason) =
-                self.chain_trust_verdict(rt, arch, libc, Some(launcher))
+                self.chain_trust_verdict(rt, arch, libc, Some(launcher), true)
             {
                 return Err(InstallError::permanent(reason));
             }
@@ -2005,7 +2003,7 @@ impl RuntimeService {
             && (rt.id != "uv" || python_shims_current(&self.install_dir(rt, arch, self.libc)))
         {
             if matches!(
-                self.chain_trust_verdict(rt, arch, self.libc, Some(command)),
+                self.chain_trust_verdict(rt, arch, self.libc, Some(command), true),
                 RootTrust::Refused(_)
             ) {
                 // Healable in-tree symlink (upstream Node shape on a
@@ -2184,7 +2182,7 @@ impl RuntimeService {
             && self.is_installed_for(rt, arch, self.libc, Some(command))
             && (rt.id != "uv" || python_shims_current(&self.install_dir(rt, arch, self.libc)))
         {
-            let verdict = self.chain_trust_verdict(rt, arch, self.libc, Some(command));
+            let verdict = self.chain_trust_verdict(rt, arch, self.libc, Some(command), true);
             // A healable in-tree symlink launcher (upstream Node
             // `npm`/`npx`/`corepack` shape) must not park: fall
             // through to the locked ensure below, whose backfill
@@ -2336,34 +2334,68 @@ fn in_tree_symlink_target(install: &Path, link: &Path) -> Option<PathBuf> {
     Some(target_canon)
 }
 
+/// Sibling temp path with an unpredictable 128-bit nonce suffix.
+/// A pid+timestamp name is predictable to a same-uid planter who
+/// can write `bin/`: pre-planting the temp as a symlink would make
+/// the subsequent `fs::copy`/`fs::write` truncate the link target
+/// (ship #6 round 2). Callers write with `create_new` semantics on
+/// top of this name, so even a lucky guess collides instead of
+/// following the link.
+fn nonce_temp_path(dir: &Path, tag: &str) -> PathBuf {
+    dir.join(format!(".{tag}.tmp-{}", uuid::Uuid::new_v4().simple()))
+}
+
+/// Create-new write of `body` (never follows a planted symlink at
+/// the temp path; a name collision errors instead of truncating a
+/// foreign target).
+fn write_create_new(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    out.write_all(body)
+}
+
+/// Write to `path` via an unpredictable sibling temp + rename:
+/// rename replaces a planted symlink itself instead of following
+/// it, and the temp name cannot be pre-planted to redirect the
+/// write. The rename is atomic, so readers never observe a
+/// half-written file.
+fn write_via_nonce_temp(
+    path: &Path,
+    tag: &str,
+    write_body: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let dir = path.parent().unwrap_or(path);
+    let tmp = nonce_temp_path(dir, tag);
+    let cleanup = |e: String| {
+        let _ = std::fs::remove_file(&tmp);
+        e
+    };
+    write_body(&tmp).map_err(cleanup)?;
+    #[cfg(unix)]
+    if let Err(e) = set_exec_0755(&tmp) {
+        return Err(cleanup(e));
+    }
+    std::fs::rename(&tmp, path).map_err(|e| cleanup(format!("install {}: {e}", path.display())))?;
+    sync_dir(dir);
+    Ok(())
+}
+
 fn materialize_in_tree_symlink(install: &Path, link: &Path) -> Result<bool, String> {
     let Some(target_canon) = in_tree_symlink_target(install, link) else {
         return Ok(false);
     };
     let body = std::fs::read(&target_canon)
         .map_err(|e| format!("read {}: {e}", target_canon.display()))?;
-    let bin = link.parent().unwrap_or(install);
-    // Unpredictable temp name (128-bit nonce, mirroring staging):
-    // a pid-only suffix would let a same-uid planter predict and
-    // pre-plant the temp path inside the 0700 bin dir.
-    let tmp = bin.join(format!(
-        ".tmp-{}-{}",
-        uuid::Uuid::new_v4().simple(),
-        link.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    ));
-    let cleanup = |e: String| {
-        let _ = std::fs::remove_file(&tmp);
-        e
-    };
-    std::fs::write(&tmp, &body).map_err(|e| cleanup(format!("write {}: {e}", tmp.display())))?;
-    #[cfg(unix)]
-    if let Err(e) = set_exec_0755(&tmp) {
-        return Err(cleanup(e));
-    }
-    std::fs::rename(&tmp, link).map_err(|e| cleanup(format!("replace {}: {e}", link.display())))?;
-    sync_dir(bin);
+    let tag = link
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    write_via_nonce_temp(link, &tag, |tmp| {
+        write_create_new(tmp, &body).map_err(|e| format!("write {}: {e}", tmp.display()))
+    })?;
     Ok(true)
 }
 
@@ -2513,27 +2545,21 @@ fn synthesize_bunx(install: &Path) -> Result<(), String> {
         return Err(format!("bunx path {} is a directory", bunx.display()));
     }
     std::fs::create_dir_all(&bin).map_err(|e| format!("create bin dir {}: {e}", bin.display()))?;
-    let tmp = bin.join(format!(
-        ".bunx.tmp-{}-{:x}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    let cleanup = |e: String| {
-        let _ = std::fs::remove_file(&tmp);
-        e
-    };
-    std::fs::copy(&bun_bin, &tmp).map_err(|e| cleanup(format!("synthesize bunx: {e}")))?;
-    #[cfg(unix)]
-    if let Err(e) = set_exec_0755(&tmp) {
-        return Err(cleanup(e));
-    }
-    std::fs::rename(&tmp, &bunx)
-        .map_err(|e| cleanup(format!("install bunx {}: {e}", bunx.display())))?;
-    sync_dir(&bin);
-    Ok(())
+    // Unpredictable temp + create-copy semantics: a pid+timestamp
+    // temp could be pre-planted as a symlink, redirecting the copy
+    // into the link target (ship #6 round 2). Copy via create_new
+    // on the nonce temp; failures fail the install closed.
+    write_via_nonce_temp(&bunx, "bunx", |tmp| {
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(tmp)
+            .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        let mut src = std::fs::File::open(&bun_bin)
+            .map_err(|e| format!("open {}: {e}", bun_bin.display()))?;
+        std::io::copy(&mut src, &mut out).map_err(|e| format!("synthesize bunx: {e}"))?;
+        Ok(())
+    })
 }
 
 /// uv ships `uv`/`uvx` but no `python3`/`python` binary. Write the
@@ -2576,32 +2602,16 @@ fn write_python_shims(rt: &ManagedRuntime, install: &Path) -> Result<(), String>
                 shim.display()
             ));
         }
-        // Atomic replace: write a sibling temp file and rename over
-        // the shim, so a concurrent probe (`read_to_string`) or
-        // spawn never observes a truncate-torn half-written body
-        // (F4). `rename` also replaces a stale symlink itself
-        // instead of following it to an outside target.
-        let tmp = bin.join(format!(
-            "{name}.tmp-{}-{:x}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let cleanup = |e: String| {
-            let _ = std::fs::remove_file(&tmp);
-            e
-        };
-        std::fs::write(&tmp, PYTHON_SHIM_BODY)
-            .map_err(|e| cleanup(format!("write {} shim: {e}", shim.display())))?;
-        #[cfg(unix)]
-        if let Err(e) = set_exec_0755(&tmp) {
-            return Err(cleanup(e));
-        }
-        std::fs::rename(&tmp, &shim)
-            .map_err(|e| cleanup(format!("install {} shim: {e}", shim.display())))?;
-        sync_dir(&bin);
+        // Atomic replace via unpredictable temp + rename, so a
+        // concurrent probe (`read_to_string`) or spawn never
+        // observes a truncate-torn half-written body (F4), the
+        // rename replaces a stale symlink itself instead of
+        // following it, and a same-uid planter cannot pre-plant
+        // the temp (create_new + 128-bit nonce, ship #6 round 2).
+        write_via_nonce_temp(&shim, name, |tmp| {
+            write_create_new(tmp, PYTHON_SHIM_BODY.as_bytes())
+                .map_err(|e| format!("write {} shim: {e}", shim.display()))
+        })?;
     }
     Ok(())
 }
@@ -3431,6 +3441,29 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn temp_names_are_unpredictable_nonces() {
+        // Ship #6 round 2: the pid+timestamp temp names were
+        // predictable to a same-uid planter, who could pre-plant
+        // the temp as a symlink and redirect the copy/write into
+        // its target. Temp names must carry a 128-bit nonce and
+        // differ across calls.
+        let dir = tempfile::tempdir().unwrap();
+        let a = nonce_temp_path(dir.path(), "bunx");
+        let b = nonce_temp_path(dir.path(), "bunx");
+        assert_ne!(a, b, "temp names must not repeat predictably");
+        let name = a.file_name().unwrap().to_string_lossy().into_owned();
+        let suffix = name
+            .strip_prefix(".bunx.tmp-")
+            .expect("nonce temp keeps the tagged prefix");
+        assert_eq!(suffix.len(), 32, "128-bit nonce as 32 hex chars: {name}");
+        assert!(
+            suffix.chars().all(|c| c.is_ascii_hexdigit()),
+            "nonce must be hex: {name}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn probe_reports_healable_symlink_cache_as_refresh_not_untrusted() {
         // Ship #5: probe and resolve disagreed on a pre-upgrade
         // Node cache with in-tree symlinks — resolve heals via the
@@ -3766,6 +3799,57 @@ mod tests {
             "cache-hit backfill must restore the pinned shim: {shim}"
         );
         assert!(python.is_file(), "python shim backfilled too");
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn cache_hit_refuses_symlinked_bin_before_backfill() {
+        // Ship #6 R1: the pre-backfill trust verdict includes `bin/`
+        // (explicit `include_bin`), so a cache whose `bin` is a
+        // planted symlink must refuse Permanent BEFORE any backfill
+        // write traverses the link. Seed a valid uv cache, replace
+        // `bin` with a symlink to an outside dir, delete the shims
+        // (so backfill would be needed), and assert: Permanent
+        // refusal and NOTHING written through the link.
+        let dir = tempfile::tempdir().unwrap();
+        let body = tiny_uv_tar_gz();
+        let fetcher = std::sync::Arc::new(CountingFetcher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            body: body.clone(),
+        });
+        let svc = service_in(dir.path(), true, Arch::X86_64, Libc::Musl).with_fetcher(fetcher);
+        svc.set_expected_sha256_for_test(digest_hex(&body));
+        let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
+        let install = svc
+            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .await
+            .unwrap();
+        // `bin` becomes a symlink to the REAL bin content moved
+        // aside: `is_installed` still reads true through the link
+        // (launcher resolves), so the flow reaches `cache_hit` —
+        // whose pre-backfill verdict must refuse the symlinked
+        // `bin` Permanent without writing through it. (Pointing
+        // the link at an empty dir would instead read as
+        // not-installed and legitimately re-download.)
+        let real_bin = install.join("bin");
+        let linked_home = dir.path().join("linked-bin-home");
+        std::fs::create_dir_all(&linked_home).unwrap();
+        let moved = linked_home.join("bin");
+        std::fs::rename(&real_bin, &moved).unwrap();
+        // Delete the shims INSIDE the linked home so backfill would
+        // have writes to do if it (wrongly) ran through the link.
+        std::fs::remove_file(moved.join("python3")).unwrap();
+        std::fs::remove_file(moved.join("python")).unwrap();
+        std::os::unix::fs::symlink(&moved, &real_bin).unwrap();
+        let got = svc.ensure_runtime(rt, Arch::X86_64, Libc::Musl).await;
+        match got {
+            Err(InstallError::Permanent(_)) => {}
+            other => panic!("symlinked bin must refuse Permanent pre-backfill, got {other:?}"),
+        }
+        assert!(
+            !moved.join("python3").exists() && !moved.join("python").exists(),
+            "backfill must never write through a symlinked bin"
+        );
     }
 
     /// Pre-upgrade cache (shim body from before the downloads pin)
@@ -5554,6 +5638,16 @@ mod tests {
             err.client_code(),
             "upstream_unavailable",
             "contended unhealed symlink must back off, never spawn: {err:?}"
+        );
+        // Layer pin (ship #6 round 2): the refusal must come from
+        // the cache_hit transient ("runtime launcher awaiting
+        // refresh"), not the post-ensure `is_symlink` recheck
+        // ("launcher is awaiting refresh") — each layer alone has
+        // a single-layer mutant that only the detail distinguishes.
+        assert!(
+            err.detail().contains("runtime launcher awaiting refresh"),
+            "refusal must surface from the cache_hit layer: {}",
+            err.detail()
         );
         assert!(
             install.join("bin").join("npx").is_symlink(),

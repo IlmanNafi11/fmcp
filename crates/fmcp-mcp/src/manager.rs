@@ -771,7 +771,18 @@ impl<R: ServerRepo> UpstreamManager<R> {
                 let _ = deadline.await;
                 match tokio::time::timeout(Duration::from_secs(1), &mut probe).await {
                     Ok(outcome) => outcome,
-                    Err(_) => Err(UpstreamError::Unavailable("probe timed out".into())),
+                    Err(_) => {
+                        // The probe ignored `ct` through the whole
+                        // grace: dropping it here can detach a
+                        // blocking install guard (ship #6 residual).
+                        // Make the residual observable instead of
+                        // silent.
+                        tracing::warn!(
+                            timeout_ms = timeout.as_millis() as u64,
+                            "probe ignored cancellation through grace; dropped wedged probe future"
+                        );
+                        Err(UpstreamError::Unavailable("probe timed out".into()))
+                    }
                 }
             }
         }

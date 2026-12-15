@@ -1844,6 +1844,84 @@ async fn probe_deadline_bounds_record_loads() {
 }
 
 #[tokio::test]
+async fn probe_timeout_tears_down_install_before_return() {
+    // Ship #6 R2: the grace-await claim ("the token — not our
+    // drop — tears the probe down") needs a pin that distinguishes
+    // ct-driven completion from a dropped future. The fetch select
+    // in `ensure_runtime_inner` runs `cleanup(staging)` ONLY on the
+    // `token.cancelled()` branch: a ct-cancelled install removes
+    // its staging tree before the probe future completes, while a
+    // dropped-detached future leaves staging behind. Assert the
+    // staging tree is gone IMMEDIATELY at `call_probe` return (no
+    // poll window): under the outer-timeout/drop mutant the
+    // cleanup branch never runs and staging survives the return.
+    let dir = tempfile::tempdir().unwrap();
+    let mut rec = stdio_record("npx");
+    rec.id = "probe-teardown".into();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let runtime = fmcp_mcp::connect::runtime::RuntimeService::for_test_enabled(dir.path())
+        .with_path_dirs(Vec::new())
+        .with_fetcher(Arc::new(CancellingProbeFetcher {
+            started: started.clone(),
+            dropped: dropped.clone(),
+        }));
+    let mgr =
+        test_support::upstream_manager(MemRepo::with(rec), crypto(), oauth()).with_runtime(runtime);
+    let started_fut = started.notified();
+    tokio::pin!(started_fut);
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        mgr.call_probe("probe-teardown", "echo", None),
+    )
+    .await
+    .expect("probe must return at its deadline");
+    let err = result.expect_err("deadline-cancelled probe must fail");
+    assert_eq!(err.client_code(), "upstream_unavailable", "{err:?}");
+    tokio::time::timeout(Duration::from_secs(2), &mut started_fut)
+        .await
+        .expect("download must have started before the deadline");
+    // Synchronous at return: the in-flight fetch future has already
+    // been torn down by the token (guard dropped through normal
+    // completion of the cancelled select, not a later drop).
+    assert_eq!(
+        dropped.load(Ordering::SeqCst),
+        1,
+        "fetch future must be torn down before call_probe returns"
+    );
+    // And the cancelled install's staging residue is cleaned up:
+    // no staging directory may survive the return. Staging is
+    // created BEFORE the fetch (empty while the download pends),
+    // so the scan must count directories, not just files — a
+    // files-only walk sees nothing either way and pins nothing.
+    let leftovers: Vec<_> = walk_staging_dirs(dir.path())
+        .into_iter()
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(".staging-"))
+        })
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "cancelled install must clean its staging before returning, left: {leftovers:?}"
+    );
+}
+
+fn walk_staging_dirs(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(read) = std::fs::read_dir(dir) {
+        for entry in read.flatten() {
+            let path = entry.path();
+            if path.is_dir() && !path.is_symlink() {
+                out.push(path.clone());
+                out.extend(walk_staging_dirs(&path));
+            }
+        }
+    }
+    out
+}
+
+#[tokio::test]
 async fn probe_happy_path_returns_tool_outcome() {
     // In-process streamable echo upstream: the probe connects, calls
     // echo, closes, and returns the outcome content.
