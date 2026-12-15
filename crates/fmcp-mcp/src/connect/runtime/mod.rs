@@ -901,23 +901,20 @@ fn finish_install(
     // the tree. Every other writer in this path already uses the
     // create-new/nonce discipline; the marker is the last one that did
     // not (ship #7 High).
-    if let Err(e) = write_create_new(&ok_path, format!("{}\n", pending.expected).as_bytes()) {
+    //
+    // The mode rides the open handle (fchmod) for the same reason: the
+    // F1 file gate refuses group/other-writable files, so the marker is
+    // created 0644, but a path-based chmod afterwards would follow a
+    // link re-planted in the gap. A failed mode/write must FAIL the
+    // install: swallowing it would park our own tree permanently on the
+    // next cache hit (gate refuses the marker, `is_installed` still
+    // true, no re-download path).
+    if let Err(e) = write_create_new_mode(
+        &ok_path,
+        format!("{}\n", pending.expected).as_bytes(),
+        Some(0o644),
+    ) {
         return Err(InstallError::permanent(format!("write .ok marker: {e}")));
-    }
-    // The F1 file gate refuses group/other-writable files; cloak the
-    // marker to 0644 so our own installs pass it on permissive umasks.
-    // A failed chmod must FAIL the install: swallowing it would park
-    // our own tree permanently on the next cache hit (gate refuses
-    // the marker, `is_installed` still true, no re-download path).
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if let Err(e) = std::fs::set_permissions(&ok_path, std::fs::Permissions::from_mode(0o644)) {
-            return Err(InstallError::permanent(format!(
-                "chmod .ok marker {}: {e}",
-                ok_path.display()
-            )));
-        }
     }
     // Final containment verdict immediately before the swap: the sweep
     // inside `extract_archive` ran before normalize/shims, leaving a
@@ -2358,14 +2355,29 @@ fn nonce_temp_path(dir: &Path, tag: &str) -> PathBuf {
 
 /// Create-new write of `body` (never follows a planted symlink at
 /// the temp path; a name collision errors instead of truncating a
-/// foreign target).
-fn write_create_new(path: &Path, body: &[u8]) -> std::io::Result<()> {
+/// foreign target). `mode`, when given, is applied to the OPEN FILE
+/// HANDLE (`fchmod`) before the body is written: a path-based
+/// `set_permissions` afterwards would follow a link re-planted at
+/// that path in the gap between the two calls, which is the whole
+/// thing `create_new` exists to prevent.
+fn write_create_new_mode(path: &Path, body: &[u8], mode: Option<u32>) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut out = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)?;
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::PermissionsExt as _;
+        out.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
     out.write_all(body)
+}
+
+fn write_create_new(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    write_create_new_mode(path, body, None)
 }
 
 /// Write to `path` via an unpredictable sibling temp + rename:

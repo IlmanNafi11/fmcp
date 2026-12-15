@@ -212,13 +212,16 @@ impl Fetcher for HttpFetcher {
         max_bytes: u64,
         timeout: Duration,
     ) -> Result<Vec<u8>, FetchError> {
-        let started = url::Url::parse(url)
-            .map_err(|e| FetchError::permanent(format!("invalid URL {url}: {e}")))?;
-        // Every error below names scheme+host only: the initial URL is
-        // operator-configured, but the same string carries a signed
-        // release path/query when the catalog asset is signed, and
-        // error text is logged.
+        // Every error in this function names scheme+host only: the
+        // initial URL is operator-configured, but the same string
+        // carries a signed release path/query when the catalog asset is
+        // signed, and error text is logged. That holds for an
+        // unparseable URL too — the parse failure is exactly when the
+        // raw string is most likely to be garbage an operator pasted
+        // with the signature still attached.
         let label = url_host_label(url);
+        let started = url::Url::parse(url)
+            .map_err(|e| FetchError::permanent(format!("invalid URL {label}: {e}")))?;
         if !scheme_allowed(&started) {
             return Err(FetchError::permanent(format!(
                 "download URL {label} is not https"
@@ -1920,6 +1923,38 @@ mod tests {
     }
 
     #[test]
+    fn resolve_link_target_honours_the_kernel_expansion_bound() {
+        // Pins the VALUE of the bound, not just that cycles refuse: a
+        // self-loop refuses under any bound, so 40 -> 1000 survived
+        // the suite (ship #8). A chain of exactly 40 links must still
+        // resolve — kernel MAXSYMLINKS allows 40 — and 41 must refuse.
+        let build = |links: usize| {
+            let dir = tempfile::tempdir().unwrap();
+            let leaf = dir.path().join("leaf");
+            std::fs::write(&leaf, b"x").unwrap();
+            for i in (0..links).rev() {
+                let next = if i + 1 == links {
+                    "leaf".to_string()
+                } else {
+                    format!("l{}", i + 1)
+                };
+                std::os::unix::fs::symlink(next, dir.path().join(format!("l{i}"))).unwrap();
+            }
+            dir
+        };
+        let at_bound = build(40);
+        assert_eq!(
+            resolve_link_target(at_bound.path(), Path::new("l0")).unwrap(),
+            at_bound.path().join("leaf"),
+            "40 expansions is the kernel's MAXSYMLINKS and must resolve"
+        );
+        let over_bound = build(41);
+        let err = resolve_link_target(over_bound.path(), Path::new("l0"))
+            .expect_err("41 expansions must refuse like the kernel");
+        assert!(err.contains("link loop"), "{err}");
+    }
+
+    #[test]
     fn extract_tar_refuses_symlink_parent_escape_on_link_entry() {
         // G2/W2: the symlink's own parent is planted by an earlier
         // entry (`pkg/a` -> `..` outside dest root), then a symlink
@@ -2745,6 +2780,18 @@ mod tests {
             matches!(err, FetchError::Permanent(_)),
             "404 is permanent: {err:?}"
         );
+        // Every status arm names scheme+host only: reverting `{hop}` to
+        // the raw URL on either arm survives a kind-only assertion
+        // (ship #8 pin gap).
+        let text = err.to_string();
+        assert!(
+            !text.contains("/x"),
+            "status error must not carry a path: {text}"
+        );
+        assert!(
+            !text.contains('?'),
+            "status error must not carry a query: {text}"
+        );
 
         let base = serve_once(vec![
             "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
@@ -2762,6 +2809,15 @@ mod tests {
         assert!(
             matches!(err, FetchError::Transient(_)),
             "503 is transient: {err:?}"
+        );
+        let text = err.to_string();
+        assert!(
+            !text.contains("/x"),
+            "status error must not carry a path: {text}"
+        );
+        assert!(
+            !text.contains('?'),
+            "status error must not carry a query: {text}"
         );
     }
 
@@ -2797,6 +2853,15 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("redirect limit"), "{err}");
+        let text = err.to_string();
+        assert!(
+            !text.contains("/x"),
+            "redirect-limit text must not carry a path: {text}"
+        );
+        assert!(
+            !text.contains('?'),
+            "redirect-limit text must not carry a query: {text}"
+        );
     }
 
     #[tokio::test]
@@ -2841,6 +2906,42 @@ mod tests {
         assert!(
             matches!(err, FetchError::Transient(_)),
             "timeout is transient: {err:?}"
+        );
+        let text = err.to_string();
+        assert!(
+            !text.contains("/x"),
+            "timeout text must not carry a path: {text}"
+        );
+        assert!(
+            !text.contains('?'),
+            "timeout text must not carry a query: {text}"
+        );
+
+        // Deadline exhausted BEFORE the first hop: the slow-drip case
+        // above exits through the mid-stream arm, so this one is what
+        // pins the pre-request `remaining.is_zero()` arm and its label.
+        let err = fetcher
+            .fetch(
+                "http://127.0.0.1:1/x?sig=SECRET",
+                &["127.0.0.1"],
+                1024,
+                Duration::ZERO,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, FetchError::Transient(_)),
+            "an exhausted deadline is transient: {err:?}"
+        );
+        let text = err.to_string();
+        assert!(text.contains("timed out"), "{text}");
+        assert!(
+            !text.contains("SECRET"),
+            "deadline text leaked the query: {text}"
+        );
+        assert!(
+            !text.contains("/x"),
+            "deadline text leaked the path: {text}"
         );
     }
 
@@ -2903,6 +3004,68 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, FetchError::Permanent(_)), "{err:?}");
         assert!(err.to_string().contains("invalid URL"), "{err}");
+
+        // A signed URL that does not even parse must not carry its
+        // signature into operator text: the parse-failure branch is
+        // exactly where the raw string got interpolated before
+        // (ship #8 Required).
+        let err = fetcher
+            .fetch(
+                "cdn.example.com/a/b.tar.xz?sig=SECRET&exp=1",
+                &["cdn.example.com"],
+                1024,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(matches!(err, FetchError::Permanent(_)), "{err:?}");
+        assert!(!text.contains("SECRET"), "signed query leaked: {text}");
+        assert!(
+            !text.contains("cdn.example.com"),
+            "raw URL leaked into the parse-failure text: {text}"
+        );
+        assert!(
+            !text.contains("b.tar.xz"),
+            "request path leaked into the parse-failure text: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn error_kind_summary_names_transport_kinds_only() {
+        // The whole point of the helper: classify a transport error
+        // without its Display (which embeds the request URL). No test
+        // reached a `reqwest::Error` with a known kind before, so an
+        // empty string or a dropped arm survived the suite (ship #8).
+        // A connect failure to a closed port is deterministic and is
+        // the one kind producible without a server.
+        let client = reqwest::Client::builder()
+            .build()
+            .expect("test client builds");
+        // Port 1 on loopback: nothing listens, so the connect fails.
+        let err = client
+            .get("http://127.0.0.1:1/x?sig=SECRET")
+            .timeout(Duration::from_millis(500))
+            .send()
+            .await
+            .expect_err("connect to a closed port must fail");
+        let summary = error_kind_summary(&err);
+        assert!(
+            summary.contains("connect")
+                || summary.contains("request")
+                || summary == "transport error",
+            "summary must classify the failure, got {summary:?}"
+        );
+        // The helper's contract: never the Display, never the URL.
+        assert!(
+            !summary.contains("SECRET"),
+            "summary leaked the URL: {summary}"
+        );
+        assert!(
+            !summary.contains("127.0.0.1"),
+            "summary leaked the host: {summary}"
+        );
+        assert!(!summary.contains('/'), "summary leaked a path: {summary}");
     }
 
     #[tokio::test]
