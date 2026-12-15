@@ -424,24 +424,10 @@ impl std::fmt::Debug for OAuthFlow {
 }
 
 impl OAuthFlow {
-    /// Fail-fast wrapper over [`Self::try_new`]: a double guarded-build
-    /// failure (broken TLS stack) refuses to construct loudly rather
-    /// than run without the SEC-01 resolver. Production boot paths
-    /// use `try_*` and propagate the refusal as a config error;
-    /// this wrapper remains for test/CLI wiring that cannot thread
-    /// a `Result`.
-    pub fn new<B: CredentialBackend + 'static>(
-        backend: B,
-        pending: PendingAuthRegistry,
-        public_base_url: Option<String>,
-    ) -> Self {
-        Self::try_new(backend, pending, public_base_url).unwrap_or_else(|e| {
-            panic!("SEC-01 guarded OAuth client must build; refusing to start without the SSRF guard: {e}")
-        })
-    }
-
-    /// Fallible [`Self::new`]: `Err` only when the guarded client
-    /// cannot build even without the platform TLS store.
+    /// Fallible constructor: `Err` only when the guarded client
+    /// cannot build even without the platform TLS store. There is
+    /// deliberately no panicking wrapper on this public API —
+    /// tests/benches use `fmcp_mcp::fixture::test_support`.
     pub fn try_new<B: CredentialBackend + 'static>(
         backend: B,
         pending: PendingAuthRegistry,
@@ -450,18 +436,7 @@ impl OAuthFlow {
         Self::try_from_backend(Arc::new(backend), pending, public_base_url)
     }
 
-    /// Fail-fast wrapper over [`Self::try_from_backend`]; see [`Self::new`].
-    pub fn from_backend(
-        backend: Arc<dyn CredentialBackend>,
-        pending: PendingAuthRegistry,
-        public_base_url: Option<String>,
-    ) -> Self {
-        Self::try_from_backend(backend, pending, public_base_url).unwrap_or_else(|e| {
-            panic!("SEC-01 guarded OAuth client must build; refusing to start without the SSRF guard: {e}")
-        })
-    }
-
-    /// Fallible [`Self::from_backend`].
+    /// Fallible backend-sharing constructor.
     pub fn try_from_backend(
         backend: Arc<dyn CredentialBackend>,
         pending: PendingAuthRegistry,
@@ -470,20 +445,7 @@ impl OAuthFlow {
         Self::try_with_allowlist(backend, pending, public_base_url, Vec::new())
     }
 
-    /// Fail-fast wrapper over [`Self::try_with_allowlist`]; see [`Self::new`].
-    pub fn with_allowlist(
-        backend: Arc<dyn CredentialBackend>,
-        pending: PendingAuthRegistry,
-        public_base_url: Option<String>,
-        allow_cidrs: Vec<(std::net::IpAddr, u8)>,
-    ) -> Self {
-        Self::try_with_allowlist(backend, pending, public_base_url, allow_cidrs)
-            .unwrap_or_else(|e| {
-                panic!("SEC-01 guarded OAuth client must build; refusing to start without the SSRF guard: {e}")
-            })
-    }
-
-    /// [`Self::from_backend`] with the SEC-01 connect-time SSRF allowlist
+    /// [`Self::try_from_backend`] with the SEC-01 connect-time SSRF allowlist
     /// applied to the discovery/token client. Fallible: this client POSTs
     /// client_secret to discovery-derived token endpoints, so it must
     /// never silently drop the CIDR resolver — a double build failure
@@ -883,7 +845,21 @@ pub(crate) fn map_auth_error(e: AuthError) -> UpstreamError {
 
 #[cfg(test)]
 mod prune_tests {
+    use crate::fixture::test_support;
+
     use super::*;
+
+    /// Boot-wiring pin for the fallible constructors: `try_new`
+    /// must succeed on a healthy TLS stack (the `Err` arm is the
+    /// double-failure seam pinned in `connect::guarded_client_tests`;
+    /// a mutant that fell back to an unguarded client or panicked
+    /// here would break the resolver discriminator below).
+    #[tokio::test]
+    async fn try_new_builds_guarded_client() {
+        let flow = OAuthFlow::try_new(InMemoryBackend::default(), PendingAuthRegistry::new(), None)
+            .expect("try_new must build on a healthy TLS stack");
+        assert!(flow.allow_cidrs().is_empty());
+    }
 
     // /ship test gap: expired pending entries must be pruned (and a
     // pruned entry can never complete a flow).
@@ -977,7 +953,7 @@ mod prune_tests {
     /// never masquerade as `AuthRequired`.
     #[tokio::test]
     async fn get_valid_token_ct_cancelled_maps_to_unavailable() {
-        let flow = OAuthFlow::from_backend(
+        let flow = test_support::oauth_flow_from_backend(
             Arc::new(InMemoryBackend::default()),
             PendingAuthRegistry::new(),
             None,
@@ -1021,8 +997,11 @@ mod prune_tests {
                 Ok(())
             }
         }
-        let flow =
-            OAuthFlow::from_backend(Arc::new(HangingBackend), PendingAuthRegistry::new(), None);
+        let flow = test_support::oauth_flow_from_backend(
+            Arc::new(HangingBackend),
+            PendingAuthRegistry::new(),
+            None,
+        );
         let ct = tokio_util::sync::CancellationToken::new();
         let canceller = ct.clone();
         tokio::spawn(async move {
@@ -1053,7 +1032,7 @@ mod prune_tests {
     /// retries with backoff instead of parking in NeedsReauth.
     #[tokio::test]
     async fn refresh_ct_cancelled_maps_to_unavailable() {
-        let flow = OAuthFlow::from_backend(
+        let flow = test_support::oauth_flow_from_backend(
             Arc::new(InMemoryBackend::default()),
             PendingAuthRegistry::new(),
             None,

@@ -154,7 +154,12 @@ impl Config {
                 cfg.trusted_hosts = parse_trusted_hosts(list);
             }
             cfg.stdio_runtimes_enabled = file.stdio_runtimes_enabled.unwrap_or(true);
-            cfg.stdio_runtime_dir = file.stdio_runtime_dir.clone();
+            // Trim like the env seam below: a kept-padded path
+            // would silently resolve under a wrong directory.
+            cfg.stdio_runtime_dir = file
+                .stdio_runtime_dir
+                .clone()
+                .map(|d| PathBuf::from(d.to_string_lossy().trim().to_string()));
             if let Some(dir) = &cfg.stdio_runtime_dir
                 && dir.to_str().is_some_and(|s| s.trim().is_empty())
             {
@@ -442,6 +447,18 @@ mod tests {
         assert!(
             Config::from_parts(Some(&path), &[]).is_err(),
             "file empty runtime dir rejected like env empty"
+        );
+        // Padded valid value from file: trimmed like the env seam.
+        // Storing the padded form would resolve under a wrong
+        // directory — removing `.trim()` turns this red.
+        std::fs::write(&path, "stdio_runtime_dir = \"  /srv/rt-file  \"\n").unwrap();
+        assert_eq!(
+            Config::from_parts(Some(&path), &[])
+                .unwrap()
+                .stdio_runtime_dir
+                .as_deref(),
+            Some(std::path::Path::new("/srv/rt-file")),
+            "padded file runtime dir must be stored trimmed"
         );
         std::fs::write(&path, "stdio_fetch_timeout_secs = 3601\n").unwrap();
         assert!(

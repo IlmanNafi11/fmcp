@@ -246,6 +246,7 @@ impl AppStateBuilder {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     async fn store(dir: &tempfile::TempDir) -> Store {
@@ -385,13 +386,17 @@ mod tests {
             .unwrap(),
         );
         let repo = fmcp_store::McpServersRepo::new(store.pool().clone(), crypto.clone());
-        let oauth = Arc::new(fmcp_mcp::auth::OAuthFlow::with_allowlist(
+        let oauth = Arc::new(fmcp_mcp::fixture::test_support::oauth_flow_with_allowlist(
             Arc::new(fmcp_mcp::auth::InMemoryBackend::default()),
             fmcp_mcp::auth::PendingAuthRegistry::new(),
             None,
             Vec::new(),
         ));
-        let injected = Arc::new(UpstreamManager::new(repo, crypto.clone(), oauth));
+        let injected = Arc::new(fmcp_mcp::fixture::test_support::upstream_manager(
+            repo,
+            crypto.clone(),
+            oauth,
+        ));
         let state = AppStateBuilder::new()
             .store(store)
             .crypto(crypto)

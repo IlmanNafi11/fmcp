@@ -716,15 +716,20 @@ async fn connector_fails_when_upstream_redirects() {
     ct.cancel();
 }
 
-/// Managed spawn path end-to-end: a digest-verified cache seeded with
-/// the echo fixture as the `python` launcher (a uv-catalog launcher
-/// absent from typical host PATHs, so the Managed branch — not the
-/// host hit — resolves) must connect through `connect_wrapped`'s
-/// Managed branch (per-server home creation, env wiring, actual
-/// spawn) and answer tool calls. No network: the cache-hit resolve
-/// path never fetches. The host-arch catalog digest stands in for
-/// the marker (the fixture binary is not the real uv release, but
-/// the marker contract — 64-hex digest — is what the resolver checks).
+/// Managed spawn path end-to-end: a digest-verified cache seeded
+/// with the echo fixture behind current python shims (a uv-catalog
+/// launcher absent from typical host PATHs, so the Managed branch —
+/// not the host hit — resolves) must connect through
+/// `connect_wrapped`'s Managed branch (per-server home creation,
+/// env wiring, actual spawn) and answer tool calls. No network:
+/// the cache-hit resolve path never fetches. The host-arch catalog
+/// digest stands in for the marker (the fixture binary is not the
+/// real uv release, but the marker contract — 64-hex digest — is
+/// what the resolver checks). The shims are the exact pinned body
+/// shape with the fixture binary substituted for `uv`: the
+/// post-ensure shim-currency recheck (F1) rightly refuses a cache
+/// whose `python` is an arbitrary binary, so the test models a
+/// real refreshed cache instead.
 #[tokio::test]
 async fn managed_stdio_spawn_connects_and_calls_echo() {
     use fmcp_mcp::connect::runtime::{RuntimeService, catalog, host_arch, host_libc};
@@ -760,15 +765,30 @@ async fn managed_stdio_spawn_connects_and_calls_echo() {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
     }
-    std::fs::copy(&echo_bin, install.join("bin").join("python")).unwrap();
-    #[cfg(unix)]
+    // Real refreshed cache shape: `bin/uv` stands in for the real
+    // uv binary (a wrapper that discards `run … python3` and execs
+    // the echo fixture as the MCP server), and `python`/`python3`
+    // carry the EXACT pinned shim body. The currency gate compares
+    // byte-for-byte, so anything less would (rightly) be refused
+    // into the ensure backfill / post-ensure recheck.
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(
-            install.join("bin").join("python"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
+        let uv_body = format!("#!/bin/sh\nshift 4\nexec {echo_bin} \"$@\"\n");
+        std::fs::write(install.join("bin").join("uv"), uv_body).unwrap();
+        const PINNED_SHIM: &str = "#!/bin/sh\nexec env UV_PYTHON_DOWNLOADS=never UV_NO_MANAGED_PYTHON=1 \"$(dirname \"$0\")/uv\" run --no-project --no-managed-python python3 \"$@\"\n";
+        for name in ["python", "python3"] {
+            std::fs::write(install.join("bin").join(name), PINNED_SHIM).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for name in ["uv", "python", "python3"] {
+                std::fs::set_permissions(
+                    install.join("bin").join(name),
+                    std::fs::Permissions::from_mode(0o755),
+                )
+                .unwrap();
+            }
+        }
     }
     std::fs::write(install.join(".ok"), format!("{digest}\n")).unwrap();
     #[cfg(unix)]

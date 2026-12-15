@@ -3,6 +3,10 @@
 //! The download client is deliberately separate from the SEC-01 guarded
 //! builder (spec D9): release redirects must be allowed, but only to the
 //! catalog entry's host allowlist. SHA-256 verification is the second line.
+//! DNS answers are additionally vetted by [`GlobalOnlyResolver`]: a
+//! catalog host rebinding to a non-global address (cloud metadata,
+//! RFC1918, …) is refused at connect time instead of relying on the
+//! TLS hostname check alone (F2 defense-in-depth).
 
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
@@ -113,9 +117,67 @@ impl HttpFetcher {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
+            .dns_resolver(std::sync::Arc::new(GlobalOnlyResolver))
             .build()
             .map_err(|e| format!("runtime download client: {e}"))?;
         Ok(Self { client })
+    }
+}
+
+/// Connect-time DNS vetting for catalog downloads: every resolved
+/// candidate must be a global address (loopback allowed only in
+/// `#[cfg(test)]` fixtures, mirroring `scheme_allowed`). A catalog
+/// host whose DNS rebinds to a private/metadata address is refused
+/// before any dial, so integrity does not rest on TLS+hash alone.
+#[derive(Debug, Clone)]
+struct GlobalOnlyResolver;
+
+impl GlobalOnlyResolver {
+    fn allows(&self, ip: std::net::IpAddr) -> bool {
+        #[cfg(test)]
+        if ip.is_loopback() {
+            return true;
+        }
+        fmcp_core::net::is_global_ip(ip)
+    }
+
+    /// Keep only permitted candidates; extracted for unit testing
+    /// without a live DNS server.
+    fn filter_allowed(&self, addrs: Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAddr> {
+        addrs.into_iter().filter(|a| self.allows(a.ip())).collect()
+    }
+}
+
+impl reqwest::dns::Resolve for GlobalOnlyResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let resolver = self.clone();
+        Box::pin(async move {
+            let host = name.as_str().to_owned();
+            let addrs: Vec<std::net::SocketAddr> =
+                match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+                    Ok(ip) => vec![std::net::SocketAddr::new(ip, 0)],
+                    Err(_) => tokio::net::lookup_host((host.as_str(), 0))
+                        .await
+                        .map_err(|e| {
+                            Box::<dyn std::error::Error + Send + Sync>::from(format!(
+                                "dns lookup failed: {e}"
+                            ))
+                        })?
+                        .collect(),
+                };
+            if addrs.is_empty() {
+                return Err(Box::<dyn std::error::Error + Send + Sync>::from(format!(
+                    "dns: no addresses for {host}"
+                )));
+            }
+            let addrs = resolver.filter_allowed(addrs);
+            if addrs.is_empty() {
+                return Err(Box::<dyn std::error::Error + Send + Sync>::from(format!(
+                    "ssrf guard: {host} resolves only to non-global addresses"
+                )));
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
     }
 }
 
@@ -2377,8 +2439,8 @@ mod tests {
             .expect_err("entry-count cap must refuse");
         assert!(err.contains("entry cap"), "{err}");
         assert!(
-            !dir.path().join("f0").exists(),
-            "pass-1 refusal writes nothing"
+            !dir.path().join("pkg").exists(),
+            "pass-1 refusal writes nothing (entries live under pkg/)"
         );
     }
 
@@ -2412,9 +2474,33 @@ mod tests {
             .expect_err("entry-count cap must refuse");
         assert!(err.contains("entry cap"), "{err}");
         assert!(
-            !dir.path().join("f0").exists(),
-            "pass-1 refusal writes nothing"
+            !dir.path().join("pkg").exists(),
+            "pass-1 refusal writes nothing (entries live under pkg/)"
         );
+    }
+
+    #[test]
+    fn global_only_resolver_filters_non_global_candidates() {
+        use std::net::{IpAddr, SocketAddr};
+        let resolver = GlobalOnlyResolver;
+        let mixed: Vec<SocketAddr> = [
+            "93.184.216.34",   // global: kept
+            "10.0.0.5",        // RFC1918: dropped
+            "169.254.169.254", // cloud metadata: dropped
+            "192.168.1.1",     // RFC1918: dropped
+            "198.51.100.7",    // TEST-NET-2 documentation: dropped
+        ]
+        .iter()
+        .map(|s| SocketAddr::new(s.parse::<IpAddr>().unwrap(), 443))
+        .collect();
+        let kept = resolver.filter_allowed(mixed);
+        assert_eq!(kept.len(), 1, "only the global candidate survives");
+        assert_eq!(kept[0].ip().to_string(), "93.184.216.34");
+        // Mixed answer must not be emptied by one bad candidate, and
+        // a resolver with loopback kept only in tests still refuses
+        // private/metadata literals outright.
+        assert!(!resolver.allows("10.0.0.5".parse().unwrap()));
+        assert!(!resolver.allows("169.254.169.254".parse().unwrap()));
     }
 
     #[tokio::test]

@@ -14,8 +14,8 @@ use tower::ServiceExt;
 
 use fmcp_core::config::Config;
 use fmcp_core::crypto::Crypto;
-use fmcp_mcp::auth::{InMemoryBackend, OAuthFlow, PendingAuthRegistry};
-use fmcp_mcp::manager::UpstreamManager;
+use fmcp_mcp::auth::{InMemoryBackend, PendingAuthRegistry};
+use fmcp_mcp::fixture::test_support;
 use fmcp_server::{AppStateBuilder, router};
 use fmcp_store::Store;
 use tokio_util::sync::CancellationToken;
@@ -33,13 +33,13 @@ async fn test_state() -> (tempfile::TempDir, axum::Router) {
         .await
         .unwrap();
 
-    let oauth = Arc::new(OAuthFlow::new(
+    let oauth = Arc::new(test_support::oauth_flow(
         InMemoryBackend::default(),
         PendingAuthRegistry::new(),
         cfg.public_base_url.clone(),
     ));
     let repo = fmcp_store::McpServersRepo::new(store.pool().clone(), crypto.clone());
-    let upstreams = Arc::new(UpstreamManager::new(repo, crypto.clone(), oauth));
+    let upstreams = Arc::new(test_support::upstream_manager(repo, crypto.clone(), oauth));
 
     let state = AppStateBuilder::new()
         .config(Arc::new(cfg))

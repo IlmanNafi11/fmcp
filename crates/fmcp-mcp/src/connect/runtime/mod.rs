@@ -279,6 +279,27 @@ fn split_path_dirs(p: &std::ffi::OsStr) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Cow view of `path_dirs` with empty components removed: an empty
+/// component means cwd to execvp, so a planted binary there must
+/// never shadow the verified managed cache at any seam. When no
+/// component is empty the input slice is borrowed unchanged (no
+/// allocation on the hot path); the owned buffer lives as long as
+/// the returned cow. The single shared implementation keeps probe
+/// and resolve from drifting (the drift class behind the F1 bug).
+fn without_empty_path_components<'a>(path_dirs: &'a [PathBuf]) -> std::borrow::Cow<'a, [PathBuf]> {
+    if path_dirs.iter().any(|d| d.as_os_str().is_empty()) {
+        std::borrow::Cow::Owned(
+            path_dirs
+                .iter()
+                .filter(|d| !d.as_os_str().is_empty())
+                .cloned()
+                .collect(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(path_dirs)
+    }
+}
+
 fn path_dirs() -> Vec<PathBuf> {
     std::env::var_os("PATH")
         .map(|p| split_path_dirs(&p))
@@ -1223,12 +1244,24 @@ impl RuntimeService {
         }
         if backfill {
             let install_c = install.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Err(e) = write_python_shims(rt, &install_c) {
-                    tracing::warn!(runtime = %rt.id, error = %e, "python shim backfill failed on cache hit");
+            let outcome = tokio::task::spawn_blocking(move || backfill_cache(rt, &install_c)).await;
+            // A failed backfill must FAIL the cache hit (Permanent),
+            // never fall through returning a tree whose pre-upgrade
+            // python shims still reach spawn (F1): the caller parks
+            // Config instead of executing a downloads-enabled shim.
+            match outcome {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    return Err(InstallError::permanent(format!(
+                        "runtime cache backfill failed: {e}"
+                    )));
                 }
-            })
-            .await;
+                Err(join_err) => {
+                    return Err(InstallError::permanent(format!(
+                        "runtime cache backfill task failed: {join_err}"
+                    )));
+                }
+            }
         }
         Ok(install)
     }
@@ -1806,21 +1839,10 @@ impl RuntimeService {
     /// Probe against an explicit `PATH` search list (tests avoid mutating
     /// the process environment; production passes [`path_dirs`]).
     fn check_command_in(&self, command: &str, path_dirs: &[PathBuf]) -> CommandStatus {
-        // Seam defense: an empty component means cwd to execvp, so a
-        // planted binary in the process cwd could win over the
-        // verified managed cache. `path_dirs()` already filters,
-        // but public seams accept arbitrary lists — filter here too.
-        let owned_path_dirs;
-        let path_dirs: &[PathBuf] = if path_dirs.iter().any(|d| d.as_os_str().is_empty()) {
-            owned_path_dirs = path_dirs
-                .iter()
-                .filter(|d| !d.as_os_str().is_empty())
-                .cloned()
-                .collect::<Vec<_>>();
-            &owned_path_dirs
-        } else {
-            path_dirs
-        };
+        // Seam defense: `path_dirs()` already filters empty
+        // components, but public seams accept arbitrary lists.
+        let filtered_dirs = without_empty_path_components(path_dirs);
+        let path_dirs: &[PathBuf] = &filtered_dirs;
         let missing = |detail: String| CommandStatus {
             status: CommandAvailability::Missing,
             detail,
@@ -1992,19 +2014,9 @@ impl RuntimeService {
     ) -> Result<ResolvedCommand, crate::error::UpstreamError> {
         use crate::error::UpstreamError;
         let config = |detail: String| UpstreamError::Config(detail);
-        // Same empty-component seam defense as the probe: never let
-        // a cwd entry shadow the verified managed cache.
-        let owned_path_dirs;
-        let path_dirs: &[PathBuf] = if path_dirs.iter().any(|d| d.as_os_str().is_empty()) {
-            owned_path_dirs = path_dirs
-                .iter()
-                .filter(|d| !d.as_os_str().is_empty())
-                .cloned()
-                .collect::<Vec<_>>();
-            &owned_path_dirs
-        } else {
-            path_dirs
-        };
+        // Same empty-component seam defense as the probe.
+        let filtered_dirs = without_empty_path_components(path_dirs);
+        let path_dirs: &[PathBuf] = &filtered_dirs;
 
         if command.contains('/') {
             let p = PathBuf::from(command);
@@ -2099,6 +2111,20 @@ impl RuntimeService {
         if !is_executable_file(&program) {
             return Err(config(format!(
                 "command '{command}' not provided by managed {} {}",
+                rt.id, rt.version
+            )));
+        }
+        // F1 defense-in-depth: `ensure` may have returned a
+        // contended cache hit that skipped backfill while a peer
+        // held the install lock mid-rewrite. Never spawn a stale
+        // shim on that path either — Unavailable (retry once the
+        // peer's backfill lands) rather than Config, since the
+        // refusal is transient contention, not a broken cache.
+        // Attempted backfills that fail propagate as Permanent
+        // from `cache_hit` and surface as Config above.
+        if (command == "python" || command == "python3") && !python_shims_current(&install) {
+            return Err(unavailable(format!(
+                "command '{command}' not on PATH; managed {} {} python shims are stale and awaiting refresh",
                 rt.id, rt.version
             )));
         }
@@ -2198,6 +2224,36 @@ fn sync_tree(dir: &Path) {
     }
 }
 
+/// Cache-hit backfill: refresh incomplete layout pieces a
+/// pre-upgrade cache is missing — uv python shims and bun's
+/// synthesized `bunx` — without a refetch. `Err` is fatal to the
+/// cache hit (`cache_hit` propagates): a tree whose backfill
+/// failed must never reach spawn (F1).
+fn backfill_cache(rt: &ManagedRuntime, install: &Path) -> Result<(), String> {
+    write_python_shims(rt, install)?;
+    backfill_bunx(rt, install)
+}
+
+/// Synthesize `bin/bunx` (a copy of `bin/bun`) when a pre-upgrade
+/// Bun cache lacks it. Mirrors the fresh-install synthesis in
+/// `normalize_layout`; no-op for other runtimes, a missing `bun`,
+/// or an already-present `bunx`.
+fn backfill_bunx(rt: &ManagedRuntime, install: &Path) -> Result<(), String> {
+    if rt.id != "bun" {
+        return Ok(());
+    }
+    let bin = install.join("bin");
+    let bun_bin = bin.join("bun");
+    let bunx = bin.join("bunx");
+    if !bun_bin.is_file() || bunx.exists() {
+        return Ok(());
+    }
+    std::fs::copy(&bun_bin, &bunx).map_err(|e| format!("synthesize bunx: {e}"))?;
+    #[cfg(unix)]
+    set_exec_0755(&bunx)?;
+    Ok(())
+}
+
 /// uv ships `uv`/`uvx` but no `python3`/`python` binary. Write the
 /// spike-validated shims (spec Q2) next to `uv` so `command=python3`
 /// resolves through the managed cache exactly like `uvx` does. No-op
@@ -2238,14 +2294,24 @@ fn write_python_shims(rt: &ManagedRuntime, install: &Path) -> Result<(), String>
                 shim.display()
             ));
         }
-        if std::fs::symlink_metadata(&shim).is_ok_and(|md| md.file_type().is_symlink()) {
-            std::fs::remove_file(&shim)
-                .map_err(|e| format!("remove stale shim {}: {e}", shim.display()))?;
-        }
-        std::fs::write(&shim, PYTHON_SHIM_BODY)
-            .map_err(|e| format!("write {} shim: {e}", shim.display()))?;
+        // Atomic replace: write a sibling temp file and rename over
+        // the shim, so a concurrent probe (`read_to_string`) or
+        // spawn never observes a truncate-torn half-written body
+        // (F4). `rename` also replaces a stale symlink itself
+        // instead of following it to an outside target.
+        let tmp = bin.join(format!("{name}.tmp-{}", std::process::id()));
+        let cleanup = |e: String| {
+            let _ = std::fs::remove_file(&tmp);
+            e
+        };
+        std::fs::write(&tmp, PYTHON_SHIM_BODY)
+            .map_err(|e| cleanup(format!("write {} shim: {e}", shim.display())))?;
         #[cfg(unix)]
-        set_exec_0755(&shim)?;
+        if let Err(e) = set_exec_0755(&tmp) {
+            return Err(cleanup(e));
+        }
+        std::fs::rename(&tmp, &shim)
+            .map_err(|e| cleanup(format!("install {} shim: {e}", shim.display())))?;
     }
     Ok(())
 }
@@ -2260,6 +2326,10 @@ const PYTHON_SHIM_BODY: &str = "#!/bin/sh\nexec env UV_PYTHON_DOWNLOADS=never UV
 /// gates on this: a pre-upgrade cache must be refreshed through the
 /// locked ensure backfill before any shim reaches spawn — returning
 /// Managed for a stale shim would let uv fetch an unpinned CPython.
+/// The gate deliberately applies to every uv launcher (`uv`/`uvx`
+/// included), not only `python*`: scoping it per-command would let
+/// probe and resolve disagree across launchers sharing one cache,
+/// and a stale cache parks as a refresh instead of a partial spawn.
 fn python_shims_current(install: &Path) -> bool {
     let bin = install.join("bin");
     std::fs::read_to_string(bin.join("python3")).is_ok_and(|c| c == PYTHON_SHIM_BODY)
@@ -3194,14 +3264,124 @@ mod tests {
             other => panic!("expected Managed, got {other:?}"),
         };
         let shim = std::fs::read_to_string(&program).unwrap();
-        assert!(
-            shim.contains("UV_PYTHON_DOWNLOADS=never"),
-            "exec path must never spawn a stale pre-upgrade shim: {shim}"
+        assert_eq!(
+            shim, PYTHON_SHIM_BODY,
+            "exec path must spawn the exact pinned shim body, never a stale one"
         );
         assert_eq!(
             fetcher.calls.load(std::sync::atomic::Ordering::SeqCst),
             1,
             "backfill must not refetch a digest-verified cache"
+        );
+    }
+
+    /// F1 regression (ship round 3): when the locked shim backfill
+    /// itself fails (cache on a read-only pre-seeded volume:
+    /// `bin/` is `0o555`, passes the trust gate but refuses the
+    /// rewrite), resolve must NEVER return `Managed` for a stale
+    /// downloads-enabled shim — it must fail closed as Config.
+    /// Also pins the single-shim predicate: only `python` is stale
+    /// (`python3` stays current) — an `||`/python3-only check in
+    /// `python_shims_current` would let this spawn the stale
+    /// `python`.
+    #[tokio::test]
+    async fn resolve_refuses_when_shim_backfill_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = tiny_uv_tar_gz();
+        let fetcher = std::sync::Arc::new(CountingFetcher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            body: body.clone(),
+        });
+        let svc = service_in(dir.path(), true, Arch::X86_64, Libc::Musl).with_fetcher(fetcher);
+        svc.set_expected_sha256_for_test(digest_hex(&body));
+        let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
+        let install = svc
+            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .await
+            .unwrap();
+        const STALE_SHIM: &str =
+            "#!/bin/sh\nexec \"$(dirname \"$0\")/uv\" run --no-project python3 \"$@\"\n";
+        let python = install.join("bin").join("python");
+        std::fs::write(&python, STALE_SHIM).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Read-only volume: the trust gate accepts 0555 (no
+        // group/other write bits) but the backfill rename fails.
+        let bin = install.join("bin");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        let err = svc.resolve_command_in("python", &[]).await.unwrap_err();
+        // Restore writability before asserting/teardown.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755));
+        }
+        assert_eq!(
+            err.client_code(),
+            "upstream_config_error",
+            "failed backfill must fail closed, never spawn stale shim: {err:?}"
+        );
+        // The stale body must be untouched on disk (no silent spawn path).
+        assert_eq!(std::fs::read_to_string(&python).unwrap(), STALE_SHIM);
+    }
+
+    /// Downloads-disabled twin of the stale-shim pins: a stale
+    /// pre-upgrade cache must still be backfilled (locked cache
+    /// hit, exact pinned body, no fetch) when fetching is off —
+    /// the disabled ensure path adopts the cache only through the
+    /// same `cache_hit(backfill=true)`.
+    #[tokio::test]
+    async fn resolve_backfills_stale_shims_with_downloads_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = tiny_uv_tar_gz();
+        let svc_on = service_in(dir.path(), true, Arch::X86_64, Libc::Musl).with_fetcher(
+            std::sync::Arc::new(CountingFetcher {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                body: body.clone(),
+            }),
+        );
+        svc_on.set_expected_sha256_for_test(digest_hex(&body));
+        let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
+        let install = svc_on
+            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .await
+            .unwrap();
+        const STALE_SHIM: &str =
+            "#!/bin/sh\nexec \"$(dirname \"$0\")/uv\" run --no-project python3 \"$@\"\n";
+        for name in ["python3", "python"] {
+            let shim = install.join("bin").join(name);
+            std::fs::write(&shim, STALE_SHIM).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        // Same root, downloads disabled: no fetcher may be consulted.
+        // The digest override must be re-seeded (per-service map)
+        // or the cache does not read as installed at all.
+        let svc = service_in(dir.path(), false, Arch::X86_64, Libc::Musl);
+        svc.set_expected_sha256_for_test(digest_hex(&body));
+        let resolved = svc.resolve_command_in("python3", &[]).await.unwrap();
+        let program = match &resolved {
+            ResolvedCommand::Managed { program, .. } => program.clone(),
+            other => panic!("expected Managed, got {other:?}"),
+        };
+        assert_eq!(
+            std::fs::read_to_string(&program).unwrap(),
+            PYTHON_SHIM_BODY,
+            "disabled-downloads backfill must write the exact pinned body"
+        );
+        assert_eq!(
+            std::fs::read_to_string(install.join("bin").join("python")).unwrap(),
+            PYTHON_SHIM_BODY
         );
     }
 
@@ -3880,6 +4060,61 @@ mod tests {
         );
     }
 
+    /// Pre-upgrade Bun cache (valid digest, `bun` present, `bunx`
+    /// missing because the synthesis did not exist yet): the locked
+    /// cache-hit backfill must synthesize `bunx` without a refetch,
+    /// so `command=bunx` adopts instead of parking Config forever.
+    #[tokio::test]
+    async fn cache_hit_backfills_missing_bunx() {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default().unix_permissions(0o755);
+            zip.start_file("bun-linux-x64-musl/bun", opts).unwrap();
+            std::io::Write::write_all(&mut zip, b"bun").unwrap();
+            zip.finish().unwrap();
+        }
+        let body = buf.into_inner();
+        let dir = tempfile::tempdir().unwrap();
+        let fetcher = std::sync::Arc::new(CountingFetcher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            body: body.clone(),
+        });
+        let svc =
+            service_in(dir.path(), true, Arch::X86_64, Libc::Musl).with_fetcher(fetcher.clone());
+        svc.set_expected_sha256_for_test(digest_hex(&body));
+        let rt = catalog().iter().find(|r| r.id == "bun").unwrap();
+        let install = svc
+            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .await
+            .unwrap();
+        // Simulate the pre-upgrade cache: synthesized bunx deleted.
+        let bunx = install.join("bin").join("bunx");
+        std::fs::remove_file(&bunx).unwrap();
+        assert!(!bunx.exists());
+        let resolved = svc
+            .resolve_command_scoped_in("bunx", &[], None, None)
+            .await
+            .unwrap();
+        match &resolved {
+            ResolvedCommand::Managed { program, .. } => {
+                assert!(program.is_file(), "bunx backfilled: {program:?}");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let mode = std::fs::metadata(program).unwrap().permissions().mode();
+                    assert_ne!(mode & 0o111, 0, "bunx must be executable: {mode:o}");
+                }
+            }
+            other => panic!("expected Managed bunx after backfill, got {other:?}"),
+        }
+        assert_eq!(
+            fetcher.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "bunx backfill must not refetch a digest-verified cache"
+        );
+    }
+
     #[tokio::test]
     async fn ensure_runtime_rejects_truncated_archive_and_keeps_prior_install() {
         let mut body = tiny_uv_tar_gz();
@@ -3932,6 +4167,62 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o644, ".ok marker must be cloaked to 0644");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finish_install_without_bin_dir_succeeds_and_tightens() {
+        // Launcher-less archive: `bin/` legitimately absent.
+        // `finish_install` must still succeed (resolve parks Config
+        // later) and the post-swap restrict must tighten install
+        // and ancestors to 0700 — the conditional-`bin/` branch
+        // must not skip the other restrict calls. Mutant: removing
+        // the `if exists` guard panics/errors here; swallowing a
+        // restrict `Err` leaves modes loose and fails below.
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut tar = tar::Builder::new(&mut encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(2);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, "other-bin/notuv", &b"uv"[..])
+                .unwrap();
+            tar.finish().unwrap();
+        }
+        let body = encoder.finish().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        restrict_dir_0700(&root).unwrap();
+        let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
+        // install = <root>/<arch>-<libc>/uv/<version>
+        let install = root
+            .join(format!("{}-{}", Arch::X86_64, Libc::Musl))
+            .join("uv")
+            .join(rt.version);
+        let staging = root.join("staging-test");
+        std::fs::create_dir_all(&staging).unwrap();
+        let pending = PendingInstall {
+            rt,
+            staging,
+            install: install.clone(),
+            expected: "0".repeat(64),
+            format: ArchiveFormat::TarGz,
+            trash_nonce: "testnonce".into(),
+        };
+        finish_install(body, pending, None).expect("launcher-less install must succeed");
+        assert!(!install.join("bin").exists(), "no bin/ synthesized");
+        assert!(install.join(".ok").is_file());
+        for d in [
+            &install,
+            install.parent().unwrap(),
+            install.parent().unwrap().parent().unwrap(),
+        ] {
+            let mode = std::fs::metadata(d).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{} tightened to 0700", d.display());
+        }
     }
 
     #[tokio::test]
@@ -4040,36 +4331,54 @@ mod tests {
     #[tokio::test]
     #[cfg(unix)]
     async fn empty_seam_path_component_never_reaches_cwd() {
+        /// RAII cwd restore: even a panic between set/restore must
+        /// not poison the process cwd for parallel tests.
+        struct CwdGuard(std::path::PathBuf);
+        impl Drop for CwdGuard {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().join("cwdplant");
         write_file(&cwd.join("npx"));
         let planted = cwd.join("npx");
         let prev_cwd = std::env::current_dir().unwrap();
         // SAFETY of the race: tests in this binary that read cwd run
-        // in parallel; restore immediately and keep the window tiny.
-        // The assertions below use relative-join semantics via the
-        // empty component, which resolves against cwd at call time.
+        // in parallel; the guard restores on every exit path
+        // (including panic) and keeps the window tiny. Empty
+        // components resolve against cwd at call time.
         std::env::set_current_dir(&cwd).unwrap();
+        let _guard = CwdGuard(prev_cwd);
         let svc = service_in(dir.path(), false, Arch::X86_64, Libc::Musl);
         let install = seed_valid_node_cache(&svc);
-        let seam_dirs = vec![PathBuf::new()];
-        let probe = svc.check_command_in_dirs("npx", &seam_dirs);
-        let resolved = svc
-            .resolve_command_scoped_in("npx", &seam_dirs, None, None)
-            .await;
-        std::env::set_current_dir(&prev_cwd).unwrap();
-        assert_eq!(
-            probe.status,
-            CommandAvailability::Managed,
-            "empty seam component must not probe cwd binary {}: {}",
-            planted.display(),
-            probe.detail
-        );
-        match resolved.unwrap() {
-            ResolvedCommand::Managed { program, .. } => {
-                assert_eq!(program, install.join("bin").join("npx"));
+        // Mixed lists (empty first AND empty last, around a real
+        // nonexistent dir) must still never reach cwd: ordering
+        // must not resurrect the empty component.
+        let nowhere = dir.path().join("nowhere");
+        for seam_dirs in [
+            vec![PathBuf::new()],
+            vec![PathBuf::new(), nowhere.clone()],
+            vec![nowhere.clone(), PathBuf::new()],
+        ] {
+            let probe = svc.check_command_in_dirs("npx", &seam_dirs);
+            let resolved = svc
+                .resolve_command_scoped_in("npx", &seam_dirs, None, None)
+                .await;
+            assert_eq!(
+                probe.status,
+                CommandAvailability::Managed,
+                "empty seam component {:?} must not probe cwd binary {}: {}",
+                seam_dirs,
+                planted.display(),
+                probe.detail
+            );
+            match resolved.unwrap() {
+                ResolvedCommand::Managed { program, .. } => {
+                    assert_eq!(program, install.join("bin").join("npx"));
+                }
+                other => panic!("managed cache must win over cwd plant, got {other:?}"),
             }
-            other => panic!("managed cache must win over cwd plant, got {other:?}"),
         }
     }
 

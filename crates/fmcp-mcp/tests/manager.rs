@@ -21,6 +21,7 @@ use fmcp_core::crypto::Crypto;
 use fmcp_core::events::{EventLevel, EventSink, NewEvent};
 use fmcp_mcp::auth::{CredentialBackend as _, InMemoryBackend, OAuthFlow, PendingAuthRegistry};
 use fmcp_mcp::connect::RelayClient;
+use fmcp_mcp::fixture::test_support;
 use fmcp_mcp::manager::{Change, ServerRepo, UpstreamManager};
 use fmcp_mcp::types::{
     AuthConfig, AuthMode, McpServerRecord, OAuth2Auth, ServerStatus, StoredCredentials, Transport,
@@ -166,7 +167,7 @@ fn stdio_record(command: &str) -> McpServerRecord {
     rec
 }
 fn oauth() -> Arc<OAuthFlow> {
-    Arc::new(OAuthFlow::new(
+    Arc::new(test_support::oauth_flow(
         InMemoryBackend::default(),
         PendingAuthRegistry::new(),
         None,
@@ -334,7 +335,7 @@ async fn wait_for(timeout: Duration, mut probe: impl FnMut() -> bool) -> bool {
 }
 
 async fn manager_with(rec: McpServerRecord) -> UpstreamManager<MemRepo> {
-    let mgr = UpstreamManager::new(MemRepo::with(rec.clone()), crypto(), oauth());
+    let mgr = test_support::upstream_manager(MemRepo::with(rec.clone()), crypto(), oauth());
     let ct = CancellationToken::new();
     mgr.start_all(ct).await;
     mgr
@@ -349,8 +350,9 @@ async fn health_ping_detects_dead_upstream_without_reconnect_now() {
     let up = ToggleUpstream::start().await;
     // Short ping cadence so the detector fires inside the test budget
     // (production default is `DEFAULT_HEALTH_INTERVAL` = 30 s).
-    let mgr = UpstreamManager::new(MemRepo::with(record(up.url.clone())), crypto(), oauth())
-        .with_health_interval(Duration::from_millis(150));
+    let mgr =
+        test_support::upstream_manager(MemRepo::with(record(up.url.clone())), crypto(), oauth())
+            .with_health_interval(Duration::from_millis(150));
     let ct = CancellationToken::new();
     mgr.start_all(ct).await;
 
@@ -589,7 +591,7 @@ async fn session_is_per_call_and_reused_channel() {
 async fn apply_change_adds_enables_disables_and_removes() {
     let up = ToggleUpstream::start().await;
     let rec = record(up.url.clone());
-    let mgr = UpstreamManager::new(MemRepo::with(rec.clone()), crypto(), oauth());
+    let mgr = test_support::upstream_manager(MemRepo::with(rec.clone()), crypto(), oauth());
     let ct = CancellationToken::new();
     mgr.start_all(ct).await;
 
@@ -696,8 +698,9 @@ impl EventSink for RecordingSink {
 async fn manager_emits_lifecycle_events_to_sink() {
     let up = ToggleUpstream::start().await;
     let sink = RecordingSink::default();
-    let mgr = UpstreamManager::new(MemRepo::with(record(up.url.clone())), crypto(), oauth())
-        .with_event_sink(Arc::new(sink.clone()));
+    let mgr =
+        test_support::upstream_manager(MemRepo::with(record(up.url.clone())), crypto(), oauth())
+            .with_event_sink(Arc::new(sink.clone()));
     let ct = CancellationToken::new();
     mgr.start_all(ct).await;
 
@@ -796,7 +799,7 @@ impl ServerRepo for FailingRepo {
 
 #[tokio::test]
 async fn record_result_propagates_db_error() {
-    let mgr = UpstreamManager::new(FailingRepo, crypto(), oauth());
+    let mgr = test_support::upstream_manager(FailingRepo, crypto(), oauth());
     let err = mgr
         .record_result("srv-1")
         .await
@@ -815,7 +818,8 @@ async fn record_result_propagates_db_error() {
 #[tokio::test]
 async fn concurrent_apply_added_spawns_single_supervisor() {
     let up = ToggleUpstream::start().await;
-    let mgr = UpstreamManager::new(MemRepo::with(record(up.url.clone())), crypto(), oauth());
+    let mgr =
+        test_support::upstream_manager(MemRepo::with(record(up.url.clone())), crypto(), oauth());
     let ct = CancellationToken::new();
     mgr.start_all(ct).await;
 
@@ -874,7 +878,7 @@ impl ServerRepo for SecretsFailRepo {
 
 #[tokio::test]
 async fn failed_secrets_build_leaves_no_orphan_handle() {
-    let mgr = UpstreamManager::new(
+    let mgr = test_support::upstream_manager(
         SecretsFailRepo {
             rec: record("http://127.0.0.1:1/mcp".into()),
         },
@@ -1026,7 +1030,11 @@ async fn oauth_401_retry_overwrites_stale_authorization_header() {
         )
         .await
         .unwrap();
-    let flow = Arc::new(OAuthFlow::new(backend, PendingAuthRegistry::new(), None));
+    let flow = Arc::new(test_support::oauth_flow(
+        backend,
+        PendingAuthRegistry::new(),
+        None,
+    ));
 
     let mut rec = record(format!("{base}/mcp"));
     rec.auth_mode = AuthMode::OAuth2Code;
@@ -1046,7 +1054,7 @@ async fn oauth_401_retry_overwrites_stale_authorization_header() {
         "Authorization".into(),
         "Bearer stale-from-repo-secrets".into(),
     );
-    let mgr = UpstreamManager::new(MemRepo::with(rec), crypto(), flow);
+    let mgr = test_support::upstream_manager(MemRepo::with(rec), crypto(), flow);
 
     let conn = mgr
         .session("inbound-1", "srv-1", RelayClient::new())
@@ -1177,7 +1185,11 @@ async fn oauth_401_connect_refreshes_once_and_retries() {
         )
         .await
         .unwrap();
-    let flow = Arc::new(OAuthFlow::new(backend, PendingAuthRegistry::new(), None));
+    let flow = Arc::new(test_support::oauth_flow(
+        backend,
+        PendingAuthRegistry::new(),
+        None,
+    ));
 
     let mut rec = record(format!("{base}/mcp"));
     rec.auth_mode = AuthMode::OAuth2Code;
@@ -1191,7 +1203,7 @@ async fn oauth_401_connect_refreshes_once_and_retries() {
         }),
         ..Default::default()
     };
-    let mgr = UpstreamManager::new(MemRepo::with(rec), crypto(), flow);
+    let mgr = test_support::upstream_manager(MemRepo::with(rec), crypto(), flow);
 
     let conn = mgr
         .session("inbound-1", "srv-1", RelayClient::new())
@@ -1241,7 +1253,7 @@ async fn slow_event_sink_does_not_freeze_supervisor() {
     };
     let calls = sink.calls.clone();
     let mgr = Arc::new(
-        UpstreamManager::new(MemRepo::with(record(up.url.clone())), crypto(), oauth())
+        test_support::upstream_manager(MemRepo::with(record(up.url.clone())), crypto(), oauth())
             .with_event_sink(Arc::new(sink))
             .with_health_interval(Duration::from_millis(200)),
     );
@@ -1277,7 +1289,8 @@ async fn slow_event_sink_does_not_freeze_supervisor() {
 #[tokio::test]
 async fn root_token_cancel_stops_supervisor_and_reports_failed() {
     let up = ToggleUpstream::start().await;
-    let mgr = UpstreamManager::new(MemRepo::with(record(up.url.clone())), crypto(), oauth());
+    let mgr =
+        test_support::upstream_manager(MemRepo::with(record(up.url.clone())), crypto(), oauth());
     // Production shape: boot spawns under the manager root token (see
     // fmcp-server::boot) and `serve` cancels that root on shutdown.
     mgr.start_all(mgr.root_token()).await;
@@ -1309,7 +1322,7 @@ async fn disable_teardown_reports_disabled_not_frozen() {
     let up = ToggleUpstream::start().await;
     let mut rec = record(up.url.clone());
     let repo = MemRepo::with(rec.clone());
-    let mgr = UpstreamManager::new(repo.clone(), crypto(), oauth());
+    let mgr = test_support::upstream_manager(repo.clone(), crypto(), oauth());
     let ct = CancellationToken::new();
     mgr.start_all(ct).await;
     assert!(
@@ -1380,7 +1393,7 @@ fn logged() -> String {
 #[tokio::test]
 async fn config_failure_parks_as_failed_and_wakes_on_command() {
     let rec = stdio_record("definitely-not-a-binary-xyz-t5");
-    let mgr = UpstreamManager::new(MemRepo::with(rec.clone()), crypto(), oauth());
+    let mgr = test_support::upstream_manager(MemRepo::with(rec.clone()), crypto(), oauth());
     let ct = CancellationToken::new();
     mgr.start_all(ct).await;
     assert!(
@@ -1428,7 +1441,7 @@ async fn parked_server_wakes_to_connected_after_operator_fix() {
     assert!(!bin.exists());
     let mut rec = stdio_record(bin.to_str().unwrap());
     rec.id = "wake-fix".into();
-    let mgr = UpstreamManager::new(MemRepo::with(rec.clone()), crypto(), oauth());
+    let mgr = test_support::upstream_manager(MemRepo::with(rec.clone()), crypto(), oauth());
     let ct = CancellationToken::new();
     mgr.start_all(ct).await;
     assert!(
@@ -1464,7 +1477,7 @@ async fn parked_server_wakes_to_connected_after_operator_fix() {
 #[tokio::test]
 async fn transient_failure_still_backs_off_and_retries() {
     let rec = record("http://127.0.0.1:1/mcp".into());
-    let mgr = UpstreamManager::new(MemRepo::with(rec.clone()), crypto(), oauth());
+    let mgr = test_support::upstream_manager(MemRepo::with(rec.clone()), crypto(), oauth());
     let ct = CancellationToken::new();
     mgr.start_all(ct).await;
     assert!(
@@ -1481,7 +1494,7 @@ async fn transient_failure_still_backs_off_and_retries() {
 async fn config_failure_event_carries_stable_code_only() {
     let sink = RecordingSink::default();
     let rec = stdio_record("definitely-not-a-binary-xyz-t5-event");
-    let mgr = UpstreamManager::new(MemRepo::with(rec.clone()), crypto(), oauth())
+    let mgr = test_support::upstream_manager(MemRepo::with(rec.clone()), crypto(), oauth())
         .with_event_sink(Arc::new(sink.clone()));
     let ct = CancellationToken::new();
     mgr.start_all(ct).await;
@@ -1514,7 +1527,7 @@ async fn config_failure_event_carries_stable_code_only() {
 async fn config_failure_logs_raw_detail_to_tracing() {
     let _ = log_buffer();
     let rec = stdio_record("definitely-not-a-binary-xyz-t5-trace");
-    let mgr = UpstreamManager::new(MemRepo::with(rec.clone()), crypto(), oauth());
+    let mgr = test_support::upstream_manager(MemRepo::with(rec.clone()), crypto(), oauth());
     let ct = CancellationToken::new();
     mgr.start_all(ct).await;
     assert!(
@@ -1531,7 +1544,7 @@ async fn config_failure_logs_raw_detail_to_tracing() {
 async fn transient_failure_logs_raw_detail_to_tracing() {
     let _ = log_buffer();
     let rec = record("http://127.0.0.1:1/mcp".into());
-    let mgr = UpstreamManager::new(MemRepo::with(rec.clone()), crypto(), oauth());
+    let mgr = test_support::upstream_manager(MemRepo::with(rec.clone()), crypto(), oauth());
     let ct = CancellationToken::new();
     mgr.start_all(ct).await;
     assert!(
@@ -1585,8 +1598,8 @@ async fn transient_runtime_fetch_backs_off_instead_of_parking() {
             calls: fetch_calls.clone(),
         }));
     let rec = stdio_record("python");
-    let mgr =
-        UpstreamManager::new(MemRepo::with(rec.clone()), crypto(), oauth()).with_runtime(runtime);
+    let mgr = test_support::upstream_manager(MemRepo::with(rec.clone()), crypto(), oauth())
+        .with_runtime(runtime);
     let ct = CancellationToken::new();
     mgr.start_all(ct).await;
     let backed_off = wait_for(Duration::from_secs(10), || {
@@ -1655,7 +1668,8 @@ async fn probe_timeout_bounds_first_connect_download() {
             started: started.clone(),
             calls: calls.clone(),
         }));
-    let mgr = UpstreamManager::new(MemRepo::with(rec), crypto(), oauth()).with_runtime(runtime);
+    let mgr =
+        test_support::upstream_manager(MemRepo::with(rec), crypto(), oauth()).with_runtime(runtime);
     // Register the waiter BEFORE the probe runs: `notify_waiters`
     // stores no permit, so a `notified()` created after the fetch
     // already fired would wait forever.
@@ -1694,7 +1708,8 @@ async fn probe_happy_path_returns_tool_outcome() {
     // In-process streamable echo upstream: the probe connects, calls
     // echo, closes, and returns the outcome content.
     let up = ToggleUpstream::start().await;
-    let mgr = UpstreamManager::new(MemRepo::with(record(up.url.clone())), crypto(), oauth());
+    let mgr =
+        test_support::upstream_manager(MemRepo::with(record(up.url.clone())), crypto(), oauth());
     let mut args = serde_json::Map::new();
     args.insert("text".into(), serde_json::Value::String("probe-ok".into()));
     let outcome = mgr
@@ -1715,7 +1730,7 @@ async fn probe_happy_path_returns_tool_outcome() {
 async fn probe_disabled_server_is_unavailable() {
     let mut rec = record("http://127.0.0.1:1/mcp".into());
     rec.enabled = false;
-    let mgr = UpstreamManager::new(MemRepo::with(rec), crypto(), oauth());
+    let mgr = test_support::upstream_manager(MemRepo::with(rec), crypto(), oauth());
     let err = mgr
         .call_probe("srv-1", "echo", None)
         .await

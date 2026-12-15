@@ -178,6 +178,62 @@ impl rmcp::ServerHandler for RelayUpstream {
     }
 }
 
+/// Test-only fail-fast constructors for the SEC-01 guarded clients.
+///
+/// Production wiring uses the fallible `try_*` constructors and
+/// surfaces a double TLS-build failure as a config error. Tests
+/// and benches cannot thread a `Result` through every call site,
+/// so the panicking unwrap lives here — behind the
+/// `test-fixtures` feature — instead of on the public API, where
+/// a future production caller could reintroduce a boot panic.
+pub mod test_support {
+    use std::sync::Arc;
+
+    use crate::auth::{CredentialBackend, OAuthFlow, PendingAuthRegistry};
+    use crate::manager::{ServerRepo, UpstreamManager};
+
+    /// [`OAuthFlow::try_new`] unwrap for tests/benches.
+    pub fn oauth_flow<B: CredentialBackend + 'static>(
+        backend: B,
+        pending: PendingAuthRegistry,
+        public_base_url: Option<String>,
+    ) -> OAuthFlow {
+        OAuthFlow::try_new(backend, pending, public_base_url)
+            .unwrap_or_else(|e| panic!("SEC-01 guarded OAuth client must build in tests: {e}"))
+    }
+
+    /// [`OAuthFlow::try_from_backend`] unwrap for tests/benches.
+    pub fn oauth_flow_from_backend(
+        backend: Arc<dyn CredentialBackend>,
+        pending: PendingAuthRegistry,
+        public_base_url: Option<String>,
+    ) -> OAuthFlow {
+        OAuthFlow::try_from_backend(backend, pending, public_base_url)
+            .unwrap_or_else(|e| panic!("SEC-01 guarded OAuth client must build in tests: {e}"))
+    }
+
+    /// [`OAuthFlow::try_with_allowlist`] unwrap for tests/benches.
+    pub fn oauth_flow_with_allowlist(
+        backend: Arc<dyn CredentialBackend>,
+        pending: PendingAuthRegistry,
+        public_base_url: Option<String>,
+        allow_cidrs: Vec<(std::net::IpAddr, u8)>,
+    ) -> OAuthFlow {
+        OAuthFlow::try_with_allowlist(backend, pending, public_base_url, allow_cidrs)
+            .unwrap_or_else(|e| panic!("SEC-01 guarded OAuth client must build in tests: {e}"))
+    }
+
+    /// [`UpstreamManager::try_new`] unwrap for tests/benches.
+    pub fn upstream_manager<R: ServerRepo>(
+        repo: R,
+        crypto: Arc<fmcp_core::crypto::Crypto>,
+        oauth: Arc<OAuthFlow>,
+    ) -> UpstreamManager<R> {
+        UpstreamManager::try_new(repo, crypto, oauth)
+            .unwrap_or_else(|e| panic!("SEC-01 guarded upstream client must build in tests: {e}"))
+    }
+}
+
 /// Bind an in-process Streamable HTTP relay upstream on an ephemeral port.
 pub async fn spawn_relay_http(ct: CancellationToken, prefix: &'static str) -> String {
     let service: StreamableHttpService<RelayUpstream, LocalSessionManager> =

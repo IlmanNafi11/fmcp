@@ -30,10 +30,11 @@ use std::time::Duration;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use fmcp_core::crypto::Crypto;
-use fmcp_mcp::auth::{InMemoryBackend, OAuthFlow, PendingAuthRegistry};
+use fmcp_mcp::auth::{InMemoryBackend, PendingAuthRegistry};
 use fmcp_mcp::connect::{AuthSecrets, Connector, RelayClient};
 use fmcp_mcp::fixture::spawn_echo_http;
-use fmcp_mcp::manager::{ServerRepo, UpstreamManager};
+use fmcp_mcp::fixture::test_support;
+use fmcp_mcp::manager::ServerRepo;
 use fmcp_mcp::types::{AuthConfig, AuthMode, McpServerRecord, Transport};
 use tokio_util::sync::CancellationToken;
 
@@ -138,10 +139,10 @@ fn proxy_overhead(c: &mut Criterion) {
 
     let (url, _server_ct) = spawn_server_own_runtime();
     let rec = record(url);
-    let manager = UpstreamManager::new(
+    let manager = test_support::upstream_manager(
         MemRepo::with(rec.clone()),
         Arc::new(Crypto::from_raw_key([7u8; 32])),
-        Arc::new(OAuthFlow::new(
+        Arc::new(test_support::oauth_flow(
             InMemoryBackend::default(),
             PendingAuthRegistry::new(),
             None,

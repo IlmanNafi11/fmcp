@@ -14,6 +14,7 @@ use axum::{
 use fmcp_core::crypto::Crypto;
 use fmcp_core::error::FmcpError;
 use fmcp_mcp::auth::{CredentialBackend as _, DbCredentialStore, OAuthFlow, PendingAuthRegistry};
+use fmcp_mcp::fixture::test_support;
 use fmcp_mcp::types::{AuthConfig, AuthMode, McpServerRecord, OAuth2Auth, Transport};
 use fmcp_store::{OAuthCredentialRepo, Store, StoredCredentials};
 use oauth2::TokenResponse as _;
@@ -318,7 +319,7 @@ async fn setup(public_base: Option<String>) -> (tempfile::TempDir, OAuthCredenti
         store.pool().clone(),
         Arc::new(Crypto::from_raw_key([9u8; 32])),
     );
-    let flow = OAuthFlow::new(repo.clone(), PendingAuthRegistry::new(), public_base);
+    let flow = test_support::oauth_flow(repo.clone(), PendingAuthRegistry::new(), public_base);
     (dir, repo, flow)
 }
 

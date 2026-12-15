@@ -182,18 +182,10 @@ fn static_client_checked(
 }
 
 impl<R: ServerRepo> UpstreamManager<R> {
-    /// Fail-fast wrapper over [`Self::try_new`]: production boot
-    /// paths use `try_new`/`try_with_upstream_allow_cidrs` and
-    /// propagate the refusal as a config error; this wrapper remains
-    /// for test/bench wiring that cannot thread a `Result`.
-    pub fn new(repo: R, _crypto: Arc<fmcp_core::crypto::Crypto>, oauth: Arc<OAuthFlow>) -> Self {
-        Self::try_new(repo, _crypto, oauth).unwrap_or_else(|e| {
-            panic!("SEC-01 guarded upstream client must build; refusing to start without the SSRF guard: {e}")
-        })
-    }
-
-    /// Fallible [`Self::new`]: `Err` only when the guarded pooled
+    /// Fallible constructor: `Err` only when the guarded pooled
     /// client cannot build even without the platform TLS store.
+    /// There is deliberately no panicking wrapper on this public
+    /// API — tests/benches use `fmcp_mcp::fixture::test_support`.
     pub fn try_new(
         repo: R,
         _crypto: Arc<fmcp_core::crypto::Crypto>,
@@ -280,14 +272,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
         &self.upstream_allow_cidrs
     }
 
-    /// Fail-fast wrapper over [`Self::try_with_upstream_allow_cidrs`].
-    pub fn with_upstream_allow_cidrs(self, allow_cidrs: Vec<(std::net::IpAddr, u8)>) -> Self {
-        self.try_with_upstream_allow_cidrs(allow_cidrs).unwrap_or_else(|e| {
-            panic!("SEC-01 guarded upstream client must build; refusing to start without the SSRF guard: {e}")
-        })
-    }
-
-    /// Fallible [`Self::with_upstream_allow_cidrs`]: on `Err` the
+    /// Fallible allowlist wiring: on `Err` the
     /// manager is consumed and the caller must not proceed —
     /// continuing without the SSRF guard is never an option.
     pub fn try_with_upstream_allow_cidrs(
@@ -1364,7 +1349,32 @@ fn layer1_relay(refresh_tx: &mpsc::Sender<()>) -> RelayClient {
 
 #[cfg(test)]
 mod client_stamp_tests {
+    use crate::fixture::test_support;
+
     use super::*;
+
+    /// Boot-wiring pin: `try_new` + `try_with_upstream_allow_cidrs`
+    /// must succeed on a healthy TLS stack and record the
+    /// allowlist (the `Err` arm is pinned at the
+    /// `client_or_guarded_fallback` seam; a mutant swallowing the
+    /// `Err` into an unguarded client would lose the CIDR wiring
+    /// asserted here).
+    #[test]
+    fn try_new_and_allowlist_wire_cidrs() {
+        use crate::auth::{InMemoryBackend, PendingAuthRegistry};
+        let oauth = std::sync::Arc::new(test_support::oauth_flow(
+            InMemoryBackend::default(),
+            PendingAuthRegistry::new(),
+            None,
+        ));
+        let crypto = std::sync::Arc::new(fmcp_core::crypto::Crypto::from_raw_key([7u8; 32]));
+        let cidrs = vec![("10.0.0.0".parse().unwrap(), 8u8)];
+        let mgr = UpstreamManager::try_new(StubRepo, crypto, oauth)
+            .expect("try_new must build on a healthy TLS stack")
+            .try_with_upstream_allow_cidrs(cidrs.clone())
+            .expect("allowlist wiring must build");
+        assert_eq!(mgr.upstream_allow_cidrs(), cidrs.as_slice());
+    }
     use crate::connect::AuthSecrets;
     use crate::types::{ApiKeyAuth, ApiKeyLocation, AuthConfig, AuthMode, Transport};
     use std::collections::BTreeMap;
@@ -1422,10 +1432,10 @@ mod client_stamp_tests {
     }
 
     fn manager() -> UpstreamManager<StubRepo> {
-        UpstreamManager::new(
+        test_support::upstream_manager(
             StubRepo,
             Arc::new(fmcp_core::crypto::Crypto::from_raw_key([5u8; 32])),
-            Arc::new(crate::auth::OAuthFlow::from_backend(
+            Arc::new(crate::fixture::test_support::oauth_flow_from_backend(
                 Arc::new(crate::auth::InMemoryBackend::default()),
                 crate::auth::PendingAuthRegistry::new(),
                 None,
