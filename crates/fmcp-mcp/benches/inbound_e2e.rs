@@ -62,7 +62,7 @@ use fmcp_core::grants::{
     GrantMode as CoreMode, GrantTarget as CoreTarget, ResolvedGrant, ResolvedVmcpRule,
 };
 use fmcp_mcp::auth::{InMemoryBackend, OAuthFlow, PendingAuthRegistry};
-use fmcp_mcp::fixture::{spawn_echo_http, spawn_echo_n_http};
+use fmcp_mcp::fixture::{spawn_echo_http, spawn_echo_n_http, test_support};
 use fmcp_mcp::inbound::{InboundDeps, InboundHandler, ResolvedScope, streamable_service_reaping};
 use fmcp_mcp::manager::{ServerRepo, UpstreamManager};
 use fmcp_mcp::types::{AuthConfig, AuthMode, McpServerRecord, Transport};
@@ -104,7 +104,7 @@ fn record(id: &str, slug: &str, url: String) -> McpServerRecord {
 }
 
 fn oauth() -> Arc<OAuthFlow> {
-    Arc::new(OAuthFlow::new(
+    Arc::new(test_support::oauth_flow(
         InMemoryBackend::default(),
         PendingAuthRegistry::new(),
         None,
@@ -244,7 +244,7 @@ async fn bench_fixture(scale: Scale) -> BenchFixture {
         }
     }
 
-    let manager = Arc::new(UpstreamManager::new(registry, crypto, oauth()));
+    let manager = Arc::new(test_support::upstream_manager(registry, crypto, oauth()));
     manager.start_all(ct.clone()).await;
     for id in &server_ids {
         wait_for_tools(&manager, id).await;
