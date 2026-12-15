@@ -15,6 +15,13 @@
 #      cache, the same record parks as
 #      failed/upstream_config_error with no retry: asserted via the
 #      view status + curated command_detail.
+#   3. Node symlink shape: a STDIO record with command `npx` against
+#      the REAL Node archive (which ships `bin/npm|npx|corepack` as
+#      symlinks into `lib/node_modules/...`) must reach `managed`
+#      AND stay `managed` after the container restarts on the warm
+#      cache — the regression where fresh installs bricked on the
+#      second connect because the trust gate refused the symlinked
+#      launchers the archive ships.
 #
 # The admin is seeded with the image's own CLI (`fmcp admin create`)
 # against the throwaway data volume, then the server boots on it.
@@ -75,14 +82,16 @@ login() {
     "$BASE/api/login" >/dev/null || fail "login failed"
 }
 
-create_stdio_uvx() {
-  slug="$1"
+create_stdio() {
+  slug="$1"; cmd="$2"
   curl -fsS -b "$COOKIE_JAR" -H 'content-type: application/json' -X POST \
-    -d "{\"slug\":\"$slug\",\"name\":\"Smoke\",\"transport\":\"stdio\",\"command\":\"uvx\",\"args\":[\"--version\"],\"auth_mode\":\"none\",\"enabled\":true}" \
+    -d "{\"slug\":\"$slug\",\"name\":\"Smoke\",\"transport\":\"stdio\",\"command\":\"$cmd\",\"args\":[\"--version\"],\"auth_mode\":\"none\",\"enabled\":true}" \
     "$BASE/api/mcp-servers" >/dev/null || fail "create $slug failed"
   curl -fsS -b "$COOKIE_JAR" "$BASE/api/mcp-servers" \
     | python3 -c "import json,sys; rows=json.load(sys.stdin); print([r['id'] for r in rows if r.get('slug')=='$slug'][0])"
 }
+
+create_stdio_uvx() { create_stdio "$1" uvx; }
 
 # $1 = id, $2 = grep pattern expected in the view JSON, $3 = timeout s
 wait_view_matches() {
@@ -137,5 +146,27 @@ case "$VIEW" in
   *) fail "negative case left the parked state: $VIEW" ;;
 esac
 printf 'negative ok: parked as failed/upstream_config_error\n'
+
+echo "== node symlink: npx first-connect + warm-cache restart =="
+rm -rf "$DATA"; mkdir -p "$DATA"; COOKIE_JAR="$DATA/cookies.txt"
+seed_admin
+run_case
+wait_health
+login
+ID="$(create_stdio smoke-npx npx)"
+# Node is a large download (~30-150 MB by flavor): allow 900 s.
+VIEW="$(wait_view_matches "$ID" '"command_status":"managed"' 900)"
+printf 'node first connect ok: %s\n' "$(printf '%s' "$VIEW" | python3 -c "import json,sys; v=json.load(sys.stdin); print(v['status'], v.get('command_detail',''))")"
+# Restart on the warm cache: the second boot must still report
+# `managed` (the bricked-cache regression parked it Config here).
+docker rm -f fmcp-smoke >/dev/null 2>&1 || true
+run_case
+wait_health
+login
+VIEW="$(wait_view_matches "$ID" '"command_status":"managed"' 300)"
+case "$VIEW" in
+  *upstream_config_error*) fail "npx parked on warm cache after restart (symlink brick regressed)" ;;
+esac
+printf 'node warm-cache restart ok: %s\n' "$(printf '%s' "$VIEW" | python3 -c "import json,sys; v=json.load(sys.stdin); print(v['status'], v.get('command_detail',''))")"
 
 echo "SMOKE OK"

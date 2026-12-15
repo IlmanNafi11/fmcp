@@ -701,15 +701,11 @@ impl<R: ServerRepo> UpstreamManager<R> {
         tool: &str,
         args: Option<serde_json::Map<String, serde_json::Value>>,
     ) -> Result<CallToolOutcome, UpstreamError> {
-        let rec = self.load_record(server_id).await.map_err(upstream_of)?;
-        if !rec.enabled {
-            return Err(UpstreamError::Unavailable("server disabled".into()));
-        }
-        let secrets = self
-            .repo
-            .secrets(&rec)
-            .await
-            .map_err(|e| UpstreamError::Config(e.to_string()))?;
+        // The 450 ms budget covers the WHOLE probe, record loads
+        // included: the clock and the cancellation token start
+        // BEFORE any await, so a wedged DB cannot hang "Test
+        // connection" indefinitely. Load timeouts surface as
+        // Unavailable (back off), never as misleading detail.
         let timeout = Duration::from_millis(450);
         let ct = CancellationToken::new();
         let deadline = tokio::spawn({
@@ -719,7 +715,20 @@ impl<R: ServerRepo> UpstreamManager<R> {
                 ct.cancel();
             }
         });
+        let loads = async {
+            let rec = self.load_record(server_id).await.map_err(upstream_of)?;
+            if !rec.enabled {
+                return Err(UpstreamError::Unavailable("server disabled".into()));
+            }
+            let secrets = self
+                .repo
+                .secrets(&rec)
+                .await
+                .map_err(|e| UpstreamError::Config(e.to_string()))?;
+            Ok((rec, secrets))
+        };
         let probe = async {
+            let (rec, secrets) = loads.await?;
             let conn = connect_with_oauth(ConnectOauthArgs {
                 rec: &rec,
                 secrets: &secrets,
@@ -738,10 +747,21 @@ impl<R: ServerRepo> UpstreamManager<R> {
             outcome
         };
         let result = tokio::time::timeout(timeout, probe).await;
-        deadline.abort();
         match result {
-            Ok(outcome) => outcome,
-            Err(_) => Err(UpstreamError::Unavailable("probe timed out".into())),
+            Ok(outcome) => {
+                deadline.abort();
+                outcome
+            }
+            Err(_) => {
+                // Cancel explicitly BEFORE aborting the deadline
+                // task: aborting first could win the race against
+                // the scheduled `ct.cancel()` and detach the
+                // in-flight spawn/install the token was meant to
+                // tear down.
+                ct.cancel();
+                deadline.abort();
+                Err(UpstreamError::Unavailable("probe timed out".into()))
+            }
         }
     }
 

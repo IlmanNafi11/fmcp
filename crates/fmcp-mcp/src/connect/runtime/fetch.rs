@@ -2399,6 +2399,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn global_only_resolver_live_path() {
+        // The live `Resolve` impl (not just `filter_allowed`): an
+        // IP-literal private/metadata address is refused before any
+        // dial, an IP-literal global address passes, and a name that
+        // fails lookup errors instead of falling through unvetted.
+        // `localhost` resolves via /etc/hosts to loopback, which the
+        // cfg(test) allowance permits — the private-literal arm is
+        // the one that must refuse.
+        use reqwest::dns::Resolve as _;
+        use std::str::FromStr as _;
+        let resolver = GlobalOnlyResolver;
+        let name = |s: &str| reqwest::dns::Name::from_str(s).expect("valid dns name");
+        let private = resolver.resolve(name("169.254.169.254")).await;
+        assert!(private.is_err(), "metadata literal must be refused");
+        let global = resolver.resolve(name("93.184.216.34")).await;
+        let global_addrs: Vec<_> = global.expect("global literal must pass").collect();
+        assert_eq!(global_addrs.len(), 1, "one vetted candidate");
+        let missing = resolver.resolve(name("nonexistent.invalid")).await;
+        assert!(missing.is_err(), "lookup failure must error, not pass");
+    }
+
+    #[tokio::test]
     async fn http_fetcher_refuses_hostless_initial_url() {
         // `https:///x` normalizes to host `x` in the url crate, so the
         // empty-authority shape surfaces as allowlist refusal; a

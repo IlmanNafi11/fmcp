@@ -1703,6 +1703,67 @@ async fn probe_timeout_bounds_first_connect_download() {
     );
 }
 
+/// Repo whose `get` never returns: models a wedged DB behind
+/// `call_probe`'s record load.
+#[derive(Clone)]
+struct BlockingGetRepo {
+    inner: MemRepo,
+}
+
+impl ServerRepo for BlockingGetRepo {
+    async fn get(&self, _id: &str) -> Result<Option<McpServerRecord>, fmcp_core::error::FmcpError> {
+        std::future::pending::<()>().await;
+        unreachable!("pending never yields")
+    }
+
+    async fn enabled(&self) -> Result<Vec<McpServerRecord>, fmcp_core::error::FmcpError> {
+        self.inner.enabled().await
+    }
+
+    async fn secrets(
+        &self,
+        rec: &McpServerRecord,
+    ) -> Result<fmcp_mcp::connect::AuthSecrets, fmcp_core::error::FmcpError> {
+        self.inner.secrets(rec).await
+    }
+}
+
+#[tokio::test]
+async fn probe_deadline_bounds_record_loads() {
+    // The 450 ms budget covers the WHOLE probe: `load_record` and
+    // `secrets()` await before the deadline clock starts in the old
+    // shape, so a wedged DB hung "Test connection" indefinitely
+    // despite the bounded-budget claim. The clock must start before
+    // any await, and a load timeout must surface as Unavailable.
+    let mut rec = stdio_record("uvx");
+    rec.id = "probe-load".into();
+    let mgr = test_support::upstream_manager(
+        BlockingGetRepo {
+            inner: MemRepo::with(rec),
+        },
+        crypto(),
+        oauth(),
+    );
+    let t0 = std::time::Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        mgr.call_probe("probe-load", "echo", None),
+    )
+    .await;
+    let result = result.expect("probe must return at its deadline, not hang on the record load");
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "probe held open {:?} for a wedged record load",
+        t0.elapsed()
+    );
+    let err = result.expect_err("timed-out probe must fail");
+    assert_eq!(
+        err.client_code(),
+        "upstream_unavailable",
+        "load timeout must back off, got {err:?}"
+    );
+}
+
 #[tokio::test]
 async fn probe_happy_path_returns_tool_outcome() {
     // In-process streamable echo upstream: the probe connects, calls

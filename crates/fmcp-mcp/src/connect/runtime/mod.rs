@@ -499,6 +499,16 @@ fn recover_orphaned_swap(install: &Path) {
         sync_dir(parent);
         return;
     }
+    if !install.exists() && trash.len() > 1 {
+        // Ambiguous stranded trees: none can be told apart from a
+        // torn swap, so all are swept — but say so loudly; a good
+        // tree may be among them and the next ensure re-downloads.
+        tracing::warn!(
+            install = %install.display(),
+            trash_count = trash.len(),
+            "multiple orphaned swap trash siblings with no install; sweeping all"
+        );
+    }
     for p in trash {
         let _ = std::fs::remove_dir_all(&p);
     }
@@ -825,6 +835,12 @@ struct PendingInstall {
     expected: String,
     format: ArchiveFormat,
     trash_nonce: String,
+    /// Test seam: force the post-swap restrict step to fail so the
+    /// rollback contract (prior tree restored, error surfaced) is
+    /// pinned without a fault-injecting filesystem. Production
+    /// construction always leaves this `false`.
+    #[cfg(test)]
+    fail_post_swap_restrict: bool,
 }
 
 fn finish_install(
@@ -905,33 +921,61 @@ fn finish_install(
     }
     // The swap-in must be durable before the old tree is dropped.
     sync_dir(&parent);
-    if had_old {
-        let _ = std::fs::remove_dir_all(&trash);
-        sync_dir(&parent);
-    }
     // The parent chain was just created with umask modes (0775 on
     // many hosts) — and the trust gate refuses group/other-writable
     // components on the NEXT cache hit. Tighten every directory we
     // just made (flavor, id, version, bin) to 0700 so our own
     // install always passes the gate it must survive. A failed
     // chmod FAILS the install (Permanent): swallowing it would park
-    // our own tree permanently on the next cache hit.
-    let restrict = |dir: &Path| {
-        restrict_dir_0700(dir).map_err(|e| InstallError::permanent(format!("{e} (post-swap)")))
-    };
-    restrict(&pending.install)?;
-    // `bin/` may legitimately be absent (an archive without
-    // launchers installs fine and parks Config at resolve); only
-    // tighten directories that exist. A present-but-unrestrictable
-    // dir still fails the install above.
-    if pending.install.join("bin").exists() {
-        restrict(&pending.install.join("bin"))?;
-    }
-    if let Some(id_dir) = pending.install.parent() {
-        restrict(id_dir)?;
-        if let Some(flavor_dir) = id_dir.parent() {
-            restrict(flavor_dir)?;
+    // our own tree permanently on the next cache hit. The prior
+    // tree is NOT dropped until restrict succeeds: on failure the
+    // new tree is renamed aside and the prior tree restored, so a
+    // post-swap IO error can never strand a good prior install.
+    let restrict_result = (|| -> Result<(), InstallError> {
+        let restrict = |dir: &Path| {
+            restrict_dir_0700(dir).map_err(|e| InstallError::permanent(format!("{e} (post-swap)")))
+        };
+        #[cfg(test)]
+        if pending.fail_post_swap_restrict {
+            return Err(InstallError::permanent(
+                "forced post-swap restrict failure (test seam)",
+            ));
         }
+        restrict(&pending.install)?;
+        // `bin/` may legitimately be absent (an archive without
+        // launchers installs fine and parks Config at resolve); only
+        // tighten directories that exist. A present-but-unrestrictable
+        // dir still fails the install above.
+        if pending.install.join("bin").exists() {
+            restrict(&pending.install.join("bin"))?;
+        }
+        if let Some(id_dir) = pending.install.parent() {
+            restrict(id_dir)?;
+            if let Some(flavor_dir) = id_dir.parent() {
+                restrict(flavor_dir)?;
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = restrict_result {
+        // Roll back: park the unverifiable new tree under a fresh
+        // trash name, restore the prior tree (if any), and drop the
+        // new tree. Best-effort renames: if restoring the prior
+        // fails, `recover_orphaned_swap` adopts the lone trash
+        // sibling on the next locked ensure.
+        let new_trash = trash_path_for(&pending.install, &format!("{}-rb", pending.trash_nonce));
+        let _ = std::fs::rename(&pending.install, &new_trash);
+        if had_old {
+            let _ = std::fs::rename(&trash, &pending.install);
+            sync_dir(&parent);
+        }
+        let _ = std::fs::remove_dir_all(&new_trash);
+        sync_dir(&parent);
+        return Err(e);
+    }
+    if had_old {
+        let _ = std::fs::remove_dir_all(&trash);
+        sync_dir(&parent);
     }
     Ok(byte_len)
 }
@@ -1232,15 +1276,14 @@ impl RuntimeService {
         install: PathBuf,
         backfill: bool,
     ) -> Result<PathBuf, InstallError> {
+        // Directory chain + `.ok` gate FIRST: an untrusted tree is
+        // refused before any backfill write touches it. The
+        // per-launcher file gate runs AFTER backfill so a healable
+        // in-tree symlink launcher (upstream Node shape, installed
+        // before materialization existed) is copied plain under the
+        // lock and then validated — never spawned as a link.
         if let RootTrust::Refused(reason) = self.chain_trust_verdict(rt, arch, libc, None) {
             return Err(InstallError::permanent(reason));
-        }
-        for launcher in rt.launchers {
-            if let RootTrust::Refused(reason) =
-                self.chain_trust_verdict(rt, arch, libc, Some(launcher))
-            {
-                return Err(InstallError::permanent(reason));
-            }
         }
         if backfill {
             let install_c = install.clone();
@@ -1261,6 +1304,16 @@ impl RuntimeService {
                         "runtime cache backfill task failed: {join_err}"
                     )));
                 }
+            }
+        }
+        // Per-launcher file gate AFTER backfill: a materialized
+        // launcher is validated as a plain file; an unhealable
+        // (out-of-tree) symlink still refuses here.
+        for launcher in rt.launchers {
+            if let RootTrust::Refused(reason) =
+                self.chain_trust_verdict(rt, arch, libc, Some(launcher))
+            {
+                return Err(InstallError::permanent(reason));
             }
         }
         Ok(install)
@@ -1772,6 +1825,8 @@ impl RuntimeService {
             expected: expected.to_ascii_lowercase(),
             format: asset.format,
             trash_nonce,
+            #[cfg(test)]
+            fail_post_swap_restrict: false,
         };
         let ct_clone = ct.clone();
         // The semaphore permit and this runtime's install lock move
@@ -2054,25 +2109,36 @@ impl RuntimeService {
             && self.is_installed_for(rt, arch, self.libc, Some(command))
             && (rt.id != "uv" || python_shims_current(&self.install_dir(rt, arch, self.libc)))
         {
-            if let RootTrust::Refused(reason) =
-                self.chain_trust_verdict(rt, arch, self.libc, Some(command))
-            {
-                return Err(config(format!(
-                    "command '{command}' not on PATH; managed {} {} cache refused: {reason}",
-                    rt.id, rt.version
-                )));
+            let verdict = self.chain_trust_verdict(rt, arch, self.libc, Some(command));
+            // A healable in-tree symlink launcher (upstream Node
+            // `npm`/`npx`/`corepack` shape) must not park: fall
+            // through to the locked ensure below, whose backfill
+            // materializes it as a plain copy and re-validates.
+            // Any other refusal (planted link, loose modes, foreign
+            // owner) parks immediately.
+            let install_dir = self.install_dir(rt, arch, self.libc);
+            let healable = matches!(verdict, RootTrust::Refused(_))
+                && in_tree_symlink_target(&install_dir, &install_dir.join("bin").join(command))
+                    .is_some();
+            if !healable {
+                if let RootTrust::Refused(reason) = verdict {
+                    return Err(config(format!(
+                        "command '{command}' not on PATH; managed {} {} cache refused: {reason}",
+                        rt.id, rt.version
+                    )));
+                }
+                let Some(bin_dir) = self.cache_dir(rt) else {
+                    return Err(config(format!(
+                        "command '{command}' not on PATH; managed {} {} cache is unavailable (no cache root)",
+                        rt.id, rt.version
+                    )));
+                };
+                let program = bin_dir.join("bin").join(command);
+                return Ok(ResolvedCommand::Managed {
+                    program,
+                    bin_dir: bin_dir.join("bin"),
+                });
             }
-            let Some(bin_dir) = self.cache_dir(rt) else {
-                return Err(config(format!(
-                    "command '{command}' not on PATH; managed {} {} cache is unavailable (no cache root)",
-                    rt.id, rt.version
-                )));
-            };
-            let program = bin_dir.join("bin").join(command);
-            return Ok(ResolvedCommand::Managed {
-                program,
-                bin_dir: bin_dir.join("bin"),
-            });
         }
 
         let Some(arch) = self.arch else {
@@ -2121,10 +2187,24 @@ impl RuntimeService {
         // peer's backfill lands) rather than Config, since the
         // refusal is transient contention, not a broken cache.
         // Attempted backfills that fail propagate as Permanent
-        // from `cache_hit` and surface as Config above.
-        if (command == "python" || command == "python3") && !python_shims_current(&install) {
+        // from `cache_hit` and surface as Config above. The gate
+        // covers EVERY uv launcher (`uv`/`uvx` included), exactly
+        // like the fast-path gate above: a `uvx`-launched tool that
+        // shells out to `python3` would hit the stale shim through
+        // the managed `bin/` on the child's PATH.
+        if rt.id == "uv" && !python_shims_current(&install) {
             return Err(unavailable(format!(
                 "command '{command}' not on PATH; managed {} {} python shims are stale and awaiting refresh",
+                rt.id, rt.version
+            )));
+        }
+        // Same contention window for symlinked launchers: the
+        // locked backfill materializes them, a contended hit
+        // skips it. Never spawn through an unhealed symlink — the
+        // spawn target must be the plain file the gate validated.
+        if program.is_symlink() {
+            return Err(unavailable(format!(
+                "command '{command}' not on PATH; managed {} {} launcher is awaiting refresh",
                 rt.id, rt.version
             )));
         }
@@ -2138,6 +2218,77 @@ impl RuntimeService {
 /// it, and synthesize `bunx` (a copy of `bun`) for the Bun zip asset,
 /// which contains no `bunx` entry. Idempotent: a Node-shaped tree is
 /// left untouched.
+/// Materialize a symlinked launcher whose target stays inside the
+/// install tree as a plain copy. Upstream Node ships `bin/npm`,
+/// `bin/npx`, and `bin/corepack` as symlinks into
+/// `lib/node_modules/...`; extraction preserves them, and the trust
+/// gate (`file_trust`) refuses every symlinked launcher — so a
+/// fresh install worked on first connect (post-ensure path follows
+/// links) and bricked forever on the second (cache-hit gate
+/// refuses, `.ok` digest still matches so nothing re-downloads).
+/// Copying the in-tree target over the link (atomic temp+rename,
+/// never following the link to write through it) makes the tree
+/// pass its own gate. A link escaping the tree is left untouched:
+/// the gate keeps refusing it, which is the correct verdict for a
+/// planted link. Returns `Ok(false)` when nothing was done.
+/// Canonical target of `link` when it is a symlink whose resolved
+/// target is a plain regular file inside `install` — the exact
+/// shape upstream Node archives ship for `npm`/`npx`/`corepack`.
+/// `None` for non-symlinks, dangling links, out-of-tree targets,
+/// and non-file targets. Read-only: the resolve fast path uses it
+/// to tell a healable upstream symlink (fall through to the locked
+/// ensure, which materializes it) from a planted one (park).
+fn in_tree_symlink_target(install: &Path, link: &Path) -> Option<PathBuf> {
+    let md = std::fs::symlink_metadata(link).ok()?;
+    if !md.file_type().is_symlink() {
+        return None;
+    }
+    let raw_target = std::fs::read_link(link).ok()?;
+    let joined = if raw_target.is_absolute() {
+        raw_target
+    } else {
+        link.parent()?.join(&raw_target)
+    };
+    let install_canon = std::fs::canonicalize(install).ok()?;
+    let target_canon = std::fs::canonicalize(&joined).ok()?;
+    if !target_canon.starts_with(&install_canon) {
+        return None;
+    }
+    let target_md = std::fs::symlink_metadata(&target_canon).ok()?;
+    if target_md.file_type().is_symlink() || !target_md.is_file() {
+        return None;
+    }
+    Some(target_canon)
+}
+
+fn materialize_in_tree_symlink(install: &Path, link: &Path) -> Result<bool, String> {
+    let Some(target_canon) = in_tree_symlink_target(install, link) else {
+        return Ok(false);
+    };
+    let body = std::fs::read(&target_canon)
+        .map_err(|e| format!("read {}: {e}", target_canon.display()))?;
+    let bin = link.parent().unwrap_or(install);
+    let tmp = bin.join(format!(
+        ".tmp-{}-{}",
+        std::process::id(),
+        link.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    ));
+    let cleanup = |e: String| {
+        let _ = std::fs::remove_file(&tmp);
+        e
+    };
+    std::fs::write(&tmp, &body).map_err(|e| cleanup(format!("write {}: {e}", tmp.display())))?;
+    #[cfg(unix)]
+    if let Err(e) = set_exec_0755(&tmp) {
+        return Err(cleanup(e));
+    }
+    std::fs::rename(&tmp, link).map_err(|e| cleanup(format!("replace {}: {e}", link.display())))?;
+    sync_dir(bin);
+    Ok(true)
+}
+
 fn normalize_layout(rt: &ManagedRuntime, install: &Path) -> Result<(), String> {
     let bin = install.join("bin");
     for launcher in rt.launchers {
@@ -2153,6 +2304,12 @@ fn normalize_layout(rt: &ManagedRuntime, install: &Path) -> Result<(), String> {
             // A failed chmod must surface: swallowing it leaves a
             // 0644 launcher that spawn-fails into an endless
             // Unavailable retry loop instead of a diagnosable park.
+            // A symlinked launcher (upstream Node `npm`/`npx`/
+            // `corepack`) is materialized in-tree so the trust gate
+            // accepts our own install on the next cache hit.
+            if at_bin.is_symlink() {
+                materialize_in_tree_symlink(install, &at_bin)?;
+            }
             #[cfg(unix)]
             if at_bin.is_file() && !at_bin.is_symlink() {
                 set_exec_0755(&at_bin)?;
@@ -2230,6 +2387,21 @@ fn sync_tree(dir: &Path) {
 /// cache hit (`cache_hit` propagates): a tree whose backfill
 /// failed must never reach spawn (F1).
 fn backfill_cache(rt: &ManagedRuntime, install: &Path) -> Result<(), String> {
+    // Heal caches installed before in-tree symlink materialization
+    // (upstream Node `bin/npm|npx|corepack`): the trust gate would
+    // otherwise refuse them forever with no re-download path. Only
+    // under the install lock (callers guarantee), so no concurrent
+    // swap can race the replace.
+    let bin = install.join("bin");
+    for launcher in rt.launchers {
+        if *launcher == "python" || *launcher == "python3" {
+            continue;
+        }
+        let at_bin = bin.join(launcher);
+        if at_bin.is_symlink() {
+            materialize_in_tree_symlink(install, &at_bin)?;
+        }
+    }
     write_python_shims(rt, install)?;
     backfill_bunx(rt, install)
 }
@@ -2299,7 +2471,14 @@ fn write_python_shims(rt: &ManagedRuntime, install: &Path) -> Result<(), String>
         // spawn never observes a truncate-torn half-written body
         // (F4). `rename` also replaces a stale symlink itself
         // instead of following it to an outside target.
-        let tmp = bin.join(format!("{name}.tmp-{}", std::process::id()));
+        let tmp = bin.join(format!(
+            "{name}.tmp-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
         let cleanup = |e: String| {
             let _ = std::fs::remove_file(&tmp);
             e
@@ -2312,6 +2491,7 @@ fn write_python_shims(rt: &ManagedRuntime, install: &Path) -> Result<(), String>
         }
         std::fs::rename(&tmp, &shim)
             .map_err(|e| cleanup(format!("install {} shim: {e}", shim.display())))?;
+        sync_dir(&bin);
     }
     Ok(())
 }
@@ -3013,6 +3193,88 @@ mod tests {
         );
         let err = svc.resolve_command_in("npx", &[]).await.unwrap_err();
         assert_eq!(err.client_code(), "upstream_config_error", "{err:?}");
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn symlinked_in_tree_node_launchers_heal_and_resolve() {
+        // Upstream Node tarballs ship `bin/npm`, `bin/npx`, and
+        // `bin/corepack` as symlinks into `lib/node_modules/...`
+        // (verified against node-v26.15.0-linux-x64-musl.tar.xz).
+        // `file_trust` refuses every symlinked launcher, so a fresh
+        // install bricked on the SECOND connect: the first connect
+        // spawned fine (post-ensure path only checks
+        // `is_executable_file`, which follows links), every later
+        // cache hit parked Config forever with no re-download path
+        // (the `.ok` digest matches). Fresh installs must
+        // materialize in-tree symlink launchers as plain copies,
+        // and a cache already bricked by a pre-fix install must
+        // heal on the next locked ensure — no refetch, digest still
+        // verified. The out-of-tree twin above stays refused.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("runtimes");
+        let svc = service_in(&root, false, Arch::X86_64, Libc::Musl);
+        let rt = catalog().iter().find(|r| r.id == "node").unwrap();
+        let install = svc.install_dir(rt, Arch::X86_64, Libc::Musl);
+        // Real `bin/node` binary (regular file, as upstream ships).
+        write_file(&install.join("bin").join("node"));
+        // Upstream npm payloads at their real in-tree targets.
+        for name in ["npm", "npx", "corepack"] {
+            let payload = install
+                .join("lib")
+                .join("node_modules")
+                .join("npm")
+                .join("bin")
+                .join(format!("{name}-cli.js"));
+            write_file(&payload);
+            std::fs::write(&payload, b"#!/bin/sh\necho payload\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(&payload, std::fs::Permissions::from_mode(0o755));
+            }
+            let link = install.join("bin").join(name);
+            let target = format!("../lib/node_modules/npm/bin/{name}-cli.js");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+        }
+        write_ok_marker(
+            &install.join(".ok"),
+            rt.asset(Arch::X86_64, Libc::Musl).unwrap().sha256,
+        );
+        normalize_test_root(&root);
+        // Heal path: locked ensure (downloads disabled — a refetch
+        // must not be the mechanism) materializes the launchers.
+        let got = svc
+            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .await
+            .expect("locked ensure must heal in-tree symlinked launchers");
+        assert_eq!(got, install);
+        for name in ["npm", "npx", "corepack"] {
+            let launcher = install.join("bin").join(name);
+            let md = std::fs::symlink_metadata(&launcher).unwrap();
+            assert!(
+                !md.file_type().is_symlink(),
+                "{name} must be materialized as a plain file"
+            );
+            assert_eq!(
+                std::fs::read(&launcher).unwrap(),
+                b"#!/bin/sh\necho payload\n",
+                "{name} copy must carry the payload body"
+            );
+        }
+        // And the exec path resolves (second-connect scenario).
+        let resolved = svc.resolve_command_in("npx", &[]).await.unwrap();
+        match resolved {
+            ResolvedCommand::Managed { program, .. } => {
+                assert_eq!(program, install.join("bin").join("npx"));
+            }
+            other => panic!("healed npx must resolve Managed, got {other:?}"),
+        }
+        assert_eq!(
+            svc.check_command_in("npm", &[]).status,
+            CommandAvailability::Managed,
+            "probe must bless the healed launcher"
+        );
     }
 
     #[tokio::test]
@@ -3997,6 +4259,18 @@ mod tests {
         let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
         let install = svc.install_dir(rt, Arch::X86_64, Libc::Musl);
         write_file(&install.join("bin").join("uvx"));
+        // A healthy uv cache carries the pinned python shims; seed
+        // them current so this test exercises host-vs-managed
+        // precedence, not the stale-shim gate (pinned separately).
+        for name in ["python3", "python"] {
+            let shim = install.join("bin").join(name);
+            std::fs::write(&shim, PYTHON_SHIM_BODY).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
         let expected = rt.asset(Arch::X86_64, Libc::Musl).unwrap().sha256;
         write_ok_marker(&install.join(".ok"), expected);
         let resolved = svc
@@ -4211,6 +4485,7 @@ mod tests {
             expected: "0".repeat(64),
             format: ArchiveFormat::TarGz,
             trash_nonce: "testnonce".into(),
+            fail_post_swap_restrict: false,
         };
         finish_install(body, pending, None).expect("launcher-less install must succeed");
         assert!(!install.join("bin").exists(), "no bin/ synthesized");
@@ -4830,6 +5105,121 @@ mod tests {
             matches!(resolved, ResolvedCommand::Managed { .. }),
             "sink outage must not fail the install: {resolved:?}"
         );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn contended_resolve_refuses_uvx_when_python_shims_stay_stale() {
+        // F1 remainder: the fast-path shim gate covers every uv
+        // launcher, but the post-ensure recheck only covered
+        // `python`/`python3`. Under contention (a peer holds the
+        // install lock mid-backfill) `ensure` returns a cache hit
+        // with backfill skipped, so a `uvx` resolve spawned with
+        // stale downloads-enabled python shims resident in the
+        // managed `bin/` prepended to the child's PATH — the exact
+        // F1 class narrowed to a race window. The recheck must
+        // cover `uv`/`uvx` too and answer Unavailable (retry after
+        // the peer's backfill lands), never Managed.
+        let dir = tempfile::tempdir().unwrap();
+        let body = tiny_uv_tar_gz();
+        let fetcher = std::sync::Arc::new(CountingFetcher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            body: body.clone(),
+        });
+        let svc =
+            service_in(dir.path(), true, Arch::X86_64, Libc::Musl).with_fetcher(fetcher.clone());
+        svc.set_expected_sha256_for_test(digest_hex(&body));
+        let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
+        let install = svc
+            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .await
+            .unwrap();
+        const STALE_SHIM: &str =
+            "#!/bin/sh\nexec \"$(dirname \"$0\")/uv\" run --no-project python3 \"$@\"\n";
+        for name in ["python3", "python"] {
+            let shim = install.join("bin").join(name);
+            std::fs::write(&shim, STALE_SHIM).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        // Peer holds the install lock (mid-backfill) for the whole
+        // resolve: ensure must take the contended no-backfill hit.
+        let svc = std::sync::Arc::new(svc);
+        let _peer_guard = svc
+            .install_lock_arc(rt, Arch::X86_64, Libc::Musl)
+            .lock_owned()
+            .await;
+        let err = svc.resolve_command_in("uvx", &[]).await.unwrap_err();
+        drop(_peer_guard);
+        assert_eq!(
+            err.client_code(),
+            "upstream_unavailable",
+            "contended stale-shim uvx must back off, never spawn: {err:?}"
+        );
+        assert_eq!(
+            fetcher.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "no refetch may paper over a stale cache"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn finish_install_restrict_failure_rolls_back_to_prior_tree() {
+        // Post-swap restrict failure (the new tree is already
+        // swapped in with a valid `.ok`) must NOT strand the new
+        // tree: the prior good install is restored from trash and
+        // the error surfaces as Permanent. Without the rollback,
+        // every later connect refuses via chain trust with no
+        // re-download path — our own install bricking its cache.
+        let body = tiny_uv_tar_gz();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        restrict_dir_0700(&root).unwrap();
+        let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
+        let install = root
+            .join(format!("{}-{}", Arch::X86_64, Libc::Musl))
+            .join("uv")
+            .join(rt.version);
+        // Prior good tree with a sentinel; the swap must preserve it.
+        let prior = install.join("bin").join("uv");
+        write_file(&prior);
+        std::fs::write(&prior, b"prior-good-uv").unwrap();
+        let staging = root.join("staging-test");
+        std::fs::create_dir_all(&staging).unwrap();
+        let pending = PendingInstall {
+            rt,
+            staging,
+            install: install.clone(),
+            expected: "0".repeat(64),
+            format: ArchiveFormat::TarGz,
+            trash_nonce: "testnonce".into(),
+            fail_post_swap_restrict: true,
+        };
+        let err = finish_install(body, pending, None)
+            .expect_err("restrict failure must fail the install");
+        assert!(
+            matches!(err, InstallError::Permanent(_)),
+            "restrict failure is deterministic, got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&prior).unwrap(),
+            b"prior-good-uv",
+            "rollback must restore the prior tree byte-for-byte"
+        );
+        assert!(
+            !root
+                .join(format!("{}-{}", Arch::X86_64, Libc::Musl))
+                .join("uv")
+                .join(format!("{}.old-testnonce", rt.version))
+                .exists(),
+            "trash must be consumed by the rollback"
+        );
+        let _ = std::fs::metadata(&install);
     }
 
     #[tokio::test]

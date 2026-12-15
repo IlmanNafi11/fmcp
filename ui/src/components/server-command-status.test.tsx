@@ -21,7 +21,16 @@ beforeEach(() => {
   mounted = mount();
 });
 
+const realFetch = globalThis.fetch;
+
 afterEach(() => {
+  // Every test stubs `globalThis.fetch`; restore the real one so a
+  // leaked stub cannot poison later files sharing this process.
+  Object.defineProperty(globalThis, "fetch", {
+    value: realFetch,
+    configurable: true,
+    writable: true,
+  });
   unmount(mounted);
   uninstallDom();
 });
@@ -383,5 +392,66 @@ describe("ServerForm probe freshness", () => {
     await settle(150);
     expect(document.body.textContent).not.toContain("STALE-DETAIL");
     expect(byTestId("server-form-command-status")?.textContent).toContain("uvx");
+  });
+
+  test("missing that cannot run renders warn tone through the form", async () => {
+    // A `missing` WITHOUT the will-download suffix cannot run at
+    // all — downloads disabled / no asset for this host. The unit
+    // mapper (`servers.test.ts`) pins the tone logic; this pins it
+    // end-to-end through the real `ServerForm`, including the
+    // warn styling branch (`data-tone="warn"`).
+    const { ServerForm, blankForm } = await import("../pages/views/ServerForm.tsx");
+    const stub = async (input: unknown) => {
+      const url = typeof input === "string" ? input : "";
+      if (url.startsWith("/api/mcp-servers/command-status")) {
+        return {
+          status: 200,
+          ok: true,
+          text: async () =>
+            JSON.stringify({
+              status: "missing",
+              detail: "`npx` not on PATH and managed downloads are disabled",
+            }),
+        };
+      }
+      if (url.startsWith("/api/catalog")) {
+        return { status: 200, ok: true, text: async () => JSON.stringify([]) };
+      }
+      return { status: 404, ok: false, text: async () => JSON.stringify({ error: { code: "x", message: "no" } }) };
+    };
+    Object.defineProperty(globalThis, "fetch", { value: stub, configurable: true, writable: true });
+    await render(
+      mounted,
+      <QueryClientProvider client={qc()}>
+        <ServerForm initial={blankForm({ transport: "stdio", command: "npx" })} submitLabel="Create server" pending={false} onSubmit={() => {}} />
+      </QueryClientProvider>,
+    );
+    expect(await waitFor(() => byTestId("server-form-command-status") !== null)).toBe(true);
+    const line = byTestId("server-form-command-status");
+    expect(line?.getAttribute("data-tone")).toBe("warn");
+    expect(line?.textContent).toContain("downloads are disabled");
+  });
+
+  test("switching transport stdio -> http clears the probe line", async () => {
+    const { ServerForm, blankForm } = await import("../pages/views/ServerForm.tsx");
+    const calls: ProbeCall[] = [];
+    stubFetch([], calls);
+    await render(
+      mounted,
+      <QueryClientProvider client={qc()}>
+        <ServerForm initial={blankForm({ transport: "stdio", command: "npx" })} submitLabel="Create server" pending={false} onSubmit={() => {}} />
+      </QueryClientProvider>,
+    );
+    expect(await waitFor(() => byTestId("server-form-command-status") !== null)).toBe(true);
+    // Radix Select in happy-dom: click trigger, then the option.
+    byTestId("server-form-transport")!.click();
+    await settle(80);
+    const option = Array.from(document.querySelectorAll('[role="option"]')).find(
+      (el) => el.textContent?.includes("Streamable HTTP"),
+    ) as HTMLElement | undefined;
+    expect(option).toBeDefined();
+    option!.click();
+    await settle(80);
+    expect(byTestId("server-form-command-status")).toBeNull();
   });
 });
