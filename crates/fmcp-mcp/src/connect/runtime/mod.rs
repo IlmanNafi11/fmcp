@@ -707,18 +707,17 @@ fn flavor_trust(_root: &Path, _arch: Arch, _libc: Libc) -> RootTrust {
 }
 
 /// Full chain trust for one cached install about to be executed:
-/// root + flavor + id + version (+ `bin` when `include_bin`) as
-/// plain directories, then the `.ok` marker and (when named) the
-/// launcher as plain euid-owned files. Any deviation refuses —
-/// the `.ok` digest is public, so component trust is the only
-/// barrier against binaries planted under a trusted root.
+/// root + flavor + id + version + `bin` as plain directories, then
+/// the `.ok` marker and (when named) the launcher as plain
+/// euid-owned files. Any deviation refuses — the `.ok` digest is
+/// public, so component trust is the only barrier against binaries
+/// planted under a trusted root.
 ///
-/// `include_bin` is explicit rather than derived from `launcher`:
-/// the pre-backfill verdict in `cache_hit` needs `bin` checked
-/// (a planted symlinked `bin` must refuse before any backfill
-/// write) WITHOUT naming a launcher file. A boolean cannot be
-/// smuggled past by a future caller passing a user command name
-/// the way a string sentinel could (ship #6 round 2).
+/// `bin` is always checked, even when no launcher is named: the
+/// pre-backfill verdict in `cache_hit` must refuse a planted
+/// symlinked `bin` before any backfill write touches it, and a
+/// name-based decision is what a string sentinel made forgeable
+/// (ship #6 round 2).
 #[cfg(unix)]
 fn install_chain_trust(
     root: &Path,
@@ -726,17 +725,12 @@ fn install_chain_trust(
     arch: Arch,
     libc: Libc,
     launcher: Option<&str>,
-    include_bin: bool,
 ) -> RootTrust {
     let euid = process_euid();
-    let version_rel = Path::new(&format!("{arch}-{libc}"))
+    let rel = Path::new(&format!("{arch}-{libc}"))
         .join(rt.id)
-        .join(rt.version);
-    let rel = if include_bin {
-        version_rel.join("bin")
-    } else {
-        version_rel
-    };
+        .join(rt.version)
+        .join("bin");
     match cache_root_trust_with_euid(root, Some(&rel), euid) {
         RootTrust::Trusted => {}
         other => return other,
@@ -767,7 +761,6 @@ fn install_chain_trust(
     _arch: Arch,
     _libc: Libc,
     _launcher: Option<&str>,
-    _include_bin: bool,
 ) -> RootTrust {
     RootTrust::Trusted
 }
@@ -852,6 +845,12 @@ struct PendingInstall {
     /// construction always leaves this `false`.
     #[cfg(test)]
     fail_post_swap_restrict: bool,
+    /// Test seam: `(link name, link target)` planted into the staging
+    /// tree after extraction and before the pre-swap containment
+    /// sweep, standing in for a same-uid planter that wins that
+    /// window. Production construction always leaves this `None`.
+    #[cfg(test)]
+    plant_before_sweep: Option<(String, String)>,
 }
 
 fn finish_install(
@@ -885,8 +884,24 @@ fn finish_install(
     if ct.as_ref().is_some_and(|t| t.is_cancelled()) {
         return Err(cancelled());
     }
+    #[cfg(test)]
+    if let Some((name, target)) = &pending.plant_before_sweep {
+        let link = pending.staging.join(name);
+        if let Some(parent) = link.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| InstallError::permanent(format!("plant parent: {e}")))?;
+        }
+        std::os::unix::fs::symlink(target, &link)
+            .map_err(|e| InstallError::permanent(format!("plant link: {e}")))?;
+    }
     let ok_path = pending.staging.join(".ok");
-    if let Err(e) = std::fs::write(&ok_path, format!("{}\n", pending.expected)) {
+    // `create_new`, never `fs::write`: the staging tree is ours, but a
+    // same-uid planter racing this window could have planted `.ok` as a
+    // symlink, and a following write would truncate its target outside
+    // the tree. Every other writer in this path already uses the
+    // create-new/nonce discipline; the marker is the last one that did
+    // not (ship #7 High).
+    if let Err(e) = write_create_new(&ok_path, format!("{}\n", pending.expected).as_bytes()) {
         return Err(InstallError::permanent(format!("write .ok marker: {e}")));
     }
     // The F1 file gate refuses group/other-writable files; cloak the
@@ -903,6 +918,14 @@ fn finish_install(
                 ok_path.display()
             )));
         }
+    }
+    // Final containment verdict immediately before the swap: the sweep
+    // inside `extract_archive` ran before normalize/shims, leaving a
+    // window in which a planted link could be re-created. Re-running it
+    // here shrinks that window to the rename itself (ship #7 Medium);
+    // the use-time trust gates remain the backstop.
+    if let Err(e) = fetch::sweep_symlink_containment(&pending.staging) {
+        return Err(InstallError::permanent(e));
     }
     sync_tree(&pending.staging);
     let parent = pending
@@ -1256,12 +1279,11 @@ impl RuntimeService {
         arch: Arch,
         libc: Libc,
         launcher: Option<&str>,
-        include_bin: bool,
     ) -> RootTrust {
         let Some(root) = self.root.as_deref() else {
             return RootTrust::Trusted;
         };
-        install_chain_trust(root, rt, arch, libc, launcher, include_bin)
+        install_chain_trust(root, rt, arch, libc, launcher)
     }
 
     /// One cache-hit stanza shared by the pre-lock, locked, and
@@ -1289,11 +1311,10 @@ impl RuntimeService {
         backfill: bool,
     ) -> Result<PathBuf, InstallError> {
         // Directory chain + `bin` + `.ok` gate FIRST: an untrusted
-        // tree is refused before any backfill write touches it. The
-        // `bin` directory verdict rides the explicit `include_bin`
-        // flag with no launcher named: backfill only writes through
-        // `bin` when the directory itself passed `dir_trust` (a
-        // plain owned dir), and a planted `bin/<launcher>` symlink
+        // tree is refused before any backfill write touches it. `bin`
+        // is checked with no launcher named: backfill only writes
+        // through `bin` when the directory itself passed `dir_trust`
+        // (a plain owned dir), and a planted `bin/<launcher>` symlink
         // is still refused by the per-launcher gates after backfill.
         // The per-launcher file gate runs AFTER
         // backfill so a healable in-tree symlink launcher
@@ -1310,7 +1331,7 @@ impl RuntimeService {
         // NOT contended against a peer — disabled-recovery — always
         // passes `backfill=true` under the lock, so Permanent
         // there stays correct.)
-        if let RootTrust::Refused(reason) = self.chain_trust_verdict(rt, arch, libc, None, true) {
+        if let RootTrust::Refused(reason) = self.chain_trust_verdict(rt, arch, libc, None) {
             return Err(InstallError::permanent(reason));
         }
         if !backfill {
@@ -1350,7 +1371,7 @@ impl RuntimeService {
         // (out-of-tree) symlink still refuses here.
         for launcher in rt.launchers {
             if let RootTrust::Refused(reason) =
-                self.chain_trust_verdict(rt, arch, libc, Some(launcher), true)
+                self.chain_trust_verdict(rt, arch, libc, Some(launcher))
             {
                 return Err(InstallError::permanent(reason));
             }
@@ -1871,6 +1892,8 @@ impl RuntimeService {
             trash_nonce,
             #[cfg(test)]
             fail_post_swap_restrict: false,
+            #[cfg(test)]
+            plant_before_sweep: None,
         };
         let ct_clone = ct.clone();
         // The semaphore permit and this runtime's install lock move
@@ -2003,7 +2026,7 @@ impl RuntimeService {
             && (rt.id != "uv" || python_shims_current(&self.install_dir(rt, arch, self.libc)))
         {
             if matches!(
-                self.chain_trust_verdict(rt, arch, self.libc, Some(command), true),
+                self.chain_trust_verdict(rt, arch, self.libc, Some(command)),
                 RootTrust::Refused(_)
             ) {
                 // Healable in-tree symlink (upstream Node shape on a
@@ -2182,7 +2205,7 @@ impl RuntimeService {
             && self.is_installed_for(rt, arch, self.libc, Some(command))
             && (rt.id != "uv" || python_shims_current(&self.install_dir(rt, arch, self.libc)))
         {
-            let verdict = self.chain_trust_verdict(rt, arch, self.libc, Some(command), true);
+            let verdict = self.chain_trust_verdict(rt, arch, self.libc, Some(command));
             // A healable in-tree symlink launcher (upstream Node
             // `npm`/`npx`/`corepack` shape) must not park: fall
             // through to the locked ensure below, whose backfill
@@ -2291,19 +2314,7 @@ impl RuntimeService {
 /// it, and synthesize `bunx` (a copy of `bun`) for the Bun zip asset,
 /// which contains no `bunx` entry. Idempotent: a Node-shaped tree is
 /// left untouched.
-/// Materialize a symlinked launcher whose target stays inside the
-/// install tree as a plain copy. Upstream Node ships `bin/npm`,
-/// `bin/npx`, and `bin/corepack` as symlinks into
-/// `lib/node_modules/...`; extraction preserves them, and the trust
-/// gate (`file_trust`) refuses every symlinked launcher — so a
-/// fresh install worked on first connect (post-ensure path follows
-/// links) and bricked forever on the second (cache-hit gate
-/// refuses, `.ok` digest still matches so nothing re-downloads).
-/// Copying the in-tree target over the link (atomic temp+rename,
-/// never following the link to write through it) makes the tree
-/// pass its own gate. A link escaping the tree is left untouched:
-/// the gate keeps refusing it, which is the correct verdict for a
-/// planted link. Returns `Ok(false)` when nothing was done.
+///
 /// Canonical target of `link` when it is a symlink whose resolved
 /// target is a plain regular file inside `install` — the exact
 /// shape upstream Node archives ship for `npm`/`npx`/`corepack`.
@@ -2383,6 +2394,19 @@ fn write_via_nonce_temp(
     Ok(())
 }
 
+/// Materialize a symlinked launcher whose target stays inside the
+/// install tree as a plain copy. Upstream Node ships `bin/npm`,
+/// `bin/npx`, and `bin/corepack` as symlinks into
+/// `lib/node_modules/...`; extraction preserves them, and the trust
+/// gate (`file_trust`) refuses every symlinked launcher — so a
+/// fresh install worked on first connect (post-ensure path follows
+/// links) and bricked forever on the second (cache-hit gate
+/// refuses, `.ok` digest still matches so nothing re-downloads).
+/// Copying the in-tree target over the link (atomic temp+rename,
+/// never following the link to write through it) makes the tree
+/// pass its own gate. A link escaping the tree is left untouched:
+/// the gate keeps refusing it, which is the correct verdict for a
+/// planted link. Returns `Ok(false)` when nothing was done.
 fn materialize_in_tree_symlink(install: &Path, link: &Path) -> Result<bool, String> {
     let Some(target_canon) = in_tree_symlink_target(install, link) else {
         return Ok(false);
@@ -4853,6 +4877,7 @@ mod tests {
             format: ArchiveFormat::TarGz,
             trash_nonce: "testnonce".into(),
             fail_post_swap_restrict: false,
+            plant_before_sweep: None,
         };
         finish_install(body, pending, None).expect("launcher-less install must succeed");
         assert!(!install.join("bin").exists(), "no bin/ synthesized");
@@ -5763,6 +5788,7 @@ mod tests {
             format: ArchiveFormat::TarGz,
             trash_nonce: "testnonce".into(),
             fail_post_swap_restrict: true,
+            plant_before_sweep: None,
         };
         let err = finish_install(body, pending, None)
             .expect_err("restrict failure must fail the install");
@@ -5813,6 +5839,7 @@ mod tests {
             format: ArchiveFormat::TarGz,
             trash_nonce: "testnonce".into(),
             fail_post_swap_restrict: true,
+            plant_before_sweep: None,
         };
         let err = finish_install(body, pending, None)
             .expect_err("restrict failure must fail the first install");
@@ -5837,6 +5864,144 @@ mod tests {
         assert!(
             stranded.iter().all(|n| !n.contains(".old-")),
             "no trash sibling may survive the rollback: {stranded:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finish_install_never_writes_ok_through_a_planted_symlink() {
+        // Ship #7 High: the `.ok` marker was the last writer in
+        // `finish_install` still following symlinks. A same-uid planter
+        // that wins the race between extraction and the marker write
+        // plants `staging/.ok -> outside/victim`; a following write
+        // would truncate the victim. With `write_create_new` the open
+        // collides (O_EXCL sees the link) and the install fails
+        // Permanent instead.
+        let body = tiny_uv_tar_gz();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        restrict_dir_0700(&root).unwrap();
+        let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
+        let install = root
+            .join(format!("{}-{}", Arch::X86_64, Libc::Musl))
+            .join("uv")
+            .join(rt.version);
+        let staging = root.join("staging-oklink");
+        std::fs::create_dir_all(&staging).unwrap();
+        // Relative, in-tree, dangling at plant time: the containment
+        // sweep legitimately accepts it (its resolved target never
+        // leaves dest), so ONLY the create-new writer can stop the
+        // marker write from truncating `bin/uv` — the launcher.
+        std::os::unix::fs::symlink(Path::new("bin").join("uv"), staging.join(".ok")).unwrap();
+        let pending = PendingInstall {
+            rt,
+            staging,
+            install: install.clone(),
+            expected: "0".repeat(64),
+            format: ArchiveFormat::TarGz,
+            trash_nonce: "oklink".into(),
+            fail_post_swap_restrict: false,
+            plant_before_sweep: None,
+        };
+        let err = finish_install(body, pending, None)
+            .expect_err("a planted .ok symlink must fail the install, never be followed");
+        assert!(
+            matches!(err, InstallError::Permanent(_)),
+            "deterministic write refusal, got {err:?}"
+        );
+        // Containment cannot be the refusing layer here (the link is
+        // in-tree): the create-new open must collide instead.
+        assert!(
+            err.to_string().contains(".ok"),
+            "refusal must name the marker write: {err}"
+        );
+        assert!(
+            staging_launcher_is_intact(&install),
+            "a followed marker write would truncate bin/uv with the digest"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finish_install_pre_swap_sweep_refuses_planted_link() {
+        // Ship #7 Medium: a same-uid planter can re-plant a link in
+        // the window AFTER the extraction sweep ran. The pre-swap
+        // sweep inside `finish_install` must refuse it; without that
+        // second sweep the escaping link survives into the installed
+        // tree (the `.ok` write and later writes through it then
+        // follow). The `plant_before_sweep` seam plants deterministically
+        // at the latest possible point before the swap.
+        let body = tiny_uv_tar_gz();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        restrict_dir_0700(&root).unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"SAFE").unwrap();
+        let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
+        let install = root
+            .join(format!("{}-{}", Arch::X86_64, Libc::Musl))
+            .join("uv")
+            .join(rt.version);
+        let staging = root.join("staging-planted");
+        std::fs::create_dir_all(&staging).unwrap();
+        let pending = PendingInstall {
+            rt,
+            staging,
+            install,
+            expected: "0".repeat(64),
+            format: ArchiveFormat::TarGz,
+            trash_nonce: "planted".into(),
+            fail_post_swap_restrict: false,
+            plant_before_sweep: Some(("bin/esc".into(), "../../../victim".into())),
+        };
+        let err = finish_install(body, pending, None)
+            .expect_err("a link planted after extraction must be refused before the swap");
+        assert!(
+            matches!(err, InstallError::Permanent(_)),
+            "containment refusal is permanent, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("escaping the install dir"),
+            "refusal must come from the containment sweep: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"SAFE",
+            "outside victim must never be touched"
+        );
+    }
+
+    /// True when the (failed) install's launcher still holds the
+    /// archive payload rather than the 64-hex digest the `.ok` write
+    /// carries — i.e. the marker write did not follow a planted link.
+    #[cfg(unix)]
+    fn staging_launcher_is_intact(install: &Path) -> bool {
+        let Ok(body) = std::fs::read(install.join("bin").join("uv")) else {
+            return true; // no install at all: nothing was truncated
+        };
+        body != b"0".repeat(64)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_create_new_refuses_a_planted_link() {
+        // The writer every install-tree file goes through: `create_new`
+        // must fail on a pre-planted symlink instead of truncating its
+        // target. Mutant: swapping `create_new(true)` for a truncating
+        // open rewrites the victim and fails here.
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"SAFE").unwrap();
+        let planted = dir.path().join("planted");
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+        let err = write_create_new(&planted, b"OVERWRITTEN").expect_err("must refuse the link");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}");
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"SAFE",
+            "victim must never be truncated through a planted link"
         );
     }
 

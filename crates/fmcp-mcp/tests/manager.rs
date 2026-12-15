@@ -1907,6 +1907,40 @@ async fn probe_timeout_tears_down_install_before_return() {
     );
 }
 
+#[tokio::test]
+async fn probe_warns_when_a_wedged_future_ignores_cancellation() {
+    // Ship #7: the grace-exhausted drop is the residual detach path;
+    // the `tracing::warn!` in `call_probe` was unpinned — deleting it
+    // survived the suite. A wedged record load never observes the
+    // cancellation token (the runtime install does, and returns
+    // promptly), so it is the shape that exhausts the grace window.
+    // Capture the subscriber buffer and assert the warn lands before
+    // the probe returns.
+    let mut rec = stdio_record("uvx");
+    rec.id = "probe-wedge".into();
+    let mgr = test_support::upstream_manager(
+        BlockingGetRepo {
+            inner: MemRepo::with(rec),
+        },
+        crypto(),
+        oauth(),
+    );
+    let before = logged();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        mgr.call_probe("probe-wedge", "echo", None),
+    )
+    .await
+    .expect("probe must return after deadline + grace, not hang");
+    let err = result.expect_err("wedged probe must fail");
+    assert_eq!(err.client_code(), "upstream_unavailable", "{err:?}");
+    let logged_now = logged()[before.len()..].to_string();
+    assert!(
+        logged_now.contains("probe ignored cancellation through grace"),
+        "grace-exhausted drop must be observable, log tail: {logged_now}"
+    );
+}
+
 fn walk_staging_dirs(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     if let Ok(read) = std::fs::read_dir(dir) {

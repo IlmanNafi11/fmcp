@@ -214,9 +214,14 @@ impl Fetcher for HttpFetcher {
     ) -> Result<Vec<u8>, FetchError> {
         let started = url::Url::parse(url)
             .map_err(|e| FetchError::permanent(format!("invalid URL {url}: {e}")))?;
+        // Every error below names scheme+host only: the initial URL is
+        // operator-configured, but the same string carries a signed
+        // release path/query when the catalog asset is signed, and
+        // error text is logged.
+        let label = url_host_label(url);
         if !scheme_allowed(&started) {
             return Err(FetchError::permanent(format!(
-                "download URL {url} is not https"
+                "download URL {label} is not https"
             )));
         }
         // Hostless URLs (e.g. `https:///path`) skip the allowlist check
@@ -224,7 +229,7 @@ impl Fetcher for HttpFetcher {
         // refuse them here with a clear permanent classification.
         let Some(host) = started.host_str() else {
             return Err(FetchError::permanent(format!(
-                "download URL {url} has no host"
+                "download URL {label} has no host"
             )));
         };
         if !hosts.contains(&host) {
@@ -234,7 +239,7 @@ impl Fetcher for HttpFetcher {
         }
         if !port_allowed(&started) {
             return Err(FetchError::permanent(format!(
-                "download URL {url} uses a non-443 port"
+                "download URL {label} uses a non-443 port"
             )));
         }
         let deadline = tokio::time::Instant::now()
@@ -245,7 +250,7 @@ impl Fetcher for HttpFetcher {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 return Err(FetchError::transient(format!(
-                    "download of {url} timed out"
+                    "download of {label} timed out"
                 )));
             }
             let request = self
@@ -259,10 +264,20 @@ impl Fetcher for HttpFetcher {
                         url_host_label(&current)
                     ))
                 })?;
+            // `reqwest::Error`'s Display embeds the full request URL
+            // (path + query), which after a redirect is the signed
+            // `Location` — the exact secret `url_host_label` exists to
+            // keep out of logs. Label the hop, drop the source text.
+            let hop = url_host_label(&current);
             let resp = tokio::time::timeout_at(deadline, self.client.execute(request))
                 .await
-                .map_err(|_| FetchError::transient(format!("download of {url} timed out")))?
-                .map_err(|e| FetchError::transient(format!("download of {url} failed: {e}")))?;
+                .map_err(|_| FetchError::transient(format!("download of {hop} timed out")))?
+                .map_err(|e| {
+                    FetchError::transient(format!(
+                        "download of {hop} failed ({})",
+                        error_kind_summary(&e)
+                    ))
+                })?;
             let status = resp.status();
             if status.is_redirection() {
                 let Some(location) = resp.headers().get(reqwest::header::LOCATION) else {
@@ -301,19 +316,19 @@ impl Fetcher for HttpFetcher {
             }
             if status.is_server_error() {
                 return Err(FetchError::transient(format!(
-                    "download of {url} returned HTTP {status}"
+                    "download of {hop} returned HTTP {status}"
                 )));
             }
             if !status.is_success() {
                 return Err(FetchError::permanent(format!(
-                    "download of {url} returned HTTP {status}"
+                    "download of {hop} returned HTTP {status}"
                 )));
             }
             if let Some(len) = resp.content_length()
                 && len > max_bytes
             {
                 return Err(FetchError::permanent(format!(
-                    "download of {url} is {len} bytes, over the {max_bytes}-byte cap"
+                    "download of {hop} is {len} bytes, over the {max_bytes}-byte cap"
                 )));
             }
             let mut body: Vec<u8> = Vec::new();
@@ -323,19 +338,20 @@ impl Fetcher for HttpFetcher {
                     Ok(Some(Ok(chunk))) => chunk,
                     Ok(Some(Err(e))) => {
                         return Err(FetchError::transient(format!(
-                            "download of {url} failed: {e}"
+                            "download of {hop} failed ({})",
+                            error_kind_summary(&e)
                         )));
                     }
                     Ok(None) => break,
                     Err(_) => {
                         return Err(FetchError::transient(format!(
-                            "download of {url} timed out"
+                            "download of {hop} timed out"
                         )));
                     }
                 };
                 if (body.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
                     return Err(FetchError::permanent(format!(
-                        "download of {url} exceeded the {max_bytes}-byte cap while streaming"
+                        "download of {hop} exceeded the {max_bytes}-byte cap while streaming"
                     )));
                 }
                 body.extend_from_slice(&chunk);
@@ -343,8 +359,31 @@ impl Fetcher for HttpFetcher {
             return Ok(body);
         }
         Err(FetchError::permanent(format!(
-            "download of {url} exceeded the redirect limit"
+            "download of {label} exceeded the redirect limit"
         )))
+    }
+}
+
+/// Source-free classification of a transport error for operator text:
+/// `reqwest::Error`'s Display embeds the full request URL (path and
+/// query included), so only its kind and its underlying cause's kind
+/// may be surfaced. The chain stays available through the error's own
+/// `source()` for callers that need it locally.
+fn error_kind_summary(err: &reqwest::Error) -> String {
+    let kinds: Vec<&str> = [
+        err.is_timeout().then_some("timeout"),
+        err.is_connect().then_some("connect"),
+        err.is_body().then_some("body"),
+        err.is_redirect().then_some("redirect"),
+        err.is_request().then_some("request"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if kinds.is_empty() {
+        "transport error".to_string()
+    } else {
+        kinds.join(", ")
     }
 }
 
@@ -1003,7 +1042,18 @@ fn check_entry_path(path: &Path) -> Result<(), String> {
 fn check_link_target_canonical(dest: &Path, link_rel: &Path, target: &Path) -> Result<(), String> {
     let canon_dest =
         std::fs::canonicalize(dest).map_err(|e| format!("canonicalize {}: {e}", dest.display()))?;
-    let parent = dest.join(link_rel.parent().unwrap_or(Path::new("")));
+    check_link_target_resolved(&canon_dest, link_rel, target)
+}
+
+/// [`check_link_target_canonical`] for a caller that already holds the
+/// canonicalized dest (the post-extraction sweep validates every link
+/// in one tree, so re-canonicalizing dest per link is pure overhead).
+fn check_link_target_resolved(
+    canon_dest: &Path,
+    link_rel: &Path,
+    target: &Path,
+) -> Result<(), String> {
+    let parent = canon_dest.join(link_rel.parent().unwrap_or(Path::new("")));
     let canon_parent = std::fs::canonicalize(&parent)
         .map_err(|e| format!("canonicalize link parent {}: {e}", parent.display()))?;
     if target.is_absolute() {
@@ -1013,13 +1063,9 @@ fn check_link_target_canonical(dest: &Path, link_rel: &Path, target: &Path) -> R
             link_rel.display()
         ));
     }
-    let Some(joined) = resolve_link_target(&canon_parent, target) else {
-        return Err(format!(
-            "refusing symlink {} escaping the install dir (link loop in target resolution)",
-            link_rel.display()
-        ));
-    };
-    if joined != canon_dest && !joined.starts_with(&canon_dest) {
+    let joined = resolve_link_target(&canon_parent, target)
+        .map_err(|e| format!("refusing symlink {}: {e}", link_rel.display()))?;
+    if joined != *canon_dest && !joined.starts_with(canon_dest) {
         return Err(format!(
             "refusing symlink {} escaping the install dir (canonical target outside dest)",
             link_rel.display()
@@ -1032,12 +1078,12 @@ fn check_link_target_canonical(dest: &Path, link_rel: &Path, target: &Path) -> R
 /// existing prefix component that is a symlink is expanded (its
 /// body spliced ahead of the remaining tail, exactly like kernel
 /// namei, so a following `..` lands on the EXPANDED location),
-/// restarts are bounded (kernel MAXSYMLINKS = 40; a loop refuses
-/// with `None`), and the nonexistent tail folds lexically — no
-/// expansion is possible below a path that does not exist. An
-/// absolute symlink body restarts from the filesystem root; the
-/// containment verdict stays with the caller.
-fn resolve_link_target(canon_parent: &Path, target: &Path) -> Option<PathBuf> {
+/// restarts are bounded (kernel MAXSYMLINKS = 40; a loop refuses),
+/// and the nonexistent tail folds lexically — no expansion is
+/// possible below a path that does not exist. An absolute symlink
+/// body restarts from the filesystem root; the containment verdict
+/// stays with the caller.
+fn resolve_link_target(canon_parent: &Path, target: &Path) -> Result<PathBuf, String> {
     const MAX_EXPANSIONS: usize = 40;
     fn body_queue(body: &Path) -> std::collections::VecDeque<std::ffi::OsString> {
         body.components()
@@ -1071,9 +1117,16 @@ fn resolve_link_target(canon_parent: &Path, target: &Path) -> Option<PathBuf> {
         if md.file_type().is_symlink() {
             expansions += 1;
             if expansions > MAX_EXPANSIONS {
-                return None;
+                return Err(format!(
+                    "escaping the install dir (link loop in target resolution at {})",
+                    candidate.display()
+                ));
             }
-            let body = std::fs::read_link(&candidate).ok()?;
+            // A read failure is an I/O problem, never a loop: reporting
+            // it as one would send operators chasing a cycle that does
+            // not exist.
+            let body = std::fs::read_link(&candidate)
+                .map_err(|e| format!("read link {}: {e}", candidate.display()))?;
             if body.is_absolute() {
                 resolved = PathBuf::from(std::ffi::OsStr::new("/"));
             }
@@ -1084,7 +1137,7 @@ fn resolve_link_target(canon_parent: &Path, target: &Path) -> Option<PathBuf> {
             resolved.push(comp);
         }
     }
-    Some(resolved)
+    Ok(resolved)
 }
 
 /// Post-extraction sweep (ship #6 round 2): re-validate every
@@ -1093,7 +1146,7 @@ fn resolve_link_target(canon_parent: &Path, target: &Path) -> Option<PathBuf> {
 /// intermediate symlink was planted LATER in the archive (the
 /// check ran before the intermediate existed). The sweep sees the
 /// final tree; directory symlinks are recorded, never descended.
-fn sweep_symlink_containment(dest: &Path) -> Result<(), String> {
+pub(crate) fn sweep_symlink_containment(dest: &Path) -> Result<(), String> {
     fn walk(dir: &Path, canon_dest: &Path) -> Result<(), String> {
         let read = std::fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
         for entry in read {
@@ -1105,7 +1158,7 @@ fn sweep_symlink_containment(dest: &Path) -> Result<(), String> {
                 let body = std::fs::read_link(&path)
                     .map_err(|e| format!("read link {}: {e}", path.display()))?;
                 let rel = path.strip_prefix(canon_dest).unwrap_or(&path);
-                check_link_target_canonical(canon_dest, rel, &body)
+                check_link_target_resolved(canon_dest, rel, &body)
                     .map_err(|e| format!("post-extraction sweep: {e}"))?;
             } else if md.is_dir() {
                 walk(&path, canon_dest)?;
@@ -1814,6 +1867,56 @@ mod tests {
             !parent.path().join("outside").exists(),
             "nothing may be written outside dest"
         );
+    }
+
+    #[test]
+    fn extract_zip_refuses_intermediate_chain_created_before_linkdir() {
+        // Zip twin of the tar order twin: the escaping link is
+        // planted BEFORE its intermediate symlink exists, so only the
+        // post-extraction sweep can catch it. Pinned separately so a
+        // future refactor that re-checks links inside the zip write
+        // pass without the common sweep cannot regress this order
+        // silently (ship #7 Recommended).
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            zip.add_symlink(
+                "pkg/esc",
+                "x/y/linkdir/../../outside",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.add_symlink(
+                "pkg/x/y/linkdir",
+                "..",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.finish().unwrap();
+        }
+        let parent = tempfile::tempdir().unwrap();
+        let dest = parent.path().join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let err = extract_archive(buf.get_ref(), ArchiveFormat::Zip, &dest)
+            .expect_err("order-independent zip intermediate chain escape must be refused");
+        assert!(err.contains("escape") || err.contains("symlink"), "{err}");
+        assert!(
+            !parent.path().join("outside").exists(),
+            "nothing may be written outside dest"
+        );
+    }
+
+    #[test]
+    fn resolve_link_target_refuses_a_symlink_cycle() {
+        // The 40-expansion bound is the kernel's MAXSYMLINKS guard: a
+        // self-referential link must refuse with a loop verdict rather
+        // than spin. Unpinned before ship #7.
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("loop");
+        std::os::unix::fs::symlink("loop", &link).unwrap();
+        let err = resolve_link_target(dir.path(), Path::new("loop"))
+            .expect_err("a self-referential link must refuse, not resolve");
+        assert!(err.contains("link loop"), "{err}");
     }
 
     #[test]
@@ -2762,12 +2865,14 @@ mod tests {
     async fn http_fetcher_refuses_redirect_without_location_and_bad_url() {
         let fetcher = HttpFetcher::try_new().expect("test TLS client");
         // Redirect status without a Location header: permanent refusal.
+        // The entry URL carries a signed query — exactly the secret the
+        // host-label fix exists to keep out of error text.
         let redir =
             "HTTP/1.1 302 Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string();
         let base = serve_once(vec![redir]);
         let err = fetcher
             .fetch(
-                &format!("{base}/x"),
+                &format!("{base}/x?sig=SECRET&exp=1"),
                 &["127.0.0.1"],
                 1024,
                 Duration::from_secs(5),
@@ -2776,6 +2881,20 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, FetchError::Permanent(_)), "{err:?}");
         assert!(err.to_string().contains("without Location"), "{err}");
+        // The refusal names scheme+host only: the signed query of the
+        // entry URL must never surface in operator text (ship #7 pin —
+        // reverting any `url_host_label`/`{hop}` call site to the raw
+        // URL or reqwest Display leaks it and this fails).
+        let text = err.to_string();
+        assert!(!text.contains("SECRET"), "signed query leaked: {text}");
+        assert!(
+            !text.contains("/x"),
+            "error must not carry a request path: {text}"
+        );
+        assert!(
+            !text.contains('?'),
+            "error must not carry a query string: {text}"
+        );
 
         // Unparseable URL: permanent refusal before any I/O.
         let err = fetcher
@@ -2812,6 +2931,8 @@ mod tests {
         let fetcher = HttpFetcher::try_new().expect("test TLS client");
         // Content-Length promises 10 bytes; server sends 5 then closes.
         // The stream errors/truncates mid-body: transient, not permanent.
+        // The error text must carry scheme+host only — reqwest's own
+        // Display embeds the full URL, so this pins the summary path.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
@@ -2837,6 +2958,15 @@ mod tests {
         assert!(
             matches!(err, FetchError::Transient(_)),
             "mid-stream failure is transient: {err:?}"
+        );
+        let text = err.to_string();
+        // Host label keeps a `/` (scheme separator), so pin the query
+        // delimiter and the explicit path fragment only: those are what
+        // reqwest's raw Display would leak.
+        assert!(!text.contains('?'), "error must not carry a query: {text}");
+        assert!(
+            !text.contains("/x"),
+            "error must not carry a request path: {text}"
         );
     }
 
