@@ -153,8 +153,11 @@ fn expires_at_from(expires_in: Option<Duration>) -> String {
     let at = now
         .checked_add(time::Duration::seconds(secs as i64))
         .unwrap_or(now + time::Duration::seconds(MAX_EXPIRES_IN_SECS as i64));
+    // Static format on a real instant: infallible in practice, but no
+    // panic path in production code — fall back to `now`'s own
+    // formatting (same helper the rest of the crate trusts).
     at.format(&time::format_description::well_known::Rfc3339)
-        .expect("static rfc3339 format")
+        .unwrap_or_else(|_| fmcp_core::datetime::now_rfc3339())
 }
 
 fn to_stored(token: &OAuthTokenResponse, client_id: &str) -> StoredCredentials {
@@ -450,18 +453,23 @@ impl OAuthFlow {
             pending,
             public_base_url,
             allow_cidrs: allow_cidrs.clone(),
+            // Fail-closed SEC-01 seam: this client POSTs client_secret to
+            // discovery-derived token endpoints, so it must never
+            // silently drop the CIDR resolver. Double build failure
+            // refuses to construct (see guarded_client_or_refuse).
             http: crate::connect::guarded_client_builder(&allow_cidrs)
                 .timeout(Duration::from_secs(30))
                 .build()
-                .unwrap_or_else(|e| {
-                    tracing::error!(error = %e, "oauth http client build failed; falling back to default builder");
-                    reqwest::Client::builder()
+                .unwrap_or_else(|_| {
+                    crate::connect::guarded_client_builder(&allow_cidrs)
                         .timeout(Duration::from_secs(30))
+                        .tls_built_in_root_certs(false)
                         .build()
-                        .unwrap_or_else(|e2| {
-                            tracing::error!(error = %e2, "oauth fallback client build failed; using bare client");
-                            reqwest::Client::new()
-                        })
+                        .expect(
+                            "SEC-01 guarded OAuth client must build (with and \
+                             without platform TLS store); refusing to start \
+                             without the SSRF guard",
+                        )
                 }),
         }
     }
@@ -670,6 +678,11 @@ impl OAuthFlow {
 
     /// Live access token for the server in `rec`: returns the stored token,
     /// refreshing first when expired. Missing credentials → AuthRequired.
+    ///
+    /// Unbounded twin — production connect paths must use
+    /// [`Self::get_valid_token_ct`] (CT-bounded); this remains for
+    /// non-deadline callers (tests, CLI helpers) where no probe or
+    /// supervisor deadline applies.
     pub async fn get_valid_token(&self, rec: &McpServerRecord) -> Result<String, UpstreamError> {
         let creds = self
             .backend
@@ -684,6 +697,8 @@ impl OAuthFlow {
 
     /// Refresh the stored token via rmcp (which persists the new token
     /// through [`DbCredentialStore`]). Returns the new access token.
+    ///
+    /// Unbounded twin — production paths must use [`Self::refresh_ct`].
     pub async fn refresh(&self, rec: &McpServerRecord) -> Result<String, UpstreamError> {
         self.refresh_inner(rec).await
     }
@@ -967,6 +982,60 @@ mod prune_tests {
         assert!(
             matches!(err, UpstreamError::Unavailable(_)),
             "expected Unavailable, got {err:?}"
+        );
+    }
+
+    /// Slow-load pin: the CT bound must fire MID-load, not only for a
+    /// pre-cancelled token. A backend whose `load` never returns +
+    /// cancel after 50ms → `Unavailable` within the bound. Removing
+    /// the `select!` around `backend.load` hangs this test.
+    #[tokio::test]
+    async fn get_valid_token_ct_bounds_a_slow_backend_load() {
+        struct HangingBackend;
+        #[async_trait::async_trait]
+        impl CredentialBackend for HangingBackend {
+            async fn load(
+                &self,
+                _server_id: &str,
+            ) -> Result<Option<StoredCredentials>, UpstreamError> {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                Ok(None)
+            }
+            async fn save(
+                &self,
+                _server_id: &str,
+                _creds: &StoredCredentials,
+            ) -> Result<(), UpstreamError> {
+                Ok(())
+            }
+            async fn clear(&self, _server_id: &str) -> Result<(), UpstreamError> {
+                Ok(())
+            }
+        }
+        let flow =
+            OAuthFlow::from_backend(Arc::new(HangingBackend), PendingAuthRegistry::new(), None);
+        let ct = tokio_util::sync::CancellationToken::new();
+        let canceller = ct.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            canceller.cancel();
+        });
+        let started = std::time::Instant::now();
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            flow.get_valid_token_ct(&oauth_rec(), &ct),
+        )
+        .await
+        .expect("CT must bound the hanging load")
+        .expect_err("cancelled load must fail");
+        assert!(
+            matches!(err, UpstreamError::Unavailable(_)),
+            "expected Unavailable, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "load bound must fire promptly, took {:?}",
+            started.elapsed()
         );
     }
 

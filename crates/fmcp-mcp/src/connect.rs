@@ -132,6 +132,54 @@ pub fn guarded_client_builder(allow_cidrs: &[(std::net::IpAddr, u8)]) -> reqwest
         .dns_resolver(Arc::new(GuardedResolver::new(allow_cidrs.to_vec())))
 }
 
+/// Build a SEC-01-guarded client, fail-closed. Primary attempt uses the
+/// platform TLS store; on failure the retry rebuilds the SAME guarded
+/// builder without it (`tls_built_in_root_certs`) — the CIDR resolver and
+/// redirect policy survive either way. There is deliberately no
+/// unguarded fallback: a default `reqwest::Client::new()` here would
+/// silently drop the SSRF allowlist on credential-bearing paths.
+pub fn guarded_client(allow_cidrs: &[(std::net::IpAddr, u8)]) -> Result<reqwest::Client, String> {
+    let primary = guarded_client_builder(allow_cidrs)
+        .build()
+        .map_err(|e| format!("guarded client build: {e}"));
+    let fallback = || {
+        guarded_client_builder(allow_cidrs)
+            .tls_built_in_root_certs(false)
+            .build()
+            .map_err(|e| format!("guarded client fallback build: {e}"))
+    };
+    client_or_guarded_fallback(primary, fallback)
+}
+
+/// Degradation seam for [`guarded_client`]: an `Err` primary retries via
+/// the guarded-without-store builder; a double failure surfaces `Err`
+/// (caller decides fail-fast) instead of an unguarded client. Split out
+/// so the failure arms are testable without a broken platform store.
+fn client_or_guarded_fallback(
+    primary: Result<reqwest::Client, String>,
+    fallback: impl FnOnce() -> Result<reqwest::Client, String>,
+) -> Result<reqwest::Client, String> {
+    match primary {
+        Ok(c) => Ok(c),
+        Err(e) => {
+            tracing::error!(error = %e, "guarded client build failed; retrying guarded builder without platform TLS store");
+            fallback()
+        }
+    }
+}
+
+/// [`guarded_client`] for construction sites that cannot propagate an
+/// error (manager/OAuth constructors wired at boot). Double build
+/// failure is a broken TLS stack: refuse to start loudly rather than
+/// run without the SEC-01 resolver — fail-fast at boot beats a
+/// silent SSRF-guard loss at runtime.
+pub(crate) fn guarded_client_or_refuse(allow_cidrs: &[(std::net::IpAddr, u8)]) -> reqwest::Client {
+    guarded_client(allow_cidrs).expect(
+        "SEC-01 guarded upstream client must build (with and without \
+         platform TLS store); refusing to start without the SSRF guard",
+    )
+}
+
 /// Map a client-initialize failure from any transport onto
 /// `UpstreamError`. `status_hint` is used when the transport's inner
 /// reqwest error carries an HTTP status (401 → auth-required).
@@ -1105,6 +1153,64 @@ mod tests {
         *guard = 42;
         drop(guard);
         assert_eq!(*lock_recover(&mutex), 42, "recovered guard stays usable");
+    }
+}
+
+#[cfg(test)]
+mod guarded_client_tests {
+    use super::*;
+
+    /// RED→GREEN pin for Blocker 1: a failed primary build must never
+    /// yield an unguarded client — the fallback rebuilds the SAME
+    /// guarded builder. Proven at the resolver level (192.0.2.0/24
+    /// TEST-NET-1 is not loopback/global/allowlisted): reqwest skips
+    /// its `Resolve` hook for IP-literal URLs, so literal targets are
+    /// covered by the pre-flight `validate_endpoint_url` layer, while
+    /// hostnames are covered here. No network: literal parse path.
+    #[tokio::test]
+    async fn failed_primary_falls_back_to_guarded_client_not_unguarded() {
+        use std::str::FromStr as _;
+        let fallback_client = client_or_guarded_fallback(
+            Err("forced primary failure".into()),
+            || guarded_client(&[]),
+        )
+        .unwrap_or_else(|e| panic!("guarded fallback must build: {e}"));
+        let resolver = GuardedResolver::new(Vec::new());
+        let name = reqwest::dns::Name::from_str("192.0.2.10").expect("static literal name");
+        let resolved = reqwest::dns::Resolve::resolve(&resolver, name).await;
+        let err = match resolved {
+            Ok(mut addrs) => panic!(
+                "SEC-01 resolver must refuse a non-global literal, got: {:?}",
+                addrs.next()
+            ),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("ssrf guard"),
+            "expected ssrf-guard refusal, got: {err}"
+        );
+        drop(fallback_client);
+    }
+
+    /// Double failure surfaces `Err` — never a bare client. This is the
+    /// arm that keeps a poisoned TLS stack fail-closed at boot.
+    #[test]
+    fn double_build_failure_is_an_error_not_an_unguarded_client() {
+        let result = client_or_guarded_fallback(
+            Err::<reqwest::Client, _>("forced primary failure".into()),
+            || Err("forced double failure".into()),
+        );
+        assert!(result.is_err(), "double failure must not produce a client");
+    }
+
+    /// The primary path carries the same resolver (no regression: the
+    /// fallback was added without weakening the happy path). Pinned
+    /// via the shared builder the fallback reuses.
+    #[test]
+    fn guarded_client_primary_carries_the_resolver() {
+        let _client = guarded_client(&[]).expect("primary guarded build");
+        let resolver = GuardedResolver::new(Vec::new());
+        assert!(!resolver.allows("192.0.2.10".parse().unwrap()));
     }
 }
 

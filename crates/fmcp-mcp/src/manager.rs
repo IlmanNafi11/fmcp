@@ -171,18 +171,12 @@ fn now_rfc3339() -> String {
     fmcp_core::datetime::now_rfc3339()
 }
 
-/// Build the guarded static client, falling back to a builder
-/// without the platform TLS store on failure (logged loudly)
-/// instead of panicking at construction. The fallback keeps the
-/// SEC-01 CIDR allowlist; it only drops the poisoned store.
+/// Build the pooled static client through the fail-closed SEC-01
+/// seam ([`crate::connect::guarded_client_or_refuse`]): a platform
+/// store failure retries the guarded builder without it, and a
+/// double failure refuses to start. Never an unguarded client.
 fn static_client_or_fallback(allow_cidrs: &[(std::net::IpAddr, u8)]) -> reqwest::Client {
-    match crate::connect::guarded_client_builder(allow_cidrs).build() {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::error!(error = %e, "guarded static client build failed; falling back to default builder (SEC-01 resolver lost)");
-            reqwest::Client::new()
-        }
-    }
+    crate::connect::guarded_client_or_refuse(allow_cidrs)
 }
 
 impl<R: ServerRepo> UpstreamManager<R> {
@@ -758,10 +752,26 @@ impl<R: ServerRepo> UpstreamManager<R> {
                 "no supervisor for server".into(),
             ));
         };
-        cmd_tx
-            .send(Command::ReconnectNow { reply: reply_tx })
-            .await
-            .map_err(|_| UpstreamError::Unavailable("supervisor stopped".into()))?;
+        // Bound the SEND too, with the same ack budget: a supervisor
+        // stuck in connect/download never drains `cmd_rx`, so once
+        // the channel (capacity 8) fills, an unbounded `send` hangs
+        // the handler before the reply bound below ever starts.
+        let sent = tokio::time::timeout(
+            ack_timeout,
+            cmd_tx.send(Command::ReconnectNow { reply: reply_tx }),
+        )
+        .await;
+        match sent {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                return Err(UpstreamError::Unavailable("supervisor stopped".into()));
+            }
+            Err(_) => {
+                return Err(UpstreamError::Unavailable(
+                    "reconnect command queue full; supervisor busy".into(),
+                ));
+            }
+        }
         // Bounded wait: the supervisor replies from its watch loop
         // after a successful reconnect, from `park()` immediately
         // when parked, or when a backoff sleep is cut short. Without
@@ -1596,6 +1606,48 @@ mod client_stamp_tests {
         );
         tx.send(ServerStatus::NeedsReauth).unwrap();
         assert_eq!(m.status_stamp("srv-static"), hash1(5), "NeedsReauth");
+    }
+
+    /// Send-bound: a supervisor stuck in connect/download never drains
+    /// `cmd_rx` (capacity 8 in production). The reconnect command must
+    /// time out on SEND within the same bound, not hang the handler —
+    /// the reply bound alone never starts when the queue is full.
+    #[tokio::test]
+    async fn reconnect_now_times_out_when_command_queue_is_full() {
+        let m = manager();
+        let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+        let (status_tx, status_rx) = watch::channel(ServerStatus::Connecting);
+        let handle = ServerHandle {
+            cmd_tx: cmd_tx.clone(),
+            status_tx,
+            status_rx,
+            ct: CancellationToken::new(),
+            last_seen: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
+            task: finished_task(),
+        };
+        lock_recover(&m.servers).insert("srv-full".into(), handle);
+        // Fill the channel to capacity; `_cmd_rx` is held (never
+        // drained) so the next send blocks on a full queue.
+        for i in 0..8 {
+            let (rtx, _rrx) = mpsc::channel(1);
+            cmd_tx
+                .try_send(Command::ReconnectNow { reply: rtx })
+                .unwrap_or_else(|_| panic!("slot {i} must fit"));
+        }
+        let started = std::time::Instant::now();
+        let err = m
+            .reconnect_now_with_timeout("srv-full", Duration::from_millis(200))
+            .await
+            .expect_err("full queue must time out on send, not hang");
+        assert!(
+            matches!(err, UpstreamError::Unavailable(_)),
+            "expected Unavailable, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "send bound must fire promptly, took {:?}",
+            started.elapsed()
+        );
     }
 
     /// Ack-timeout seam: a supervisor that never replies must surface

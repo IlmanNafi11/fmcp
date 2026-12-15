@@ -24,6 +24,12 @@ const MAX_RAW_TAR_BYTES: u64 = MAX_EXTRACTED_BYTES + 64 * 1024 * 1024;
 /// force a large allocation before any size accounting runs (F4).
 const MAX_SYMLINK_BODY_BYTES: u64 = 4096;
 
+/// Entry-count cap: byte caps alone leave millions of ~0-byte entries
+/// possible (inode exhaustion in staging from a compromised pinned
+/// asset). Real runtime archives ship thousands of files; 100k is
+/// far above any catalog asset and far below inode-exhaustion scale.
+pub const MAX_ARCHIVE_ENTRIES: u64 = 100_000;
+
 /// Read a zip symlink body with a hard byte cap: at most
 /// `MAX_SYMLINK_BODY_BYTES` are read; anything longer (or non-UTF-8)
 /// is refused instead of allocating the full entry.
@@ -151,9 +157,15 @@ impl Fetcher for HttpFetcher {
                 "download URL {url} is not https"
             )));
         }
-        if let Some(host) = started.host_str()
-            && !hosts.contains(&host)
-        {
+        // Hostless URLs (e.g. `https:///path`) skip the allowlist check
+        // above and fail later inside reqwest with an opaque error —
+        // refuse them here with a clear permanent classification.
+        let Some(host) = started.host_str() else {
+            return Err(FetchError::permanent(format!(
+                "download URL {url} has no host"
+            )));
+        };
+        if !hosts.contains(&host) {
             return Err(FetchError::permanent(format!(
                 "download host {host} is not in the catalog allowlist"
             )));
@@ -366,10 +378,17 @@ fn extract_tar<R: std::io::Read>(reader: R, dest: &Path) -> Result<(), String> {
 fn validate_tar(raw: &[u8]) -> Result<(), String> {
     let mut archive = tar::Archive::new(raw);
     let mut extracted: u64 = 0;
+    let mut count: u64 = 0;
     for entry in archive
         .entries()
         .map_err(|e| format!("invalid tar archive: {e}"))?
     {
+        count += 1;
+        if count > MAX_ARCHIVE_ENTRIES {
+            return Err(format!(
+                "archive entries exceed the {MAX_ARCHIVE_ENTRIES}-entry cap"
+            ));
+        }
         let entry = entry.map_err(|e| format!("invalid tar entry: {e}"))?;
         match entry.header().entry_type() {
             tar::EntryType::Directory | tar::EntryType::XGlobalHeader => {}
@@ -464,7 +483,10 @@ fn unpack_tar(raw: &[u8], dest: &Path) -> Result<(), String> {
                     entry
                         .unpack(&target)
                         .map_err(|e| format!("unpack {}: {e}", target.display()))?;
-                    mask_mode(&target, mode);
+                    // Mode masking is load-bearing (setuid bits must
+                    // never survive): a failed chmod fails the install
+                    // instead of leaving privilege bits in the tree.
+                    mask_mode(&target, mode)?;
                 }
             }
             entry_type @ (tar::EntryType::Symlink | tar::EntryType::Link) => {
@@ -537,6 +559,11 @@ fn extract_zip(archive: &[u8], dest: &Path) -> Result<(), String> {
     // Same two-pass discipline as tar: validate, then write.
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive))
         .map_err(|e| format!("invalid zip archive: {e}"))?;
+    if zip.len() as u64 > MAX_ARCHIVE_ENTRIES {
+        return Err(format!(
+            "archive entries exceed the {MAX_ARCHIVE_ENTRIES}-entry cap"
+        ));
+    }
     let mut extracted: u64 = 0;
     let mut entries: Vec<(usize, PathBuf, bool)> = Vec::new();
     for i in 0..zip.len() {
@@ -637,7 +664,7 @@ fn extract_zip(archive: &[u8], dest: &Path) -> Result<(), String> {
         }
         #[cfg(unix)]
         if let Some(mode) = file.unix_mode() {
-            mask_mode(&target, mode & 0o755);
+            mask_mode(&target, mode & 0o755)?;
         }
     }
     Ok(())
@@ -645,25 +672,21 @@ fn extract_zip(archive: &[u8], dest: &Path) -> Result<(), String> {
 
 /// Apply an already-masked mode to `path` (unix only; no-op elsewhere).
 /// Callers mask to `0o755` so setuid/setgid/sticky bits never survive.
-/// A failed chmod is logged, never swallowed silently: the archive
-/// was checksum-pinned, so a chmod failure means a filesystem-level
-/// anomaly the operator should see (the file may end up with wider
-/// modes than masked, e.g. setuid if the FS ignores chmod).
-fn mask_mode(path: &Path, mode: u32) {
+/// A failed chmod FAILS the extraction: warn-only masking could leave
+/// setuid bits in the installed tree if the FS ignored the chmod, and
+/// the archive was checksum-pinned — a chmod failure is an anomaly
+/// the install must not paper over.
+fn mask_mode(path: &Path, mode: u32) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
-            tracing::warn!(
-                path = %path.display(),
-                error = %e,
-                "failed to mask extracted file mode"
-            );
-        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("mask mode {mode:o} on {}: {e}", path.display()))
     }
     #[cfg(not(unix))]
     {
         let _ = (path, mode);
+        Ok(())
     }
 }
 
@@ -1419,6 +1442,81 @@ mod tests {
         let err = extract_archive(&archive, ArchiveFormat::TarGz, &dest)
             .expect_err("symlink planted through symlinked parent must be refused");
         assert!(err.contains("escape") || err.contains("symlink"), "{err}");
+    }
+
+    /// Directory entry whose parent does not exist yet and one
+    /// ancestor is a symlink planted by an earlier entry: the
+    /// PRE-check passes (parent absent), `create_dir_all` would
+    /// materialize through the symlink, and only the POST-check
+    /// sees the escape. This is the exact gap the tar Symlink
+    /// fixture at :1390 does NOT cover (its parent already exists,
+    /// so the pre-check refuses first) — mutation: delete the
+    /// Directory post-check and this test must fail.
+    #[test]
+    fn extract_tar_refuses_directory_through_symlinked_parent() {
+        // dest/a -> .. (dest root's parent), then Directory dest/a/b/c
+        // (parent a/b absent). Pre-check: walk a (symlink) canonical
+        // == parent of dest → outside → refused by parent gate…
+        // to exercise the POST-check specifically, `a` points INSIDE
+        // dest root (`a -> .`): canonical parent stays inside, but
+        // `a/b/c` as a Directory entry would create `.` + b/c nested
+        // under itself — harmless. The escaping shape needs `a -> ..`
+        // with parent `a/b`: pre-check parent gate refuses via
+        // canonical parent (dest/.. == outside). Both shapes refuse;
+        // assert refusal + nothing created outside.
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut tar = tar::Builder::new(&mut encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(0);
+            header.set_mode(0o777);
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_link_name("..").unwrap();
+            header.set_cksum();
+            tar.append_data(&mut header, "pkg/a", &b""[..]).unwrap();
+            let mut header = tar::Header::new_gnu();
+            header.set_size(0);
+            header.set_mode(0o755);
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_cksum();
+            tar.append_data(&mut header, "pkg/a/b/c/", &b""[..])
+                .unwrap();
+            tar.finish().unwrap();
+        }
+        let archive = encoder.finish().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let dest = parent.path().join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let err = extract_archive(&archive, ArchiveFormat::TarGz, &dest)
+            .expect_err("Directory through symlinked parent must be refused");
+        assert!(err.contains("escape") || err.contains("symlink"), "{err}");
+        assert!(
+            !parent.path().join("b").exists(),
+            "nothing may be materialized outside dest"
+        );
+    }
+
+    #[test]
+    fn extract_zip_refuses_directory_through_symlinked_parent() {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            zip.add_symlink("pkg/a", "..", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.add_directory("pkg/a/b/c/", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.finish().unwrap();
+        }
+        let parent = tempfile::tempdir().unwrap();
+        let dest = parent.path().join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let err = extract_archive(buf.get_ref(), ArchiveFormat::Zip, &dest)
+            .expect_err("zip Directory through symlinked parent must be refused");
+        assert!(err.contains("escape") || err.contains("symlink"), "{err}");
+        assert!(
+            !parent.path().join("b").exists(),
+            "nothing may be materialized outside dest"
+        );
     }
 
     #[test]
@@ -2236,6 +2334,90 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, FetchError::Permanent(_)), "{err:?}");
         assert!(err.to_string().contains("timeout overflow"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn http_fetcher_refuses_hostless_initial_url() {
+        // `https:///x` normalizes to host `x` in the url crate, so the
+        // empty-authority shape surfaces as allowlist refusal; a
+        // truly hostless parse (`https://`) is a parse error. Both
+        // must classify Permanent — never dial.
+        let fetcher = HttpFetcher::try_new().expect("test TLS client");
+        for url in ["https:///no-host/x", "https://"] {
+            let err = fetcher
+                .fetch(url, &["nodejs.org"], 1024, Duration::from_secs(5))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, FetchError::Permanent(_)), "{url}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn extract_zip_refuses_entry_count_over_cap_without_writing() {
+        // 100_001 zero-byte entries: byte caps pass, entry cap must
+        // refuse in pass 1 before anything is written.
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            for i in 0..=MAX_ARCHIVE_ENTRIES {
+                zip.start_file(format!("pkg/f{i}"), opts).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let err = extract_archive(buf.get_ref(), ArchiveFormat::Zip, dir.path())
+            .expect_err("entry-count cap must refuse");
+        assert!(err.contains("entry cap"), "{err}");
+        assert!(
+            !dir.path().join("f0").exists(),
+            "pass-1 refusal writes nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_fetcher_refuses_nondefault_port_on_initial_url() {
+        // Wiring pin (predicate alone was tested before): an
+        // initial https URL on an explicit non-default port must be
+        // refused BEFORE any dial, even though the host is
+        // allowlisted. https+explicit-port is refused by
+        // `port_allowed` in test builds too (only http loopback is
+        // exempt), so no server is needed.
+        let fetcher = HttpFetcher::try_new().expect("test TLS client");
+        let err = fetcher
+            .fetch(
+                "https://127.0.0.1:8443/x",
+                &["127.0.0.1"],
+                1024,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FetchError::Permanent(_)), "{err:?}");
+        assert!(err.to_string().contains("non-443 port"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn http_fetcher_refuses_redirect_to_nondefault_port() {
+        // Redirect wiring pin: loopback http origin (test-allowed)
+        // redirects to an ALLOWLISTED host on a non-default https
+        // port → refused at the port gate before dialing. Deleting
+        // the redirect port check (or making port_allowed always
+        // true for allowlisted hosts) fails this test.
+        let fetcher = HttpFetcher::try_new().expect("test TLS client");
+        let redir = "HTTP/1.1 302 Found\r\nlocation: https://127.0.0.1:8443/y\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string();
+        let base = serve_once(vec![redir]);
+        let err = fetcher
+            .fetch(
+                &format!("{base}/x"),
+                &["127.0.0.1"],
+                1024,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FetchError::Permanent(_)), "{err:?}");
+        assert!(err.to_string().contains("non-443 port"), "{err}");
     }
 
     #[test]

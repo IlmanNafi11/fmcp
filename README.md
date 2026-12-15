@@ -132,6 +132,10 @@ today's environment unchanged; only managed spawns get a prepended
 runtime `bin/` on `PATH` and a per-server `HOME`/`TMPDIR` under
 `stdio-homes/<server_id>/`. Unknown bare names and commands containing
 `/` never trigger a download — they resolve only via path/host `PATH`.
+Empty `PATH` components (`::`, leading/trailing `:`) are dropped
+before resolution so a cwd-planted binary cannot win over the
+verified managed cache; relative (non-empty) `PATH` components such
+as `.` are the operator's responsibility, exactly as with `execvp`.
 
 Config keys (file in `fmcp.toml`, env overrides): `stdio_runtimes_enabled`
 / `FMCP_STDIO_RUNTIMES_ENABLED` (default `true`), `stdio_runtime_dir` /

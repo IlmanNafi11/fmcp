@@ -269,18 +269,19 @@ pub fn host_libc() -> Libc {
     }
 }
 
+/// Split a PATH value, dropping empty components. An empty component
+/// (`::`, trailing `:`) means "current directory" to execvp; joining
+/// it would resolve a bare command against the server cwd and let a
+/// cwd-planted binary win ahead of the verified managed cache.
+fn split_path_dirs(p: &std::ffi::OsStr) -> Vec<PathBuf> {
+    std::env::split_paths(p)
+        .filter(|d| !d.as_os_str().is_empty())
+        .collect()
+}
+
 fn path_dirs() -> Vec<PathBuf> {
     std::env::var_os("PATH")
-        .map(|p| {
-            std::env::split_paths(&p)
-                // An empty PATH component (`::`, trailing `:`) means
-                // "current directory" to execvp; joining it would
-                // resolve a bare command against the server cwd and
-                // let a cwd-planted binary win ahead of the verified
-                // managed cache. Drop empty components entirely.
-                .filter(|d| !d.as_os_str().is_empty())
-                .collect()
-        })
+        .map(|p| split_path_dirs(&p))
         .unwrap_or_default()
 }
 
@@ -826,10 +827,18 @@ fn finish_install(
     }
     // The F1 file gate refuses group/other-writable files; cloak the
     // marker to 0644 so our own installs pass it on permissive umasks.
+    // A failed chmod must FAIL the install: swallowing it would park
+    // our own tree permanently on the next cache hit (gate refuses
+    // the marker, `is_installed` still true, no re-download path).
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(&ok_path, std::fs::Permissions::from_mode(0o644));
+        if let Err(e) = std::fs::set_permissions(&ok_path, std::fs::Permissions::from_mode(0o644)) {
+            return Err(InstallError::permanent(format!(
+                "chmod .ok marker {}: {e}",
+                ok_path.display()
+            )));
+        }
     }
     sync_tree(&pending.staging);
     let parent = pending
@@ -1154,26 +1163,97 @@ impl RuntimeService {
     /// One cache-hit stanza shared by the pre-lock, locked, and
     /// disabled-recovery paths (previously copy-pasted three times —
     /// drift here is how a fix lands on resolve but not probe):
-    /// chain-trust verdict, then shim backfill on the blocking pool.
-    /// Caller must have established `is_installed`.
+    /// chain-trust verdict for EVERY launcher of the runtime (a
+    /// group-writable launcher must refuse here even when the caller
+    /// asked about the runtime, not that binary — resolve/probe check
+    /// `Some(command)`, this stanza is the strictest of the three),
+    /// then optional shim backfill on the blocking pool.
+    ///
+    /// `backfill` must be true only while the caller holds the
+    /// per-runtime install lock: backfill writes shims into the tree,
+    /// and writing during another task's swap (rename-aside) races
+    /// the lifecycle. Callers without the lock pass false and rely on
+    /// the lock holder's `finish_install` (fresh shims) or a later
+    /// locked ensure (pre-upgrade backfill). Caller must have
+    /// established `is_installed`.
     async fn cache_hit(
         &self,
         rt: &'static ManagedRuntime,
         arch: Arch,
         libc: Libc,
         install: PathBuf,
+        backfill: bool,
     ) -> Result<PathBuf, InstallError> {
         if let RootTrust::Refused(reason) = self.chain_trust_verdict(rt, arch, libc, None) {
             return Err(InstallError::permanent(reason));
         }
-        let install_c = install.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Err(e) = write_python_shims(rt, &install_c) {
-                tracing::warn!(runtime = %rt.id, error = %e, "python shim backfill failed on cache hit");
+        for launcher in rt.launchers {
+            if let RootTrust::Refused(reason) =
+                self.chain_trust_verdict(rt, arch, libc, Some(launcher))
+            {
+                return Err(InstallError::permanent(reason));
             }
-        })
-        .await;
+        }
+        if backfill {
+            let install_c = install.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(e) = write_python_shims(rt, &install_c) {
+                    tracing::warn!(runtime = %rt.id, error = %e, "python shim backfill failed on cache hit");
+                }
+            })
+            .await;
+        }
         Ok(install)
+    }
+
+    /// The shared per-runtime install mutex (created on first use).
+    fn install_lock_arc(
+        &self,
+        rt: &'static ManagedRuntime,
+        arch: Arch,
+        libc: Libc,
+    ) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let key = format!("{}-{}-{}-{}", rt.id, rt.version, arch, libc);
+        let mut map = crate::connect::lock_recover(&self.install_locks);
+        map.entry(key)
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Non-blocking install-lock acquisition for the cache-hit fast
+    /// path: `Some(guard)` only when no install/swap is in flight.
+    fn try_install_guard(
+        &self,
+        rt: &'static ManagedRuntime,
+        arch: Arch,
+        libc: Libc,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.install_lock_arc(rt, arch, libc).try_lock_owned().ok()
+    }
+
+    /// True when a `<version>.old-<nonce>` trash sibling exists, i.e.
+    /// a swap may be mid-flight (install renamed aside, staging not
+    /// yet renamed in). Symlinked entries don't count (never adopted).
+    fn trash_sibling_exists(&self, rt: &'static ManagedRuntime, arch: Arch, libc: Libc) -> bool {
+        let install = self.install_dir(rt, arch, libc);
+        let Some(parent) = install.parent() else {
+            return false;
+        };
+        let stem = install
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let prefix = format!("{stem}.old-");
+        std::fs::read_dir(parent)
+            .map(|entries| {
+                entries.flatten().any(|e| {
+                    !e.file_type().is_ok_and(|t| t.is_symlink())
+                        && e.file_name()
+                            .to_str()
+                            .is_some_and(|n| n.starts_with(&prefix))
+                })
+            })
+            .unwrap_or(false)
     }
 
     /// Swap recovery + staging sweep on the blocking pool. Both walk
@@ -1258,6 +1338,32 @@ impl RuntimeService {
         rt.asset(arch, libc).map(|a| a.sha256.to_string())
     }
 
+    /// Acquire the per-runtime install lock, bounded by `ct` when given
+    /// (cancellation maps to `Transient`, like every other cancel point
+    /// in install). The disabled-recovery path waited unbounded here:
+    /// a fired probe/teardown token still queued until the holder's
+    /// fetch finished — up to `fetch_timeout` (default 300 s).
+    async fn install_guard_ct(
+        &self,
+        rt: &'static ManagedRuntime,
+        arch: Arch,
+        libc: Libc,
+        ct: &Option<tokio_util::sync::CancellationToken>,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, InstallError> {
+        match ct {
+            Some(token) => {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => {
+                        Err(InstallError::Transient("runtime install cancelled".into()))
+                    }
+                    guard = self.install_guard(rt, arch, libc) => Ok(guard),
+                }
+            }
+            None => Ok(self.install_guard(rt, arch, libc).await),
+        }
+    }
+
     /// Per-runtime install lock: distinct runtimes download in parallel,
     /// same-runtime first-connects still collapse to one download.
     async fn install_guard(
@@ -1266,14 +1372,7 @@ impl RuntimeService {
         arch: Arch,
         libc: Libc,
     ) -> tokio::sync::OwnedMutexGuard<()> {
-        let key = format!("{}-{}-{}-{}", rt.id, rt.version, arch, libc);
-        let lock = {
-            let mut map = crate::connect::lock_recover(&self.install_locks);
-            map.entry(key)
-                .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
-        };
-        lock.lock_owned().await
+        self.install_lock_arc(rt, arch, libc).lock_owned().await
     }
 
     /// Fetch, verify, extract, and atomically install a managed runtime.
@@ -1365,8 +1464,23 @@ impl RuntimeService {
         // renamed aside, staging not yet in) and steal the rollback,
         // parking a good download as Permanent. Recovery runs only
         // under the lock (below) and on the locked cache-hit path.
+        //
+        // Pre-lock cache hit, made race-free: try to take the install
+        // lock without waiting. Held → nothing is installing/swapping,
+        // so shim backfill under the lock is safe. Contended with a
+        // trash sibling present → a swap is mid-flight; fall through
+        // to the locked paths below instead of observing/returning a
+        // tree being renamed. Contended without trash → the holder is
+        // between phases (fetch/extract on a staged tree); returning
+        // the hit without backfill is safe because the installed tree
+        // is not being mutated.
         if self.is_installed(rt, arch, libc) {
-            return self.cache_hit(rt, arch, libc, install).await;
+            if let Some(_guard) = self.try_install_guard(rt, arch, libc) {
+                return self.cache_hit(rt, arch, libc, install, true).await;
+            }
+            if !self.trash_sibling_exists(rt, arch, libc) {
+                return self.cache_hit(rt, arch, libc, install, false).await;
+            }
         }
         let Some(asset) = rt.asset(arch, libc) else {
             return Err(InstallError::permanent(format!(
@@ -1377,13 +1491,15 @@ impl RuntimeService {
         if !self.enabled || self.root.is_none() {
             // Downloads disabled: still adopt a crash-stranded swap
             // under the install lock so a good tree is never lost
-            // just because fetching is off.
+            // just because fetching is off. The lock wait is CT-bound
+            // like the enabled path (a fired probe token must not
+            // queue for the holder's whole fetch).
             if self.root.is_some() {
-                let _guard = self.install_guard(rt, arch, libc).await;
+                let _guard = self.install_guard_ct(rt, arch, libc, &ct).await?;
                 self.recover_and_sweep_blocking(rt, arch, libc, &install)
                     .await;
                 if self.is_installed(rt, arch, libc) {
-                    return self.cache_hit(rt, arch, libc, install).await;
+                    return self.cache_hit(rt, arch, libc, install, true).await;
                 }
             }
             return Err(InstallError::permanent(format!(
@@ -1394,18 +1510,7 @@ impl RuntimeService {
         if ct.as_ref().is_some_and(|t| t.is_cancelled()) {
             return Err(InstallError::Transient("runtime install cancelled".into()));
         }
-        let guard = match &ct {
-            Some(token) => {
-                tokio::select! {
-                    biased;
-                    _ = token.cancelled() => {
-                        return Err(InstallError::Transient("runtime install cancelled".into()));
-                    }
-                    guard = self.install_guard(rt, arch, libc) => guard,
-                }
-            }
-            None => self.install_guard(rt, arch, libc).await,
-        };
+        let guard = self.install_guard_ct(rt, arch, libc, &ct).await?;
         // Adopt a tree stranded by a crashed earlier swap and sweep
         // staging residue (both up to ~1 GiB trees) on the blocking
         // pool, under this runtime's install lock. Sibling runtimes'
@@ -1413,7 +1518,7 @@ impl RuntimeService {
         self.recover_and_sweep_blocking(rt, arch, libc, &install)
             .await;
         if self.is_installed(rt, arch, libc) {
-            return self.cache_hit(rt, arch, libc, install).await;
+            return self.cache_hit(rt, arch, libc, install, true).await;
         }
         let label = format!("{}@{}", rt.id, rt.version);
         // Fire the "download started" event WITHOUT awaiting it
@@ -2803,12 +2908,168 @@ mod tests {
     fn empty_path_components_are_dropped() {
         // Empty PATH components (`::`, trailing `:`) mean cwd to
         // execvp; a cwd-planted binary must never win over the
-        // verified managed cache.
-        let dirs = path_dirs();
+        // verified managed cache. Pinned on the pure split seam —
+        // the previous form read the ambient host PATH and passed
+        // vacuously on any host without empty components.
+        let dirs = split_path_dirs(&std::ffi::OsString::from("::/usr/bin:/bin:"));
+        assert_eq!(
+            dirs,
+            vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin")],
+            "empty components must be dropped, order preserved"
+        );
         assert!(
             dirs.iter().all(|d| !d.as_os_str().is_empty()),
             "empty PATH components must be filtered: {dirs:?}"
         );
+    }
+
+    /// Pure split seam behind `path_dirs`: a PATH value is split on
+    /// the platform separator and empty components dropped, so the
+    /// cwd-planted-binary case is pinned without mutating the
+    /// process environment (env-mutating tests race in parallel).
+    #[test]
+    fn split_path_dirs_drops_empty_components() {
+        let dirs = split_path_dirs(&std::ffi::OsString::from("::/usr/bin:"));
+        assert_eq!(
+            dirs,
+            vec![PathBuf::from("/usr/bin")],
+            "leading/trailing/consecutive empty components dropped"
+        );
+        let clean = split_path_dirs(&std::ffi::OsString::from("/usr/bin:/bin"));
+        assert_eq!(
+            clean,
+            vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin")],
+            "clean PATH unchanged"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn group_writable_ok_marker_is_refused_on_cache_hit() {
+        // `.ok` write-bit counterpart of the launcher test: the
+        // marker carries only a PUBLIC digest, so group/other-write
+        // on it means the group can forge install state. Seeded
+        // 0664 must refuse on probe AND resolve, exactly like 0664
+        // launcher above.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("runtimes");
+        let svc = service_in(&root, false, Arch::X86_64, Libc::Musl);
+        let install = seed_valid_node_cache(&svc);
+        chmod_mode(&install.join(".ok"), 0o664);
+        assert_eq!(
+            svc.check_command_in("npx", &[]).status,
+            CommandAvailability::Missing,
+            "probe must not bless a group-writable .ok marker"
+        );
+        let err = svc.resolve_command_in("npx", &[]).await.unwrap_err();
+        assert_eq!(err.client_code(), "upstream_config_error", "{err:?}");
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn group_writable_flavor_dir_is_refused_before_hardening() {
+        // Flavor trust precedes the 0700 hardening in `ensure`:
+        // a pre-seeded 0775 flavor carrying a valid install must
+        // refuse Permanent and NOT be forgiven into trusted by the
+        // hardening that follows. (Probe/resolve refuse it too via
+        // the chain gate; this pins the ENSURE entry ordering —
+        // moving `flavor_trust` after `harden_runtime_root` would
+        // pass every other test and fail this one.)
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("runtimes");
+        let svc = service_in(&root, false, Arch::X86_64, Libc::Musl);
+        let install = seed_valid_node_cache(&svc);
+        let flavor = root.join(format!("{}-{}", Arch::X86_64, Libc::Musl));
+        chmod_mode(&flavor, 0o775);
+        let rt = catalog().iter().find(|r| r.id == "node").unwrap();
+        let err = svc
+            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, InstallError::Permanent(_)),
+            "loose flavor must refuse at ensure entry: {err:?}"
+        );
+        assert!(install.join("bin").join("npx").is_file());
+    }
+
+    #[tokio::test]
+    async fn disabled_recovery_lock_wait_is_cancel_bounded() {
+        // Blocker: the disabled-downloads recovery path acquired the
+        // install lock unbounded. Hold the lock from a first task;
+        // a second ensure (disabled, CT already fired) must return
+        // Transient promptly instead of queueing behind the holder.
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service_in(dir.path(), false, Arch::X86_64, Libc::Musl);
+        let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
+        let svc = std::sync::Arc::new(svc);
+        let holder_svc = svc.clone();
+        let holder = tokio::spawn(async move {
+            let _guard = holder_svc.install_guard(rt, Arch::X86_64, Libc::Musl).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        // Let the holder take the lock.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let ct = tokio_util::sync::CancellationToken::new();
+        ct.cancel();
+        let started = std::time::Instant::now();
+        let err = svc
+            .ensure_runtime_scoped_ct(rt, Arch::X86_64, Libc::Musl, None, Some(ct))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, InstallError::Transient(_)),
+            "cancelled lock wait must be Transient: {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "CT-bound lock wait must return promptly, took {:?}",
+            started.elapsed()
+        );
+        holder.abort();
+    }
+
+    #[tokio::test]
+    async fn locked_cache_hit_backfills_python_shims() {
+        // Shim backfill on cache hit runs only under the install
+        // lock (fast path takes it via try-lock; here the plain
+        // locked ensure must backfill a pre-upgrade cache missing
+        // the pinned-form shims). Removing the backfill call or
+        // moving it pre-lock fails the content assertion / the
+        // concurrent-swap assertion in the sibling test below.
+        let dir = tempfile::tempdir().unwrap();
+        let body = tiny_uv_tar_gz();
+        let fetcher = std::sync::Arc::new(CountingFetcher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            body: body.clone(),
+        });
+        let svc = service_in(dir.path(), true, Arch::X86_64, Libc::Musl).with_fetcher(fetcher);
+        svc.set_expected_sha256_for_test(digest_hex(&body));
+        let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
+        let install = svc
+            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .await
+            .unwrap();
+        // Simulate a pre-upgrade cache: shims deleted after install.
+        let python3 = install.join("bin").join("python3");
+        let python = install.join("bin").join("python");
+        std::fs::remove_file(&python3).unwrap();
+        std::fs::remove_file(&python).unwrap();
+        assert!(
+            !python3.exists() && !python.exists(),
+            "setup: shims removed"
+        );
+        let got = svc
+            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .await
+            .unwrap();
+        assert_eq!(got, install);
+        let shim = std::fs::read_to_string(&python3).unwrap();
+        assert!(
+            shim.contains("UV_PYTHON_DOWNLOADS=never"),
+            "cache-hit backfill must restore the pinned shim: {shim}"
+        );
+        assert!(python.is_file(), "python shim backfilled too");
     }
 
     #[tokio::test]
@@ -3435,6 +3696,36 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
+    async fn finish_install_cloaks_ok_marker_to_0644() {
+        // The F1 gate refuses group/other-writable `.ok` markers;
+        // `finish_install` must cloak ours to 0644 even under a
+        // permissive umask. Deleting the chmod leaves the marker
+        // at umask mode (0775-created on this host class) and this
+        // assertion fails — the previous suite had no mode check.
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let body = tiny_uv_tar_gz();
+        let fetcher = std::sync::Arc::new(CountingFetcher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            body: body.clone(),
+        });
+        let svc = service_in(dir.path(), true, Arch::X86_64, Libc::Musl).with_fetcher(fetcher);
+        svc.set_expected_sha256_for_test(digest_hex(&body));
+        let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
+        let install = svc
+            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .await
+            .unwrap();
+        let mode = std::fs::metadata(install.join(".ok"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o644, ".ok marker must be cloaked to 0644");
+    }
+
+    #[tokio::test]
     async fn ensure_recovers_tree_stranded_by_crashed_swap() {
         let dir = tempfile::tempdir().unwrap();
         let svc = service_in(dir.path(), false, Arch::X86_64, Libc::Musl);
@@ -3457,9 +3748,9 @@ mod tests {
     #[tokio::test]
     async fn ensure_sweeps_stale_trash_when_install_present() {
         let dir = tempfile::tempdir().unwrap();
-        // Enabled so the locked path runs: the pre-lock cache-hit
-        // intentionally does no recovery/sweep (race fix), so the
-        // sweep is only observable under the install lock.
+        // Enabled so the locked path runs: the pre-lock fast path
+        // (try-lock) skips recovery/sweep by design, so the sweep
+        // is only observable on the locked path below.
         let svc = service_in(dir.path(), true, Arch::X86_64, Libc::Musl);
         let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
         let install = svc.install_dir(rt, Arch::X86_64, Libc::Musl);
