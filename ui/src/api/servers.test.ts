@@ -3,6 +3,9 @@ import { describe, test } from "node:test";
 import {
   badgeVariant,
   catalogPrefill,
+  commandStatusMessage,
+  failedReason,
+  probeCommandStatus,
   statusLabel,
   toServerEnabledInput,
   toServerInput,
@@ -221,5 +224,82 @@ describe("toServerInput (edit, existing secrets)", () => {
   test("none auth mode on edit omits auth (no-op server-side, nothing to replace)", () => {
     const input = toServerInput(form({ authMode: "none", apiKeyValue: "" }), { mode: "edit", existing });
     assert.equal("auth" in input, false);
+  });
+});
+
+describe("commandStatusMessage", () => {
+  test("host and managed are ok, missing is warn; text is detail verbatim", () => {
+    assert.deepEqual(commandStatusMessage("host", "npx found on PATH"), {
+      tone: "ok",
+      text: "npx found on PATH",
+    });
+    assert.equal(commandStatusMessage("managed", "Node 26.15.0 cached").tone, "ok");
+    assert.equal(commandStatusMessage("managed", "Node 26.15.0 cached").text, "Node 26.15.0 cached");
+    assert.deepEqual(commandStatusMessage("missing", "npx not found"), {
+      tone: "warn",
+      text: "npx not found",
+    });
+    // A missing that first-connect downloads is informational, not a
+    // warning: the command will be provisioned on connect.
+    assert.deepEqual(
+      commandStatusMessage(
+        "missing",
+        "`npx` not on PATH; managed node 26.15.0 will download on first connect",
+      ),
+      {
+        tone: "ok",
+        text: "`npx` not on PATH; managed node 26.15.0 will download on first connect",
+      },
+    );
+  });
+});
+
+describe("probeCommandStatus", () => {
+  test("POSTs transport+command to the preview endpoint and returns the probe", async () => {
+    const calls: { url: string; body: unknown }[] = [];
+    const original = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input !== null && typeof input === "object" && "url" in input && typeof input.url === "string"
+            ? input.url
+            : "";
+      calls.push({ url, body: init?.body ? JSON.parse(String(init.body)) : null });
+      return {
+        status: 200,
+        ok: true,
+        text: async () => JSON.stringify({ status: "missing", detail: "`npx` not on PATH; managed node 26.15.0 will download on first connect" }),
+      } as Response;
+    }) as typeof fetch;
+    try {
+      const result = await probeCommandStatus({ transport: "stdio", command: "npx" });
+      assert.deepEqual(result, {
+        status: "missing",
+        detail: "`npx` not on PATH; managed node 26.15.0 will download on first connect",
+      });
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].url, "/api/mcp-servers/command-status");
+      assert.deepEqual(calls[0].body, { transport: "stdio", command: "npx" });
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+});
+
+describe("failedReason", () => {
+  test("parked STDIO shows curated command_detail, else stable last_error code", () => {
+    assert.equal(
+      failedReason({
+        status: { status: "failed", last_error: "upstream_config_error" },
+        command_detail: "`npx` not on PATH; managed downloads disabled",
+      }),
+      "`npx` not on PATH; managed downloads disabled",
+    );
+    assert.equal(
+      failedReason({ status: { status: "failed", last_error: "upstream_config_error" } }),
+      "upstream_config_error",
+    );
+    assert.equal(failedReason({ status: { status: "connected", tools: 1, since: "t" } }), null);
   });
 });

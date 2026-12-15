@@ -41,6 +41,10 @@ url = "=2.5.9"
 # Already-resolved transitive deps of rmcp's `auth` feature; used directly by
 # the OAuth2 flow (token exchange + refresh persistence).
 oauth2 = { version = "=5.0.0", default-features = false, features = ["reqwest", "rustls-tls"] }
+tar = { version = "=0.4.46", default-features = false }
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+xz2 = { version = "=0.1.7", features = ["static"] }
+zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2"] }
 # Dev-only
 tempfile = "=3.24.0"
 tower = { version = "=0.5.2", features = ["util"] }

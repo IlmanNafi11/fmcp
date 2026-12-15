@@ -14,8 +14,9 @@ use std::time::Duration;
 
 use fmcp_core::crypto::Crypto;
 use fmcp_core::grants::{GrantMode as CoreMode, GrantTarget as CoreTarget, ResolvedGrant};
-use fmcp_mcp::auth::{InMemoryBackend, OAuthFlow, PendingAuthRegistry};
+use fmcp_mcp::auth::{InMemoryBackend, PendingAuthRegistry};
 use fmcp_mcp::fixture::spawn_echo_http;
+use fmcp_mcp::fixture::test_support;
 use fmcp_mcp::inbound::{InboundDeps, InboundHandler, ResolvedScope, streamable_service_reaping};
 use fmcp_mcp::manager::{ServerRepo, UpstreamManager};
 use fmcp_mcp::types::{AuthConfig, AuthMode, McpServerRecord, Transport};
@@ -430,12 +431,12 @@ async fn fixture() -> Fixture {
     registry.insert(&rec1).await.unwrap();
     registry.insert(&rec2).await.unwrap();
 
-    let oauth = Arc::new(OAuthFlow::new(
+    let oauth = Arc::new(test_support::oauth_flow(
         InMemoryBackend::default(),
         PendingAuthRegistry::new(),
         None,
     ));
-    let manager = Arc::new(UpstreamManager::new(registry, crypto, oauth));
+    let manager = Arc::new(test_support::upstream_manager(registry, crypto, oauth));
     let mct = CancellationToken::new();
     manager.start_all(mct.clone()).await;
     wait_for_tools(&manager, &rec1.id).await;

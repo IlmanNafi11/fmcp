@@ -14,6 +14,7 @@ use axum::{
 use fmcp_core::crypto::Crypto;
 use fmcp_core::error::FmcpError;
 use fmcp_mcp::auth::{CredentialBackend as _, DbCredentialStore, OAuthFlow, PendingAuthRegistry};
+use fmcp_mcp::fixture::test_support;
 use fmcp_mcp::types::{AuthConfig, AuthMode, McpServerRecord, OAuth2Auth, Transport};
 use fmcp_store::{OAuthCredentialRepo, Store, StoredCredentials};
 use oauth2::TokenResponse as _;
@@ -48,6 +49,10 @@ struct MockState {
     /// When true, `/token` rejects refresh grants with `invalid_grant`
     /// (revoked refresh token) — proves the failure maps to AuthRequired.
     fail_refresh: bool,
+    /// When true, `/.well-known/oauth-authorization-server` (discovery,
+    /// the first leg of a refresh) never answers — proves the
+    /// cancellation token bounds discovery too.
+    hang_discovery: bool,
     /// When set, discovery advertises this `token_endpoint` instead of
     /// `{base}/token` (SEC-A1): client_secret must never be POSTed there.
     evil_token_endpoint: Option<String>,
@@ -64,6 +69,9 @@ struct TokenForm {
 }
 
 async fn well_known(State(st): State<MockState>) -> Json<serde_json::Value> {
+    if st.hang_discovery {
+        std::future::pending::<()>().await;
+    }
     let base = st.base.get().expect("base set").clone();
     let token_endpoint = st
         .evil_token_endpoint
@@ -218,6 +226,31 @@ async fn spawn_mock_oauth_redirecting_token() -> (String, Arc<AtomicUsize>) {
     (base, st.trap_count.clone())
 }
 
+/// Like [`spawn_mock_oauth`] but the discovery document never
+/// answers, so a refresh can only finish via its cancellation token.
+async fn spawn_mock_oauth_hang_discovery() -> String {
+    let st = MockState {
+        hang_discovery: true,
+        ..MockState::default()
+    };
+    let app = Router::new()
+        .route("/.well-known/oauth-authorization-server", get(well_known))
+        .route("/.well-known/oauth-protected-resource", get(well_known))
+        .route("/authorize", get(authorize))
+        .route("/register", post(register))
+        .route("/token", post(token))
+        .route("/trap", post(trap).get(trap))
+        .with_state(st.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let _ = st.base.set(base.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    base
+}
+
 /// Like [`spawn_mock_oauth`] but refresh grants answer `invalid_grant`.
 /// Returns (base, refresh hits).
 async fn spawn_mock_oauth_fail_refresh() -> (String, Arc<AtomicUsize>) {
@@ -286,7 +319,7 @@ async fn setup(public_base: Option<String>) -> (tempfile::TempDir, OAuthCredenti
         store.pool().clone(),
         Arc::new(Crypto::from_raw_key([9u8; 32])),
     );
-    let flow = OAuthFlow::new(repo.clone(), PendingAuthRegistry::new(), public_base);
+    let flow = test_support::oauth_flow(repo.clone(), PendingAuthRegistry::new(), public_base);
     (dir, repo, flow)
 }
 
@@ -327,7 +360,10 @@ async fn code_flow_persists_credentials_and_refreshes() {
     expired.expires_at = "2000-01-01T00:00:00Z".into();
     repo.save("srv-oauth", &expired).await.unwrap();
 
-    let fresh = flow.get_valid_token(&rec).await.unwrap();
+    let fresh = flow
+        .get_valid_token_ct(&rec, &tokio_util::sync::CancellationToken::new())
+        .await
+        .unwrap();
     assert_eq!(fresh, "tok-2");
     assert_eq!(refresh_count.load(Ordering::SeqCst), 1);
     let after = repo.load("srv-oauth").await.unwrap().unwrap();
@@ -345,7 +381,12 @@ async fn client_credentials_persists() {
     let stored = repo.load("srv-oauth").await.unwrap().expect("persisted");
     assert_eq!(stored.access_token, "cc-tok-1");
     assert_eq!(stored.refresh_token, None);
-    assert_eq!(flow.get_valid_token(&rec).await.unwrap(), "cc-tok-1");
+    assert_eq!(
+        flow.get_valid_token_ct(&rec, &tokio_util::sync::CancellationToken::new())
+            .await
+            .unwrap(),
+        "cc-tok-1"
+    );
 }
 
 #[tokio::test]
@@ -415,7 +456,10 @@ async fn db_credential_store_roundtrips_and_ciphertext_hides_token() {
 async fn get_valid_token_without_credentials_is_auth_required() {
     let (_dir, _repo, flow) = setup(None).await;
     let rec = record("http://127.0.0.1:1/mcp", AuthMode::OAuth2Code);
-    let err = flow.get_valid_token(&rec).await.unwrap_err();
+    let err = flow
+        .get_valid_token_ct(&rec, &tokio_util::sync::CancellationToken::new())
+        .await
+        .unwrap_err();
     assert!(matches!(
         err,
         fmcp_mcp::error::UpstreamError::AuthRequired(_)
@@ -442,7 +486,10 @@ async fn expired_token_without_refresh_token_is_auth_required() {
     // rmcp's refresh errors with TokenRefreshFailed when no refresh token
     // is stored; it must map to AuthRequired (a token problem, not a
     // protocol problem), never leaking internals.
-    let err = flow.get_valid_token(&rec).await.unwrap_err();
+    let err = flow
+        .get_valid_token_ct(&rec, &tokio_util::sync::CancellationToken::new())
+        .await
+        .unwrap_err();
     assert!(matches!(
         err,
         fmcp_mcp::error::UpstreamError::AuthRequired(_)
@@ -453,13 +500,61 @@ async fn expired_token_without_refresh_token_is_auth_required() {
     // success path returns the mock's refreshed token.
     creds.refresh_token = Some("refresh-1".into());
     repo.save("srv-oauth", &creds).await.unwrap();
-    let fresh = flow.refresh(&rec).await.unwrap();
+    let fresh = flow
+        .refresh_ct(&rec, &tokio_util::sync::CancellationToken::new())
+        .await
+        .unwrap();
     assert_eq!(fresh, "tok-2");
 }
 
 /// I-4a: a revoked refresh token (`invalid_grant` from the token
 /// endpoint) maps to `AuthRequired` — never Protocol — and the stored
 /// credentials stay untouched (no half-written token).
+#[tokio::test]
+async fn cancelled_ct_bounds_refresh_discovery() {
+    // Expired token + hanging discovery: without the token the
+    // refresh would run to the HTTP client's own timeout in the
+    // background; with it, cancellation returns promptly as
+    // retryable Unavailable — a probe deadline must never read as
+    // an auth failure nor leak a detached refresh.
+    let base = spawn_mock_oauth_hang_discovery().await;
+    let (_dir, repo, flow) = setup(None).await;
+    let rec = record(&base, AuthMode::OAuth2Code);
+    let creds = fmcp_mcp::types::StoredCredentials {
+        client_id: "fmcp-client".into(),
+        client_secret: Some("cs-secret".into()),
+        access_token: "tok-expired".into(),
+        refresh_token: Some("refresh-1".into()),
+        expires_at: "2000-01-01T00:00:00Z".into(),
+        scope: Some("read".into()),
+        token_type: Some("Bearer".into()),
+    };
+    repo.save("srv-oauth", &creds).await.unwrap();
+    let ct = tokio_util::sync::CancellationToken::new();
+    let canceller = ct.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        canceller.cancel();
+    });
+    let t0 = std::time::Instant::now();
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        flow.get_valid_token_ct(&rec, &ct),
+    )
+    .await
+    .expect("cancellation must bound the refresh, not hang")
+    .unwrap_err();
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(4),
+        "refresh held open {:?}",
+        t0.elapsed()
+    );
+    assert!(
+        matches!(err, fmcp_mcp::error::UpstreamError::Unavailable(_)),
+        "cancelled refresh is retryable Unavailable, got {err:?}"
+    );
+}
+
 #[tokio::test]
 async fn refresh_invalid_grant_is_auth_required_and_keeps_stored() {
     let (base, refresh_count) = spawn_mock_oauth_fail_refresh().await;
@@ -476,7 +571,10 @@ async fn refresh_invalid_grant_is_auth_required_and_keeps_stored() {
     };
     repo.save("srv-oauth", &creds).await.unwrap();
 
-    let err = flow.get_valid_token(&rec).await.unwrap_err();
+    let err = flow
+        .get_valid_token_ct(&rec, &tokio_util::sync::CancellationToken::new())
+        .await
+        .unwrap_err();
     assert!(
         matches!(err, fmcp_mcp::error::UpstreamError::AuthRequired(_)),
         "invalid_grant must map to AuthRequired, got {err:?}"
@@ -887,7 +985,9 @@ async fn concurrent_refreshes_both_land_gracefully() {
         token_type: Some("Bearer".into()),
     };
     repo.save("srv-oauth", &creds).await.unwrap();
-    let (r1, r2) = tokio::join!(flow.refresh(&rec), flow.refresh(&rec));
+    let ct1 = tokio_util::sync::CancellationToken::new();
+    let ct2 = tokio_util::sync::CancellationToken::new();
+    let (r1, r2) = tokio::join!(flow.refresh_ct(&rec, &ct1), flow.refresh_ct(&rec, &ct2));
     let t1 = r1.unwrap();
     let t2 = r2.unwrap();
     assert_eq!(t1, "tok-2");
@@ -908,7 +1008,10 @@ async fn concurrent_refreshes_both_land_gracefully() {
 async fn authorized_record_without_stored_credentials_is_auth_required() {
     let (_dir, _repo, flow) = setup(None).await;
     let rec = record("http://127.0.0.1:1/mcp", AuthMode::OAuth2ClientCredentials);
-    let err = flow.get_valid_token(&rec).await.unwrap_err();
+    let err = flow
+        .get_valid_token_ct(&rec, &tokio_util::sync::CancellationToken::new())
+        .await
+        .unwrap_err();
     assert!(
         matches!(err, fmcp_mcp::error::UpstreamError::AuthRequired(_)),
         "missing stored credentials must be AuthRequired, got {err:?}"

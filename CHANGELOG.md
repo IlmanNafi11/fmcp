@@ -10,7 +10,36 @@ tag (`vX.Y.Z`); unreleased work accumulates under **Unreleased**.
 
 ## [Unreleased]
 
+- **STDIO upstreams now work in the slim image via managed runtimes**:
+  the Alpine image ships no Node/Python/uv, so bare `command=npx` (and
+  `node`/`npm`, `uv`/`uvx`/`python`/`python3`, `bun`/`bunx`) failed
+  permanently. FMCP now resolves path → host `PATH` → cache → pinned,
+  SHA-256-verified download into `runtimes/` on first connect; unknown
+  commands/paths never download. New config keys:
+  `stdio_runtimes_enabled` / `FMCP_STDIO_RUNTIMES_ENABLED` (default on;
+  off still honors cache, for offline/pre-seeded deploys),
+  `stdio_runtime_dir` / `FMCP_STDIO_RUNTIME_DIR` (default
+  `<data_dir>/runtimes`), `stdio_fetch_timeout_secs` /
+  `FMCP_STDIO_FETCH_TIMEOUT_SECS` (default 300; `0` rejected). Known gap:
+  no upstream Node `aarch64`-musl asset, and Deno is host-only.
+- **Missing stdio command now parks as `failed`**: unresolvable or
+  unspawnable commands (`UpstreamError::Config`) park with stable code
+  `upstream_config_error` and a curated reason in UI/API (raw detail in
+  tracing only) instead of retrying every 60 s forever. Wake via
+  Reconnect Now / edit / enable. Transient `Unavailable`/`Protocol`
+  failures still backoff-retry. Admin/API now expose non-fetching
+  `command_status` (`host`/`managed`/`missing`) incl.
+  `POST /api/mcp-servers/command-status`; the probe never downloads.
 ### Fixed
+- **Managed uv/Bun runtimes fixed against real upstream archives**:
+  uv tarballs ship `uv`/`uvx` at the archive root and Bun zips ship only
+  `bun` at the root; installs now normalize root launchers into `bin/`
+  and synthesize `bunx`. Pinned glibc (`gnu`) uv/Bun assets added.
+  Transient download failures (network/timeout/5xx) now back off and
+  retry instead of parking forever; deterministic failures still park.
+  Downloads are bounded by an overall deadline, https-only redirects,
+  decompression caps, and masked archive modes; the `.ok` marker now
+  carries the verified SHA-256.
 - **Per-server grant scoping hardened (D2)**: a key grant scoped to one
   upstream server no longer leaks visibility to same-named tools on
   other servers — evaluating a tool now fails closed per

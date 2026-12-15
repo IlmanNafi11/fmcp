@@ -22,6 +22,10 @@ pub fn router(state: AppState) -> Router {
             axum::routing::get(handlers::mcp_servers::list).post(handlers::mcp_servers::create),
         )
         .route(
+            "/api/mcp-servers/command-status",
+            axum::routing::post(handlers::mcp_servers::command_status),
+        )
+        .route(
             "/api/mcp-servers/{id}",
             axum::routing::get(handlers::mcp_servers::get)
                 .put(handlers::mcp_servers::update)

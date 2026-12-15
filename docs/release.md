@@ -12,6 +12,16 @@ Pipelines: `.github/workflows/release.yml` (binaries + GitHub Release) and
 `npm run check:fast` and `npm run check:task` before packaging; binaries embed
 the UI (`--features embed-ui`, built with `npm ci`).
 
+**Gate coverage limits:** `check:fast` / `check:task` / `check:full` never
+touch the live network — managed-runtime downloads are exercised only
+against loopback fixtures and pinned-digest fakes, so a broken upstream
+host, TLS drift, or a catalog URL that moved is invisible to the gate.
+Before promoting `staging` → `main`, run the Docker smoke against a
+real image with downloads enabled (a first-connect STDIO record must
+provision its runtime from the official host) and confirm the beta
+image boots and serves `/health` on both architectures reachable from
+the promotion host. Never promote on gate-green alone.
+
 Docker tags (`:beta`, `:stable`, `:vX.Y.Z`) are **multi-arch manifests**
 (`linux/amd64` + `linux/arm64`): `docker pull`/`docker run` resolve the
 right image for the host architecture automatically — no per-arch tag to
@@ -83,6 +93,65 @@ The state that matters lives in the data directory (`/data` in the image,
 | `fmcp.db` (+ `-wal` / `-shm`) | servers, virtual keys, grants, VMCPs, audit log | the registry and grants themselves |
 | `secret.key` | encryption key for stored credentials | without it, the DB's encrypted secrets are unreadable |
 | `fmcp.toml` | listen address, `data_dir`, `public_base_url` | deployment config |
+
+| `runtimes/` (+ `stdio-homes/`) | managed STDIO runtime cache + per-server homes (see below) | **regenerable cache — outside the backup unit** |
+
+**Managed runtime cache (`runtimes/`, `stdio-homes/`):** `runtimes/`
+holds checksum-verified Node/uv/Bun installs downloaded on first STDIO
+connect under `<arch>-<libc>/<runtime>/<version>/`; `stdio-homes/<server_id>/`
+holds the per-server `HOME`/`TMPDIR` for managed spawns only. Both are
+derived state: exclude them from backup snapshots (they re-download /
+re-create on next connect), and never delete them automatically while
+the service runs. Restoring a snapshot without them is correct — first
+connect re-fetches. For offline deployments, pre-seed by copying a
+populated `runtimes/` into the volume (`cp -a runtimes/ <volume>/`,
+`.ok` markers intact) and set `FMCP_STDIO_RUNTIMES_ENABLED=false`. The
+`.ok` marker carries the archive SHA-256; keep the runtime dir private
+(`0700`) — write access to the cache can substitute binaries. Per-server
+`HOME`/`TMPDIR` prevents accidental cross-talk between children, not a
+malicious child running as the same user. The cache is single-writer:
+run one `fmcp serve` per runtimes dir. Install locks are in-process
+only, so a second writer on the same dir is **unsupported** — its
+swap/sweep can race the first writer's rename and corrupt the cache,
+not merely cause a re-download.
+
+**Defaults and residual trust (accepted at ship):** managed downloads
+are **on by default** (`stdio_runtimes_enabled` / `FMCP_STDIO_RUNTIMES_ENABLED`),
+so the first connect of a catalog STDIO record (`npx`, `uvx`, `python3`,
+…) downloads pinned, checksum-verified third-party code from official
+upstream release hosts and executes it — deliberate operator opt-out is
+`FMCP_STDIO_RUNTIMES_ENABLED=false` (cached installs still honored).
+The `python`/`python3` shims delegate to the pinned `uv` binary with
+interpreter downloads disabled (`UV_PYTHON_DOWNLOADS=never`,
+`--no-managed-python`): they use only an already-provisioned
+interpreter (host `python3` on PATH or a pre-seeded uv-managed
+interpreter in the per-server home) and fail closed (parked
+`Unavailable` backoff) when none exists. No unpinned interpreter is
+fetched at spawn time, so the pinned catalog remains the only code
+channel. The cache root must be a plain, euid-owned directory with no
+group/other write bits (refused otherwise - see the F1 gate in
+`crates/fmcp-mcp/src/connect/runtime/mod.rs`); per-server stdio homes
+are created `0700` and symlinked home components are refused.
+
+### Bumping a pinned runtime catalog entry
+
+Releases pin exact runtime versions + SHA-256 per `(arch, libc)` in
+`crates/fmcp-mcp/src/connect/runtime/mod.rs` (Node, uv, Bun). To bump one
+entry (e.g. Node):
+
+1. Download the new official artifacts for every supported
+   `(arch, libc)` and record their SHA-256 (`sha256sum`); keep the
+   allowlisted official URLs, update the version string.
+2. Respect real gaps: do **not** fabricate an aarch64-musl Node entry
+   (upstream publishes none; arm64-musl Node must stay absent) — a parked
+   (`failed`) combination gets a curated reason, not a 404 at fetch time.
+3. Update the pin tests in the same module (version/asset-count
+   assertions), never by weakening them.
+4. Gate: `cargo test -p fmcp-mcp connect::runtime` and `cargo deny check`
+   green (new archive deps are pinned exact; if a dep fails `cargo deny`,
+   drop that runtime from the catalog — never weaken `deny.toml`).
+5. Announce per "Announcing a breaking change" above if available
+   `(arch, libc)` combinations shrink.
 
 **The DB without `secret.key` is useless, and vice versa.** Always snapshot
 all three files together, with the same timestamp.

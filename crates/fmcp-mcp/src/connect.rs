@@ -6,7 +6,7 @@
 //!
 //! Transports live in [`sse`], [`stdio`], [`streamable`]. Every failure
 //! maps to the `UpstreamError` taxonomy; raw detail is for logs only.
-
+pub mod runtime;
 pub mod sse;
 pub mod stdio;
 pub mod streamable;
@@ -130,6 +130,58 @@ pub fn guarded_client_builder(allow_cidrs: &[(std::net::IpAddr, u8)]) -> reqwest
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .dns_resolver(Arc::new(GuardedResolver::new(allow_cidrs.to_vec())))
+}
+
+/// Build a SEC-01-guarded client, fail-closed. Primary attempt uses the
+/// platform TLS store; on failure the retry rebuilds the SAME guarded
+/// builder without it (`tls_built_in_root_certs`) — the CIDR resolver and
+/// redirect policy survive either way. There is deliberately no
+/// unguarded fallback: a default `reqwest::Client::new()` here would
+/// silently drop the SSRF allowlist on credential-bearing paths.
+pub fn guarded_client(allow_cidrs: &[(std::net::IpAddr, u8)]) -> Result<reqwest::Client, String> {
+    guarded_client_with_timeout(allow_cidrs, None)
+}
+
+/// [`guarded_client`] with an optional per-request timeout — the one
+/// construction seam every guarded production client (pooled,
+/// per-record, OAuth 30 s) goes through, so the SEC-01 resolver and
+/// the fail-closed fallback cannot drift between call sites. Double
+/// build failure surfaces `Err`; callers decide how to refuse.
+pub fn guarded_client_with_timeout(
+    allow_cidrs: &[(std::net::IpAddr, u8)],
+    timeout: Option<Duration>,
+) -> Result<reqwest::Client, String> {
+    let with_timeout = |b: reqwest::ClientBuilder| match timeout {
+        Some(t) => b.timeout(t),
+        None => b,
+    };
+    let primary = with_timeout(guarded_client_builder(allow_cidrs))
+        .build()
+        .map_err(|e| format!("guarded client build: {e}"));
+    let fallback = || {
+        with_timeout(guarded_client_builder(allow_cidrs))
+            .tls_built_in_root_certs(false)
+            .build()
+            .map_err(|e| format!("guarded client fallback build: {e}"))
+    };
+    client_or_guarded_fallback(primary, fallback)
+}
+
+/// Degradation seam for [`guarded_client`]: an `Err` primary retries via
+/// the guarded-without-store builder; a double failure surfaces `Err`
+/// (caller decides fail-fast) instead of an unguarded client. Split out
+/// so the failure arms are testable without a broken platform store.
+fn client_or_guarded_fallback(
+    primary: Result<reqwest::Client, String>,
+    fallback: impl FnOnce() -> Result<reqwest::Client, String>,
+) -> Result<reqwest::Client, String> {
+    match primary {
+        Ok(c) => Ok(c),
+        Err(e) => {
+            tracing::error!(error = %e, "guarded client build failed; retrying guarded builder without platform TLS store");
+            fallback()
+        }
+    }
 }
 
 /// Map a client-initialize failure from any transport onto
@@ -988,18 +1040,20 @@ pub(crate) fn apply_query_api_key(
 pub struct Connector;
 
 impl Connector {
-    pub async fn connect(
-        rec: &McpServerRecord,
-        secrets: &AuthSecrets,
-        ct: CancellationToken,
-        allow_cidrs: &[(std::net::IpAddr, u8)],
-    ) -> Result<UpstreamConnection, UpstreamError> {
-        Self::connect_with(rec, secrets, ct, RelayClient::new(), None, allow_cidrs).await
-    }
-
+    // NOTE: there is deliberately no `connect` shortcut without a
+    // runtime argument — STDIO records must always name their
+    // `RuntimeService` (host-only via `RuntimeService::host_only()`)
+    // so managed-runtime resolution can never be silently bypassed
+    // by a future caller forgetting the parameter.
     /// Connect with a caller-provided relay (so the supervisor's
     /// `tools/list_changed` hook is the live one) and an optional shared
     /// `reqwest` client (connection pooling across layer-2 sessions).
+    /// `runtime` is required-by-value for STDIO resolution semantics:
+    /// pass `Some(&svc)` for managed resolution or
+    /// `Some(&RuntimeService::host_only())` equivalents via a kept
+    /// service for host-only; `None` is only for non-STDIO transports
+    /// (where it is ignored) and tests that explicitly drive host-only
+    /// resolution through `connect_wrapped`.
     pub async fn connect_with(
         rec: &McpServerRecord,
         secrets: &AuthSecrets,
@@ -1007,6 +1061,7 @@ impl Connector {
         relay: RelayClient,
         shared_client: Option<reqwest::Client>,
         allow_cidrs: &[(std::net::IpAddr, u8)],
+        runtime: Option<&runtime::RuntimeService>,
     ) -> Result<UpstreamConnection, UpstreamError> {
         match rec.transport {
             crate::types::Transport::StreamableHttp => {
@@ -1016,7 +1071,7 @@ impl Connector {
             crate::types::Transport::Sse => {
                 sse::connect_wrapped(rec, secrets, ct, relay, shared_client, allow_cidrs).await
             }
-            crate::types::Transport::Stdio => stdio::connect_wrapped(rec, ct, relay).await,
+            crate::types::Transport::Stdio => stdio::connect_wrapped(rec, ct, relay, runtime).await,
         }
     }
 }
@@ -1102,6 +1157,70 @@ mod tests {
         *guard = 42;
         drop(guard);
         assert_eq!(*lock_recover(&mutex), 42, "recovered guard stays usable");
+    }
+}
+
+#[cfg(test)]
+mod guarded_client_tests {
+    use super::*;
+
+    /// RED→GREEN pin for Blocker 1: a failed primary build must never
+    /// yield an unguarded client — the fallback rebuilds the SAME
+    /// guarded builder. Proven through the RETURNED client: for a
+    /// name that resolves nowhere (`retry.invalid`, RFC 2606),
+    /// `GuardedResolver` is the only layer that prefixes its lookup
+    /// failure with "dns lookup failed:" — a builder without
+    /// `.dns_resolver(...)` surfaces the bare system error instead,
+    /// so removing the resolver wiring turns this red. (A refusal
+    /// pin against a live non-global answer needs controlled DNS;
+    /// the resolver's `allows`/refusal arms are unit-pinned in
+    /// `guarded_resolver_tests`.)
+    #[tokio::test]
+    async fn failed_primary_falls_back_to_guarded_client_not_unguarded() {
+        let fallback_client = client_or_guarded_fallback(
+            Err("forced primary failure".into()),
+            || guarded_client(&[]),
+        )
+        .unwrap_or_else(|e| panic!("guarded fallback must build: {e}"));
+        let err = fallback_client
+            .get("http://retry.invalid/")
+            .send()
+            .await
+            .expect_err("unresolvable name must fail through the resolver");
+        let chain = format!("{err} {err:?}");
+        assert!(
+            chain.contains("dns lookup failed"),
+            "failure must come from the fallback client's GuardedResolver: {err:?}"
+        );
+    }
+
+    /// Double failure surfaces `Err` — never a bare client. This is the
+    /// arm that keeps a poisoned TLS stack fail-closed at boot.
+    #[test]
+    fn double_build_failure_is_an_error_not_an_unguarded_client() {
+        let result = client_or_guarded_fallback(
+            Err::<reqwest::Client, _>("forced primary failure".into()),
+            || Err("forced double failure".into()),
+        );
+        assert!(result.is_err(), "double failure must not produce a client");
+    }
+
+    /// The primary path carries the same resolver (no regression: the
+    /// fallback was added without weakening the happy path). Same
+    /// discriminator as the fallback pin, through the primary client.
+    #[tokio::test]
+    async fn guarded_client_primary_carries_the_resolver() {
+        let client = guarded_client(&[]).expect("primary guarded build");
+        let err = client
+            .get("http://retry.invalid/")
+            .send()
+            .await
+            .expect_err("unresolvable name must fail through the resolver");
+        let chain = format!("{err} {err:?}");
+        assert!(
+            chain.contains("dns lookup failed"),
+            "failure must come from the primary client's GuardedResolver: {err:?}"
+        );
     }
 }
 

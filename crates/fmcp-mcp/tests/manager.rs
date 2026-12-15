@@ -21,6 +21,7 @@ use fmcp_core::crypto::Crypto;
 use fmcp_core::events::{EventLevel, EventSink, NewEvent};
 use fmcp_mcp::auth::{CredentialBackend as _, InMemoryBackend, OAuthFlow, PendingAuthRegistry};
 use fmcp_mcp::connect::RelayClient;
+use fmcp_mcp::fixture::test_support;
 use fmcp_mcp::manager::{Change, ServerRepo, UpstreamManager};
 use fmcp_mcp::types::{
     AuthConfig, AuthMode, McpServerRecord, OAuth2Auth, ServerStatus, StoredCredentials, Transport,
@@ -158,8 +159,15 @@ fn record(url: String) -> McpServerRecord {
     }
 }
 
+fn stdio_record(command: &str) -> McpServerRecord {
+    let mut rec = record("http://127.0.0.1:1/mcp".into());
+    rec.transport = Transport::Stdio;
+    rec.url = None;
+    rec.command = Some(command.into());
+    rec
+}
 fn oauth() -> Arc<OAuthFlow> {
-    Arc::new(OAuthFlow::new(
+    Arc::new(test_support::oauth_flow(
         InMemoryBackend::default(),
         PendingAuthRegistry::new(),
         None,
@@ -327,7 +335,7 @@ async fn wait_for(timeout: Duration, mut probe: impl FnMut() -> bool) -> bool {
 }
 
 async fn manager_with(rec: McpServerRecord) -> UpstreamManager<MemRepo> {
-    let mgr = UpstreamManager::new(MemRepo::with(rec.clone()), crypto(), oauth());
+    let mgr = test_support::upstream_manager(MemRepo::with(rec.clone()), crypto(), oauth());
     let ct = CancellationToken::new();
     mgr.start_all(ct).await;
     mgr
@@ -342,8 +350,9 @@ async fn health_ping_detects_dead_upstream_without_reconnect_now() {
     let up = ToggleUpstream::start().await;
     // Short ping cadence so the detector fires inside the test budget
     // (production default is `DEFAULT_HEALTH_INTERVAL` = 30 s).
-    let mgr = UpstreamManager::new(MemRepo::with(record(up.url.clone())), crypto(), oauth())
-        .with_health_interval(Duration::from_millis(150));
+    let mgr =
+        test_support::upstream_manager(MemRepo::with(record(up.url.clone())), crypto(), oauth())
+            .with_health_interval(Duration::from_millis(150));
     let ct = CancellationToken::new();
     mgr.start_all(ct).await;
 
@@ -582,7 +591,7 @@ async fn session_is_per_call_and_reused_channel() {
 async fn apply_change_adds_enables_disables_and_removes() {
     let up = ToggleUpstream::start().await;
     let rec = record(up.url.clone());
-    let mgr = UpstreamManager::new(MemRepo::with(rec.clone()), crypto(), oauth());
+    let mgr = test_support::upstream_manager(MemRepo::with(rec.clone()), crypto(), oauth());
     let ct = CancellationToken::new();
     mgr.start_all(ct).await;
 
@@ -689,8 +698,9 @@ impl EventSink for RecordingSink {
 async fn manager_emits_lifecycle_events_to_sink() {
     let up = ToggleUpstream::start().await;
     let sink = RecordingSink::default();
-    let mgr = UpstreamManager::new(MemRepo::with(record(up.url.clone())), crypto(), oauth())
-        .with_event_sink(Arc::new(sink.clone()));
+    let mgr =
+        test_support::upstream_manager(MemRepo::with(record(up.url.clone())), crypto(), oauth())
+            .with_event_sink(Arc::new(sink.clone()));
     let ct = CancellationToken::new();
     mgr.start_all(ct).await;
 
@@ -789,7 +799,7 @@ impl ServerRepo for FailingRepo {
 
 #[tokio::test]
 async fn record_result_propagates_db_error() {
-    let mgr = UpstreamManager::new(FailingRepo, crypto(), oauth());
+    let mgr = test_support::upstream_manager(FailingRepo, crypto(), oauth());
     let err = mgr
         .record_result("srv-1")
         .await
@@ -808,7 +818,8 @@ async fn record_result_propagates_db_error() {
 #[tokio::test]
 async fn concurrent_apply_added_spawns_single_supervisor() {
     let up = ToggleUpstream::start().await;
-    let mgr = UpstreamManager::new(MemRepo::with(record(up.url.clone())), crypto(), oauth());
+    let mgr =
+        test_support::upstream_manager(MemRepo::with(record(up.url.clone())), crypto(), oauth());
     let ct = CancellationToken::new();
     mgr.start_all(ct).await;
 
@@ -867,7 +878,7 @@ impl ServerRepo for SecretsFailRepo {
 
 #[tokio::test]
 async fn failed_secrets_build_leaves_no_orphan_handle() {
-    let mgr = UpstreamManager::new(
+    let mgr = test_support::upstream_manager(
         SecretsFailRepo {
             rec: record("http://127.0.0.1:1/mcp".into()),
         },
@@ -1019,7 +1030,11 @@ async fn oauth_401_retry_overwrites_stale_authorization_header() {
         )
         .await
         .unwrap();
-    let flow = Arc::new(OAuthFlow::new(backend, PendingAuthRegistry::new(), None));
+    let flow = Arc::new(test_support::oauth_flow(
+        backend,
+        PendingAuthRegistry::new(),
+        None,
+    ));
 
     let mut rec = record(format!("{base}/mcp"));
     rec.auth_mode = AuthMode::OAuth2Code;
@@ -1039,7 +1054,7 @@ async fn oauth_401_retry_overwrites_stale_authorization_header() {
         "Authorization".into(),
         "Bearer stale-from-repo-secrets".into(),
     );
-    let mgr = UpstreamManager::new(MemRepo::with(rec), crypto(), flow);
+    let mgr = test_support::upstream_manager(MemRepo::with(rec), crypto(), flow);
 
     let conn = mgr
         .session("inbound-1", "srv-1", RelayClient::new())
@@ -1170,7 +1185,11 @@ async fn oauth_401_connect_refreshes_once_and_retries() {
         )
         .await
         .unwrap();
-    let flow = Arc::new(OAuthFlow::new(backend, PendingAuthRegistry::new(), None));
+    let flow = Arc::new(test_support::oauth_flow(
+        backend,
+        PendingAuthRegistry::new(),
+        None,
+    ));
 
     let mut rec = record(format!("{base}/mcp"));
     rec.auth_mode = AuthMode::OAuth2Code;
@@ -1184,7 +1203,7 @@ async fn oauth_401_connect_refreshes_once_and_retries() {
         }),
         ..Default::default()
     };
-    let mgr = UpstreamManager::new(MemRepo::with(rec), crypto(), flow);
+    let mgr = test_support::upstream_manager(MemRepo::with(rec), crypto(), flow);
 
     let conn = mgr
         .session("inbound-1", "srv-1", RelayClient::new())
@@ -1234,7 +1253,7 @@ async fn slow_event_sink_does_not_freeze_supervisor() {
     };
     let calls = sink.calls.clone();
     let mgr = Arc::new(
-        UpstreamManager::new(MemRepo::with(record(up.url.clone())), crypto(), oauth())
+        test_support::upstream_manager(MemRepo::with(record(up.url.clone())), crypto(), oauth())
             .with_event_sink(Arc::new(sink))
             .with_health_interval(Duration::from_millis(200)),
     );
@@ -1270,7 +1289,8 @@ async fn slow_event_sink_does_not_freeze_supervisor() {
 #[tokio::test]
 async fn root_token_cancel_stops_supervisor_and_reports_failed() {
     let up = ToggleUpstream::start().await;
-    let mgr = UpstreamManager::new(MemRepo::with(record(up.url.clone())), crypto(), oauth());
+    let mgr =
+        test_support::upstream_manager(MemRepo::with(record(up.url.clone())), crypto(), oauth());
     // Production shape: boot spawns under the manager root token (see
     // fmcp-server::boot) and `serve` cancels that root on shutdown.
     mgr.start_all(mgr.root_token()).await;
@@ -1302,7 +1322,7 @@ async fn disable_teardown_reports_disabled_not_frozen() {
     let up = ToggleUpstream::start().await;
     let mut rec = record(up.url.clone());
     let repo = MemRepo::with(rec.clone());
-    let mgr = UpstreamManager::new(repo.clone(), crypto(), oauth());
+    let mgr = test_support::upstream_manager(repo.clone(), crypto(), oauth());
     let ct = CancellationToken::new();
     mgr.start_all(ct).await;
     assert!(
@@ -1324,4 +1344,652 @@ async fn disable_teardown_reports_disabled_not_frozen() {
         None,
         "disabled server has no live handle (read model falls back to Disabled)"
     );
+}
+
+// --- Task 5: park Config failures; raw detail to tracing only ---------------
+
+/// Shared capture for supervisor `tracing` output (see `log_buffer`).
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("log lock").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+static LOG_BUFFER: std::sync::LazyLock<LogBuffer> = std::sync::LazyLock::new(|| {
+    let buffer = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(buffer.clone())
+        .with_ansi(false)
+        .finish();
+    let _ = tracing::subscriber::set_global_default(subscriber);
+    buffer
+});
+
+fn log_buffer() -> &'static LogBuffer {
+    &LOG_BUFFER
+}
+
+fn logged() -> String {
+    String::from_utf8_lossy(&log_buffer().0.lock().expect("log lock")).into_owned()
+}
+
+#[tokio::test]
+async fn config_failure_parks_as_failed_and_wakes_on_command() {
+    let rec = stdio_record("definitely-not-a-binary-xyz-t5");
+    let mgr = test_support::upstream_manager(MemRepo::with(rec.clone()), crypto(), oauth());
+    let ct = CancellationToken::new();
+    mgr.start_all(ct).await;
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            matches!(mgr.status(&rec.id), Some(ServerStatus::Failed { .. }))
+        })
+        .await,
+        "config failure must park as Failed, got {:?}",
+        mgr.status(&rec.id)
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        matches!(mgr.status(&rec.id), Some(ServerStatus::Failed { .. })),
+        "a config error must not keep retrying, got {:?}",
+        mgr.status(&rec.id)
+    );
+    let woken = tokio::time::timeout(Duration::from_secs(5), mgr.reconnect_now(&rec.id)).await;
+    assert!(
+        matches!(woken, Ok(Ok(()))),
+        "parked supervisor must acknowledge reconnect promptly, got {woken:?}"
+    );
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            matches!(mgr.status(&rec.id), Some(ServerStatus::Failed { .. }))
+        })
+        .await,
+        "woken+still-broken server re-parks as Failed, got {:?}",
+        mgr.status(&rec.id)
+    );
+}
+
+#[tokio::test]
+async fn parked_server_wakes_to_connected_after_operator_fix() {
+    // Wake-to-success: a parked (Failed) supervisor whose operator
+    // fixes the cause must reconnect to Connected on ReconnectNow -
+    // not merely re-park. Uses the echo fixture binary path as a
+    // repair: the record starts pointing at a nonexistent path
+    // (Config park), then the fixture is copied into place.
+    let fixture = std::path::PathBuf::from(
+        std::env::var("CARGO_BIN_EXE_fmcp-test-echo-mcp")
+            .expect("echo fixture binary built via test-fixtures dev-dependency"),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("echo-mcp");
+    assert!(!bin.exists());
+    let mut rec = stdio_record(bin.to_str().unwrap());
+    rec.id = "wake-fix".into();
+    let mgr = test_support::upstream_manager(MemRepo::with(rec.clone()), crypto(), oauth());
+    let ct = CancellationToken::new();
+    mgr.start_all(ct).await;
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            matches!(mgr.status(&rec.id), Some(ServerStatus::Failed { .. }))
+        })
+        .await,
+        "missing binary must park as Failed, got {:?}",
+        mgr.status(&rec.id)
+    );
+    // Operator fix: install the binary at the configured path.
+    std::fs::copy(&fixture, &bin).expect("install echo fixture at record path");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let woken = tokio::time::timeout(Duration::from_secs(15), mgr.reconnect_now(&rec.id)).await;
+    assert!(
+        matches!(woken, Ok(Ok(()))),
+        "reconnect after fix must be acknowledged, got {woken:?}"
+    );
+    assert!(
+        wait_for(Duration::from_secs(15), || {
+            matches!(mgr.status(&rec.id), Some(ServerStatus::Connected { .. }))
+        })
+        .await,
+        "fixed server must reach Connected, got {:?}",
+        mgr.status(&rec.id)
+    );
+}
+
+#[tokio::test]
+async fn transient_failure_still_backs_off_and_retries() {
+    let rec = record("http://127.0.0.1:1/mcp".into());
+    let mgr = test_support::upstream_manager(MemRepo::with(rec.clone()), crypto(), oauth());
+    let ct = CancellationToken::new();
+    mgr.start_all(ct).await;
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            matches!(mgr.status(&rec.id), Some(ServerStatus::Reconnecting { .. }))
+        })
+        .await,
+        "transient failure must back off as Reconnecting, got {:?}",
+        mgr.status(&rec.id)
+    );
+}
+
+#[tokio::test]
+async fn config_failure_event_carries_stable_code_only() {
+    let sink = RecordingSink::default();
+    let rec = stdio_record("definitely-not-a-binary-xyz-t5-event");
+    let mgr = test_support::upstream_manager(MemRepo::with(rec.clone()), crypto(), oauth())
+        .with_event_sink(Arc::new(sink.clone()));
+    let ct = CancellationToken::new();
+    mgr.start_all(ct).await;
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            sink.events.lock().expect("sink lock").iter().any(|e| {
+                e.level == EventLevel::Warn && e.detail.as_deref() == Some("upstream_config_error")
+            })
+        })
+        .await,
+        "expected a Warn event with the stable code: {:?}",
+        sink.events.lock().expect("sink lock")
+    );
+    let events = sink.events.lock().expect("sink lock").clone();
+    assert!(
+        events.iter().all(|e| e
+            .detail
+            .as_deref()
+            .is_none_or(|d| !d.contains("definitely-not-a-binary-xyz-t5-event"))),
+        "event detail must never carry raw error text: {events:?}"
+    );
+    assert!(
+        matches!(mgr.status(&rec.id), Some(ServerStatus::Failed { .. })),
+        "status last_error is the stable code too, got {:?}",
+        mgr.status(&rec.id)
+    );
+}
+
+#[tokio::test]
+async fn config_failure_logs_raw_detail_to_tracing() {
+    let _ = log_buffer();
+    let rec = stdio_record("definitely-not-a-binary-xyz-t5-trace");
+    let mgr = test_support::upstream_manager(MemRepo::with(rec.clone()), crypto(), oauth());
+    let ct = CancellationToken::new();
+    mgr.start_all(ct).await;
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            logged().contains("definitely-not-a-binary-xyz-t5-trace")
+        })
+        .await,
+        "raw detail must reach tracing, got: {}",
+        logged()
+    );
+}
+
+#[tokio::test]
+async fn transient_failure_logs_raw_detail_to_tracing() {
+    let _ = log_buffer();
+    let rec = record("http://127.0.0.1:1/mcp".into());
+    let mgr = test_support::upstream_manager(MemRepo::with(rec.clone()), crypto(), oauth());
+    let ct = CancellationToken::new();
+    mgr.start_all(ct).await;
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            let logs = logged();
+            logs.contains("connect failed, backing off") && logs.contains("127.0.0.1:1")
+        })
+        .await,
+        "backoff log line must carry the raw detail, got: {}",
+        logged()
+    );
+}
+
+struct TransientFetchFail {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl fmcp_mcp::connect::runtime::Fetcher for TransientFetchFail {
+    async fn fetch(
+        &self,
+        _url: &str,
+        _hosts: &[&str],
+        _max_bytes: u64,
+        _timeout: Duration,
+    ) -> Result<Vec<u8>, fmcp_mcp::connect::runtime::FetchError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err(fmcp_mcp::connect::runtime::FetchError::transient(
+            "simulated network failure",
+        ))
+    }
+}
+
+#[tokio::test]
+async fn transient_runtime_fetch_backs_off_instead_of_parking() {
+    // A stdio record whose launcher needs a managed download, with a
+    // fetcher that fails transiently: the supervisor must reach
+    // Reconnecting (backoff), never Failed-park. The deterministic
+    // transient->Unavailable mapping is covered by the runtime unit
+    // test (`resolve_transient_fetch_maps_to_unavailable_not_config`);
+    // this test proves the supervisor arm consumes it as backoff.
+    // Path search is pinned empty (`with_path_dirs`) so resolution always
+    // reaches the fetcher: CI runners DO ship `python` on PATH, and a host
+    // hit would spawn the real interpreter and skip the fetch entirely.
+    let dir = tempfile::tempdir().unwrap();
+    let fetch_calls = Arc::new(AtomicUsize::new(0));
+    let runtime = fmcp_mcp::connect::runtime::RuntimeService::for_test_enabled(dir.path())
+        .with_path_dirs(Vec::new())
+        .with_fetcher(Arc::new(TransientFetchFail {
+            calls: fetch_calls.clone(),
+        }));
+    let rec = stdio_record("python");
+    let mgr = test_support::upstream_manager(MemRepo::with(rec.clone()), crypto(), oauth())
+        .with_runtime(runtime);
+    let ct = CancellationToken::new();
+    mgr.start_all(ct).await;
+    let backed_off = wait_for(Duration::from_secs(10), || {
+        matches!(mgr.status(&rec.id), Some(ServerStatus::Reconnecting { .. }))
+    })
+    .await;
+    assert!(
+        fetch_calls.load(Ordering::SeqCst) >= 1,
+        "the fetcher must actually run (host-python false-green guard)"
+    );
+    assert!(
+        backed_off,
+        "transient fetch must back off as Reconnecting, got {:?}",
+        mgr.status(&rec.id)
+    );
+    assert!(
+        !matches!(mgr.status(&rec.id), Some(ServerStatus::Failed { .. })),
+        "transient fetch must never park as Failed, got {:?}",
+        mgr.status(&rec.id)
+    );
+}
+
+/// Fetcher that announces entry, then blocks until its future is
+/// dropped — recording that the probe deadline's cancellation
+/// (ct.cancel() before deadline.abort()) actually tore the
+/// in-flight install down, not merely that the outer timeout fired.
+struct CancellingProbeFetcher {
+    started: Arc<tokio::sync::Notify>,
+    dropped: Arc<AtomicUsize>,
+}
+
+struct DropGuard(Arc<AtomicUsize>);
+
+impl Drop for DropGuard {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait::async_trait]
+impl fmcp_mcp::connect::runtime::Fetcher for CancellingProbeFetcher {
+    async fn fetch(
+        &self,
+        _url: &str,
+        _hosts: &[&str],
+        _max_bytes: u64,
+        _timeout: Duration,
+    ) -> Result<Vec<u8>, fmcp_mcp::connect::runtime::FetchError> {
+        self.started.notify_waiters();
+        let _guard = DropGuard(self.dropped.clone());
+        std::future::pending::<()>().await;
+        unreachable!("pending until cancellation drops the future")
+    }
+}
+
+#[tokio::test]
+async fn probe_timeout_cancels_in_flight_download() {
+    // Ship #5: the cancel-before-abort ordering in `call_probe` had
+    // no pin — an abort-first mutant detached the in-flight fetch
+    // (future dropped late or never) while the happy-path deadline
+    // asserts still passed. The fetcher's future must be dropped
+    // promptly once the 450 ms deadline fires.
+    let dir = tempfile::tempdir().unwrap();
+    let mut rec = stdio_record("npx");
+    rec.id = "probe-cancel".into();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let runtime = fmcp_mcp::connect::runtime::RuntimeService::for_test_enabled(dir.path())
+        .with_path_dirs(Vec::new())
+        .with_fetcher(Arc::new(CancellingProbeFetcher {
+            started: started.clone(),
+            dropped: dropped.clone(),
+        }));
+    let mgr =
+        test_support::upstream_manager(MemRepo::with(rec), crypto(), oauth()).with_runtime(runtime);
+    let started_fut = started.notified();
+    tokio::pin!(started_fut);
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        mgr.call_probe("probe-cancel", "echo", None),
+    )
+    .await;
+    let result = result.expect("probe must return at its deadline");
+    let err = result.expect_err("deadline-cancelled probe must fail");
+    assert_eq!(err.client_code(), "upstream_unavailable", "{err:?}");
+    tokio::time::timeout(Duration::from_secs(2), &mut started_fut)
+        .await
+        .expect("download must have started before the deadline");
+    // The in-flight fetch future must be torn down promptly — give
+    // the task machinery a bounded window, then require the grade.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while dropped.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        dropped.load(Ordering::SeqCst),
+        1,
+        "probe deadline must cancel the in-flight download future"
+    );
+}
+
+/// Fetcher that announces entry then blocks forever, so a probe's
+/// first-connect download stays in flight until the deadline kills it.
+struct BlockingProbeFetcher {
+    started: Arc<tokio::sync::Notify>,
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl fmcp_mcp::connect::runtime::Fetcher for BlockingProbeFetcher {
+    async fn fetch(
+        &self,
+        _url: &str,
+        _hosts: &[&str],
+        _max_bytes: u64,
+        _timeout: Duration,
+    ) -> Result<Vec<u8>, fmcp_mcp::connect::runtime::FetchError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.started.notify_waiters();
+        std::future::pending::<()>().await;
+        unreachable!("pending forever")
+    }
+}
+
+#[tokio::test]
+async fn probe_timeout_bounds_first_connect_download() {
+    // A first-connect STDIO probe would download node; the 450 ms
+    // budget must cancel the install instead of holding the probe
+    // open for the fetch timeout. Pins the deadline-token wiring in
+    // `call_probe` (lines covered: spawn/cancel, connect, error arm)
+    // that the happy-path probe never exercises.
+    // `npx`/`uvx`/`python3` exist on many dev hosts and would resolve
+    // as HostPath, never reaching the fetcher. An empty pinned PATH
+    // (via `with_path_dirs`) forces the managed path deterministically
+    // without mutating the process-global `PATH`, which races every
+    // other test in this binary.
+    let dir = tempfile::tempdir().unwrap();
+    let mut rec = stdio_record("npx");
+    rec.id = "probe-dl".into();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let runtime = fmcp_mcp::connect::runtime::RuntimeService::for_test_enabled(dir.path())
+        .with_path_dirs(Vec::new())
+        .with_fetcher(Arc::new(BlockingProbeFetcher {
+            started: started.clone(),
+            calls: calls.clone(),
+        }));
+    let mgr =
+        test_support::upstream_manager(MemRepo::with(rec), crypto(), oauth()).with_runtime(runtime);
+    // Register the waiter BEFORE the probe runs: `notify_waiters`
+    // stores no permit, so a `notified()` created after the fetch
+    // already fired would wait forever.
+    let started_fut = started.notified();
+    tokio::pin!(started_fut);
+    let t0 = std::time::Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        mgr.call_probe("probe-dl", "echo", None),
+    )
+    .await;
+    let result = result.expect("probe must return at its deadline, not hang on the download");
+    assert!(
+        t0.elapsed() < Duration::from_secs(4),
+        "probe held open {:?} for a blocked download",
+        t0.elapsed()
+    );
+    // The download really started (so the deadline, not an early
+    // config error, is what ended the probe). Assert the signal
+    // actually arrived — discarding the timeout result would let a
+    // never-started download pass silently.
+    tokio::time::timeout(Duration::from_secs(2), &mut started_fut)
+        .await
+        .expect("download must have started before the deadline");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "one download attempt");
+    let err = result.expect_err("blocked download probe must fail");
+    assert_eq!(
+        err.client_code(),
+        "upstream_unavailable",
+        "deadline-cancelled install must back off, got {err:?}"
+    );
+}
+
+/// Repo whose `get` never returns: models a wedged DB behind
+/// `call_probe`'s record load.
+#[derive(Clone)]
+struct BlockingGetRepo {
+    inner: MemRepo,
+}
+
+impl ServerRepo for BlockingGetRepo {
+    async fn get(&self, _id: &str) -> Result<Option<McpServerRecord>, fmcp_core::error::FmcpError> {
+        std::future::pending::<()>().await;
+        unreachable!("pending never yields")
+    }
+
+    async fn enabled(&self) -> Result<Vec<McpServerRecord>, fmcp_core::error::FmcpError> {
+        self.inner.enabled().await
+    }
+
+    async fn secrets(
+        &self,
+        rec: &McpServerRecord,
+    ) -> Result<fmcp_mcp::connect::AuthSecrets, fmcp_core::error::FmcpError> {
+        self.inner.secrets(rec).await
+    }
+}
+
+#[tokio::test]
+async fn probe_deadline_bounds_record_loads() {
+    // The 450 ms budget covers the WHOLE probe: `load_record` and
+    // `secrets()` await before the deadline clock starts in the old
+    // shape, so a wedged DB hung "Test connection" indefinitely
+    // despite the bounded-budget claim. The clock must start before
+    // any await, and a load timeout must surface as Unavailable.
+    let mut rec = stdio_record("uvx");
+    rec.id = "probe-load".into();
+    let mgr = test_support::upstream_manager(
+        BlockingGetRepo {
+            inner: MemRepo::with(rec),
+        },
+        crypto(),
+        oauth(),
+    );
+    let t0 = std::time::Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        mgr.call_probe("probe-load", "echo", None),
+    )
+    .await;
+    let result = result.expect("probe must return at its deadline, not hang on the record load");
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "probe held open {:?} for a wedged record load",
+        t0.elapsed()
+    );
+    let err = result.expect_err("timed-out probe must fail");
+    assert_eq!(
+        err.client_code(),
+        "upstream_unavailable",
+        "load timeout must back off, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn probe_timeout_tears_down_install_before_return() {
+    // Ship #6 R2: the grace-await claim ("the token — not our
+    // drop — tears the probe down") needs a pin that distinguishes
+    // ct-driven completion from a dropped future. The fetch select
+    // in `ensure_runtime_inner` runs `cleanup(staging)` ONLY on the
+    // `token.cancelled()` branch: a ct-cancelled install removes
+    // its staging tree before the probe future completes, while a
+    // dropped-detached future leaves staging behind. Assert the
+    // staging tree is gone IMMEDIATELY at `call_probe` return (no
+    // poll window): under the outer-timeout/drop mutant the
+    // cleanup branch never runs and staging survives the return.
+    let dir = tempfile::tempdir().unwrap();
+    let mut rec = stdio_record("npx");
+    rec.id = "probe-teardown".into();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let runtime = fmcp_mcp::connect::runtime::RuntimeService::for_test_enabled(dir.path())
+        .with_path_dirs(Vec::new())
+        .with_fetcher(Arc::new(CancellingProbeFetcher {
+            started: started.clone(),
+            dropped: dropped.clone(),
+        }));
+    let mgr =
+        test_support::upstream_manager(MemRepo::with(rec), crypto(), oauth()).with_runtime(runtime);
+    let started_fut = started.notified();
+    tokio::pin!(started_fut);
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        mgr.call_probe("probe-teardown", "echo", None),
+    )
+    .await
+    .expect("probe must return at its deadline");
+    let err = result.expect_err("deadline-cancelled probe must fail");
+    assert_eq!(err.client_code(), "upstream_unavailable", "{err:?}");
+    tokio::time::timeout(Duration::from_secs(2), &mut started_fut)
+        .await
+        .expect("download must have started before the deadline");
+    // Synchronous at return: the in-flight fetch future has already
+    // been torn down by the token (guard dropped through normal
+    // completion of the cancelled select, not a later drop).
+    assert_eq!(
+        dropped.load(Ordering::SeqCst),
+        1,
+        "fetch future must be torn down before call_probe returns"
+    );
+    // And the cancelled install's staging residue is cleaned up:
+    // no staging directory may survive the return. Staging is
+    // created BEFORE the fetch (empty while the download pends),
+    // so the scan must count directories, not just files — a
+    // files-only walk sees nothing either way and pins nothing.
+    let leftovers: Vec<_> = walk_staging_dirs(dir.path())
+        .into_iter()
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(".staging-"))
+        })
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "cancelled install must clean its staging before returning, left: {leftovers:?}"
+    );
+}
+
+#[tokio::test]
+async fn probe_warns_when_a_wedged_future_ignores_cancellation() {
+    // Ship #7: the grace-exhausted drop is the residual detach path;
+    // the `tracing::warn!` in `call_probe` was unpinned — deleting it
+    // survived the suite. A wedged record load never observes the
+    // cancellation token (the runtime install does, and returns
+    // promptly), so it is the shape that exhausts the grace window.
+    // Capture the subscriber buffer and assert the warn lands before
+    // the probe returns.
+    let mut rec = stdio_record("uvx");
+    rec.id = "probe-wedge".into();
+    let mgr = test_support::upstream_manager(
+        BlockingGetRepo {
+            inner: MemRepo::with(rec),
+        },
+        crypto(),
+        oauth(),
+    );
+    let before = logged();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        mgr.call_probe("probe-wedge", "echo", None),
+    )
+    .await
+    .expect("probe must return after deadline + grace, not hang");
+    let err = result.expect_err("wedged probe must fail");
+    assert_eq!(err.client_code(), "upstream_unavailable", "{err:?}");
+    let logged_now = logged()[before.len()..].to_string();
+    assert!(
+        logged_now.contains("probe ignored cancellation through grace"),
+        "grace-exhausted drop must be observable, log tail: {logged_now}"
+    );
+}
+
+fn walk_staging_dirs(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(read) = std::fs::read_dir(dir) {
+        for entry in read.flatten() {
+            let path = entry.path();
+            if path.is_dir() && !path.is_symlink() {
+                out.push(path.clone());
+                out.extend(walk_staging_dirs(&path));
+            }
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn probe_happy_path_returns_tool_outcome() {
+    // In-process streamable echo upstream: the probe connects, calls
+    // echo, closes, and returns the outcome content.
+    let up = ToggleUpstream::start().await;
+    let mgr =
+        test_support::upstream_manager(MemRepo::with(record(up.url.clone())), crypto(), oauth());
+    let mut args = serde_json::Map::new();
+    args.insert("text".into(), serde_json::Value::String("probe-ok".into()));
+    let outcome = mgr
+        .call_probe("srv-1", "echo", Some(args))
+        .await
+        .expect("probe against live echo upstream");
+    assert!(!outcome.is_error, "outcome: {outcome:?}");
+    let text = outcome
+        .content
+        .iter()
+        .filter_map(|v| v.get("text").and_then(|t| t.as_str()))
+        .collect::<Vec<_>>()
+        .join("");
+    assert!(text.contains("probe-ok"), "echoed probe text, got {text:?}");
+}
+
+#[tokio::test]
+async fn probe_disabled_server_is_unavailable() {
+    let mut rec = record("http://127.0.0.1:1/mcp".into());
+    rec.enabled = false;
+    let mgr = test_support::upstream_manager(MemRepo::with(rec), crypto(), oauth());
+    let err = mgr
+        .call_probe("srv-1", "echo", None)
+        .await
+        .expect_err("disabled server probe must fail");
+    assert_eq!(
+        err.client_code(),
+        "upstream_unavailable",
+        "disabled probe must be Unavailable, got {err:?}"
+    );
+    assert!(err.detail().contains("disabled"), "{}", err.detail());
 }

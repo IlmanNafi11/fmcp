@@ -41,6 +41,11 @@ anyhow = { version = "=1.0.104", optional = true }
 futures-util = "=0.3.34"
 tokio-stream = "=0.1.19"
 uuid = { workspace = true }
+tar = { workspace = true }
+flate2 = { workspace = true }
+xz2 = { workspace = true }
+zip = { workspace = true }
+sha2 = { workspace = true }
 
 [[bench]]
 name = "proxy_overhead"

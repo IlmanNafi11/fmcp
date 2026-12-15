@@ -1,5 +1,13 @@
-import { useState, type ReactNode } from "react";
-import type { EditServerForms, FormState, KvRow, ServerView } from "../../api/servers";
+import { useEffect, useState, type ReactNode } from "react";
+import {
+  commandStatusMessage,
+  probeCommandStatus,
+  type CommandStatus,
+  type EditServerForms,
+  type FormState,
+  type KvRow,
+  type ServerView,
+} from "../../api/servers";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -188,6 +196,41 @@ export function ServerForm({
   const set = <K extends keyof FormState>(key: K, value: FormState[K]) =>
     setForm((prev) => ({ ...prev, [key]: value }));
 
+  // Debounced STDIO resolvability probe (spec D14): stat/PATH only,
+  // never downloads. Runs only for STDIO with a non-empty command;
+  // a failed probe hides the line rather than showing raw errors.
+  // Probe result is tagged with the command it answered for, so a
+  // slow stale response can never render under a newer command.
+  const [commandProbe, setCommandProbe] = useState<{ forCommand: string; result: CommandStatus } | null>(null);
+  const trimmedCommand = form.command.trim();
+  useEffect(() => {
+    // Changing command/transport clears the previous line immediately
+    // (no stale detail through the debounce window).
+    setCommandProbe((prev) => (prev && prev.forCommand === trimmedCommand && isStdio ? prev : null));
+    if (!isStdio || trimmedCommand.length === 0) {
+      return;
+    }
+    let cancelled = false;
+    const asked = trimmedCommand;
+    const timer = setTimeout(() => {
+      void probeCommandStatus({ transport: form.transport, command: asked })
+        .then((result) => {
+          if (!cancelled) setCommandProbe({ forCommand: asked, result });
+        })
+        .catch(() => {
+          if (!cancelled) setCommandProbe(null);
+        });
+    }, 300);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [isStdio, form.transport, trimmedCommand]);
+  const commandMessage =
+    commandProbe && commandProbe.forCommand === trimmedCommand && isStdio
+      ? commandStatusMessage(commandProbe.result.status, commandProbe.result.detail)
+      : null;
+
   return (
     <form
       className="space-y-4"
@@ -244,6 +287,20 @@ export function ServerForm({
               required
             />
           </Field>
+          {commandMessage && (
+            <p
+              data-testid="server-form-command-status"
+              data-tone={commandMessage.tone}
+              role="status"
+              className={
+                commandMessage.tone === "warn"
+                  ? "mt-1 rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive"
+                  : "mt-1 rounded-md bg-secondary px-3 py-2 text-xs text-foreground"
+              }
+            >
+              {commandMessage.text}
+            </p>
+          )}
           <Field label="Args (space-separated)" hint="One field; split on whitespace.">
             <Input
               data-testid="server-form-args"

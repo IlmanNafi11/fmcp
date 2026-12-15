@@ -158,20 +158,43 @@ pub struct UpstreamManager<R: ServerRepo> {
     /// manager builds so DNS names resolving to private addresses are
     /// refused at dial time, not just at registration time.
     upstream_allow_cidrs: Vec<(std::net::IpAddr, u8)>,
+    /// Managed STDIO runtime service; `host_only()` by default so
+    /// tests/benches never download. Behind an RwLock so the state
+    /// builder can inject the Config-derived service into an
+    /// already-built manager (`set_runtime`) instead of silently
+    /// bypassing config for injected managers. Clone the Arc out
+    /// via `runtime()`; never hold the read lock across await.
+    runtime: std::sync::RwLock<Arc<crate::connect::runtime::RuntimeService>>,
 }
 
 fn now_rfc3339() -> String {
     fmcp_core::datetime::now_rfc3339()
 }
 
+/// Build the pooled static client through the fail-closed SEC-01
+/// seam ([`crate::connect::guarded_client`]): a platform store
+/// failure retries the guarded builder without it, and a double
+/// failure is an `Err`. Never an unguarded client.
+fn static_client_checked(
+    allow_cidrs: &[(std::net::IpAddr, u8)],
+) -> Result<reqwest::Client, String> {
+    crate::connect::guarded_client(allow_cidrs)
+}
+
 impl<R: ServerRepo> UpstreamManager<R> {
-    pub fn new(repo: R, _crypto: Arc<fmcp_core::crypto::Crypto>, oauth: Arc<OAuthFlow>) -> Self {
-        Self {
+    /// Fallible constructor: `Err` only when the guarded pooled
+    /// client cannot build even without the platform TLS store.
+    /// There is deliberately no panicking wrapper on this public
+    /// API — tests/benches use `fmcp_mcp::fixture::test_support`.
+    pub fn try_new(
+        repo: R,
+        _crypto: Arc<fmcp_core::crypto::Crypto>,
+        oauth: Arc<OAuthFlow>,
+    ) -> Result<Self, String> {
+        Ok(Self {
             repo,
             oauth,
-            http: crate::connect::guarded_client_builder(&[])
-                .build()
-                .expect("static client"),
+            http: static_client_checked(&[])?,
             servers: std::sync::Mutex::new(HashMap::new()),
             sessions: std::sync::Mutex::new(HashMap::new()),
             snapshots: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -182,8 +205,11 @@ impl<R: ServerRepo> UpstreamManager<R> {
             event_sink: Arc::new(NoopSink),
             health_interval: DEFAULT_HEALTH_INTERVAL,
             upstream_allow_cidrs: Vec::new(),
+            runtime: std::sync::RwLock::new(Arc::new(
+                crate::connect::runtime::RuntimeService::host_only(),
+            )),
             view_stamps: std::sync::Mutex::new(HashMap::new()),
-        }
+        })
     }
 
     /// The manager's root cancellation token: cancelling it stops
@@ -246,12 +272,16 @@ impl<R: ServerRepo> UpstreamManager<R> {
         &self.upstream_allow_cidrs
     }
 
-    pub fn with_upstream_allow_cidrs(mut self, allow_cidrs: Vec<(std::net::IpAddr, u8)>) -> Self {
+    /// Fallible allowlist wiring: on `Err` the
+    /// manager is consumed and the caller must not proceed —
+    /// continuing without the SSRF guard is never an option.
+    pub fn try_with_upstream_allow_cidrs(
+        mut self,
+        allow_cidrs: Vec<(std::net::IpAddr, u8)>,
+    ) -> Result<Self, String> {
+        self.http = static_client_checked(&allow_cidrs)?;
         self.upstream_allow_cidrs = allow_cidrs;
-        self.http = crate::connect::guarded_client_builder(&self.upstream_allow_cidrs)
-            .build()
-            .expect("static client");
-        self
+        Ok(self)
     }
 
     /// Wire the lifecycle event sink (production: the store events repo).
@@ -266,6 +296,30 @@ impl<R: ServerRepo> UpstreamManager<R> {
     pub fn with_health_interval(mut self, interval: Duration) -> Self {
         self.health_interval = interval;
         self
+    }
+
+    /// Install the managed STDIO runtime service. Must be called before
+    /// `start_all`/`session`; supervisors spawned earlier keep the old one.
+    pub fn with_runtime(self, rt: crate::connect::runtime::RuntimeService) -> Self {
+        self.set_runtime(rt);
+        self
+    }
+
+    /// Replace the managed STDIO runtime service in place. The state
+    /// builder calls this on an injected manager so Config-derived
+    /// runtime settings are never silently bypassed. Supervisors
+    /// already spawned keep the service they captured at spawn time.
+    pub fn set_runtime(&self, rt: crate::connect::runtime::RuntimeService) {
+        *self.runtime.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rt);
+    }
+
+    /// Clone out the current managed-runtime service (probe/connect
+    /// paths, Task 6). Never hold the read lock across an await point.
+    pub fn runtime(&self) -> Arc<crate::connect::runtime::RuntimeService> {
+        self.runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Pooled client carrying this record's static auth headers (api key +
@@ -415,6 +469,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
                 event_sink: self.event_sink.clone(),
                 health_interval: self.health_interval,
                 upstream_allow_cidrs: self.upstream_allow_cidrs.clone(),
+                runtime: self.runtime(),
             },
             supervisor_ct.clone(),
         ));
@@ -612,15 +667,16 @@ impl<R: ServerRepo> UpstreamManager<R> {
         // with): `deregister_session`/`close_sessions` cancelling it
         // now really tears the session down.
         let session_ct = CancellationToken::new();
-        let conn = connect_with_oauth(
-            &rec,
-            &secrets,
-            &self.oauth,
+        let conn = connect_with_oauth(ConnectOauthArgs {
+            rec: &rec,
+            secrets: &secrets,
+            oauth: &self.oauth,
             relay,
-            client,
-            &self.upstream_allow_cidrs,
-            session_ct.clone(),
-        )
+            shared_client: client,
+            allow_cidrs: &self.upstream_allow_cidrs,
+            ct: session_ct.clone(),
+            runtime: Some(&self.runtime()),
+        })
         .await?;
         lock_recover(&self.sessions)
             .entry(server_id.to_string())
@@ -630,41 +686,115 @@ impl<R: ServerRepo> UpstreamManager<R> {
     }
 
     /// UI "Test connection" probe: fresh session, one call, hard timeout.
+    ///
+    /// The 450 ms budget covers the *whole* probe — connect included.
+    /// Threading the deadline as a cancellation token (not a timeout
+    /// around only `call_tool`) is what bounds a first-connect STDIO
+    /// managed download: the runtime install observes `ct` at every
+    /// wait point (lock, permit, fetch) and aborts as Transient
+    /// instead of holding the HTTP request open for the full fetch
+    /// timeout. A spawn already in flight when the deadline fires is
+    /// torn down via the same token the connection owns.
     pub async fn call_probe(
         &self,
         server_id: &str,
         tool: &str,
         args: Option<serde_json::Map<String, serde_json::Value>>,
     ) -> Result<CallToolOutcome, UpstreamError> {
-        let rec = self.load_record(server_id).await.map_err(upstream_of)?;
-        if !rec.enabled {
-            return Err(UpstreamError::Unavailable("server disabled".into()));
+        // The 450 ms budget covers the WHOLE probe, record loads
+        // included: the clock and the cancellation token start
+        // BEFORE any await, so a wedged DB cannot hang "Test
+        // connection" indefinitely. Load timeouts surface as
+        // Unavailable (back off), never as misleading detail.
+        let timeout = Duration::from_millis(450);
+        let ct = CancellationToken::new();
+        let loads = async {
+            let rec = self.load_record(server_id).await.map_err(upstream_of)?;
+            if !rec.enabled {
+                return Err(UpstreamError::Unavailable("server disabled".into()));
+            }
+            let secrets = self
+                .repo
+                .secrets(&rec)
+                .await
+                .map_err(|e| UpstreamError::Config(e.to_string()))?;
+            Ok((rec, secrets))
+        };
+        let probe = async {
+            let (rec, secrets) = loads.await?;
+            let conn = connect_with_oauth(ConnectOauthArgs {
+                rec: &rec,
+                secrets: &secrets,
+                oauth: &self.oauth,
+                relay: RelayClient::new(),
+                shared_client: self
+                    .client_for_static(&rec, &secrets)
+                    .map_err(|e| UpstreamError::Config(e.to_string()))?,
+                allow_cidrs: &self.upstream_allow_cidrs,
+                ct: ct.clone(),
+                runtime: Some(&self.runtime()),
+            })
+            .await?;
+            let outcome = conn.call_tool(tool, args).await;
+            conn.close().await;
+            outcome
+        };
+        // `select!` against the deadline instead of an outer
+        // `tokio::time::timeout`: a timeout DROPS the probe future
+        // at the deadline, detaching the in-flight spawn/install
+        // the token exists to tear down (install guards live in a
+        // blocking task that outlives a dropped caller). `select!` on
+        // `&mut probe` leaves the future alive: the timeout arm
+        // fires `ct.cancel()` first, then keeps awaiting the SAME
+        // future through a bounded grace so the token — not our
+        // drop — tears the probe down. Only a wedged await that
+        // ignores ct entirely exhausts the grace and is dropped.
+        //
+        // The deadline is the `select!` arm's own sleep, NOT a
+        // spawned timer task: a spawned timer must be aborted on the
+        // success path (or it outlives the probe and cancels a token
+        // its caller already dropped), and that abort was unobservable
+        // in every test. No task, no orphan, nothing to abort.
+        let mut probe: std::pin::Pin<
+            Box<dyn Future<Output = Result<CallToolOutcome, UpstreamError>> + Send + '_>,
+        > = Box::pin(probe);
+        tokio::select! {
+            biased;
+            outcome = &mut probe => outcome,
+            _ = tokio::time::sleep(timeout) => {
+                ct.cancel();
+                match tokio::time::timeout(Duration::from_secs(1), &mut probe).await {
+                    Ok(outcome) => outcome,
+                    Err(_) => {
+                        // The probe ignored `ct` through the whole
+                        // grace: dropping it here can detach a
+                        // blocking install guard (ship #6 residual).
+                        // Make the residual observable instead of
+                        // silent.
+                        tracing::warn!(
+                            timeout_ms = timeout.as_millis() as u64,
+                            "probe ignored cancellation through grace; dropped wedged probe future"
+                        );
+                        Err(UpstreamError::Unavailable("probe timed out".into()))
+                    }
+                }
+            }
         }
-        let secrets = self
-            .repo
-            .secrets(&rec)
-            .await
-            .map_err(|e| UpstreamError::Config(e.to_string()))?;
-        let conn = connect_with_oauth(
-            &rec,
-            &secrets,
-            &self.oauth,
-            RelayClient::new(),
-            self.client_for_static(&rec, &secrets)
-                .map_err(|e| UpstreamError::Config(e.to_string()))?,
-            &self.upstream_allow_cidrs,
-            CancellationToken::new(),
-        )
-        .await?;
-        let outcome = tokio::time::timeout(Duration::from_millis(450), conn.call_tool(tool, args))
-            .await
-            .map_err(|_| UpstreamError::Unavailable("probe timed out".into()))?;
-        conn.close().await;
-        outcome
     }
 
     /// Force an immediate reconnect attempt.
     pub async fn reconnect_now(&self, server_id: &str) -> Result<(), UpstreamError> {
+        self.reconnect_now_with_timeout(server_id, Duration::from_secs(15))
+            .await
+    }
+
+    /// [`Self::reconnect_now`] with an explicit acknowledgement
+    /// bound (test seam): production callers use the 15 s default.
+    pub async fn reconnect_now_with_timeout(
+        &self,
+        server_id: &str,
+        ack_timeout: Duration,
+    ) -> Result<(), UpstreamError> {
         let (reply_tx, mut reply_rx) = mpsc::channel(1);
         let cmd_tx = {
             let guard = lock_recover(&self.servers);
@@ -675,14 +805,41 @@ impl<R: ServerRepo> UpstreamManager<R> {
                 "no supervisor for server".into(),
             ));
         };
-        cmd_tx
-            .send(Command::ReconnectNow { reply: reply_tx })
-            .await
-            .map_err(|_| UpstreamError::Unavailable("supervisor stopped".into()))?;
-        reply_rx
-            .recv()
-            .await
-            .unwrap_or(Err(UpstreamError::Unavailable("supervisor stopped".into())))
+        // Bound the SEND too, with the same ack budget: a supervisor
+        // stuck in connect/download never drains `cmd_rx`, so once
+        // the channel (capacity 8) fills, an unbounded `send` hangs
+        // the handler before the reply bound below ever starts.
+        let sent = tokio::time::timeout(
+            ack_timeout,
+            cmd_tx.send(Command::ReconnectNow { reply: reply_tx }),
+        )
+        .await;
+        match sent {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                return Err(UpstreamError::Unavailable("supervisor stopped".into()));
+            }
+            Err(_) => {
+                return Err(UpstreamError::Unavailable(
+                    "reconnect command queue full; supervisor busy".into(),
+                ));
+            }
+        }
+        // Bounded wait: the supervisor replies from its watch loop
+        // after a successful reconnect, from `park()` immediately
+        // when parked, or when a backoff sleep is cut short. Without
+        // this bound a request could hang on a supervisor stuck in
+        // a minutes-long first-connect download. 15 s comfortably
+        // exceeds a healthy reconnect's command acknowledgement
+        // while keeping HTTP handlers responsive; the supervisor
+        // still reconnects in the background either way.
+        match tokio::time::timeout(ack_timeout, reply_rx.recv()).await {
+            Ok(Some(result)) => result,
+            Ok(None) => Err(UpstreamError::Unavailable("supervisor stopped".into())),
+            Err(_) => Err(UpstreamError::Unavailable(
+                "reconnect acknowledgement timed out".into(),
+            )),
+        }
     }
 }
 
@@ -708,15 +865,30 @@ fn upstream_of(e: FmcpError) -> UpstreamError {
 /// `apply_change` teardown could not reach the connection — child
 /// processes and transports leaked past every reconnect, piling up
 /// until the host OOM-killed the whole FMCP process.
-async fn connect_with_oauth(
-    rec: &McpServerRecord,
-    secrets: &AuthSecrets,
-    oauth: &OAuthFlow,
+struct ConnectOauthArgs<'a> {
+    rec: &'a McpServerRecord,
+    secrets: &'a AuthSecrets,
+    oauth: &'a OAuthFlow,
     relay: RelayClient,
     shared_client: reqwest::Client,
-    allow_cidrs: &[(std::net::IpAddr, u8)],
+    allow_cidrs: &'a [(std::net::IpAddr, u8)],
     ct: CancellationToken,
+    runtime: Option<&'a crate::connect::runtime::RuntimeService>,
+}
+
+async fn connect_with_oauth(
+    args: ConnectOauthArgs<'_>,
 ) -> Result<UpstreamConnection, UpstreamError> {
+    let ConnectOauthArgs {
+        rec,
+        secrets,
+        oauth,
+        relay,
+        shared_client,
+        allow_cidrs,
+        ct,
+        runtime,
+    } = args;
     match rec.auth_mode {
         crate::types::AuthMode::OAuth2ClientCredentials | crate::types::AuthMode::OAuth2Code => {
             // OAuth records must NOT reuse the shared pooled client: it
@@ -734,7 +906,7 @@ async fn connect_with_oauth(
                     .insert("Authorization".to_string(), format!("Bearer {token}"));
                 secrets
             };
-            let token = oauth.get_valid_token(rec).await?;
+            let token = oauth.get_valid_token_ct(rec, &ct).await?;
             match Connector::connect_with(
                 rec,
                 &attempt(token),
@@ -742,6 +914,7 @@ async fn connect_with_oauth(
                 relay.clone(),
                 None,
                 allow_cidrs,
+                runtime,
             )
             .await
             {
@@ -753,7 +926,7 @@ async fn connect_with_oauth(
                     // Refresh exactly once and retry exactly once; a
                     // failed refresh surfaces as AuthRequired (park in
                     // NeedsReauth), a failed retry surfaces as-is.
-                    let fresh = oauth.refresh(rec).await?;
+                    let fresh = oauth.refresh_ct(rec, &ct).await?;
                     Connector::connect_with(
                         rec,
                         &attempt(fresh),
@@ -761,6 +934,7 @@ async fn connect_with_oauth(
                         relay,
                         None,
                         allow_cidrs,
+                        runtime,
                     )
                     .await
                 }
@@ -768,7 +942,16 @@ async fn connect_with_oauth(
             }
         }
         _ => {
-            Connector::connect_with(rec, secrets, ct, relay, Some(shared_client), allow_cidrs).await
+            Connector::connect_with(
+                rec,
+                secrets,
+                ct,
+                relay,
+                Some(shared_client),
+                allow_cidrs,
+                runtime,
+            )
+            .await
         }
     }
 }
@@ -817,8 +1000,9 @@ const SUPERVISOR_STALE_AFTER: Duration = Duration::from_secs(90);
 ///
 /// Waits on (a) cancellation, (b) health ping every 30 s, (c)
 /// `tools/list_changed` refresh signals, (d) a ReconnectNow command.
-/// Failures flip to `Reconnecting` and retry on the backoff schedule;
-/// `AuthRequired` parks in `NeedsReauth` until a reconnect command.
+/// Transient failures flip to `Reconnecting` and retry on the backoff
+/// schedule; `AuthRequired` parks in `NeedsReauth` and `Config` parks in
+/// `Failed` until a reconnect command (either never heals by waiting).
 struct SupervisorArgs {
     snapshots: Arc<std::sync::Mutex<HashMap<String, ToolSnapshot>>>,
     tool_versions: Arc<std::sync::Mutex<HashMap<String, u64>>>,
@@ -829,6 +1013,7 @@ struct SupervisorArgs {
     event_sink: Arc<dyn EventSink>,
     health_interval: Duration,
     upstream_allow_cidrs: Vec<(std::net::IpAddr, u8)>,
+    runtime: Arc<crate::connect::runtime::RuntimeService>,
 }
 
 async fn supervisor_loop(
@@ -849,6 +1034,7 @@ async fn supervisor_loop(
         event_sink,
         health_interval,
         upstream_allow_cidrs,
+        runtime,
     } = args;
     let backoff = Backoff::default_policy();
     let mut attempt: u32 = 0;
@@ -858,15 +1044,16 @@ async fn supervisor_loop(
             return;
         }
         status_tx.send_replace(ServerStatus::Connecting);
-        let conn = match connect_with_oauth(
-            &rec,
-            &secrets,
-            &oauth,
-            layer1_relay(&refresh_tx),
-            http.clone(),
-            &upstream_allow_cidrs,
-            ct.child_token(),
-        )
+        let conn = match connect_with_oauth(ConnectOauthArgs {
+            rec: &rec,
+            secrets: &secrets,
+            oauth: &oauth,
+            relay: layer1_relay(&refresh_tx),
+            shared_client: http.clone(),
+            allow_cidrs: &upstream_allow_cidrs,
+            ct: ct.child_token(),
+            runtime: Some(&runtime),
+        })
         .await
         {
             Ok(c) => c,
@@ -886,11 +1073,34 @@ async fn supervisor_loop(
                     Park::Command => continue,
                 }
             }
+            Err(UpstreamError::Config(d)) => {
+                // A configuration error (missing binary, unresolvable
+                // command, runtime fetch refused) never heals by waiting:
+                // park as Failed until an operator command wakes the loop,
+                // exactly like the NeedsReauth arm. Raw detail goes to
+                // tracing only; status/event carry the stable code.
+                tracing::warn!(server_id = %rec.id, code = "upstream_config_error", detail = %d, "connect failed, parking as config error");
+                emit(
+                    &event_sink,
+                    EventLevel::Warn,
+                    &rec.id,
+                    "connect failed, configuration error",
+                    Some("upstream_config_error".to_string()),
+                )
+                .await;
+                status_tx.send_replace(ServerStatus::Failed {
+                    last_error: "upstream_config_error".into(),
+                });
+                match park(&mut cmd_rx, &ct).await {
+                    Park::Cancelled => return,
+                    Park::Command => continue,
+                }
+            }
             Err(e) => {
                 let delay = backoff.next(attempt);
                 attempt = attempt.saturating_add(1);
                 tracing::warn!(server_id = %rec.id, delay_ms = delay.as_millis() as u64,
-                               code = %e.client_code(), "connect failed, backing off");
+                               code = %e.client_code(), detail = %e.detail(), "connect failed, backing off");
                 emit(
                     &event_sink,
                     EventLevel::Warn,
@@ -903,7 +1113,7 @@ async fn supervisor_loop(
                     attempt,
                     last_error: e.client_code().to_string(),
                 });
-                if sleep_or_cancel(delay, &ct).await {
+                if sleep_backoff_or_reconnect(delay, &mut cmd_rx, &ct).await {
                     return;
                 }
                 continue;
@@ -932,6 +1142,7 @@ async fn supervisor_loop(
             Err(e) => {
                 conn.close().await;
                 attempt = attempt.saturating_add(1);
+                tracing::warn!(server_id = %rec.id, code = %e.client_code(), detail = %e.detail(), "tool discovery failed, reconnecting");
                 emit(
                     &event_sink,
                     EventLevel::Warn,
@@ -944,7 +1155,7 @@ async fn supervisor_loop(
                     attempt,
                     last_error: e.client_code().to_string(),
                 });
-                if sleep_or_cancel(backoff.next(attempt), &ct).await {
+                if sleep_backoff_or_reconnect(backoff.next(attempt), &mut cmd_rx, &ct).await {
                     return;
                 }
                 continue;
@@ -989,7 +1200,7 @@ async fn supervisor_loop(
                     last_error: "upstream_unavailable".into(),
                 });
                 conn.close().await;
-                if sleep_or_cancel(backoff.next(attempt), &ct).await {
+                if sleep_backoff_or_reconnect(backoff.next(attempt), &mut cmd_rx, &ct).await {
                     return;
                 }
                 attempt = attempt.saturating_add(1);
@@ -1042,16 +1253,37 @@ async fn park(cmd_rx: &mut mpsc::Receiver<Command>, ct: &CancellationToken) -> P
     tokio::select! {
         _ = ct.cancelled() => Park::Cancelled,
         maybe = cmd_rx.recv() => match maybe {
-            Some(_) => Park::Command,
+            Some(Command::ReconnectNow { reply }) => {
+                // Acknowledge immediately: the caller (HTTP handler)
+                // must never wait on the *next* connect attempt to
+                // learn the command was accepted. The reconnect
+                // itself proceeds when the loop iterates.
+                let _ = reply.send(Ok(())).await;
+                Park::Command
+            }
             None => Park::Cancelled,
         },
     }
 }
 
-async fn sleep_or_cancel(delay: Duration, ct: &CancellationToken) -> bool {
+/// Backoff sleep that ALSO wakes early on a ReconnectNow command,
+/// acknowledging it at once so `reconnect_now` callers never wait
+/// out the remaining backoff. Returns `true` when cancelled.
+async fn sleep_backoff_or_reconnect(
+    delay: Duration,
+    cmd_rx: &mut mpsc::Receiver<Command>,
+    ct: &CancellationToken,
+) -> bool {
     tokio::select! {
         _ = ct.cancelled() => true,
-        _ = tokio::time::sleep(delay) => false,
+        maybe = cmd_rx.recv() => match maybe {
+            Some(Command::ReconnectNow { reply }) => {
+                let _ = reply.send(Ok(())).await;
+                false
+            }
+            None => true,
+        },
+        () = tokio::time::sleep(delay) => false,
     }
 }
 
@@ -1154,7 +1386,32 @@ fn layer1_relay(refresh_tx: &mpsc::Sender<()>) -> RelayClient {
 
 #[cfg(test)]
 mod client_stamp_tests {
+    use crate::fixture::test_support;
+
     use super::*;
+
+    /// Boot-wiring pin: `try_new` + `try_with_upstream_allow_cidrs`
+    /// must succeed on a healthy TLS stack and record the
+    /// allowlist (the `Err` arm is pinned at the
+    /// `client_or_guarded_fallback` seam; a mutant swallowing the
+    /// `Err` into an unguarded client would lose the CIDR wiring
+    /// asserted here).
+    #[test]
+    fn try_new_and_allowlist_wire_cidrs() {
+        use crate::auth::{InMemoryBackend, PendingAuthRegistry};
+        let oauth = std::sync::Arc::new(test_support::oauth_flow(
+            InMemoryBackend::default(),
+            PendingAuthRegistry::new(),
+            None,
+        ));
+        let crypto = std::sync::Arc::new(fmcp_core::crypto::Crypto::from_raw_key([7u8; 32]));
+        let cidrs = vec![("10.0.0.0".parse().unwrap(), 8u8)];
+        let mgr = UpstreamManager::try_new(StubRepo, crypto, oauth)
+            .expect("try_new must build on a healthy TLS stack")
+            .try_with_upstream_allow_cidrs(cidrs.clone())
+            .expect("allowlist wiring must build");
+        assert_eq!(mgr.upstream_allow_cidrs(), cidrs.as_slice());
+    }
     use crate::connect::AuthSecrets;
     use crate::types::{ApiKeyAuth, ApiKeyLocation, AuthConfig, AuthMode, Transport};
     use std::collections::BTreeMap;
@@ -1212,10 +1469,10 @@ mod client_stamp_tests {
     }
 
     fn manager() -> UpstreamManager<StubRepo> {
-        UpstreamManager::new(
+        test_support::upstream_manager(
             StubRepo,
             Arc::new(fmcp_core::crypto::Crypto::from_raw_key([5u8; 32])),
-            Arc::new(crate::auth::OAuthFlow::from_backend(
+            Arc::new(crate::fixture::test_support::oauth_flow_from_backend(
                 Arc::new(crate::auth::InMemoryBackend::default()),
                 crate::auth::PendingAuthRegistry::new(),
                 None,
@@ -1427,5 +1684,85 @@ mod client_stamp_tests {
         );
         tx.send(ServerStatus::NeedsReauth).unwrap();
         assert_eq!(m.status_stamp("srv-static"), hash1(5), "NeedsReauth");
+    }
+
+    /// Send-bound: a supervisor stuck in connect/download never drains
+    /// `cmd_rx` (capacity 8 in production). The reconnect command must
+    /// time out on SEND within the same bound, not hang the handler —
+    /// the reply bound alone never starts when the queue is full.
+    #[tokio::test]
+    async fn reconnect_now_times_out_when_command_queue_is_full() {
+        let m = manager();
+        let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+        let (status_tx, status_rx) = watch::channel(ServerStatus::Connecting);
+        let handle = ServerHandle {
+            cmd_tx: cmd_tx.clone(),
+            status_tx,
+            status_rx,
+            ct: CancellationToken::new(),
+            last_seen: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
+            task: finished_task(),
+        };
+        lock_recover(&m.servers).insert("srv-full".into(), handle);
+        // Fill the channel to capacity; `_cmd_rx` is held (never
+        // drained) so the next send blocks on a full queue.
+        for i in 0..8 {
+            let (rtx, _rrx) = mpsc::channel(1);
+            cmd_tx
+                .try_send(Command::ReconnectNow { reply: rtx })
+                .unwrap_or_else(|_| panic!("slot {i} must fit"));
+        }
+        let started = std::time::Instant::now();
+        let err = m
+            .reconnect_now_with_timeout("srv-full", Duration::from_millis(200))
+            .await
+            .expect_err("full queue must time out on send, not hang");
+        assert!(
+            matches!(err, UpstreamError::Unavailable(_)),
+            "expected Unavailable, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "send bound must fire promptly, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Ack-timeout seam: a supervisor that never replies must surface
+    /// `Unavailable` within the bound, not hang the HTTP handler.
+    #[tokio::test]
+    async fn reconnect_now_times_out_when_supervisor_never_acks() {
+        let m = manager();
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+        let (status_tx, status_rx) = watch::channel(ServerStatus::Connecting);
+        let handle = ServerHandle {
+            cmd_tx,
+            status_tx,
+            status_rx,
+            ct: CancellationToken::new(),
+            last_seen: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
+            task: finished_task(),
+        };
+        lock_recover(&m.servers).insert("srv-silent".into(), handle);
+        // Drain one command and drop the reply channel without acking
+        // would close it; instead hold the receiver and never reply.
+        tokio::spawn(async move {
+            let _ = cmd_rx.recv().await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        let started = std::time::Instant::now();
+        let err = m
+            .reconnect_now_with_timeout("srv-silent", Duration::from_millis(150))
+            .await
+            .expect_err("silent supervisor must time out");
+        assert!(
+            matches!(err, UpstreamError::Unavailable(_)),
+            "expected Unavailable, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "ack bound must fire promptly, took {:?}",
+            started.elapsed()
+        );
     }
 }

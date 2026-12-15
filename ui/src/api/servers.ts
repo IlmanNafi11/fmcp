@@ -44,6 +44,15 @@ export interface AuthSummary {
   header_names: string[];
 }
 
+/** STDIO command resolvability (`CommandAvailability`, snake_case wire). */
+export type CommandAvailability = "host" | "managed" | "missing";
+
+/** Non-fetching probe result: curated, secret-free detail only (never raw OS/network text). */
+export interface CommandStatus {
+  status: CommandAvailability;
+  detail: string;
+}
+
 /** `GET /api/mcp-servers` element: redacted summary + live status. */
 export interface ServerView {
   id: string;
@@ -61,6 +70,9 @@ export interface ServerView {
   updated_at: string;
   verified_at: string | null;
   status: ServerStatus;
+  /** STDIO-only probe fields; absent for HTTP/SSE records. */
+  command_status?: CommandAvailability;
+  command_detail?: string;
 }
 
 /** `GET /api/catalog` element. */
@@ -217,6 +229,46 @@ export function statusLabel(status: ServerStatus): string {
     case "disabled":
       return "Disabled";
   }
+}
+
+/**
+ * Map a probe result to a form status line. `host`/`managed` → `ok`;
+ * `missing` is `warn` when the command cannot run at all, but a
+ * "will download on first connect" missing is informational (`ok`)
+ * — first connect will provision it. Text is the curated detail
+ * verbatim (the server builds it secret-free — raw detail never
+ * reaches the API, spec D10).
+ */
+export function commandStatusMessage(
+  status: CommandAvailability,
+  detail: string,
+): { tone: "ok" | "warn"; text: string } {
+  if (status !== "missing") return { tone: "ok", text: detail };
+  if (detail.includes("will download on first connect")) {
+    return { tone: "ok", text: detail };
+  }
+  return { tone: "warn", text: detail };
+}
+
+/** Preview probe for an unsaved form; never downloads (stat/PATH server-side). */
+export function probeCommandStatus(input: {
+  transport: string;
+  command: string;
+}): Promise<CommandStatus> {
+  return api<CommandStatus>("/api/mcp-servers/command-status", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+/**
+ * Parked-row reason for a `failed` STDIO record: the curated probe
+ * detail when present, else the stable `last_error` code. Never raw
+ * connect detail (tracing-only server-side).
+ */
+export function failedReason(server: Pick<ServerView, "status" | "command_detail">): string | null {
+  if (server.status.status !== "failed") return null;
+  return server.command_detail ?? server.status.last_error;
 }
 
 /**

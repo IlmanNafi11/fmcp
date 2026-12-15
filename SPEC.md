@@ -200,6 +200,19 @@ Conventions:
 9. **Bootstrap**: `fmcp admin create --email <e>`; dev fallback env `FMCP_ADMIN_EMAIL`/`FMCP_ADMIN_PASSWORD`.
 10. **Catalog**: Canva, Notion, Context7, Exa, Shadcn-UI, GitHub pre-seeded, disabled; auth/endpoints
     verified at implementation, `verified_at` recorded.
+11. **STDIO runtime resolution**: a STDIO `command` resolves as explicit path → host
+    `PATH` → managed cache → download (`FMCP_STDIO_RUNTIMES_ENABLED`, default on;
+    `FMCP_STDIO_RUNTIME_DIR` default `<data_dir>/runtimes/`;
+    `FMCP_STDIO_FETCH_TIMEOUT_SECS` default 300). Only known launchers
+    (`node`/`npm`/`npx`, `uv`/`uvx`/`python`/`python3`, `bun`/`bunx`) download,
+    from pinned official URLs with SHA-256 verified per `(arch, libc)`; unknown
+    names and paths never fetch. The probe (`command_status`:
+    `host`/`managed`/`missing`) is non-fetching. Unresolvable/`Config` failures
+    are parked as `failed` with a stable code (`upstream_config_error`); raw
+    detail stays in tracing only. The slim image therefore needs no
+    Node/Python/uv — `docker run` (incl. the arm64 image) reaches STDIO
+    upstreams via this managed mechanism, not by baking runtimes into the
+    image (known gap: no Node arm64-musl asset).
 
 ## Success Criteria
 
@@ -213,7 +226,9 @@ Conventions:
 5. SSE disconnect closes the session and upstream tasks (`sessions_active` returns to 0 within ≤2 s).
 6. `cargo test --workspace`, clippy `-D warnings`, `fmt --check`, `cargo deny check` green; changed-line
    coverage ≥ 80%; benchmark suite recorded in README (`proxy_overhead` mean < 2 ms).
-7. Single binary and `docker run` work; beta/stable channels published by CI (plan 04).
+7. Single binary and `docker run` work — STDIO upstreams via the managed
+   runtime mechanism in decision 11 (no runtimes baked into the slim image);
+   beta/stable channels published by CI (plan 04).
 
 ## Out of Scope (Deferred)
 

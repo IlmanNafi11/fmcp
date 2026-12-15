@@ -757,6 +757,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixture::test_support;
     use crate::types::McpServerRecord;
     use rmcp::model::RawContent;
 
@@ -950,10 +951,10 @@ mod tests {
             updated_at: "2026-12-09T00:00:00Z".into(),
             verified_at: None,
         };
-        let manager = Arc::new(crate::manager::UpstreamManager::new(
+        let manager = Arc::new(test_support::upstream_manager(
             OneRepo(Arc::new(rec)),
             Arc::new(fmcp_core::crypto::Crypto::from_raw_key([3u8; 32])),
-            Arc::new(crate::auth::OAuthFlow::new(
+            Arc::new(test_support::oauth_flow(
                 crate::auth::InMemoryBackend::default(),
                 crate::auth::PendingAuthRegistry::new(),
                 None,
@@ -1099,13 +1100,13 @@ mod tests {
             verified_at: None,
         };
         let gets = Arc::new(AtomicUsize::new(0));
-        let manager = Arc::new(crate::manager::UpstreamManager::new(
+        let manager = Arc::new(test_support::upstream_manager(
             CountingRepo {
                 rec: Arc::new(rec),
                 gets: gets.clone(),
             },
             Arc::new(fmcp_core::crypto::Crypto::from_raw_key([5u8; 32])),
-            Arc::new(crate::auth::OAuthFlow::new(
+            Arc::new(test_support::oauth_flow(
                 crate::auth::InMemoryBackend::default(),
                 crate::auth::PendingAuthRegistry::new(),
                 None,
@@ -1225,13 +1226,13 @@ mod tests {
         .map(|(id, r)| (id.to_string(), r))
         .collect();
         let gets = Arc::new(AtomicUsize::new(0));
-        let manager = Arc::new(crate::manager::UpstreamManager::new(
+        let manager = Arc::new(test_support::upstream_manager(
             MultiCountingRepo {
                 recs: Arc::new(recs),
                 gets: gets.clone(),
             },
             Arc::new(fmcp_core::crypto::Crypto::from_raw_key([5u8; 32])),
-            Arc::new(crate::auth::OAuthFlow::new(
+            Arc::new(test_support::oauth_flow(
                 crate::auth::InMemoryBackend::default(),
                 crate::auth::PendingAuthRegistry::new(),
                 None,
@@ -1387,7 +1388,7 @@ mod tests {
         let gate_at_get = Arc::new(AtomicUsize::new(usize::MAX));
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        let manager = Arc::new(crate::manager::UpstreamManager::new(
+        let manager = Arc::new(test_support::upstream_manager(
             FlippingRepo {
                 rec: Arc::new(rec),
                 gets: gets.clone(),
@@ -1396,7 +1397,7 @@ mod tests {
                 release: release.clone(),
             },
             Arc::new(fmcp_core::crypto::Crypto::from_raw_key([5u8; 32])),
-            Arc::new(crate::auth::OAuthFlow::new(
+            Arc::new(test_support::oauth_flow(
                 crate::auth::InMemoryBackend::default(),
                 crate::auth::PendingAuthRegistry::new(),
                 None,

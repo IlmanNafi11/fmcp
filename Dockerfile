@@ -3,7 +3,9 @@
 # The final stage is alpine rather than `FROM scratch`: the runtime needs
 # /bin/sh for docker/entrypoint.sh and musl libc/sqlite shared libraries
 # the static binary links against. TLS is rustls+webpki-roots, so no CA
-# bundle is required at runtime.
+# bundle is required at runtime. libstdc++/libgcc/libatomic are the
+# system libraries the downloaded Node musl binary links against
+# (verified by Docker smoke); they are not a bundled runtime.
 
 FROM node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498 AS ui
 WORKDIR /ui
@@ -39,7 +41,7 @@ RUN set -eu; \
     && mkdir -p /out && cp "target/$target/release/fmcp" /out/fmcp
 
 FROM alpine:3@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
-RUN apk add --no-cache ca-certificates \
+RUN apk add --no-cache ca-certificates libstdc++ libgcc libatomic \
     && addgroup -S fmcp && adduser -S fmcp -G fmcp -h /data fmcp
 COPY --from=builder /out/fmcp /fmcp
 COPY docker/entrypoint.sh /entrypoint.sh

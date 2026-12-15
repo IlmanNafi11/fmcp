@@ -114,11 +114,73 @@ pub struct ServerInput {
 }
 
 /// `McpServerSummary` + runtime supervisor status (plan 02 Task 6).
+/// STDIO records also carry the non-fetching command probe
+/// (`command_status`/`command_detail`); HTTP/SSE records omit both.
 #[derive(Debug, Clone, Serialize)]
 pub struct ServerView {
     #[serde(flatten)]
     pub summary: McpServerSummary,
     pub status: fmcp_mcp::types::ServerStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_status: Option<fmcp_mcp::connect::runtime::CommandAvailability>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_detail: Option<String>,
+}
+
+/// Probe a record's STDIO command (non-fetching). `None` fields for
+/// HTTP/SSE records, which have no command to resolve.
+fn command_probe(
+    state: &AppState,
+    transport: Transport,
+    command: Option<&str>,
+    path_dirs: &[std::path::PathBuf],
+) -> (
+    Option<fmcp_mcp::connect::runtime::CommandAvailability>,
+    Option<String>,
+) {
+    if transport != Transport::Stdio {
+        return (None, None);
+    }
+    match command.filter(|c| !c.trim().is_empty()) {
+        Some(command) => {
+            let probe = state
+                .upstreams
+                .runtime()
+                .check_command_in_dirs(command, path_dirs);
+            (Some(probe.status), Some(probe.detail))
+        }
+        None => (None, None),
+    }
+}
+
+fn server_view(
+    state: &AppState,
+    rec: &McpServerRecord,
+    status: fmcp_mcp::types::ServerStatus,
+) -> ServerView {
+    let dirs = fmcp_mcp::connect::runtime::RuntimeService::host_path_dirs();
+    server_view_with_dirs(state, rec, status, &dirs)
+}
+
+fn server_view_with_dirs(
+    state: &AppState,
+    rec: &McpServerRecord,
+    status: fmcp_mcp::types::ServerStatus,
+    path_dirs: &[std::path::PathBuf],
+) -> ServerView {
+    let summary = McpServersRepo::redacted(rec);
+    let (command_status, command_detail) = command_probe(
+        state,
+        summary.transport,
+        summary.command.as_deref(),
+        path_dirs,
+    );
+    ServerView {
+        summary,
+        status,
+        command_status,
+        command_detail,
+    }
 }
 
 fn validation(field: &str, reason: &str) -> ApiError {
@@ -294,15 +356,22 @@ pub async fn list(
     _admin: AuthedAdmin,
 ) -> Result<Json<Vec<ServerView>>, ApiError> {
     let records = repo(&state).list().await?;
+    // One PATH snapshot for the whole list: probing each record must
+    // not re-split the process PATH per row.
+    let dirs = fmcp_mcp::connect::runtime::RuntimeService::host_path_dirs();
     let views: Vec<ServerView> = records
         .iter()
-        .map(|rec| ServerView {
-            summary: McpServersRepo::redacted(rec),
-            status: state.upstreams.status(&rec.id).unwrap_or(if rec.enabled {
-                fmcp_mcp::types::ServerStatus::Connecting
-            } else {
-                fmcp_mcp::types::ServerStatus::Disabled
-            }),
+        .map(|rec| {
+            server_view_with_dirs(
+                &state,
+                rec,
+                state.upstreams.status(&rec.id).unwrap_or(if rec.enabled {
+                    fmcp_mcp::types::ServerStatus::Connecting
+                } else {
+                    fmcp_mcp::types::ServerStatus::Disabled
+                }),
+                &dirs,
+            )
         })
         .collect();
     Ok(Json(views))
@@ -322,10 +391,7 @@ pub async fn get(
     } else {
         fmcp_mcp::types::ServerStatus::Disabled
     });
-    Ok(Json(ServerView {
-        summary: McpServersRepo::redacted(&rec),
-        status,
-    }))
+    Ok(Json(server_view(&state, &rec, status)))
 }
 
 pub async fn create(
@@ -387,13 +453,14 @@ pub async fn create(
         .ok_or_else(|| FmcpError::Internal("record vanished after insert".into()))?;
     Ok((
         StatusCode::CREATED,
-        Json(ServerView {
-            summary: McpServersRepo::redacted(&stored),
-            status: state
+        Json(server_view(
+            &state,
+            &stored,
+            state
                 .upstreams
                 .status(&id)
                 .unwrap_or(fmcp_mcp::types::ServerStatus::Connecting),
-        }),
+        )),
     )
         .into_response())
 }
@@ -480,14 +547,15 @@ pub async fn update(
         .get(&id)
         .await?
         .ok_or_else(|| FmcpError::Internal("record vanished after update".into()))?;
-    Ok(Json(ServerView {
-        summary: McpServersRepo::redacted(&stored),
-        status: state.upstreams.status(&id).unwrap_or(if stored.enabled {
+    Ok(Json(server_view(
+        &state,
+        &stored,
+        state.upstreams.status(&id).unwrap_or(if stored.enabled {
             fmcp_mcp::types::ServerStatus::Connecting
         } else {
             fmcp_mcp::types::ServerStatus::Disabled
         }),
-    }))
+    )))
 }
 
 /// `PUT /api/mcp-servers/by-slug/{slug}` — catalog-facing update that
@@ -504,6 +572,38 @@ pub async fn update_by_slug(
         .await?
         .ok_or_else(|| ApiError::from(FmcpError::NotFound(format!("mcp server {slug}"))))?;
     update(State(state), admin, Path(existing.id), input).await
+}
+
+/// Wire shape of `POST /api/mcp-servers/command-status` (preview probe
+/// for a form that has not been saved yet).
+#[derive(Debug, Deserialize)]
+pub struct CommandStatusInput {
+    pub transport: Option<Transport>,
+    pub command: Option<String>,
+}
+
+/// `POST /api/mcp-servers/command-status` — non-fetching resolvability
+/// probe for unsaved form input. A STDIO request without a command is a
+/// `validation_error` 400, mirroring `validate_wiring`; any other
+/// transport (or an absent one) probes the command when one is given
+/// and otherwise reports `missing` without a command name. Never
+/// downloads: the probe is stat/PATH only (`RuntimeService::check_command`).
+pub async fn command_status(
+    State(state): State<AppState>,
+    _admin: AuthedAdmin,
+    Json(body): Json<CommandStatusInput>,
+) -> Result<Json<fmcp_mcp::connect::runtime::CommandStatus>, ApiError> {
+    let command = body.command.as_deref().filter(|c| !c.trim().is_empty());
+    if body.transport == Some(Transport::Stdio) && command.is_none() {
+        return Err(validation("command", "stdio transport requires a command"));
+    }
+    Ok(Json(match command {
+        Some(command) => state.upstreams.runtime().check_command(command),
+        None => fmcp_mcp::connect::runtime::CommandStatus {
+            status: fmcp_mcp::connect::runtime::CommandAvailability::Missing,
+            detail: "no command given".to_owned(),
+        },
+    }))
 }
 
 pub async fn delete(

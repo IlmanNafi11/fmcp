@@ -12,7 +12,7 @@
 //! - persistence: [`DbCredentialStore`] adapts the store to rmcp's
 //!   `CredentialStore` trait, so rmcp's token-exchange/refresh paths save
 //!   into our encrypted table instead of the in-memory default.
-//! - token vending: [`OAuthFlow::get_valid_token`] returns a live access
+//! - token vending: [`OAuthFlow::get_valid_token_ct`] returns a live access
 //!   token (refreshing when expired). Refresh needs the discovered token
 //!   endpoint, so it takes the server record; the supervisor (task 5)
 //!   calls it when the record is known. A stale-but-unexpired token that
@@ -153,8 +153,11 @@ fn expires_at_from(expires_in: Option<Duration>) -> String {
     let at = now
         .checked_add(time::Duration::seconds(secs as i64))
         .unwrap_or(now + time::Duration::seconds(MAX_EXPIRES_IN_SECS as i64));
+    // Static format on a real instant: infallible in practice, but no
+    // panic path in production code — fall back to `now`'s own
+    // formatting (same helper the rest of the crate trusts).
     at.format(&time::format_description::well_known::Rfc3339)
-        .expect("static rfc3339 format")
+        .unwrap_or_else(|_| fmcp_core::datetime::now_rfc3339())
 }
 
 fn to_stored(token: &OAuthTokenResponse, client_id: &str) -> StoredCredentials {
@@ -421,40 +424,48 @@ impl std::fmt::Debug for OAuthFlow {
 }
 
 impl OAuthFlow {
-    pub fn new<B: CredentialBackend + 'static>(
+    /// Fallible constructor: `Err` only when the guarded client
+    /// cannot build even without the platform TLS store. There is
+    /// deliberately no panicking wrapper on this public API —
+    /// tests/benches use `fmcp_mcp::fixture::test_support`.
+    pub fn try_new<B: CredentialBackend + 'static>(
         backend: B,
         pending: PendingAuthRegistry,
         public_base_url: Option<String>,
-    ) -> Self {
-        Self::from_backend(Arc::new(backend), pending, public_base_url)
+    ) -> Result<Self, String> {
+        Self::try_from_backend(Arc::new(backend), pending, public_base_url)
     }
 
-    pub fn from_backend(
+    /// Fallible backend-sharing constructor.
+    pub fn try_from_backend(
         backend: Arc<dyn CredentialBackend>,
         pending: PendingAuthRegistry,
         public_base_url: Option<String>,
-    ) -> Self {
-        Self::with_allowlist(backend, pending, public_base_url, Vec::new())
+    ) -> Result<Self, String> {
+        Self::try_with_allowlist(backend, pending, public_base_url, Vec::new())
     }
 
-    /// [`Self::from_backend`] with the SEC-01 connect-time SSRF allowlist
-    /// applied to the discovery/token client.
-    pub fn with_allowlist(
+    /// [`Self::try_from_backend`] with the SEC-01 connect-time SSRF allowlist
+    /// applied to the discovery/token client. Fallible: this client POSTs
+    /// client_secret to discovery-derived token endpoints, so it must
+    /// never silently drop the CIDR resolver — a double build failure
+    /// is an `Err` the caller surfaces, never an unguarded client.
+    pub fn try_with_allowlist(
         backend: Arc<dyn CredentialBackend>,
         pending: PendingAuthRegistry,
         public_base_url: Option<String>,
         allow_cidrs: Vec<(std::net::IpAddr, u8)>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, String> {
+        Ok(Self {
             backend,
             pending,
             public_base_url,
             allow_cidrs: allow_cidrs.clone(),
-            http: crate::connect::guarded_client_builder(&allow_cidrs)
-                .timeout(Duration::from_secs(30))
-                .build()
-                .expect("static oauth http client"),
-        }
+            http: crate::connect::guarded_client_with_timeout(
+                &allow_cidrs,
+                Some(Duration::from_secs(30)),
+            )?,
+        })
     }
 
     /// The SEC-01 CIDR allowlist this flow was wired with.
@@ -659,27 +670,66 @@ impl OAuthFlow {
         Ok(())
     }
 
-    /// Live access token for the server in `rec`: returns the stored token,
-    /// refreshing first when expired. Missing credentials → AuthRequired.
-    pub async fn get_valid_token(&self, rec: &McpServerRecord) -> Result<String, UpstreamError> {
-        let creds = self
-            .backend
-            .load(&rec.id)
-            .await?
-            .ok_or_else(|| UpstreamError::AuthRequired("no oauth credentials".into()))?;
-        if !creds.is_expired(&fmcp_core::datetime::now_rfc3339()) {
-            return Ok(creds.access_token.clone());
-        }
-        self.refresh(rec).await
-    }
-
-    /// Refresh the stored token via rmcp (which persists the new token
-    /// through [`DbCredentialStore`]). Returns the new access token.
-    pub async fn refresh(&self, rec: &McpServerRecord) -> Result<String, UpstreamError> {
+    /// Unbounded refresh core: refreshes the stored token via rmcp
+    /// (which persists the new token through [`DbCredentialStore`])
+    /// and returns the new access token. Only ever called behind
+    /// the CT bound in [`Self::refresh_ct`].
+    async fn refresh_inner(&self, rec: &McpServerRecord) -> Result<String, UpstreamError> {
         let placeholder_redirect = Self::server_url(rec)?;
         let (manager, _metadata) = self.configured_manager(rec, &placeholder_redirect).await?;
         let fresh = manager.refresh_token().await.map_err(map_auth_error)?;
         Ok(fresh.access_token().secret().to_string())
+    }
+
+    /// Cancellation-bounded token vending for connect paths: when
+    /// `ct` fires (probe deadline, supervisor teardown), the whole
+    /// refresh — discovery plus the token POST inside rmcp — stops
+    /// at the next await point instead of running to the HTTP
+    /// client's own timeout in the background. Cancellation maps to
+    /// `Unavailable` (retryable) so a probe deadline reads as a
+    /// timeout, never as an auth failure. The underlying rmcp
+    /// futures are dropped, not aborted server-side: a refresh POST
+    /// already sent may still persist server-side, which is safe
+    /// (the stored token simply rotates).
+    pub async fn get_valid_token_ct(
+        &self,
+        rec: &McpServerRecord,
+        ct: &tokio_util::sync::CancellationToken,
+    ) -> Result<String, UpstreamError> {
+        // Bound the initial load by `ct` too: an unbounded DB read
+        // here would outlive the probe/supervisor deadline about
+        // which `refresh_ct` can do nothing. Cancellation maps to
+        // `Unavailable` (retryable timeout semantics), never
+        // `AuthRequired`, mirroring `refresh_ct`.
+        let creds = tokio::select! {
+            biased;
+            _ = ct.cancelled() => {
+                return Err(UpstreamError::Unavailable(
+                    "oauth credential load cancelled".into(),
+                ));
+            }
+            r = self.backend.load(&rec.id) => r?,
+        }
+        .ok_or_else(|| UpstreamError::AuthRequired("no oauth credentials".into()))?;
+        if !creds.is_expired(&fmcp_core::datetime::now_rfc3339()) {
+            return Ok(creds.access_token.clone());
+        }
+        self.refresh_ct(rec, ct).await
+    }
+
+    /// Bounded refresh core; see [`Self::get_valid_token_ct`].
+    pub async fn refresh_ct(
+        &self,
+        rec: &McpServerRecord,
+        ct: &tokio_util::sync::CancellationToken,
+    ) -> Result<String, UpstreamError> {
+        tokio::select! {
+            biased;
+            _ = ct.cancelled() => Err(UpstreamError::Unavailable(
+                "oauth token refresh cancelled".into()
+            )),
+            r = self.refresh_inner(rec) => r,
+        }
     }
 
     /// Forget stored credentials (revoke/logout path).
@@ -795,7 +845,21 @@ pub(crate) fn map_auth_error(e: AuthError) -> UpstreamError {
 
 #[cfg(test)]
 mod prune_tests {
+    use crate::fixture::test_support;
+
     use super::*;
+
+    /// Boot-wiring pin for the fallible constructors: `try_new`
+    /// must succeed on a healthy TLS stack (the `Err` arm is the
+    /// double-failure seam pinned in `connect::guarded_client_tests`;
+    /// a mutant that fell back to an unguarded client or panicked
+    /// here would break the resolver discriminator below).
+    #[tokio::test]
+    async fn try_new_builds_guarded_client() {
+        let flow = OAuthFlow::try_new(InMemoryBackend::default(), PendingAuthRegistry::new(), None)
+            .expect("try_new must build on a healthy TLS stack");
+        assert!(flow.allow_cidrs().is_empty());
+    }
 
     // /ship test gap: expired pending entries must be pruned (and a
     // pruned entry can never complete a flow).
@@ -857,6 +921,131 @@ mod prune_tests {
         assert!(
             reg.inner.lock().await.get("srv").is_none(),
             "expired entry is removed by the take attempt"
+        );
+    }
+
+    fn oauth_rec() -> McpServerRecord {
+        use crate::types::{AuthConfig, AuthMode, Transport};
+        McpServerRecord {
+            id: "srv-oauth".into(),
+            slug: "oauth".into(),
+            name: "OAuth".into(),
+            transport: Transport::StreamableHttp,
+            url: Some("https://example.invalid/mcp".into()),
+            command: None,
+            args: vec![],
+            env: std::collections::BTreeMap::new(),
+            auth_mode: AuthMode::OAuth2Code,
+            auth_config: AuthConfig {
+                api_key: None,
+                oauth2: None,
+                headers: std::collections::BTreeMap::new(),
+            },
+            enabled: true,
+            created_at: "2026-12-09T00:00:00Z".into(),
+            updated_at: "2026-12-09T00:00:00Z".into(),
+            verified_at: None,
+        }
+    }
+
+    /// CT bound on the initial load: a cancelled token must surface
+    /// `Unavailable` promptly, never hang on the backend read and
+    /// never masquerade as `AuthRequired`.
+    #[tokio::test]
+    async fn get_valid_token_ct_cancelled_maps_to_unavailable() {
+        let flow = test_support::oauth_flow_from_backend(
+            Arc::new(InMemoryBackend::default()),
+            PendingAuthRegistry::new(),
+            None,
+        );
+        let ct = tokio_util::sync::CancellationToken::new();
+        ct.cancel();
+        let err = flow
+            .get_valid_token_ct(&oauth_rec(), &ct)
+            .await
+            .expect_err("cancelled CT must fail");
+        assert!(
+            matches!(err, UpstreamError::Unavailable(_)),
+            "expected Unavailable, got {err:?}"
+        );
+    }
+
+    /// Slow-load pin: the CT bound must fire MID-load, not only for a
+    /// pre-cancelled token. A backend whose `load` never returns +
+    /// cancel after 50ms → `Unavailable` within the bound. Removing
+    /// the `select!` around `backend.load` hangs this test.
+    #[tokio::test]
+    async fn get_valid_token_ct_bounds_a_slow_backend_load() {
+        struct HangingBackend;
+        #[async_trait::async_trait]
+        impl CredentialBackend for HangingBackend {
+            async fn load(
+                &self,
+                _server_id: &str,
+            ) -> Result<Option<StoredCredentials>, UpstreamError> {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                Ok(None)
+            }
+            async fn save(
+                &self,
+                _server_id: &str,
+                _creds: &StoredCredentials,
+            ) -> Result<(), UpstreamError> {
+                Ok(())
+            }
+            async fn clear(&self, _server_id: &str) -> Result<(), UpstreamError> {
+                Ok(())
+            }
+        }
+        let flow = test_support::oauth_flow_from_backend(
+            Arc::new(HangingBackend),
+            PendingAuthRegistry::new(),
+            None,
+        );
+        let ct = tokio_util::sync::CancellationToken::new();
+        let canceller = ct.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            canceller.cancel();
+        });
+        let started = std::time::Instant::now();
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            flow.get_valid_token_ct(&oauth_rec(), &ct),
+        )
+        .await
+        .expect("CT must bound the hanging load")
+        .expect_err("cancelled load must fail");
+        assert!(
+            matches!(err, UpstreamError::Unavailable(_)),
+            "expected Unavailable, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "load bound must fire promptly, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// CT bound on refresh (the 401-retry path in `manager.rs` calls
+    /// `refresh_ct`): cancelled → `Unavailable`, so the supervisor
+    /// retries with backoff instead of parking in NeedsReauth.
+    #[tokio::test]
+    async fn refresh_ct_cancelled_maps_to_unavailable() {
+        let flow = test_support::oauth_flow_from_backend(
+            Arc::new(InMemoryBackend::default()),
+            PendingAuthRegistry::new(),
+            None,
+        );
+        let ct = tokio_util::sync::CancellationToken::new();
+        ct.cancel();
+        let err = flow
+            .refresh_ct(&oauth_rec(), &ct)
+            .await
+            .expect_err("cancelled CT must fail");
+        assert!(
+            matches!(err, UpstreamError::Unavailable(_)),
+            "expected Unavailable, got {err:?}"
         );
     }
 

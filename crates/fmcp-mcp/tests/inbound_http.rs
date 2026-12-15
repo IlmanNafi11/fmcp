@@ -18,6 +18,7 @@ use fmcp_core::grants::{
 };
 use fmcp_mcp::auth::{InMemoryBackend, OAuthFlow, PendingAuthRegistry};
 use fmcp_mcp::fixture::spawn_echo_http;
+use fmcp_mcp::fixture::test_support;
 use fmcp_mcp::inbound::{
     InboundDeps, InboundHandler, ResolvedScope, SseInbound, SseInboundDeps,
     streamable_service_reaping,
@@ -54,7 +55,7 @@ fn record(id: &str, slug: &str, url: String) -> McpServerRecord {
 }
 
 fn oauth() -> Arc<OAuthFlow> {
-    Arc::new(OAuthFlow::new(
+    Arc::new(test_support::oauth_flow(
         InMemoryBackend::default(),
         PendingAuthRegistry::new(),
         None,
@@ -90,7 +91,7 @@ async fn fixture() -> Fixture {
     registry.insert(&rec1).await.unwrap();
     registry.insert(&rec2).await.unwrap();
 
-    let manager = Arc::new(UpstreamManager::new(registry, crypto, oauth()));
+    let manager = Arc::new(test_support::upstream_manager(registry, crypto, oauth()));
     let ct = CancellationToken::new();
     manager.start_all(ct.clone()).await;
     wait_for_tools(&manager, &rec1.id).await;
@@ -690,7 +691,7 @@ async fn tools_list_db_error_fails_closed_not_empty() {
     // record lookup inside `visible()` errors, so tools/list must come
     // back as a JSON-RPC internal error — NOT a successful empty list
     // (which would silently hide every tool from the client).
-    let manager = Arc::new(UpstreamManager::new(
+    let manager = Arc::new(test_support::upstream_manager(
         FailingRepo,
         Arc::new(Crypto::from_raw_key([7u8; 32])),
         oauth(),
