@@ -264,6 +264,9 @@ impl CredentialStore for DbCredentialStore {
 const PENDING_TTL: Duration = Duration::from_secs(10 * 60);
 
 struct PendingEntry {
+    /// Server this flow belongs to; returned on completion so the
+    /// global callback can identify the flow from `state` alone.
+    server_id: String,
     manager: AuthorizationManager,
     /// sha256 hex of the CSRF `state` value; the raw state is never stored.
     state_hash: String,
@@ -312,8 +315,9 @@ impl PendingAuthRegistry {
         let state_hash = sha256_hex(&csrf);
         let mut map = self.inner.lock().await;
         map.insert(
-            server_id,
+            server_id.clone(),
             PendingEntry {
+                server_id,
                 manager,
                 state_hash,
                 admin_id,
@@ -332,28 +336,24 @@ impl PendingAuthRegistry {
     /// admin's authority.]
     async fn take_if_state_matches_for_admin(
         &self,
-        server_id: &str,
         incoming_state: &str,
         expected_admin: &str,
-    ) -> Option<AuthorizationManager> {
+    ) -> Option<(String, AuthorizationManager)> {
         if incoming_state.is_empty() || expected_admin.is_empty() {
             return None;
         }
         let incoming_hash = sha256_hex(incoming_state);
         let mut map = self.inner.lock().await;
-        let entry = map.get(server_id)?;
-        if entry.expires <= std::time::Instant::now() {
-            map.remove(server_id);
-            return None;
-        }
-        if entry.admin_id != expected_admin {
-            return None;
-        }
-        if !ct_eq(&incoming_hash, &entry.state_hash) {
-            return None;
-        }
-        let entry = map.remove(server_id)?;
-        Some(entry.manager)
+        let now = std::time::Instant::now();
+        // Expired entries are pruned in the same pass; a wrong admin or
+        // a wrong state never removes a live entry.
+        map.retain(|_, e| e.expires > now);
+        let server_id = map
+            .iter()
+            .find(|(_, e)| e.admin_id == expected_admin && ct_eq(&incoming_hash, &e.state_hash))
+            .map(|(id, _)| id.clone())?;
+        let entry = map.remove(&server_id)?;
+        Some((entry.server_id, entry.manager))
     }
 
     /// Peek the pending `PendingAuth` for a server without consuming it.
@@ -473,17 +473,13 @@ impl OAuthFlow {
         &self.allow_cidrs
     }
 
-    fn callback_url(&self, server_id: &str) -> Result<String, UpstreamError> {
+    fn callback_url(&self) -> Result<String, UpstreamError> {
         let base = self
             .public_base_url
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| UpstreamError::Config("public_base_url is required for OAuth".into()))?;
-        Ok(format!(
-            "{}/api/mcp-servers/{}/oauth/callback",
-            base.trim_end_matches('/'),
-            server_id
-        ))
+        Ok(format!("{}/api/oauth/callback", base.trim_end_matches('/')))
     }
 
     fn server_url(rec: &McpServerRecord) -> Result<String, UpstreamError> {
@@ -584,7 +580,7 @@ impl OAuthFlow {
         admin_id: &str,
         server_id: &str,
     ) -> Result<PendingAuth, UpstreamError> {
-        let callback = self.callback_url(server_id)?;
+        let callback = self.callback_url()?;
         let oauth = Self::oauth_config(rec)?;
         let (manager, _metadata) = self.configured_manager(rec, &callback).await?;
         let scope_refs: Vec<&str> = oauth.scopes.iter().map(String::as_str).collect();
@@ -613,7 +609,7 @@ impl OAuthFlow {
         })
     }
 
-    /// Complete the code flow for `server_id`: verify the returned `state`
+    /// Complete the code flow identified by its returned `state`: verify
     /// against the pending CSRF secret, exchange `code` (PKCE verifier is
     /// consumed inside rmcp), persist via [`DbCredentialStore`].
     ///
@@ -624,13 +620,12 @@ impl OAuthFlow {
     /// admin replacing the flow between the callback's initiator peek
     /// and this call can never be completed under the first admin's
     /// authority, and a wrong/guessed state never burns the real flow.
-    pub async fn complete_code_flow(
+    pub async fn complete_code_flow_by_state(
         &self,
         expected_admin: &str,
-        server_id: &str,
         code: &str,
         state: &str,
-    ) -> Result<(), UpstreamError> {
+    ) -> Result<String, UpstreamError> {
         self.pending.prune_expired().await;
         // Empty incoming state can never match a stored hash (begin rejects
         // providers that mint no state); the authoritative check is the
@@ -638,9 +633,9 @@ impl OAuthFlow {
         if state.is_empty() {
             return Err(UpstreamError::AuthRequired("oauth state mismatch".into()));
         }
-        let manager = self
+        let (server_id, manager) = self
             .pending
-            .take_if_state_matches_for_admin(server_id, state, expected_admin)
+            .take_if_state_matches_for_admin(state, expected_admin)
             .await
             .ok_or_else(|| UpstreamError::AuthRequired("oauth state mismatch".into()))?;
         // rmcp's exchange_code_for_token also compares `state` against its
@@ -649,7 +644,7 @@ impl OAuthFlow {
             .exchange_code_for_token(code, state)
             .await
             .map_err(map_auth_error)?;
-        Ok(())
+        Ok(server_id)
     }
 
     /// Client-credentials grant: POST to the discovered token endpoint,
@@ -870,7 +865,8 @@ mod prune_tests {
         // at 10 min; white-box seeding is the only way to age an entry).
         {
             let mut map = reg.inner.lock().await;
-            let mk = |mgr: AuthorizationManager, expires| PendingEntry {
+            let mk = |mgr: AuthorizationManager, expires, server_id: &str| PendingEntry {
+                server_id: server_id.to_string(),
                 manager: mgr,
                 state_hash: sha256_hex("state"),
                 admin_id: "admin-1".into(),
@@ -882,6 +878,7 @@ mod prune_tests {
                 mk(
                     unreachable_manager().await,
                     std::time::Instant::now() + Duration::from_secs(60),
+                    "live",
                 ),
             );
             map.insert(
@@ -889,6 +886,7 @@ mod prune_tests {
                 mk(
                     unreachable_manager().await,
                     std::time::Instant::now() - Duration::from_secs(1),
+                    "stale",
                 ),
             );
         }
@@ -906,6 +904,7 @@ mod prune_tests {
             map.insert(
                 "srv".into(),
                 PendingEntry {
+                    server_id: "srv".into(),
                     manager: unreachable_manager().await,
                     state_hash: sha256_hex("state"),
                     admin_id: "admin-1".into(),
@@ -915,7 +914,7 @@ mod prune_tests {
             );
         }
         let taken = reg
-            .take_if_state_matches_for_admin("srv", "state", "admin-1")
+            .take_if_state_matches_for_admin("state", "admin-1")
             .await;
         assert!(taken.is_none(), "expired entry must never complete");
         assert!(

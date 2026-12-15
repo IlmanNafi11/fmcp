@@ -23,6 +23,40 @@ use serde::Deserialize;
 
 const PUBLIC_BASE: &str = "http://127.0.0.1:19090";
 
+/// Percent-decode a query value (`%3A` → `:`, etc.); `+` stays literal so
+/// an encoded space never appears here (redirect URIs have none).
+fn percent_decode_str(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(byte) = u8::from_str_radix(&value[i + 1..i + 3], 16)
+        {
+            out.push(byte);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The `redirect_uri` the provider authorize URL carries, read back the
+/// same way `state_of` reads the CSRF state.
+fn redirect_uri_of(authorize_url: &str) -> String {
+    authorize_url
+        .split('?')
+        .nth(1)
+        .unwrap_or_default()
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("redirect_uri="))
+        .expect("authorize URL must carry a redirect_uri")
+        .to_string()
+}
+
 /// The CSRF `state` the provider minted, read back from the authorize URL
 /// exactly as an IdP redirect would echo it (the public handle no longer
 /// carries the raw state).
@@ -347,7 +381,7 @@ async fn code_flow_persists_credentials_and_refreshes() {
         pending.authorize_url
     );
 
-    flow.complete_code_flow(&pending.admin_id, "srv-oauth", "mock-code", &state)
+    flow.complete_code_flow_by_state(&pending.admin_id, "mock-code", &state)
         .await
         .unwrap();
 
@@ -653,7 +687,7 @@ async fn complete_code_flow_without_pending_is_auth_required() {
         admin_id: "admin-1".into(),
     };
     let err = flow
-        .complete_code_flow(&pending.admin_id, "srv-oauth", "code", "state-1")
+        .complete_code_flow_by_state(&pending.admin_id, "code", "state-1")
         .await
         .unwrap_err();
     assert!(matches!(
@@ -673,7 +707,7 @@ async fn empty_state_never_completes_a_flow() {
         .unwrap();
 
     let err = flow
-        .complete_code_flow(&pending.admin_id, "srv-oauth", "mock-code", "")
+        .complete_code_flow_by_state(&pending.admin_id, "mock-code", "")
         .await
         .unwrap_err();
     assert!(
@@ -707,7 +741,7 @@ async fn wrong_state_keeps_pending_and_correct_retry_succeeds() {
 
     // Wrong state: rejected, pending survives.
     let err = flow
-        .complete_code_flow(&pending.admin_id, "srv-oauth", "mock-code", "wrong-state")
+        .complete_code_flow_by_state(&pending.admin_id, "mock-code", "wrong-state")
         .await
         .unwrap_err();
     assert!(matches!(
@@ -720,9 +754,8 @@ async fn wrong_state_keeps_pending_and_correct_retry_succeeds() {
     );
 
     // Correct retry succeeds on the same pending flow.
-    flow.complete_code_flow(
+    flow.complete_code_flow_by_state(
         &pending.admin_id,
-        "srv-oauth",
         "mock-code",
         &state_of(&pending.authorize_url),
     )
@@ -792,7 +825,7 @@ async fn complete_code_flow_rejects_wrong_admin_and_keeps_pending() {
     let state = state_of(&pending.authorize_url);
 
     let err = flow
-        .complete_code_flow("admin-2", "srv-oauth", "mock-code", &state)
+        .complete_code_flow_by_state("admin-2", "mock-code", &state)
         .await
         .unwrap_err();
     assert!(
@@ -805,7 +838,7 @@ async fn complete_code_flow_rejects_wrong_admin_and_keeps_pending() {
     );
 
     // The rightful initiator can still complete it afterwards.
-    flow.complete_code_flow("admin-1", "srv-oauth", "mock-code", &state)
+    flow.complete_code_flow_by_state("admin-1", "mock-code", &state)
         .await
         .unwrap();
     assert!(flow.pending_for("srv-oauth").await.is_none());
@@ -831,11 +864,11 @@ async fn double_complete_code_flow_second_caller_loses_atomically() {
     let state_a = state.clone();
     let a = tokio::spawn(async move {
         flow_a
-            .complete_code_flow("admin-1", "srv-oauth", "mock-code", &state_a)
+            .complete_code_flow_by_state("admin-1", "mock-code", &state_a)
             .await
     });
     let b = flow
-        .complete_code_flow("admin-1", "srv-oauth", "mock-code", &state)
+        .complete_code_flow_by_state("admin-1", "mock-code", &state)
         .await;
     let a = a.await.unwrap();
 
@@ -863,18 +896,74 @@ async fn sequential_double_complete_second_is_auth_required() {
         .unwrap();
     let state = state_of(&pending.authorize_url);
 
-    flow.complete_code_flow("admin-1", "srv-oauth", "mock-code", &state)
+    flow.complete_code_flow_by_state("admin-1", "mock-code", &state)
         .await
         .unwrap();
     // Replay with the same code+state: nothing pending anymore.
     let err = flow
-        .complete_code_flow("admin-1", "srv-oauth", "mock-code", &state)
+        .complete_code_flow_by_state("admin-1", "mock-code", &state)
         .await
         .unwrap_err();
     assert!(matches!(
         err,
         fmcp_mcp::error::UpstreamError::AuthRequired(_)
     ));
+}
+
+#[tokio::test]
+async fn global_callback_url_is_server_independent() {
+    let (base, _refresh, _cc) = spawn_mock_oauth().await;
+    // Trailing slash on the base must be trimmed (no `//api/...`).
+    let (_dir, _repo, flow) = setup(Some(format!("{PUBLIC_BASE}/"))).await;
+    let rec = record(&base, AuthMode::OAuth2Code);
+    let pending = flow
+        .begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .unwrap();
+    let redirect_uri = redirect_uri_of(&pending.authorize_url);
+    let decoded = percent_decode_str(&redirect_uri);
+    assert_eq!(
+        decoded,
+        format!("{PUBLIC_BASE}/api/oauth/callback"),
+        "redirect_uri must be the global callback, got {decoded}"
+    );
+    assert!(
+        !redirect_uri.contains("/api/mcp-servers/"),
+        "per-server callback path must not be built: {redirect_uri}"
+    );
+    assert!(
+        !pending.authorize_url.contains("/api/mcp-servers/"),
+        "per-server callback path must not be built: {}",
+        pending.authorize_url
+    );
+}
+
+#[tokio::test]
+async fn complete_by_state_returns_server_id_and_second_caller_loses() {
+    let (base, _refresh, _cc) = spawn_mock_oauth().await;
+    let (_dir, _repo, flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let rec = record(&base, AuthMode::OAuth2Code);
+    let pending = flow
+        .begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .unwrap();
+    let state = state_of(&pending.authorize_url);
+
+    let server_id = flow
+        .complete_code_flow_by_state("admin-1", "mock-code", &state)
+        .await
+        .unwrap();
+    assert_eq!(server_id, "srv-oauth");
+
+    // Same state again: the pending entry was atomically taken.
+    let err = flow
+        .complete_code_flow_by_state("admin-1", "mock-code", &state)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, fmcp_mcp::error::UpstreamError::AuthRequired(_)),
+        "second completion must be AuthRequired, got {err:?}"
+    );
 }
 
 /// Like [`spawn_mock_oauth`] but discovery advertises `evil_token` as the

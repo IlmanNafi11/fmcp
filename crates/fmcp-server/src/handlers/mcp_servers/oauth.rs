@@ -101,7 +101,7 @@ pub async fn oauth_callback(
         return Err(forbidden());
     }
     // Initiator enforcement is re-checked atomically inside
-    // `complete_code_flow` (take-if-admin-and-state-matches), so a flow
+    // `complete_code_flow_by_state` (take-if-admin-and-state-matches), so a flow
     // replaced by another admin between this peek and completion can
     // never be completed under the caller's authority. The peek here
     // only preserves the generic-403 UX for the common wrong-admin case;
@@ -117,7 +117,7 @@ pub async fn oauth_callback(
     }
     state
         .oauth_flow()
-        .complete_code_flow(&caller.id, &id, &code, &flow_state)
+        .complete_code_flow_by_state(&caller.id, &code, &flow_state)
         .await
         .map_err(|_| forbidden())?;
     // Back to the servers page; the UI refetches and sees the new status.
