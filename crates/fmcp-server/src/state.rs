@@ -168,6 +168,7 @@ impl AppStateBuilder {
             None => Arc::new(
                 fmcp_mcp::auth::OAuthFlow::try_with_allowlist(
                     Arc::new(fmcp_mcp::auth::InMemoryBackend::default()),
+                    None,
                     fmcp_mcp::auth::PendingAuthRegistry::new(),
                     cfg.public_base_url.clone(),
                     cfg.upstream_allow_cidrs.clone(),

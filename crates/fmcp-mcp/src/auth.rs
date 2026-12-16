@@ -104,6 +104,17 @@ pub trait CredentialBackend: Send + Sync {
     async fn clear(&self, server_id: &str) -> Result<(), UpstreamError>;
 }
 
+/// Persistence for the per-server OAuth *client* configuration (client_id /
+/// client_secret from manual entry or automatic RFC 7591 registration).
+/// Implemented by `McpServersRepo` in fmcp-store (encrypted at rest); kept
+/// separate from [`CredentialBackend`] (tokens) so the shipped binary can
+/// persist DCR-issued clients without also changing token storage.
+#[async_trait]
+pub trait ClientConfigBackend: Send + Sync {
+    async fn load_oauth2(&self, server_id: &str) -> Result<Option<OAuth2Auth>, UpstreamError>;
+    async fn save_oauth2(&self, server_id: &str, oauth: &OAuth2Auth) -> Result<(), UpstreamError>;
+}
+
 /// Adapts the credential backend to rmcp's `CredentialStore` trait so that
 /// rmcp's token-exchange/refresh paths persist into our encrypted store.
 #[derive(Clone)]
@@ -409,6 +420,7 @@ impl CredentialBackend for InMemoryBackend {
 /// it into the supervisor and REST handlers).
 pub struct OAuthFlow {
     backend: Arc<dyn CredentialBackend>,
+    client_configs: Option<Arc<dyn ClientConfigBackend>>,
     pending: PendingAuthRegistry,
     public_base_url: Option<String>,
     allow_cidrs: Vec<(std::net::IpAddr, u8)>,
@@ -442,7 +454,7 @@ impl OAuthFlow {
         pending: PendingAuthRegistry,
         public_base_url: Option<String>,
     ) -> Result<Self, String> {
-        Self::try_with_allowlist(backend, pending, public_base_url, Vec::new())
+        Self::try_with_allowlist(backend, None, pending, public_base_url, Vec::new())
     }
 
     /// [`Self::try_from_backend`] with the SEC-01 connect-time SSRF allowlist
@@ -452,12 +464,14 @@ impl OAuthFlow {
     /// is an `Err` the caller surfaces, never an unguarded client.
     pub fn try_with_allowlist(
         backend: Arc<dyn CredentialBackend>,
+        client_configs: Option<Arc<dyn ClientConfigBackend>>,
         pending: PendingAuthRegistry,
         public_base_url: Option<String>,
         allow_cidrs: Vec<(std::net::IpAddr, u8)>,
     ) -> Result<Self, String> {
         Ok(Self {
             backend,
+            client_configs,
             pending,
             public_base_url,
             allow_cidrs: allow_cidrs.clone(),
@@ -497,6 +511,125 @@ impl OAuthFlow {
             .ok_or_else(|| UpstreamError::Config("oauth upstream requires oauth2 config".into()))
     }
 
+    /// Resolve the OAuth client for `rec`: a stored manual client
+    /// (non-empty `client_id`, from the record itself or the persisted
+    /// config backend) wins and is never overwritten; otherwise run
+    /// automatic RFC 7591 registration and persist the issued client
+    /// before returning. Without a wired [`ClientConfigBackend`] the
+    /// DCR path fails actionable — never a throwaway client.
+    pub async fn resolve_client_config(
+        &self,
+        rec: &McpServerRecord,
+        redirect_uri: &str,
+        metadata: &rmcp::transport::auth::AuthorizationMetadata,
+    ) -> Result<OAuth2Auth, UpstreamError> {
+        let stored = match rec.auth_config.oauth2.clone() {
+            Some(o) if !o.client_id.trim().is_empty() => Some(o),
+            _ => match &self.client_configs {
+                Some(backend) => backend
+                    .load_oauth2(&rec.id)
+                    .await
+                    .map_err(|_| {
+                        UpstreamError::Config("oauth client config store unavailable".into())
+                    })?
+                    .filter(|o| !o.client_id.trim().is_empty()),
+                None => None,
+            },
+        };
+        if let Some(manual) = stored {
+            return Ok(manual);
+        }
+        let backend = self.client_configs.as_ref().ok_or_else(|| {
+            UpstreamError::Config(
+                "oauth provider does not support automatic client registration; enter a Client ID in server settings"
+                    .into(),
+            )
+        })?;
+        let scopes = rec
+            .auth_config
+            .oauth2
+            .as_ref()
+            .map(|o| o.scopes.clone())
+            .unwrap_or_default();
+        let issued = self.dcr_register(metadata, redirect_uri, scopes).await?;
+        backend
+            .save_oauth2(&rec.id, &issued)
+            .await
+            .map_err(|_| UpstreamError::Config("oauth client config store unavailable".into()))?;
+        Ok(issued)
+    }
+
+    /// RFC 7591 registration POST via the guarded client. The
+    /// `registration_endpoint` is validated against the SEC-01 policy
+    /// before any payload is sent (SSRF: a discovery document pointing
+    /// registration at a metadata host must never receive the POST).
+    /// Provider error bodies are never surfaced — only the status is
+    /// logged.
+    async fn dcr_register(
+        &self,
+        metadata: &rmcp::transport::auth::AuthorizationMetadata,
+        redirect_uri: &str,
+        scopes: Vec<String>,
+    ) -> Result<OAuth2Auth, UpstreamError> {
+        let refused = || {
+            UpstreamError::Config(
+                "automatic client registration was refused by the provider; enter a Client ID in server settings"
+                    .into(),
+            )
+        };
+        let unsupported = || {
+            UpstreamError::Config(
+                "oauth provider does not support automatic client registration; enter a Client ID in server settings"
+                    .into(),
+            )
+        };
+        let registration_url = metadata
+            .registration_endpoint
+            .as_deref()
+            .filter(|u| !u.trim().is_empty())
+            .ok_or_else(unsupported)?;
+        validate_discovered_endpoint(registration_url, None, &self.allow_cidrs, "registration")
+            .map_err(|_| refused())?;
+        let method = select_token_auth_method(metadata).ok_or_else(unsupported)?;
+        let payload = serde_json::json!({
+            "client_name": "FMCP",
+            "redirect_uris": [redirect_uri],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": method,
+        });
+        let resp = self
+            .http
+            .post(registration_url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|_| refused())?;
+        let status = resp.status();
+        if !status.is_success() {
+            tracing::debug!(status = %status, "oauth: DCR refused");
+            return Err(refused());
+        }
+        let body: serde_json::Value = resp.json().await.map_err(|_| refused())?;
+        let client_id = body
+            .get("client_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(refused)?;
+        let client_secret = body
+            .get("client_secret")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
+        Ok(OAuth2Auth {
+            client_id: client_id.to_string(),
+            client_secret,
+            scopes,
+            authorize_url: None,
+            token_url: None,
+        })
+    }
+
     async fn configured_manager(
         &self,
         rec: &McpServerRecord,
@@ -509,7 +642,7 @@ impl OAuthFlow {
         UpstreamError,
     > {
         let server_url = Self::server_url(rec)?;
-        let oauth = Self::oauth_config(rec)?;
+        let oauth = rec.auth_config.oauth2.clone().unwrap_or_default();
         let mut manager = AuthorizationManager::new(server_url)
             .await
             .map_err(map_auth_error)?;
@@ -517,30 +650,6 @@ impl OAuthFlow {
             .with_client(self.http.clone())
             .map_err(map_auth_error)?;
         tracing::debug!(server_id = %rec.id, "oauth: manager created");
-        manager.set_credential_store(DbCredentialStore::from_backend(
-            self.backend.clone(),
-            rec.id.clone(),
-        ));
-        // rmcp 0.9.1's `discover_metadata()` is read-only (the private
-        // `metadata` field stays None), so follow the rmcp-internal
-        // sequence that populates it: `OAuthState::start_authorization`
-        // discovers AND assigns metadata, then `AuthorizationSession::new`
-        // configures the client. We then override the client config with
-        // our registered client id/secret.
-        let scopes: Vec<&str> = oauth.scopes.iter().map(String::as_str).collect();
-        let mut state = OAuthState::Unauthorized(manager);
-        state
-            .start_authorization(&scopes, redirect_uri, Some("fmcp"))
-            .await
-            .map_err(map_auth_error)?;
-        let mut manager = match state {
-            OAuthState::Session(session) => session.auth_manager,
-            _ => {
-                return Err(UpstreamError::Protocol(
-                    "oauth: not in session state after start_authorization".into(),
-                ));
-            }
-        };
         let metadata = manager.discover_metadata().await.map_err(map_auth_error)?;
         validate_discovered_endpoint(
             &metadata.token_endpoint,
@@ -554,11 +663,45 @@ impl OAuthFlow {
             &self.allow_cidrs,
             "authorize",
         )?;
+        // rmcp 0.9.1 keeps `metadata` private and only assigns it inside
+        // `OAuthState::start_authorization` / `set_credentials`. The former
+        // also runs rmcp's hidden DCR (`register_client`, hardcoded
+        // `"none"`, discards the issued client as `"mcp-client"` on
+        // failure) — so bootstrap metadata assignment via
+        // `set_credentials` with a throwaway token BEFORE our real
+        // credential store is installed. The dummy token lands only in
+        // rmcp's default in-memory store and is discarded when the
+        // store is replaced below; it never touches `self.backend`.
+        let dummy = OAuthTokenResponse::new(
+            AccessToken::new("fmcp-bootstrap".into()),
+            oauth2::basic::BasicTokenType::Bearer,
+            EmptyExtraTokenFields {},
+        );
+        let mut state = OAuthState::Unauthorized(manager);
+        state
+            .set_credentials(&oauth.client_id, dummy)
+            .await
+            .map_err(map_auth_error)?;
+        let mut manager = match state {
+            OAuthState::Authorized(m) => m,
+            _ => {
+                return Err(UpstreamError::Protocol(
+                    "oauth: not in authorized state after set_credentials".into(),
+                ));
+            }
+        };
+        manager.set_credential_store(DbCredentialStore::from_backend(
+            self.backend.clone(),
+            rec.id.clone(),
+        ));
+        let resolved = self
+            .resolve_client_config(rec, redirect_uri, &metadata)
+            .await?;
         manager
             .configure_client(rmcp::transport::auth::OAuthClientConfig {
-                client_id: oauth.client_id.clone(),
-                client_secret: oauth.client_secret.clone(),
-                scopes: oauth.scopes.clone(),
+                client_id: resolved.client_id.clone(),
+                client_secret: resolved.client_secret.clone(),
+                scopes: resolved.scopes.clone(),
                 redirect_uri: redirect_uri.to_string(),
             })
             .map_err(map_auth_error)?;
@@ -581,7 +724,7 @@ impl OAuthFlow {
         server_id: &str,
     ) -> Result<PendingAuth, UpstreamError> {
         let callback = self.callback_url()?;
-        let oauth = Self::oauth_config(rec)?;
+        let oauth = rec.auth_config.oauth2.clone().unwrap_or_default();
         let (manager, _metadata) = self.configured_manager(rec, &callback).await?;
         let scope_refs: Vec<&str> = oauth.scopes.iter().map(String::as_str).collect();
         let url = manager
@@ -650,14 +793,14 @@ impl OAuthFlow {
     /// Client-credentials grant: POST to the discovered token endpoint,
     /// persist the returned token (this grant issues no refresh token).
     pub async fn client_credentials(&self, rec: &McpServerRecord) -> Result<(), UpstreamError> {
-        let oauth = Self::oauth_config(rec)?;
+        let oauth = Self::oauth_config(rec)?.clone();
         // rmcp's configure_client always parses the redirect URI; this grant
         // never uses the redirect, but the manager's own server URL is a
         // syntactically valid placeholder.
         let placeholder_redirect = Self::server_url(rec)?;
         let (_manager, metadata) = self.configured_manager(rec, &placeholder_redirect).await?;
         let token =
-            exchange_client_credentials(&metadata.token_endpoint, oauth, &self.http).await?;
+            exchange_client_credentials(&metadata.token_endpoint, &oauth, &self.http).await?;
         let mut stored = to_stored(&token, &oauth.client_id.clone());
         stored.client_secret = oauth.client_secret.clone();
         tracing::debug!(server_id = %rec.id, "oauth: cc token acquired");
@@ -730,6 +873,29 @@ impl OAuthFlow {
     /// Forget stored credentials (revoke/logout path).
     pub async fn clear(&self, server_id: &str) -> Result<(), UpstreamError> {
         self.backend.clear(server_id).await
+    }
+}
+
+/// Pick the RFC 7591 `token_endpoint_auth_method` this client can
+/// speak: `"none"` when advertised or when the field is absent, else
+/// `"client_secret_basic"` when advertised, else `None` (DCR unsupported
+/// this cycle).
+pub fn select_token_auth_method(
+    metadata: &rmcp::transport::auth::AuthorizationMetadata,
+) -> Option<&'static str> {
+    let advertised = metadata
+        .additional_fields
+        .get("token_endpoint_auth_methods_supported")
+        .and_then(|v| v.as_array());
+    // Absent field (None) defaults to "none" per RFC 7591; a present
+    // list must advertise the method explicitly.
+    let has = |name: &str| advertised.is_some_and(|a| a.iter().any(|v| v.as_str() == Some(name)));
+    if advertised.is_none() || has("none") {
+        Some("none")
+    } else if has("client_secret_basic") {
+        Some("client_secret_basic")
+    } else {
+        None
     }
 }
 

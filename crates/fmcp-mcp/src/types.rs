@@ -48,7 +48,7 @@ impl std::fmt::Debug for ApiKeyAuth {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct OAuth2Auth {
     #[serde(default)]
     pub client_id: String,

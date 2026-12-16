@@ -13,7 +13,10 @@ use axum::{
 };
 use fmcp_core::crypto::Crypto;
 use fmcp_core::error::FmcpError;
-use fmcp_mcp::auth::{CredentialBackend as _, DbCredentialStore, OAuthFlow, PendingAuthRegistry};
+use fmcp_mcp::auth::{
+    ClientConfigBackend, CredentialBackend as _, DbCredentialStore, OAuthFlow, PendingAuthRegistry,
+    select_token_auth_method,
+};
 use fmcp_mcp::fixture::test_support;
 use fmcp_mcp::types::{AuthConfig, AuthMode, McpServerRecord, OAuth2Auth, Transport};
 use fmcp_store::{OAuthCredentialRepo, Store, StoredCredentials};
@@ -95,6 +98,21 @@ struct MockState {
     /// redirect carrying client_id/state must never be minted there.
     evil_authorize_endpoint: Option<String>,
     trap_count: Arc<AtomicUsize>,
+    /// Hits on `/register` (DCR attempts minted by rmcp's hidden
+    /// `register_client` inside `start_authorization`, or by our own
+    /// RFC 7591 POST).
+    register_count: Arc<AtomicUsize>,
+    /// When set, discovery advertises this `registration_endpoint`
+    /// instead of `{base}/register` (DCR SSRF trap: Review Focus 1).
+    evil_registration_endpoint: Option<String>,
+    /// When true, the well-known document omits `registration_endpoint`
+    /// entirely (DCR-unsupported provider).
+    omit_registration_endpoint: bool,
+    /// When set, discovery advertises this `token_endpoint_auth_methods_supported`
+    /// instead of the default list.
+    auth_methods: Option<Vec<String>>,
+    /// When true, `/register` refuses with 400 (provider rejects DCR).
+    fail_register: bool,
 }
 
 #[derive(Deserialize)]
@@ -115,16 +133,29 @@ async fn well_known(State(st): State<MockState>) -> Json<serde_json::Value> {
         .evil_authorize_endpoint
         .clone()
         .unwrap_or_else(|| format!("{base}/authorize"));
-    Json(serde_json::json!({
+    let auth_methods = st.auth_methods.clone().unwrap_or_else(|| {
+        ["client_secret_post", "client_secret_basic", "none"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    });
+    let mut doc = serde_json::json!({
         "issuer": base,
         "authorization_endpoint": authorize_endpoint,
         "token_endpoint": token_endpoint,
-        "registration_endpoint": format!("{base}/register"),
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
-        "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic", "none"],
+        "token_endpoint_auth_methods_supported": auth_methods,
         "scopes_supported": ["read"],
-    }))
+    });
+    if !st.omit_registration_endpoint {
+        let registration_endpoint = st
+            .evil_registration_endpoint
+            .clone()
+            .unwrap_or_else(|| format!("{base}/register"));
+        doc["registration_endpoint"] = serde_json::Value::String(registration_endpoint);
+    }
+    Json(doc)
 }
 
 async fn authorize(
@@ -139,13 +170,26 @@ async fn authorize(
     axum::response::Redirect::temporary(&format!("{redirect}?code=mock-code&state={state_param}"))
 }
 
-async fn register() -> Json<serde_json::Value> {
+async fn register(State(st): State<MockState>) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    st.register_count.fetch_add(1, Ordering::SeqCst);
+    if st.fail_register {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "invalid_client_metadata",
+                "error_description": "registration refused for this test",
+            })),
+        )
+            .into_response();
+    }
     Json(serde_json::json!({
         "client_id": "fmcp-client",
         "client_secret": opt_secret(),
         "client_name": "FMCP",
         "redirect_uris": [],
     }))
+    .into_response()
 }
 
 fn opt_secret() -> Option<String> {
@@ -338,6 +382,94 @@ fn record(url: &str, mode: AuthMode) -> McpServerRecord {
     }
 }
 
+/// DCR variant of [`spawn_mock_oauth`]: returns (base, register hits).
+/// `register_count` lets tests prove the manual path never registers, the
+/// DCR path registers exactly once, and rmcp's hidden
+/// `start_authorization` registration is gone.
+async fn spawn_mock_oauth_dcr(st: MockState) -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let register_count = st.register_count.clone();
+    let trap_count = st.trap_count.clone();
+    let app = Router::new()
+        .route("/.well-known/oauth-authorization-server", get(well_known))
+        .route("/.well-known/oauth-protected-resource", get(well_known))
+        .route("/authorize", get(authorize))
+        .route("/register", post(register))
+        .route("/token", post(token))
+        .route("/trap", post(trap).get(trap))
+        .with_state(st.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let _ = st.base.set(base.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (base, register_count, trap_count)
+}
+
+/// In-memory fake `ClientConfigBackend`: proves DCR persistence ordering
+/// (saved before the authorize URL is returned) without a store.
+#[derive(Clone, Default)]
+struct FakeClientConfigs {
+    inner: Arc<std::sync::Mutex<BTreeMap<String, OAuth2Auth>>>,
+}
+
+impl FakeClientConfigs {
+    fn stored(&self, server_id: &str) -> Option<OAuth2Auth> {
+        self.inner.lock().unwrap().get(server_id).cloned()
+    }
+}
+
+#[async_trait::async_trait]
+impl ClientConfigBackend for FakeClientConfigs {
+    async fn load_oauth2(
+        &self,
+        server_id: &str,
+    ) -> Result<Option<OAuth2Auth>, fmcp_mcp::error::UpstreamError> {
+        Ok(self.stored(server_id))
+    }
+
+    async fn save_oauth2(
+        &self,
+        server_id: &str,
+        oauth: &OAuth2Auth,
+    ) -> Result<(), fmcp_mcp::error::UpstreamError> {
+        self.inner
+            .lock()
+            .unwrap()
+            .insert(server_id.to_string(), oauth.clone());
+        Ok(())
+    }
+}
+
+/// Record shape for DCR tests: oauth2 block present, `client_id` empty,
+/// scopes empty — the DCR-eligible shape seeded catalog rows carry.
+fn dcr_record(url: &str) -> McpServerRecord {
+    let mut rec = record(url, AuthMode::OAuth2Code);
+    rec.auth_config.oauth2 = Some(OAuth2Auth {
+        client_id: String::new(),
+        client_secret: None,
+        scopes: vec![],
+        authorize_url: None,
+        token_url: None,
+    });
+    rec
+}
+
+fn oauth_flow_with_client_configs(
+    repo: OAuthCredentialRepo,
+    client_configs: Option<Arc<dyn ClientConfigBackend>>,
+) -> OAuthFlow {
+    OAuthFlow::try_with_allowlist(
+        Arc::new(repo),
+        client_configs,
+        PendingAuthRegistry::new(),
+        Some(PUBLIC_BASE.into()),
+        Vec::new(),
+    )
+    .unwrap()
+}
+
 async fn setup(public_base: Option<String>) -> (tempfile::TempDir, OAuthCredentialRepo, OAuthFlow) {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("test.db")).await.unwrap();
@@ -356,6 +488,225 @@ async fn setup(public_base: Option<String>) -> (tempfile::TempDir, OAuthCredenti
     let flow = test_support::oauth_flow(repo.clone(), PendingAuthRegistry::new(), public_base);
     (dir, repo, flow)
 }
+
+#[tokio::test]
+async fn begin_without_client_id_registers_persists_and_uses_issued_client() {
+    let (base, register_count, _trap) = spawn_mock_oauth_dcr(MockState::default()).await;
+    let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let configs = FakeClientConfigs::default();
+    let flow = oauth_flow_with_client_configs(repo, Some(Arc::new(configs.clone())));
+    let rec = dcr_record(&base);
+
+    let pending = flow
+        .begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .unwrap();
+    assert!(
+        pending.authorize_url.contains("client_id=fmcp-client"),
+        "DCR-issued client_id missing: {}",
+        pending.authorize_url
+    );
+    assert!(
+        !pending.authorize_url.contains("client_id=mcp-client"),
+        "rmcp fallback client must never surface: {}",
+        pending.authorize_url
+    );
+    assert_eq!(
+        percent_decode_str(&redirect_uri_of(&pending.authorize_url)),
+        format!("{PUBLIC_BASE}/api/oauth/callback"),
+        "authorize URL must carry the global redirect_uri"
+    );
+    assert_eq!(
+        register_count.load(Ordering::SeqCst),
+        1,
+        "exactly one DCR POST"
+    );
+    let stored = configs
+        .stored("srv-oauth")
+        .expect("DCR client persisted before authorize URL returned");
+    assert_eq!(stored.client_id, "fmcp-client");
+    assert_eq!(stored.client_secret.as_deref(), Some("cs-secret"));
+}
+
+#[tokio::test]
+async fn begin_with_stored_client_id_skips_dcr() {
+    let (base, register_count, _trap) = spawn_mock_oauth_dcr(MockState::default()).await;
+    let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let configs = FakeClientConfigs::default();
+    let flow = oauth_flow_with_client_configs(repo, Some(Arc::new(configs.clone())));
+    let rec = record(&base, AuthMode::OAuth2Code);
+
+    let pending = flow
+        .begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .unwrap();
+    assert!(
+        pending.authorize_url.contains("client_id=fmcp-client"),
+        "manual client_id missing: {}",
+        pending.authorize_url
+    );
+    assert_eq!(
+        register_count.load(Ordering::SeqCst),
+        0,
+        "manual path must never register (rmcp hidden DCR included)"
+    );
+    assert!(
+        configs.stored("srv-oauth").is_none(),
+        "manual path must not persist anything"
+    );
+}
+
+#[tokio::test]
+async fn begin_without_registration_endpoint_is_actionable() {
+    let st = MockState {
+        omit_registration_endpoint: true,
+        ..MockState::default()
+    };
+    let (base, register_count, _trap) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let configs = FakeClientConfigs::default();
+    let flow = oauth_flow_with_client_configs(repo, Some(Arc::new(configs.clone())));
+
+    let err = flow
+        .begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
+        .await
+        .unwrap_err();
+    assert!(
+        err.detail()
+            .contains("enter a Client ID in server settings"),
+        "actionable remedy missing: {}",
+        err.detail()
+    );
+    assert_eq!(register_count.load(Ordering::SeqCst), 0);
+    assert!(configs.stored("srv-oauth").is_none());
+}
+
+#[tokio::test]
+async fn begin_dcr_refused_is_actionable_without_provider_body() {
+    let st = MockState {
+        fail_register: true,
+        ..MockState::default()
+    };
+    let (base, _register, _trap) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let flow = oauth_flow_with_client_configs(repo, Some(Arc::new(FakeClientConfigs::default())));
+
+    let err = flow
+        .begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
+        .await
+        .unwrap_err();
+    assert!(
+        err.detail()
+            .contains("enter a Client ID in server settings"),
+        "actionable remedy missing: {}",
+        err.detail()
+    );
+    assert!(
+        !err.detail().contains("registration refused for this test"),
+        "provider error body must never surface: {}",
+        err.detail()
+    );
+}
+
+#[tokio::test]
+async fn begin_dcr_without_client_config_backend_is_actionable() {
+    let (base, register_count, _trap) = spawn_mock_oauth_dcr(MockState::default()).await;
+    let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let flow = oauth_flow_with_client_configs(repo, None);
+
+    let err = flow
+        .begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
+        .await
+        .unwrap_err();
+    assert!(
+        err.detail()
+            .contains("enter a Client ID in server settings"),
+        "actionable remedy missing: {}",
+        err.detail()
+    );
+    assert_eq!(
+        register_count.load(Ordering::SeqCst),
+        0,
+        "never register a throwaway client we cannot persist"
+    );
+}
+
+#[test]
+fn token_auth_method_selection() {
+    use rmcp::transport::auth::AuthorizationMetadata;
+    use std::collections::HashMap;
+    let md = |extra: serde_json::Value| AuthorizationMetadata {
+        authorization_endpoint: "http://127.0.0.1/authorize".into(),
+        token_endpoint: "http://127.0.0.1/token".into(),
+        registration_endpoint: None,
+        issuer: None,
+        jwks_uri: None,
+        scopes_supported: None,
+        additional_fields: serde_json::from_value(extra).unwrap_or_else(|_| HashMap::new()),
+    };
+    // Absent field → "none" (RFC 7591 default).
+    assert_eq!(
+        select_token_auth_method(&md(serde_json::json!({}))),
+        Some("none")
+    );
+    // Advertises none → "none".
+    assert_eq!(
+        select_token_auth_method(&md(serde_json::json!({
+            "token_endpoint_auth_methods_supported": ["client_secret_post", "none"]
+        }))),
+        Some("none")
+    );
+    // No none, but client_secret_basic → "client_secret_basic".
+    assert_eq!(
+        select_token_auth_method(&md(serde_json::json!({
+            "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic"]
+        }))),
+        Some("client_secret_basic")
+    );
+    // Only client_secret_post → unsupported.
+    assert_eq!(
+        select_token_auth_method(&md(serde_json::json!({
+            "token_endpoint_auth_methods_supported": ["client_secret_post"]
+        }))),
+        None
+    );
+}
+
+#[tokio::test]
+async fn registration_endpoint_on_metadata_host_is_never_posted() {
+    let st = MockState {
+        evil_registration_endpoint: Some("http://169.254.169.254/register".into()),
+        ..MockState::default()
+    };
+    let (base, register_count, trap_count) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let flow = oauth_flow_with_client_configs(repo, Some(Arc::new(FakeClientConfigs::default())));
+
+    let err = flow
+        .begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
+        .await
+        .unwrap_err();
+    assert!(
+        err.detail()
+            .contains("enter a Client ID in server settings")
+            || err.detail().contains("registration endpoint"),
+        "rejection must be described without echoing the host: {}",
+        err.detail()
+    );
+    assert_eq!(
+        register_count.load(Ordering::SeqCst),
+        0,
+        "no POST to any /register"
+    );
+    assert_eq!(
+        trap_count.load(Ordering::SeqCst),
+        0,
+        "metadata host never touched"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// DCR support — new flow tests
 
 #[tokio::test]
 async fn code_flow_persists_credentials_and_refreshes() {
