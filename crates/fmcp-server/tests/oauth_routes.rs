@@ -219,11 +219,21 @@ async fn login_cookie(router: &axum::Router, email: &str) -> String {
 }
 
 fn state_of(authorize_url: &str) -> String {
-    url::Url::parse(authorize_url)
-        .expect("authorize URL must be valid")
-        .query_pairs()
-        .find_map(|(key, value)| (key == "state").then(|| value.into_owned()))
+    authorize_url
+        .split('?')
+        .nth(1)
+        .unwrap_or_default()
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("state="))
         .expect("authorize URL must carry a state")
+        .to_string()
+}
+
+#[test]
+fn state_of_preserves_url_encoding_for_single_decode_at_callback() {
+    let raw_state = state_of("https://provider.example/authorize?state=a%2Bb%25c");
+    assert_eq!(raw_state, "a%2Bb%25c");
+    assert_eq!(fmcp_core::net::percent_decode_form(&raw_state), "a+b%c");
 }
 
 /// POST authorize as `cookie`; returns the minted authorize URL.
