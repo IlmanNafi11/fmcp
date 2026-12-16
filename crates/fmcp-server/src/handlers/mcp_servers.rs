@@ -109,6 +109,11 @@ pub struct ServerInput {
     pub auth_mode: Option<AuthMode>,
     #[serde(default)]
     pub auth: Option<AuthConfig>,
+    /// Explicit "forget the stored OAuth client" signal (update only).
+    /// Absent/false keeps today's merge exactly (absent `auth` preserves
+    /// the stored client), so a blank-field edit never wipes it.
+    #[serde(default)]
+    pub clear_oauth2: Option<bool>,
     #[serde(default)]
     pub enabled: Option<bool>,
 }
@@ -289,12 +294,10 @@ fn validate_auth(state: &AppState, auth_mode: AuthMode, auth: &AuthConfig) -> Re
             Ok(())
         }
         AuthMode::OAuth2Code => {
-            let Some(o) = &auth.oauth2 else {
-                return Err(validation("auth.oauth2", "oauth2 config required"));
-            };
-            if o.client_id.trim().is_empty() {
-                return Err(validation("auth.oauth2.client_id", "client_id required"));
-            }
+            // The oauth2 block and its client_id are OPTIONAL: absent or
+            // blank means "register automatically (DCR) at authorize
+            // time". The deployment origin stays mandatory because it is
+            // the origin of the global callback URL.
             if state
                 .cfg
                 .public_base_url
@@ -308,16 +311,18 @@ fn validate_auth(state: &AppState, auth_mode: AuthMode, auth: &AuthConfig) -> Re
                     "oauth2_code requires a configured public_base_url",
                 ));
             }
-            validate_secret_url(
-                "auth.oauth2.token_url",
-                o.token_url.as_deref(),
-                &state.cfg.upstream_allow_cidrs,
-            )?;
-            validate_secret_url(
-                "auth.oauth2.authorize_url",
-                o.authorize_url.as_deref(),
-                &state.cfg.upstream_allow_cidrs,
-            )?;
+            if let Some(o) = &auth.oauth2 {
+                validate_secret_url(
+                    "auth.oauth2.token_url",
+                    o.token_url.as_deref(),
+                    &state.cfg.upstream_allow_cidrs,
+                )?;
+                validate_secret_url(
+                    "auth.oauth2.authorize_url",
+                    o.authorize_url.as_deref(),
+                    &state.cfg.upstream_allow_cidrs,
+                )?;
+            }
             Ok(())
         }
     }
@@ -423,6 +428,9 @@ pub async fn create(
     let auth_mode = input
         .auth_mode
         .ok_or_else(|| validation("auth_mode", "required"))?;
+    if input.clear_oauth2 == Some(true) {
+        return Err(validation("clear_oauth2", "only valid on update"));
+    }
     let auth = input.auth.clone().unwrap_or_default();
     validate_wiring(&input, transport, &state.cfg.upstream_allow_cidrs)?;
     validate_auth(&state, auth_mode, &auth)?;
@@ -493,10 +501,15 @@ pub async fn update(
     let auth_mode = input.auth_mode.unwrap_or(existing.auth_mode);
     // Secret semantics: an absent `auth` keeps the stored one; a present
     // `auth` replaces it wholesale. Values are never read back to the client.
-    let auth = input
+    let mut auth = input
         .auth
         .clone()
         .unwrap_or_else(|| existing.auth_config.clone());
+    // Explicit clear wins over both the supplied and the stored block;
+    // token credentials live outside auth_config and stay untouched.
+    if input.clear_oauth2 == Some(true) {
+        auth.oauth2 = None;
+    }
     let url = match &input.url {
         Some(u) => u.clone(),
         None => existing.url.clone(),
@@ -519,6 +532,7 @@ pub async fn update(
         env: Some(env.clone()),
         auth_mode: Some(auth_mode),
         auth: Some(auth.clone()),
+        clear_oauth2: None,
         enabled: Some(enabled),
     };
     validate_wiring(&wiring_input, transport, &state.cfg.upstream_allow_cidrs)?;
@@ -709,6 +723,7 @@ mod tests {
             env: None,
             auth_mode: Some(AuthMode::None),
             auth: None,
+            clear_oauth2: None,
             enabled: Some(false),
         }
     }
