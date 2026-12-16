@@ -1429,6 +1429,98 @@ mod prune_tests {
 
     use super::*;
 
+    /// Ship#3 coverage: header-value parsing for
+    /// `WWW-Authenticate: Bearer resource_metadata="…"` extraction —
+    /// quoted (with escapes), bare, comma/semicolon terminated.
+    #[test]
+    fn parse_next_header_value_variants() {
+        assert_eq!(
+            parse_next_header_value(r#""https://x/prm"rest"#),
+            Some(("https://x/prm".to_string(), 15))
+        );
+        assert_eq!(
+            parse_next_header_value(r#""a\"b"tail"#),
+            Some(("a\"b".to_string(), 6))
+        );
+        assert_eq!(
+            parse_next_header_value("https://x/prm, next"),
+            Some(("https://x/prm".to_string(), 13))
+        );
+        assert_eq!(
+            parse_next_header_value("  https://x/prm; soft"),
+            Some(("https://x/prm".to_string(), 15))
+        );
+        assert_eq!(parse_next_header_value("\"unterminated"), None);
+    }
+
+    #[test]
+    fn extract_resource_metadata_url_variants() {
+        let base: url::Url = "https://api.example/mcp".parse().unwrap();
+        let hit = extract_resource_metadata_url(
+            r#"Bearer resource_metadata="https://as.example/prm", error="x""#,
+            &base,
+        )
+        .expect("extracts quoted");
+        assert_eq!(hit.as_str(), "https://as.example/prm");
+        let bare =
+            extract_resource_metadata_url("Bearer resource_metadata=https://as.example/prm", &base)
+                .expect("extracts bare");
+        assert_eq!(bare.as_str(), "https://as.example/prm");
+        assert_eq!(
+            extract_resource_metadata_url("Bearer", &base),
+            None,
+            "no parameter"
+        );
+        // A value that fails absolute parsing falls back to a
+        // relative join against the base (rmcp behavior); a header
+        // with no parameter at all yields None above.
+        let joined = extract_resource_metadata_url("Bearer resource_metadata=\"/prm.json\"", &base)
+            .expect("relative value joins against base");
+        assert_eq!(joined.as_str(), "https://api.example/prm.json");
+    }
+
+    #[test]
+    fn well_known_paths_order_and_dedup() {
+        // Order mirrors rmcp 0.9.1: canonical-with-path first,
+        // then path-prefixed, canonical last.
+        assert_eq!(
+            well_known_paths("/mcp", "oauth-authorization-server"),
+            vec![
+                "/.well-known/oauth-authorization-server/mcp".to_string(),
+                "/mcp/.well-known/oauth-authorization-server".to_string(),
+                "/.well-known/oauth-authorization-server".to_string(),
+            ]
+        );
+        assert_eq!(
+            well_known_paths("/", "oauth-protected-resource"),
+            vec!["/.well-known/oauth-protected-resource".to_string()]
+        );
+        assert_eq!(
+            well_known_paths("", "oauth-protected-resource"),
+            vec!["/.well-known/oauth-protected-resource".to_string()]
+        );
+    }
+
+    /// Ship#3 coverage: the capping transport's error Display/source
+    /// (both variants) — messages are static, never body-derived.
+    #[test]
+    fn capped_http_error_display_and_source() {
+        let big = CappedHttpError::BodyTooLarge;
+        assert_eq!(big.to_string(), "token response exceeds size cap");
+        assert!(std::error::Error::source(&big).is_none());
+        // A request that cannot even be constructed (invalid header
+        // value) yields a genuine reqwest error for the Transport arm.
+        let transport = CappedHttpError::Transport(
+            reqwest::Client::new()
+                .get("http://127.0.0.1:9/x")
+                .header("x-test", "bad\nvalue")
+                .build()
+                .unwrap_err(),
+        );
+        assert!(!transport.to_string().is_empty());
+        assert!(std::error::Error::source(&transport).is_some());
+    }
+
     /// Boot-wiring pin for the fallible constructors: `try_new`
     /// must succeed on a healthy TLS stack (the `Err` arm is the
     /// double-failure seam pinned in `connect::guarded_client_tests`;

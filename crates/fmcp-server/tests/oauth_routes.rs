@@ -834,3 +834,81 @@ async fn paste_junk_provider_error_collapses_without_consuming() {
         );
     }
 }
+
+// --- Ship#3 L3: per-admin completion throttle -----------------------------
+
+/// After `MAX_OAUTH_ATTEMPTS` (10) failed callback attempts the
+/// throttle refuses even a *valid* completion with the generic 403
+/// — and the flow stays pending (never burned by the limiter).
+#[tokio::test]
+async fn callback_throttle_blocks_valid_completion_after_budget() {
+    let base = spawn_mock_oauth().await;
+    let (_dir, router, state) = test_app(&base).await;
+    let alice_cookie = login_cookie(&router, ALICE).await;
+    let url = authorize_via_api(&router, &alice_cookie).await;
+    let flow_state = state_of(&url);
+
+    // Exhaust the budget with wrong-state attempts (each records a
+    // failure; pending survives every one).
+    for _ in 0..10 {
+        let (status, _) = callback(
+            &router,
+            "code=mock-code&state=wrong-state",
+            Some(&alice_cookie),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    assert!(state.oauth_flow().has_pending(SERVER_ID).await);
+
+    // Budget exhausted: even the correct state gets the generic 403.
+    let (status, body) = callback(
+        &router,
+        &format!("code=mock-code&state={flow_state}"),
+        Some(&alice_cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "throttled body: {body}");
+    assert!(
+        body.contains("Forbidden"),
+        "generic body expected, got {body}"
+    );
+    assert!(
+        state.oauth_flow().has_pending(SERVER_ID).await,
+        "throttle must not burn the pending flow"
+    );
+}
+
+/// The paste endpoint shares the budget: once throttled, a valid
+/// paste gets the safe `expired_or_invalid` surface (never success)
+/// and the flow survives for the window expiry.
+#[tokio::test]
+async fn paste_throttle_blocks_after_budget_exhausted() {
+    let base = spawn_mock_oauth().await;
+    let (_dir, router, state) = test_app(&base).await;
+    let alice_cookie = login_cookie(&router, ALICE).await;
+    let url = authorize_via_api(&router, &alice_cookie).await;
+    let flow_state = state_of(&url);
+
+    for _ in 0..10 {
+        let pasted = "http://127.0.0.1:9/api/oauth/callback?code=x&state=wrong";
+        let (status, _) = paste_complete(&router, &alice_cookie, pasted).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    let pasted = format!("http://127.0.0.1:9/api/oauth/callback?code=mock-code&state={flow_state}");
+    let (status, body) = paste_complete(&router, &alice_cookie, &pasted).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "throttled paste body: {body}"
+    );
+    assert!(
+        body.contains("Authorization expired or invalid"),
+        "safe surface expected, got {body}"
+    );
+    assert!(
+        state.oauth_flow().has_pending(SERVER_ID).await,
+        "throttled paste must not burn the flow"
+    );
+}

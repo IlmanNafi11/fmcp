@@ -134,6 +134,15 @@ struct MockState {
     /// the token cap, chunked — the capping transport must refuse
     /// the exchange (ship#3 M1).
     token_oversized_chunked: bool,
+    /// When true, auth-server well-known 404s and discovery must
+    /// fall through to RFC 9728 PRM (probe 401 + header, then doc).
+    prm_only: bool,
+    /// When true (with `prm_only`), the base probe answers 401 with
+    /// NO `WWW-Authenticate` — forcing the well-known PRM candidates.
+    prm_no_header: bool,
+    /// PRM `authorization_servers` list override (empty-string and
+    /// junk candidates exercise the skip branches).
+    prm_candidates: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -141,7 +150,14 @@ struct TokenForm {
     grant_type: String,
 }
 
-async fn well_known(State(st): State<MockState>) -> Json<serde_json::Value> {
+async fn well_known(State(st): State<MockState>, uri: axum::http::Uri) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    if st.prm_only
+        && uri.path() != "/as-metadata"
+        && uri.path() != "/as/.well-known/oauth-authorization-server"
+    {
+        return axum::http::StatusCode::NOT_FOUND.into_response();
+    }
     if st.hang_discovery {
         std::future::pending::<()>().await;
     }
@@ -176,7 +192,56 @@ async fn well_known(State(st): State<MockState>) -> Json<serde_json::Value> {
             .unwrap_or_else(|| format!("{base}/register"));
         doc["registration_endpoint"] = serde_json::Value::String(registration_endpoint);
     }
-    Json(doc)
+    Json(doc).into_response()
+}
+
+/// RFC 9728 probe target (the server base URL): in `prm_only` mode
+/// answers 401 with a `resource_metadata=` parameter pointing at the
+/// PRM document (or bare 401 when `prm_no_header`).
+async fn prm_probe(State(st): State<MockState>) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    if !st.prm_only {
+        return axum::http::StatusCode::OK.into_response();
+    }
+    let base = st.base.get().expect("base set").clone();
+    let mut resp = axum::http::StatusCode::UNAUTHORIZED.into_response();
+    if !st.prm_no_header {
+        let value =
+            format!("Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource\"");
+        resp.headers_mut().insert(
+            axum::http::header::WWW_AUTHENTICATE,
+            axum::http::HeaderValue::from_str(&value).expect("header value"),
+        );
+    }
+    resp
+}
+
+/// RFC 9728 protected-resource metadata document.
+async fn prm_doc(state: State<MockState>) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let State(st) = state;
+    if !st.prm_only {
+        return well_known(
+            State(st),
+            axum::http::Uri::from_static("/.well-known/oauth-protected-resource"),
+        )
+        .await;
+    }
+    let base = st.base.get().expect("base set").clone();
+    // Default candidates: a well-known URL that 404s in prm_only mode
+    // (exercises the fetch-and-continue branch), then a bare AS path
+    // whose path-prefixed well-known document serves valid metadata.
+    let candidates = st.prm_candidates.clone().unwrap_or_else(|| {
+        vec![
+            format!("{base}/.well-known/oauth-authorization-server"),
+            format!("{base}/as"),
+        ]
+    });
+    Json(serde_json::json!({
+        "resource": format!("{base}/mcp"),
+        "authorization_servers": candidates,
+    }))
+    .into_response()
 }
 
 async fn authorize(
@@ -352,7 +417,9 @@ async fn spawn_mock_oauth() -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let st = MockState::default();
     let app = Router::new()
         .route("/.well-known/oauth-authorization-server", get(well_known))
-        .route("/.well-known/oauth-protected-resource", get(well_known))
+        .route("/.well-known/oauth-protected-resource", get(prm_doc))
+        .route("/mcp", get(prm_probe))
+        .route("/as-metadata", get(well_known))
         .route("/authorize", get(authorize))
         .route("/register", post(register))
         .route("/token", post(token))
@@ -378,7 +445,9 @@ async fn spawn_mock_oauth_redirecting_token() -> (String, Arc<AtomicUsize>) {
     };
     let app = Router::new()
         .route("/.well-known/oauth-authorization-server", get(well_known))
-        .route("/.well-known/oauth-protected-resource", get(well_known))
+        .route("/.well-known/oauth-protected-resource", get(prm_doc))
+        .route("/mcp", get(prm_probe))
+        .route("/as-metadata", get(well_known))
         .route("/authorize", get(authorize))
         .route("/register", post(register))
         .route("/token", post(token))
@@ -403,7 +472,9 @@ async fn spawn_mock_oauth_hang_discovery() -> String {
     };
     let app = Router::new()
         .route("/.well-known/oauth-authorization-server", get(well_known))
-        .route("/.well-known/oauth-protected-resource", get(well_known))
+        .route("/.well-known/oauth-protected-resource", get(prm_doc))
+        .route("/mcp", get(prm_probe))
+        .route("/as-metadata", get(well_known))
         .route("/authorize", get(authorize))
         .route("/register", post(register))
         .route("/token", post(token))
@@ -428,7 +499,9 @@ async fn spawn_mock_oauth_fail_refresh() -> (String, Arc<AtomicUsize>) {
     };
     let app = Router::new()
         .route("/.well-known/oauth-authorization-server", get(well_known))
-        .route("/.well-known/oauth-protected-resource", get(well_known))
+        .route("/.well-known/oauth-protected-resource", get(prm_doc))
+        .route("/mcp", get(prm_probe))
+        .route("/as-metadata", get(well_known))
         .route("/authorize", get(authorize))
         .route("/register", post(register))
         .route("/token", post(token))
@@ -481,7 +554,13 @@ async fn spawn_mock_oauth_dcr(st: MockState) -> (String, Arc<AtomicUsize>, Arc<A
     let trap_count = st.trap_count.clone();
     let app = Router::new()
         .route("/.well-known/oauth-authorization-server", get(well_known))
-        .route("/.well-known/oauth-protected-resource", get(well_known))
+        .route("/.well-known/oauth-protected-resource", get(prm_doc))
+        .route("/mcp", get(prm_probe))
+        .route("/as-metadata", get(well_known))
+        .route(
+            "/as/.well-known/oauth-authorization-server",
+            get(well_known),
+        )
         .route("/authorize", get(authorize))
         .route("/register", post(register))
         .route("/token", post(token))
@@ -1423,7 +1502,9 @@ async fn spawn_mock_oauth_evil_token(
     };
     let app = Router::new()
         .route("/.well-known/oauth-authorization-server", get(well_known))
-        .route("/.well-known/oauth-protected-resource", get(well_known))
+        .route("/.well-known/oauth-protected-resource", get(prm_doc))
+        .route("/mcp", get(prm_probe))
+        .route("/as-metadata", get(well_known))
         .route("/authorize", get(authorize))
         .route("/register", post(register))
         .route("/token", post(token))
@@ -1448,7 +1529,9 @@ async fn spawn_mock_oauth_evil_authorize(evil_authorize: &str) -> String {
     };
     let app = Router::new()
         .route("/.well-known/oauth-authorization-server", get(well_known))
-        .route("/.well-known/oauth-protected-resource", get(well_known))
+        .route("/.well-known/oauth-protected-resource", get(prm_doc))
+        .route("/mcp", get(prm_probe))
+        .route("/as-metadata", get(well_known))
         .route("/authorize", get(authorize))
         .route("/register", post(register))
         .route("/token", post(token))
@@ -2142,4 +2225,101 @@ async fn oversized_client_credentials_response_is_refused() {
         "over-cap CC body must collapse to Protocol, got {err:?}"
     );
     assert!(repo.load("srv-oauth").await.unwrap().is_none());
+}
+
+/// Ship#3 coverage: RFC 9728 PRM fallback via `WWW-Authenticate`.
+/// Auth-server well-knowns 404; the base `/mcp` probe answers 401 +
+/// `resource_metadata=`; the PRM doc's candidate is a bare AS origin
+/// → `try_discover_oauth_server` on it → `/as-metadata` doc. Begin
+/// must succeed end-to-end through that leg.
+#[tokio::test]
+async fn prm_fallback_via_www_authenticate_header() {
+    let st = MockState {
+        prm_only: true,
+        ..MockState::default()
+    };
+    let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, _repo, flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let rec = record(&format!("{base}/mcp"), AuthMode::OAuth2Code);
+    let pending = flow
+        .begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .expect("PRM header leg must discover metadata");
+    assert!(
+        pending.authorize_url.contains("/authorize"),
+        "{}",
+        pending.authorize_url
+    );
+}
+
+/// Ship#3 coverage: PRM fallback via well-known candidates when the
+/// base probe is a bare 401 (no header). `discover_resource_metadata_url`
+/// must walk `well_known_paths(..., "oauth-protected-resource")` and
+/// probe `/mcp/.well-known/oauth-protected-resource` (200 → itself).
+#[tokio::test]
+async fn prm_fallback_via_well_known_candidates() {
+    let st = MockState {
+        prm_only: true,
+        prm_no_header: true,
+        ..MockState::default()
+    };
+    let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, _repo, flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let rec = record(&format!("{base}/mcp"), AuthMode::OAuth2Code);
+    let pending = flow
+        .begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .expect("PRM well-known leg must discover metadata");
+    assert!(
+        pending.authorize_url.contains("/authorize"),
+        "{}",
+        pending.authorize_url
+    );
+}
+
+/// Ship#3 coverage: junk PRM candidates (empty, dead well-known
+/// URL) are skipped and discovery fails cleanly as Config.
+#[tokio::test]
+async fn prm_junk_candidates_fail_discovery_cleanly() {
+    let st = MockState {
+        prm_only: true,
+        prm_candidates: Some(vec![
+            String::new(),
+            "   ".into(),
+            "https://127.0.0.1:9/.well-known/oauth-authorization-server".into(),
+        ]),
+        ..MockState::default()
+    };
+    let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, _repo, flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let rec = record(&format!("{base}/mcp"), AuthMode::OAuth2Code);
+    let err = flow
+        .begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, fmcp_mcp::error::UpstreamError::Config(_)),
+        "all-junk candidates must fail discovery as Config, got {err:?}"
+    );
+}
+
+/// Ship#3 coverage: no discovery anywhere (auth well-known 404 —
+/// here the whole mock 404s via prm_only with a dead PRM doc path is
+/// covered by the junk test above) — the remaining Err arm in
+/// `discover_metadata` fires when the server URL is unparseable.
+#[tokio::test]
+async fn discover_with_invalid_server_url_is_protocol_error() {
+    let (_dir, _repo, flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let mut rec = record("http://127.0.0.1:9/mcp", AuthMode::OAuth2Code);
+    rec.url = Some("://not a url".into());
+    // make server_url return the junk string: trim-nonempty passes,
+    // Url::parse fails -> Protocol.
+    let err = flow
+        .begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, fmcp_mcp::error::UpstreamError::Protocol(_)),
+        "got {err:?}"
+    );
 }

@@ -1161,6 +1161,28 @@ impl Connector {
 mod tests {
     use super::*;
 
+    /// Ship#3 coverage: `GuardedResolver` Debug shows allowlist +
+    /// base presence, never resolves or leaks resolver internals.
+    #[test]
+    fn guarded_resolver_debug_shows_shape() {
+        let plain = GuardedResolver::new(Vec::new());
+        let rendered = format!("{plain:?}");
+        assert!(rendered.contains("GuardedResolver"), "{rendered}");
+        assert!(rendered.contains("base: false"), "{rendered}");
+        let with_base =
+            GuardedResolver::with_base(Vec::new(), std::sync::Arc::new(TrivialResolver));
+        let rendered = format!("{with_base:?}");
+        assert!(rendered.contains("base: true"), "{rendered}");
+    }
+
+    struct TrivialResolver;
+
+    impl reqwest::dns::Resolve for TrivialResolver {
+        fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            Box::pin(async { Ok(Box::new(std::iter::empty()) as reqwest::dns::Addrs) })
+        }
+    }
+
     #[test]
     fn auth_secrets_debug_redacts_values() {
         let secrets = AuthSecrets {
