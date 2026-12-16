@@ -236,16 +236,14 @@ async fn authorize_via_api(router: &axum::Router, cookie: &str) -> String {
         .to_string()
 }
 
-/// GET the callback; returns (status, body text).
+/// GET the global callback; returns (status, body text).
 async fn callback(
     router: &axum::Router,
     query: &str,
     cookie: Option<&str>,
 ) -> (StatusCode, String) {
     let mut req = Request::builder()
-        .uri(format!(
-            "/api/mcp-servers/{SERVER_ID}/oauth/callback?{query}"
-        ))
+        .uri(format!("/api/oauth/callback?{query}"))
         .method("GET");
     req = req.header("host", "127.0.0.1");
     if let Some(cookie) = cookie {
@@ -385,6 +383,28 @@ async fn callback_with_percent_encoded_state_completes_flow() {
     );
 }
 
+/// POST the paste-URL completion endpoint as `cookie` with `{url}` body;
+/// returns (status, body text).
+async fn paste_complete(router: &axum::Router, cookie: &str, url: &str) -> (StatusCode, String) {
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/oauth/complete")
+                .method("POST")
+                .header("Cookie", cookie)
+                .header("host", "127.0.0.1")
+                .header("Content-Type", "application/json")
+                .body(Body::from(json!({ "url": url }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
 #[tokio::test]
 async fn callback_with_malformed_params_is_generic_failure() {
     // Malformed variants (missing/empty/garbage state) must collapse to
@@ -412,4 +432,122 @@ async fn callback_with_malformed_params_is_generic_failure() {
             "malformed probe must not burn the flow: {query}"
         );
     }
+}
+
+// --- Paste-URL completion (Task 4) ------------------------------------------
+
+#[tokio::test]
+async fn paste_complete_succeeds_and_flow_consumed() {
+    let base = spawn_mock_oauth().await;
+    let (_dir, router, state) = test_app(&base).await;
+    let alice_cookie = login_cookie(&router, ALICE).await;
+    let url = authorize_via_api(&router, &alice_cookie).await;
+    let flow_state = state_of(&url);
+
+    let pasted = format!("http://127.0.0.1:9/api/oauth/callback?code=mock-code&state={flow_state}");
+    let (status, body) = paste_complete(&router, &alice_cookie, &pasted).await;
+    assert_eq!(status, StatusCode::OK, "paste complete body: {body}");
+    assert!(body.contains("complete"), "body: {body}");
+    assert!(state.oauth_flow().pending_for(SERVER_ID).await.is_none());
+}
+
+#[tokio::test]
+async fn paste_complete_wrong_admin_is_safe_4xx_and_flow_survives() {
+    let base = spawn_mock_oauth().await;
+    let (_dir, router, state) = test_app(&base).await;
+    let alice_cookie = login_cookie(&router, ALICE).await;
+    let bob_cookie = login_cookie(&router, BOB).await;
+    let url = authorize_via_api(&router, &alice_cookie).await;
+    let flow_state = state_of(&url);
+
+    let pasted = format!("http://127.0.0.1:9/api/oauth/callback?code=mock-code&state={flow_state}");
+    let (status, body) = paste_complete(&router, &bob_cookie, &pasted).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert!(
+        body.contains("Authorization expired or invalid"),
+        "safe message expected, got {body}"
+    );
+    assert!(
+        state.oauth_flow().pending_for(SERVER_ID).await.is_some(),
+        "wrong-admin paste must not burn the initiator's flow"
+    );
+
+    // Alice can still complete afterwards.
+    let (status, body) = paste_complete(&router, &alice_cookie, &pasted).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(state.oauth_flow().pending_for(SERVER_ID).await.is_none());
+}
+
+#[tokio::test]
+async fn paste_complete_provider_error_surfaces_code_without_consuming() {
+    let base = spawn_mock_oauth().await;
+    let (_dir, router, state) = test_app(&base).await;
+    let alice_cookie = login_cookie(&router, ALICE).await;
+    let url = authorize_via_api(&router, &alice_cookie).await;
+    let flow_state = state_of(&url);
+
+    let denied =
+        format!("http://127.0.0.1:9/api/oauth/callback?error=access_denied&state={flow_state}");
+    let (status, body) = paste_complete(&router, &alice_cookie, &denied).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert!(body.contains("access_denied"), "body: {body}");
+    assert!(
+        state.oauth_flow().pending_for(SERVER_ID).await.is_some(),
+        "provider-error paste must not consume the flow"
+    );
+
+    // A correct retry still completes.
+    let good = format!("http://127.0.0.1:9/api/oauth/callback?code=mock-code&state={flow_state}");
+    let (status, body) = paste_complete(&router, &alice_cookie, &good).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+}
+
+#[tokio::test]
+async fn paste_complete_garbage_is_400() {
+    let base = spawn_mock_oauth().await;
+    let (_dir, router, state) = test_app(&base).await;
+    let alice_cookie = login_cookie(&router, ALICE).await;
+    let url = authorize_via_api(&router, &alice_cookie).await;
+    let flow_state = state_of(&url);
+
+    for garbage in ["not a url at all", "", "  "] {
+        let (status, body) = paste_complete(&router, &alice_cookie, garbage).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "garbage {garbage:?} body: {body}"
+        );
+    }
+    // Raw query string without code/state is also a 400.
+    let (status, _) = paste_complete(&router, &alice_cookie, "state=only").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        state.oauth_flow().pending_for(SERVER_ID).await.is_some(),
+        "garbage pastes must not burn the flow"
+    );
+    let _ = flow_state;
+}
+
+#[tokio::test]
+async fn old_per_server_callback_route_is_gone() {
+    let base = spawn_mock_oauth().await;
+    let (_dir, router, _state) = test_app(&base).await;
+    let alice_cookie = login_cookie(&router, ALICE).await;
+
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/mcp-servers/{SERVER_ID}/oauth/callback?code=mock-code&state=x"
+                ))
+                .method("GET")
+                .header("Cookie", alice_cookie)
+                .header("host", "127.0.0.1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }

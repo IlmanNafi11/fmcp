@@ -28,7 +28,7 @@ use crate::state::AppState;
 
 pub mod oauth;
 
-pub use oauth::{oauth_authorize, oauth_callback};
+pub use oauth::{oauth_authorize, oauth_callback, oauth_complete};
 
 /// RFC3339 timestamp for `created_at`/`updated_at` (core batch:
 /// `fmcp_core::datetime::now_rfc3339`); kept as a local alias so handler

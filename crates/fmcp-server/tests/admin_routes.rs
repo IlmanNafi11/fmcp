@@ -413,9 +413,10 @@ async fn all_admin_routes_require_auth() {
         ("DELETE", "/api/mcp-servers/some-id"),
         ("POST", "/api/mcp-servers/some-id/test"),
         ("GET", "/api/mcp-servers/some-id/tools"),
+        ("POST", "/api/oauth/complete"),
         // oauth/callback authenticates manually and collapses every
         // unauthenticated failure to a generic 403 (anti-oracle).
-        ("GET", "/api/mcp-servers/some-id/oauth/callback"),
+        ("GET", "/api/oauth/callback"),
         ("PUT", "/api/mcp-servers/by-slug/github"),
         ("GET", "/api/catalog"),
         ("GET", "/api/events"),
@@ -446,7 +447,7 @@ async fn all_admin_routes_require_auth() {
         let status = resp.status();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
-        let generic_forbidden = *uri == "/api/mcp-servers/some-id/oauth/callback";
+        let generic_forbidden = *uri == "/api/oauth/callback";
         let want_status = if generic_forbidden {
             StatusCode::FORBIDDEN
         } else {
