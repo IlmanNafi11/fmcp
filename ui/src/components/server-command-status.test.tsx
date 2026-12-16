@@ -719,4 +719,128 @@ describe("Servers authorize while /api/me is pending", () => {
     expect(byTestId("servers-authorize-callback-url")).toBeNull();
     expect(byTestId("servers-authorize-open")).not.toBeNull();
   });
+
+  test("reauthorization completes through paste and confirms on the Servers page", async () => {
+    const { Servers } = await import("../pages/Servers.tsx");
+    const auth = {
+      auth_mode: "oauth2_code",
+      has_api_key: false,
+      api_key_location: null,
+      api_key_header: null,
+      has_oauth_client_secret: false,
+      oauth_client_id: null,
+      header_names: [],
+    };
+    const needsReauth = {
+      id: "srv-reauth",
+      slug: "reauthy",
+      name: "Reauthy",
+      transport: "streamable_http",
+      url: "https://example.com/mcp",
+      command: null,
+      args: [],
+      env_keys: [],
+      auth_mode: "oauth2_code",
+      auth,
+      enabled: true,
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      verified_at: null,
+      status: { status: "needs_reauth" },
+    };
+    const calls: { url: string; method: string; body: string | null }[] = [];
+    let serverLoads = 0;
+    const fetchStub = async (input: unknown, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : "";
+      const method = init?.method ?? "GET";
+      calls.push({ url, method, body: init?.body ? String(init.body) : null });
+      if (url.startsWith("/api/me")) {
+        return {
+          status: 200,
+          ok: true,
+          text: async () => JSON.stringify({ email: "a@b.c", public_base_url: "https://pub.example.com" }),
+        };
+      }
+      if (url.startsWith("/api/mcp-servers/srv-reauth/oauth/authorize")) {
+        return {
+          status: 200,
+          ok: true,
+          text: async () => JSON.stringify({ authorize_url: "https://idp.example.com/authorize?state=s1" }),
+        };
+      }
+      if (url === "/api/oauth/complete") {
+        return {
+          status: 200,
+          ok: true,
+          text: async () => JSON.stringify({ status: "complete" }),
+        };
+      }
+      if (url.startsWith("/api/mcp-servers")) {
+        serverLoads += 1;
+        return { status: 200, ok: true, text: async () => JSON.stringify([needsReauth]) };
+      }
+      if (url.startsWith("/api/catalog")) {
+        return { status: 200, ok: true, text: async () => JSON.stringify([]) };
+      }
+      return {
+        status: 404,
+        ok: false,
+        text: async () => JSON.stringify({ error: { code: "not_found", message: "no stub" } }),
+      };
+    };
+    Object.defineProperty(globalThis, "fetch", {
+      value: fetchStub,
+      configurable: true,
+      writable: true,
+    });
+    await render(
+      mounted,
+      <QueryClientProvider client={qc()}>
+        <MemoryRouter initialEntries={["/servers"]}>
+          <Servers />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(await waitFor(() => byTestId("server-actions-srv-reauth") !== null)).toBe(true);
+    const trigger = byTestId("server-actions-srv-reauth")!;
+    await act(async () => {
+      trigger.click();
+    });
+    await settle(80);
+    await act(async () => {
+      trigger.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, cancelable: true, pointerId: 1, pointerType: "mouse", button: 0 }));
+    });
+    await settle(80);
+    expect(await waitFor(() => byTestId("server-authorize") !== null)).toBe(true);
+    const authorize = byTestId("server-authorize")!;
+    await act(async () => {
+      authorize.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, cancelable: true, pointerId: 1, pointerType: "mouse", button: 0 }));
+    });
+    await settle(80);
+    await act(async () => {
+      authorize.dispatchEvent(new window.PointerEvent("pointerup", { bubbles: true, cancelable: true, pointerId: 1, pointerType: "mouse", button: 0 }));
+      authorize.click();
+    });
+
+    expect(await waitFor(() => byTestId("servers-authorize-dialog-panel") !== null)).toBe(true);
+    expect((byTestId("servers-authorize-open") as HTMLAnchorElement).href).toBe(
+      "https://idp.example.com/authorize?state=s1",
+    );
+    expect(await waitFor(() => byTestId("servers-authorize-callback-url") !== null)).toBe(true);
+    const redirectUrl = "https://pub.example.com/api/oauth/callback?code=code1&state=s1";
+    await typeInto("servers-authorize-paste-url", redirectUrl);
+    const form = byTestId("servers-authorize-paste-submit")!.closest("form");
+    expect(form).not.toBeNull();
+    await act(async () => {
+      form!.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+    });
+
+    expect(await waitFor(() => byTestId("servers-reauth-ok") !== null)).toBe(true);
+    expect(byTestId("servers-authorize-dialog-panel")).toBeNull();
+    const completion = calls.find((call) => call.url === "/api/oauth/complete");
+    expect(completion?.method).toBe("POST");
+    expect(JSON.parse(completion?.body ?? "null")).toEqual({ url: redirectUrl });
+    expect(await waitFor(() => serverLoads > 1)).toBe(true);
+  });
 });

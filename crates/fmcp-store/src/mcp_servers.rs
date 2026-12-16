@@ -294,8 +294,35 @@ impl McpServersRepo {
     /// Overwrite an existing record by `id`; unknown id → [`FmcpError::NotFound`].
     /// A slug change that collides surfaces as [`FmcpError::Conflict`].
     pub async fn update(&self, rec: &McpServerRecord) -> Result<(), FmcpError> {
+        self.update_with_expected_auth(rec, &rec.auth_config).await
+    }
+
+    /// Update a record only while its auth config still matches the version
+    /// observed by the caller. This prevents stale full-record writes from
+    /// reverting a DCR/manual-client change made after that read.
+    pub async fn update_with_expected_auth(
+        &self,
+        rec: &McpServerRecord,
+        expected_auth: &AuthConfig,
+    ) -> Result<(), FmcpError> {
         if !is_valid_slug(&rec.slug) {
             return Err(FmcpError::Storage(format!("invalid slug: {}", rec.slug)));
+        }
+        let current_auth_enc: Option<String> =
+            sqlx::query_scalar("SELECT auth_config_enc FROM mcp_servers WHERE id = ?")
+                .bind(&rec.id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(FmcpError::Database)?;
+        let current_auth_enc = current_auth_enc
+            .ok_or_else(|| FmcpError::NotFound(format!("mcp server {}", rec.id)))?;
+        let current_auth: AuthConfig =
+            self.unseal_json_ctx(&current_auth_enc, &Self::auth_context(&rec.id))?;
+        if &current_auth != expected_auth {
+            return Err(FmcpError::Conflict(format!(
+                "mcp server {} auth configuration changed concurrently; reload before updating",
+                rec.id
+            )));
         }
         let auth_enc = self.seal_json_ctx(&rec.auth_config, &Self::auth_context(&rec.id))?;
         let env_enc = self.seal_json_ctx(&rec.env, &Self::env_context(&rec.id))?;
@@ -304,7 +331,7 @@ impl McpServersRepo {
         let result = sqlx::query(
             "UPDATE mcp_servers SET slug = ?, name = ?, transport = ?, url = ?, command = ?, \
              args_json = ?, env_enc = ?, auth_mode = ?, auth_config_enc = ?, enabled = ?, \
-             updated_at = ?, verified_at = ? WHERE id = ?",
+             updated_at = ?, verified_at = ? WHERE id = ? AND auth_config_enc = ?",
         )
         .bind(&rec.slug)
         .bind(&rec.name)
@@ -319,10 +346,23 @@ impl McpServersRepo {
         .bind(&rec.updated_at)
         .bind(&rec.verified_at)
         .bind(&rec.id)
+        .bind(current_auth_enc)
         .execute(&self.pool)
         .await
         .map_err(map_db_error)?;
         if result.rows_affected() == 0 {
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mcp_servers WHERE id = ?)")
+                    .bind(&rec.id)
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(FmcpError::Database)?;
+            if exists {
+                return Err(FmcpError::Conflict(format!(
+                    "mcp server {} auth configuration changed concurrently; reload before updating",
+                    rec.id
+                )));
+            }
             return Err(FmcpError::NotFound(format!("mcp server {}", rec.id)));
         }
         Ok(())
@@ -446,31 +486,55 @@ impl fmcp_mcp::auth::ClientConfigBackend for McpServersRepo {
         &self,
         server_id: &str,
         oauth: &OAuth2Auth,
-    ) -> Result<(), fmcp_mcp::error::UpstreamError> {
-        let mut rec = McpServersRepo::get(self, server_id)
+    ) -> Result<OAuth2Auth, fmcp_mcp::error::UpstreamError> {
+        // Compare-and-swap the ciphertext read with the write. A concurrent
+        // settings update wins the first CAS; retry against its latest value
+        // so DCR cannot overwrite a manual client or unrelated auth fields.
+        loop {
+            let row: Option<Row> =
+                sqlx::query_as(&format!("SELECT {COLUMNS} FROM mcp_servers WHERE id = ?"))
+                    .bind(server_id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(|_| client_config_unavailable())?;
+            let row = row.ok_or_else(client_config_unavailable)?;
+            let previous_ciphertext = row.auth_config_enc.clone();
+            let mut rec = self
+                .row_to_record(&row)
+                .map_err(|_| client_config_unavailable())?;
+            let mut merged = oauth.clone();
+            if let Some(existing) = rec.auth_config.oauth2.as_ref() {
+                if !existing.client_id.trim().is_empty() {
+                    merged.client_id.clone_from(&existing.client_id);
+                    merged.client_secret.clone_from(&existing.client_secret);
+                }
+                if merged.authorize_url.is_none() {
+                    merged.authorize_url.clone_from(&existing.authorize_url);
+                }
+                if merged.token_url.is_none() {
+                    merged.token_url.clone_from(&existing.token_url);
+                }
+                if merged.scopes.is_empty() {
+                    merged.scopes.clone_from(&existing.scopes);
+                }
+            }
+            rec.auth_config.oauth2 = Some(merged.clone());
+            let auth_enc = self
+                .seal_json_ctx(&rec.auth_config, &Self::auth_context(server_id))
+                .map_err(|_| client_config_unavailable())?;
+            let result = sqlx::query(
+                "UPDATE mcp_servers SET auth_config_enc = ? WHERE id = ? AND auth_config_enc = ?",
+            )
+            .bind(auth_enc)
+            .bind(server_id)
+            .bind(previous_ciphertext)
+            .execute(&self.pool)
             .await
-            .map_err(|_| client_config_unavailable())?
-            .ok_or_else(client_config_unavailable)?;
-        // Merge, never wholesale-replace: a DCR-issued block carries no
-        // endpoint pins and (usually) no scopes; dropping the operator's
-        // existing pins/scopes here would destroy configuration the
-        // admin deliberately set. Non-empty issued values win.
-        let mut merged = oauth.clone();
-        if let Some(existing) = rec.auth_config.oauth2.as_ref() {
-            if merged.authorize_url.is_none() {
-                merged.authorize_url = existing.authorize_url.clone();
-            }
-            if merged.token_url.is_none() {
-                merged.token_url = existing.token_url.clone();
-            }
-            if merged.scopes.is_empty() {
-                merged.scopes = existing.scopes.clone();
+            .map_err(|_| client_config_unavailable())?;
+            if result.rows_affected() == 1 {
+                return Ok(merged);
             }
         }
-        rec.auth_config.oauth2 = Some(merged);
-        McpServersRepo::update(self, &rec)
-            .await
-            .map_err(|_| client_config_unavailable())
     }
 }
 
@@ -716,6 +780,164 @@ mod tests {
             summary.auth.oauth_client_id.as_deref(),
             Some("fmcp-issued-client")
         );
+    }
+
+    #[tokio::test]
+    async fn save_oauth2_preserves_existing_manual_client() {
+        let (_d, repo) = open_repo().await;
+        let mut rec = sample_record("id-manual", "manual");
+        rec.auth_mode = AuthMode::OAuth2Code;
+        rec.auth_config.oauth2 = Some(OAuth2Auth {
+            client_id: "manual-client".into(),
+            client_secret: Some("manual-secret".into()),
+            scopes: vec!["admin-scope".into()],
+            authorize_url: None,
+            token_url: None,
+        });
+        repo.insert(&rec).await.unwrap();
+
+        let dcr_issued = OAuth2Auth {
+            client_id: "dcr-client".into(),
+            client_secret: Some("dcr-secret".into()),
+            scopes: vec![],
+            authorize_url: None,
+            token_url: None,
+        };
+        let winner = repo.save_oauth2("id-manual", &dcr_issued).await.unwrap();
+        assert_eq!(winner.client_id, "manual-client");
+        assert_eq!(winner.client_secret.as_deref(), Some("manual-secret"));
+        assert_eq!(winner.scopes, vec!["admin-scope"]);
+
+        let stored = repo.load_oauth2("id-manual").await.unwrap().unwrap();
+        assert_eq!(stored, winner);
+        let updated = repo.get("id-manual").await.unwrap().unwrap();
+        assert_eq!(updated.name, rec.name);
+        assert_eq!(updated.env, rec.env);
+    }
+
+    /// A stale full-record update after another auth write must be rejected,
+    /// rather than reverting credentials or overwriting concurrent settings.
+    #[tokio::test]
+    async fn regular_update_rejects_stale_auth_config_after_dcr_write() {
+        let (_d, repo) = open_repo().await;
+        let mut initial = sample_record("id-stale", "stale");
+        initial.auth_mode = AuthMode::OAuth2Code;
+        initial.auth_config.api_key = None;
+        initial.auth_config.oauth2 = Some(OAuth2Auth {
+            client_id: String::new(),
+            client_secret: None,
+            scopes: vec!["read".into()],
+            authorize_url: None,
+            token_url: None,
+        });
+        repo.insert(&initial).await.unwrap();
+        let stale = repo.get("id-stale").await.unwrap().unwrap();
+        let dcr_issued = OAuth2Auth {
+            client_id: "dcr-client".into(),
+            client_secret: Some("dcr-secret".into()),
+            scopes: vec!["read".into()],
+            authorize_url: None,
+            token_url: None,
+        };
+        repo.save_oauth2("id-stale", &dcr_issued).await.unwrap();
+        let after_dcr = repo.get("id-stale").await.unwrap().unwrap();
+        let mut operator_update = after_dcr.clone();
+        operator_update.name = "operator rename".into();
+        repo.update_with_expected_auth(&operator_update, &after_dcr.auth_config)
+            .await
+            .unwrap();
+
+        let mut stale_update = stale;
+        stale_update.enabled = false;
+        assert!(matches!(
+            repo.update_with_expected_auth(&stale_update, &initial.auth_config)
+                .await,
+            Err(FmcpError::Conflict(_))
+        ));
+
+        let stored = repo.get("id-stale").await.unwrap().unwrap();
+        assert_eq!(stored.name, "operator rename");
+        assert_eq!(
+            stored
+                .auth_config
+                .oauth2
+                .as_ref()
+                .map(|oauth| oauth.client_id.as_str()),
+            Some("dcr-client"),
+            "a stale full-record update must not overwrite DCR credentials"
+        );
+    }
+    #[tokio::test]
+    async fn save_oauth2_retries_after_concurrent_manual_client_update() {
+        let (_d, repo) = open_repo().await;
+        let mut rec = sample_record("id-race", "race");
+        rec.auth_mode = AuthMode::OAuth2Code;
+        rec.auth_config.oauth2 = Some(OAuth2Auth {
+            client_id: String::new(),
+            client_secret: None,
+            scopes: vec!["read".into()],
+            authorize_url: None,
+            token_url: None,
+        });
+        repo.insert(&rec).await.unwrap();
+
+        let initial_ciphertext: String =
+            sqlx::query_scalar("SELECT auth_config_enc FROM mcp_servers WHERE id = 'id-race'")
+                .fetch_one(repo.pool())
+                .await
+                .unwrap();
+
+        let mut manual_record = rec.clone();
+        manual_record.auth_config.oauth2 = Some(OAuth2Auth {
+            client_id: "operator-client".into(),
+            client_secret: Some("operator-secret".into()),
+            scopes: vec!["operator-scope".into()],
+            authorize_url: Some("https://idp.example/authorize".into()),
+            token_url: Some("https://idp.example/token".into()),
+        });
+        let manual_ciphertext = repo
+            .seal_json_ctx(
+                &manual_record.auth_config,
+                &McpServersRepo::auth_context("id-race"),
+            )
+            .unwrap();
+        let initial_literal = initial_ciphertext.replace('\'', "''");
+        let manual_literal = manual_ciphertext.replace('\'', "''");
+        sqlx::query(&format!(
+            "CREATE TRIGGER concurrent_manual_update BEFORE UPDATE OF auth_config_enc ON mcp_servers \
+             WHEN OLD.id = 'id-race' AND OLD.auth_config_enc = '{initial_literal}' \
+             BEGIN UPDATE mcp_servers SET auth_config_enc = '{manual_literal}' WHERE id = OLD.id; \
+             SELECT RAISE(IGNORE); END"
+        ))
+        .execute(repo.pool())
+        .await
+        .unwrap();
+
+        let issued = OAuth2Auth {
+            client_id: "dcr-client".into(),
+            client_secret: Some("dcr-secret".into()),
+            scopes: vec![],
+            authorize_url: None,
+            token_url: None,
+        };
+        let winner = repo.save_oauth2("id-race", &issued).await.unwrap();
+        assert_eq!(winner.client_id, "operator-client");
+        assert_eq!(winner.client_secret.as_deref(), Some("operator-secret"));
+        assert_eq!(winner.scopes, vec!["operator-scope"]);
+        assert_eq!(
+            winner.authorize_url.as_deref(),
+            Some("https://idp.example/authorize")
+        );
+        assert_eq!(
+            winner.token_url.as_deref(),
+            Some("https://idp.example/token")
+        );
+
+        let stored = repo.get("id-race").await.unwrap().unwrap();
+        assert_eq!(stored.auth_config.oauth2, Some(winner));
+        assert_eq!(stored.name, rec.name);
+        assert_eq!(stored.env, rec.env);
+        assert_eq!(stored.args, rec.args);
     }
 
     /// /ship blocker: `save_oauth2` must merge, not wholesale-replace —

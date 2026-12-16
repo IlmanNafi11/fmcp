@@ -609,6 +609,7 @@ async fn spawn_mock_oauth_dcr(st: MockState) -> (String, Arc<AtomicUsize>, Arc<A
 #[derive(Clone, Default)]
 struct FakeClientConfigs {
     inner: Arc<std::sync::Mutex<BTreeMap<String, OAuth2Auth>>>,
+    save_winner: Arc<std::sync::Mutex<Option<OAuth2Auth>>>,
     fail_load: bool,
     fail_save: bool,
 }
@@ -637,17 +638,19 @@ impl ClientConfigBackend for FakeClientConfigs {
         &self,
         server_id: &str,
         oauth: &OAuth2Auth,
-    ) -> Result<(), fmcp_mcp::error::UpstreamError> {
+    ) -> Result<OAuth2Auth, fmcp_mcp::error::UpstreamError> {
         if self.fail_save {
             return Err(fmcp_mcp::error::UpstreamError::Config(
                 "fake save failure".into(),
             ));
         }
+        let winner = self.save_winner.lock().unwrap().take();
+        let stored = winner.unwrap_or_else(|| oauth.clone());
         self.inner
             .lock()
             .unwrap()
-            .insert(server_id.to_string(), oauth.clone());
-        Ok(())
+            .insert(server_id.to_string(), stored.clone());
+        Ok(stored)
     }
 }
 
@@ -1869,6 +1872,32 @@ async fn client_credentials_without_stored_client_never_registers() {
         0,
         "client-credentials must never POST a registration"
     );
+}
+
+/// If an administrator saves a manual client while DCR is in flight, the
+/// client that wins persistence must be used for the authorize URL.
+#[tokio::test]
+async fn manual_client_saved_during_dcr_wins_and_is_used() {
+    let (base, _register_count, _trap) = spawn_mock_oauth_dcr(MockState::default()).await;
+    let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let configs = FakeClientConfigs::default();
+    let flow = oauth_flow_with_client_configs(repo, Some(Arc::new(configs.clone())));
+    let manual = OAuth2Auth {
+        client_id: "manual-client".into(),
+        client_secret: Some("manual-secret".into()),
+        scopes: vec!["read".into()],
+        authorize_url: None,
+        token_url: None,
+    };
+    *configs.save_winner.lock().unwrap() = Some(manual.clone());
+
+    let pending = flow
+        .begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
+        .await
+        .unwrap();
+
+    assert!(pending.authorize_url.contains("client_id=manual-client"));
+    assert_eq!(configs.stored("srv-oauth"), Some(manual));
 }
 
 /// /ship blocker (race): two overlapping begins for the same server

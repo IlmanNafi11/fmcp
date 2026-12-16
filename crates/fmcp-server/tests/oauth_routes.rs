@@ -18,6 +18,8 @@ use axum::{Json, Router};
 use fmcp_auth::AuthService;
 use fmcp_core::config::Config;
 use fmcp_core::crypto::Crypto;
+use fmcp_mcp::auth::{CredentialBackend as _, InMemoryBackend, PendingAuthRegistry};
+use fmcp_mcp::fixture::test_support;
 use fmcp_mcp::types::{AuthConfig, AuthMode, McpServerRecord, OAuth2Auth, Transport};
 use fmcp_server::{AppState, AppStateBuilder, router};
 use fmcp_store::Store;
@@ -217,14 +219,11 @@ async fn login_cookie(router: &axum::Router, email: &str) -> String {
 }
 
 fn state_of(authorize_url: &str) -> String {
-    authorize_url
-        .split('?')
-        .nth(1)
-        .unwrap_or_default()
-        .split('&')
-        .find_map(|pair| pair.strip_prefix("state="))
+    url::Url::parse(authorize_url)
+        .expect("authorize URL must be valid")
+        .query_pairs()
+        .find_map(|(key, value)| (key == "state").then(|| value.into_owned()))
         .expect("authorize URL must carry a state")
-        .to_string()
 }
 
 /// POST authorize as `cookie`; returns the minted authorize URL.
@@ -614,8 +613,7 @@ async fn authorize_rejects_non_oauth2_code_records() {
     }
 }
 
-/// /ship test gap L6: completion for a disabled server still persists
-/// the token but must not run `apply_change` (no supervisor reconnect).
+/// /ship test gap L6: disabled completion persists credentials without reconnecting.
 #[tokio::test]
 async fn paste_complete_disabled_server_consumes_without_reconnect() {
     let base = spawn_mock_oauth().await;
@@ -682,6 +680,80 @@ async fn production_dcr_begin_complete_persists_issued_client() {
     let oauth = stored.auth_config.oauth2.expect("persisted oauth2 block");
     assert_eq!(oauth.client_id, "fmcp-client");
     assert_eq!(oauth.client_secret.as_deref(), Some("cs-secret"));
+}
+
+/// OAuth completion persists its token before reporting a safe apply failure.
+#[tokio::test]
+async fn paste_complete_apply_failure_keeps_saved_token_and_returns_safe_500() {
+    let base = spawn_mock_oauth().await;
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let cfg =
+        Config::from_parts(None, &[("FMCP_PUBLIC_BASE_URL", "http://127.0.0.1:19090")]).unwrap();
+    let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());
+    let store = Store::open(&dir.path().join("fmcp.sqlite")).await.unwrap();
+    store
+        .insert_admin(ALICE, &fmcp_core::crypto::hash_password(PASSWORD).unwrap())
+        .await
+        .unwrap();
+    let auth = Arc::new(AuthService::new(store.clone(), Duration::from_secs(3600)));
+    let repo = fmcp_store::McpServersRepo::new(store.pool().clone(), crypto.clone());
+    repo.insert(&record(&base)).await.unwrap();
+
+    let other_crypto = Arc::new(Crypto::resolve(None, other.path()).unwrap());
+    let other_store = Store::open(&other.path().join("fmcp.sqlite"))
+        .await
+        .unwrap();
+    let detached_repo = fmcp_store::McpServersRepo::new(other_store.pool().clone(), other_crypto);
+    let token_backend = Arc::new(InMemoryBackend::default());
+    let oauth = Arc::new(test_support::oauth_flow_from_backend(
+        token_backend.clone(),
+        PendingAuthRegistry::new(),
+        cfg.public_base_url.clone(),
+    ));
+    let upstreams = Arc::new(test_support::upstream_manager(
+        detached_repo,
+        crypto.clone(),
+        oauth.clone(),
+    ));
+
+    let state = AppStateBuilder::new()
+        .config(Arc::new(cfg))
+        .crypto(crypto)
+        .store(store)
+        .auth(auth)
+        .oauth_flow(oauth)
+        .upstreams(upstreams)
+        .build()
+        .unwrap();
+    let router = router(state.clone());
+    let alice_cookie = login_cookie(&router, ALICE).await;
+    let url = authorize_via_api(&router, &alice_cookie).await;
+    let flow_state = state_of(&url);
+    let pasted = format!("code=mock-code&state={flow_state}");
+
+    let (status, body) = paste_complete(&router, &alice_cookie, &pasted).await;
+    let credentials = token_backend.load(SERVER_ID).await.unwrap();
+    assert!(
+        credentials.is_some(),
+        "OAuth exchange did not persist token: status={status}, body={body}"
+    );
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "apply failure body: {body}"
+    );
+    assert!(
+        body.contains("saved_not_applied"),
+        "safe apply failure: {body}"
+    );
+    assert!(
+        !body.contains("tok-1") && !body.contains("refresh-1"),
+        "token must not leak: {body}"
+    );
+    let credentials = credentials.expect("saved token");
+    assert_eq!(credentials.access_token, "tok-1");
+    assert_eq!(credentials.refresh_token.as_deref(), Some("refresh-1"));
 }
 
 /// /ship test gap L3: a bare query string pasted whole (no URL) must

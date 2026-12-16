@@ -335,6 +335,9 @@ pub async fn oauth_complete(
     if let Err(e) = complete_and_apply(&state, &admin.id, &code, &flow_state).await {
         state.oauth_throttle.finish_attempt(&admin.id, true);
         tracing::warn!(status = %e.status, error = %e, "oauth: pasted OAuth completion failed");
+        if e.body.error.code == "saved_not_applied" {
+            return Err(e);
+        }
         return Err(expired_or_invalid());
     }
     state.oauth_throttle.finish_attempt(&admin.id, false);

@@ -212,7 +212,11 @@ pub trait CredentialBackend: Send + Sync {
 #[async_trait]
 pub trait ClientConfigBackend: Send + Sync {
     async fn load_oauth2(&self, server_id: &str) -> Result<Option<OAuth2Auth>, UpstreamError>;
-    async fn save_oauth2(&self, server_id: &str, oauth: &OAuth2Auth) -> Result<(), UpstreamError>;
+    async fn save_oauth2(
+        &self,
+        server_id: &str,
+        oauth: &OAuth2Auth,
+    ) -> Result<OAuth2Auth, UpstreamError>;
 }
 
 /// Upper bound applied to a provider-supplied `expires_in`: 366 days.
@@ -669,7 +673,7 @@ impl OAuthFlow {
                 issued.token_url = existing.token_url.clone();
             }
         }
-        backend
+        issued = backend
             .save_oauth2(&rec.id, &issued)
             .await
             .map_err(|_| UpstreamError::Config(CLIENT_CONFIG_UNAVAILABLE.into()))?;

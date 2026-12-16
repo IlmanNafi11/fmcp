@@ -555,7 +555,9 @@ pub async fn update(
         updated_at: now,
         verified_at: existing.verified_at,
     };
-    repo(&state).update(&rec).await?;
+    repo(&state)
+        .update_with_expected_auth(&rec, &existing.auth_config)
+        .await?;
     apply_change(&state, &id, fmcp_mcp::manager::Change::Updated).await?;
     let stored = repo(&state)
         .get(&id)
