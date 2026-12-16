@@ -102,6 +102,9 @@ struct MockState {
     /// When set, discovery advertises this `registration_endpoint`
     /// instead of `{base}/register` (DCR SSRF trap: Review Focus 1).
     evil_registration_endpoint: Option<String>,
+    issuer_override: Option<Option<String>>,
+    resource_metadata_url: Option<String>,
+    prm_metadata_hits: Arc<AtomicUsize>,
     /// When true, the well-known document omits `registration_endpoint`
     /// entirely (DCR-unsupported provider).
     omit_registration_endpoint: bool,
@@ -175,8 +178,9 @@ async fn well_known(State(st): State<MockState>, uri: axum::http::Uri) -> axum::
             .map(|s| s.to_string())
             .collect()
     });
+    let issuer = st.issuer_override.clone().unwrap_or(Some(base.clone()));
     let mut doc = serde_json::json!({
-        "issuer": base,
+        "issuer": issuer,
         "authorization_endpoint": authorize_endpoint,
         "token_endpoint": token_endpoint,
         "response_types_supported": ["code"],
@@ -209,8 +213,11 @@ async fn prm_probe(State(st): State<MockState>) -> axum::response::Response {
     let base = st.base.get().expect("base set").clone();
     let mut resp = axum::http::StatusCode::UNAUTHORIZED.into_response();
     if !st.prm_no_header {
-        let value =
-            format!("Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource\"");
+        let resource_metadata_url = st
+            .resource_metadata_url
+            .clone()
+            .unwrap_or_else(|| format!("{base}/.well-known/oauth-protected-resource"));
+        let value = format!("Bearer resource_metadata=\"{resource_metadata_url}\"");
         resp.headers_mut().insert(
             axum::http::header::WWW_AUTHENTICATE,
             axum::http::HeaderValue::from_str(&value).expect("header value"),
@@ -223,6 +230,7 @@ async fn prm_probe(State(st): State<MockState>) -> axum::response::Response {
 async fn prm_doc(state: State<MockState>) -> axum::response::Response {
     use axum::response::IntoResponse as _;
     let State(st) = state;
+    st.prm_metadata_hits.fetch_add(1, Ordering::SeqCst);
     if !st.prm_only {
         return well_known(
             State(st),
@@ -869,6 +877,58 @@ fn token_auth_method_selection() {
             "token_endpoint_auth_methods_supported": ["client_secret_post"]
         }))),
         None
+    );
+}
+
+#[tokio::test]
+async fn dcr_refuses_registration_when_issuer_is_missing_or_invalid() {
+    for issuer_override in [Some(None), Some(Some("not-a-valid-issuer".into()))] {
+        let st = MockState {
+            issuer_override,
+            evil_registration_endpoint: Some("https://other.example/register".into()),
+            ..MockState::default()
+        };
+        let (base, register_count, _trap) = spawn_mock_oauth_dcr(st).await;
+        let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
+        let flow =
+            oauth_flow_with_client_configs(repo, Some(Arc::new(FakeClientConfigs::default())));
+        let err = flow
+            .begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, fmcp_mcp::error::UpstreamError::Config(_)));
+        assert_eq!(register_count.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn resource_metadata_url_policy_rejects_private_header_targets() {
+    let private = url::Url::parse("http://169.254.169.254/latest/meta-data").unwrap();
+    let public = url::Url::parse("https://as.example/prm").unwrap();
+    let allow_cidrs = vec![];
+    assert!(fmcp_core::net::validate_endpoint_url(private.as_str(), &allow_cidrs).is_err());
+    assert!(fmcp_core::net::validate_endpoint_url(public.as_str(), &allow_cidrs).is_ok());
+}
+
+#[tokio::test]
+async fn prm_resource_metadata_header_private_target_is_refused() {
+    let prm_metadata_hits = Arc::new(AtomicUsize::new(0));
+    let st = MockState {
+        prm_only: true,
+        resource_metadata_url: Some("http://169.254.169.254/latest/meta-data".into()),
+        prm_metadata_hits: prm_metadata_hits.clone(),
+        ..MockState::default()
+    };
+    let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, _repo, flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let rec = record(&format!("{base}/mcp"), AuthMode::OAuth2Code);
+    flow.begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .expect("discovery should fall back after refusing the private header URL");
+    assert_eq!(
+        prm_metadata_hits.load(Ordering::SeqCst),
+        2,
+        "only the base and local well-known PRM documents should be fetched"
     );
 }
 

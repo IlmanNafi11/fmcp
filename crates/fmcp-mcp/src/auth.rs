@@ -706,13 +706,12 @@ impl OAuthFlow {
             .ok_or_else(unsupported)?;
         validate_discovered_endpoint(registration_url, None, &self.allow_cidrs, "registration")
             .map_err(|_| refused())?;
-        if let Some(issuer_origin) = metadata
+        let issuer_origin = metadata
             .issuer
             .as_deref()
             .and_then(fmcp_core::net::url_origin)
-            && fmcp_core::net::url_origin(registration_url).as_deref()
-                != Some(issuer_origin.as_str())
-        {
+            .ok_or_else(refused)?;
+        if fmcp_core::net::url_origin(registration_url).as_deref() != Some(issuer_origin.as_str()) {
             return Err(refused());
         }
         let method = select_token_auth_method(metadata).ok_or_else(unsupported)?;
@@ -920,7 +919,9 @@ impl OAuthFlow {
             let Ok(value_str) = value.to_str() else {
                 continue;
             };
-            if let Some(u) = extract_resource_metadata_url(value_str, url) {
+            if let Some(u) = extract_resource_metadata_url(value_str, url)
+                && fmcp_core::net::validate_endpoint_url(u.as_str(), &self.allow_cidrs).is_ok()
+            {
                 return Some(u);
             }
         }
