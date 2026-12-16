@@ -26,7 +26,10 @@ pub struct CatalogView {
     pub args: Vec<String>,
     pub auth_mode: fmcp_mcp::types::AuthMode,
     pub doc_url: String,
-    pub verified_at: String,
+    /// `null` when the entry was never probe-verified (ship#2 B4:
+    /// Trello's discovery was 503, so no stamp is claimed — the UI
+    /// must not render a bare "Verified " for it).
+    pub verified_at: Option<String>,
     /// A registry record with this slug exists (enabled or disabled).
     pub configured: bool,
 }
@@ -50,7 +53,7 @@ pub async fn list(
             args: entry.args.iter().map(|s| (*s).to_owned()).collect(),
             auth_mode: entry.auth_mode,
             doc_url: entry.doc_url.to_owned(),
-            verified_at: entry.verified_at.to_owned(),
+            verified_at: (!entry.verified_at.is_empty()).then(|| entry.verified_at.to_owned()),
             configured,
         });
     }

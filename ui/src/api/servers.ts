@@ -86,7 +86,7 @@ export interface CatalogEntry {
   args: string[];
   auth_mode: AuthMode;
   doc_url: string;
-  verified_at: string;
+  verified_at: string | null;
   configured: boolean;
 }
 

@@ -3,24 +3,25 @@
 //! through a pluggable store (`OAuthCredentialRepo` in `fmcp-store` in
 //! production, an in-memory fake in tests).
 //!
-//! Wiring (rmcp 0.9.1 real API):
-//! - code flow: `AuthorizationManager` (metadata discovery →
-//!   `configure_client` with our registered client → `get_authorization_url`
-//!   mints PKCE + CSRF) → `exchange_code_for_token`. The manager (with its
-//!   PKCE verifier + CSRF secret) is held in [`PendingAuthRegistry`] keyed
-//!   by server id, TTL 10 min.
-//! - persistence: [`DbCredentialStore`] adapts the store to rmcp's
-//!   `CredentialStore` trait, so rmcp's token-exchange/refresh paths save
-//!   into our encrypted table instead of the in-memory default.
+//! Wiring:
+//! - Metadata discovery uses rmcp's `AuthorizationManager` (GET-only).
+//! - The authorize URL, code exchange, refresh, and client-credentials
+//!   POSTs are built with the `oauth2` crate over this module's guarded
+//!   SEC-01 client (`self.http`): the pending entry holds our own PKCE
+//!   verifier + CSRF secret, so no credential-bearing POST ever rides
+//!   a client we did not build. (Ship#2 B2: rmcp's
+//!   `exchange_code_for_token` builds its own unguarded reqwest client
+//!   internally — that bypassed the connect-time resolver and is no
+//!   longer called from production paths.)
+//! - Persistence: tokens save directly through [`CredentialBackend`].
+//!   [`DbCredentialStore`] remains as the rmcp `CredentialStore` adapter
+//!   (public API) but production flows no longer depend on it.
 //! - token vending: [`OAuthFlow::get_valid_token_ct`] returns a live access
 //!   token (refreshing when expired). Refresh needs the discovered token
 //!   endpoint, so it takes the server record; the supervisor (task 5)
 //!   calls it when the record is known. A stale-but-unexpired token that
 //!   the upstream rejects with 401 is refreshed once by the manager's
 //!   connect path (see `connect_with_oauth`).
-//! - client-credentials: rmcp 0.9.1 exposes no client-credentials grant on
-//!   `AuthorizationManager`, so that flow posts directly with the `oauth2`
-//!   client primitive.
 //!
 //! Raw error detail never leaves this module: every failure maps onto
 //! [`UpstreamError`]; token values are never placed in error strings.
@@ -32,11 +33,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 use oauth2::basic::BasicClient;
 use oauth2::{
-    AccessToken, ClientId, ClientSecret, EmptyExtraTokenFields, EndpointNotSet, EndpointSet,
-    RefreshToken, Scope, StandardTokenResponse, TokenResponse, TokenUrl,
+    AccessToken, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
+    EmptyExtraTokenFields, EndpointNotSet, EndpointSet, PkceCodeChallenge, PkceCodeVerifier,
+    RedirectUrl, RefreshToken, RequestTokenError, Scope, StandardTokenResponse, TokenResponse,
+    TokenUrl,
 };
 use rmcp::transport::auth::{
-    AuthError, AuthorizationManager, CredentialStore, OAuthState, OAuthTokenResponse,
+    AuthError, AuthorizationManager, CredentialStore, OAuthTokenResponse,
     StoredCredentials as RmcpStoredCredentials,
 };
 use tokio::sync::Mutex;
@@ -44,7 +47,6 @@ use tokio::sync::Mutex;
 use crate::error::UpstreamError;
 use crate::types::{McpServerRecord, OAuth2Auth, StoredCredentials};
 use fmcp_core::crypto::sha256_hex;
-use fmcp_core::net::percent_decode_form;
 
 /// Public handle for an in-flight code flow. The PKCE verifier stays
 /// server-side in [`PendingAuthRegistry`]; callers only see these.
@@ -289,11 +291,32 @@ impl CredentialStore for DbCredentialStore {
 
 const PENDING_TTL: Duration = Duration::from_secs(10 * 60);
 
+/// Arguments for `PendingAuthRegistry::insert` (keeps the call site
+/// under clippy's too-many-arguments bound without a suppression).
+struct NewPending {
+    server_id: String,
+    pkce_verifier: PkceCodeVerifier,
+    oauth: OAuth2Auth,
+    token_endpoint: String,
+    redirect_uri: String,
+    csrf: String,
+    admin_id: String,
+    authorize_url: String,
+}
+
 struct PendingEntry {
     /// Server this flow belongs to; returned on completion so the
     /// global callback can identify the flow from `state` alone.
     server_id: String,
-    manager: AuthorizationManager,
+    /// PKCE verifier minted at begin time; consumed by the guarded
+    /// code exchange at completion (never leaves this module).
+    pkce_verifier: PkceCodeVerifier,
+    /// Resolved client (id + optional secret) captured at begin time.
+    oauth: OAuth2Auth,
+    /// Validated token endpoint captured at begin time.
+    token_endpoint: String,
+    /// Global callback URL captured at begin time (exchange redirect_uri).
+    redirect_uri: String,
     /// sha256 hex of the CSRF `state` value; the raw state is never stored.
     state_hash: String,
     /// Admin that began the flow; completion is bound to this initiator.
@@ -322,14 +345,17 @@ impl PendingAuthRegistry {
         Self::default()
     }
 
-    async fn insert(
-        &self,
-        server_id: String,
-        manager: AuthorizationManager,
-        csrf: String,
-        admin_id: String,
-        authorize_url: String,
-    ) {
+    async fn insert(&self, new: NewPending) {
+        let NewPending {
+            server_id,
+            pkce_verifier,
+            oauth,
+            token_endpoint,
+            redirect_uri,
+            csrf,
+            admin_id,
+            authorize_url,
+        } = new;
         // Structural fail-safe: never store an entry whose state hash is
         // sha256("") — a callback with an empty/missing `state` would
         // otherwise hash-match it. `begin_code_flow` already rejects
@@ -344,7 +370,10 @@ impl PendingAuthRegistry {
             server_id.clone(),
             PendingEntry {
                 server_id,
-                manager,
+                pkce_verifier,
+                oauth,
+                token_endpoint,
+                redirect_uri,
                 state_hash,
                 admin_id,
                 authorize_url,
@@ -353,7 +382,7 @@ impl PendingAuthRegistry {
         );
     }
 
-    /// Atomically take the pending manager only when the entry's
+    /// Atomically take the pending entry only when the entry's
     /// initiator is `expected_admin`, the entry is unexpired, and the
     /// incoming state's hash matches. [Review: this is the callback's
     /// authoritative check — splitting it into a `pending_for` peek
@@ -364,7 +393,7 @@ impl PendingAuthRegistry {
         &self,
         incoming_state: &str,
         expected_admin: &str,
-    ) -> Option<(String, AuthorizationManager)> {
+    ) -> Option<(String, PendingEntry)> {
         if incoming_state.is_empty() || expected_admin.is_empty() {
             return None;
         }
@@ -379,13 +408,19 @@ impl PendingAuthRegistry {
             .find(|(_, e)| ct_eq(&incoming_hash, &e.state_hash) && e.admin_id == expected_admin)
             .map(|(id, _)| id.clone())?;
         let entry = map.remove(&server_id)?;
-        Some((entry.server_id, entry.manager))
+        let id = entry.server_id.clone();
+        Some((id, entry))
     }
 
     /// Peek the pending `PendingAuth` for a server without consuming it.
-    /// Returns the FULL authorize URL minted at begin time.
+    /// Expired entries are pruned first, so a stale URL is never handed
+    /// out. (The URL carries state + PKCE challenge; only the admin
+    /// that began the flow can complete it, and the begin handle already
+    /// exposes the same URL to that admin.)
     pub async fn pending_for(&self, server_id: &str) -> Option<PendingAuth> {
-        let map = self.inner.lock().await;
+        let mut map = self.inner.lock().await;
+        let now = std::time::Instant::now();
+        map.retain(|_, e| e.expires > now);
         map.get(server_id).map(|e| PendingAuth {
             authorize_url: e.authorize_url.clone(),
             admin_id: e.admin_id.clone(),
@@ -681,23 +716,28 @@ impl OAuthFlow {
             tracing::debug!(status = %status, "oauth: DCR refused");
             return Err(refused());
         }
-        // Bounded body read: refuse oversized registration responses
-        // before parsing/persisting anything from them.
-        let bytes = resp.bytes().await.map_err(|_| refused())?;
-        if bytes.len() > MAX_DCR_RESPONSE_BYTES {
-            return Err(refused());
-        }
+        // Streaming bounded read (ship#2 B1): accumulate chunks and
+        // refuse the moment the running total crosses the cap, so a
+        // hostile/compromised upstream cannot force unbounded memory
+        // spend (including gzip expansion) before the refusal.
+        let bytes = read_body_capped(resp, MAX_DCR_RESPONSE_BYTES)
+            .await
+            .ok_or_else(refused)?;
         let body: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| refused())?;
         let client_id = body
             .get("client_id")
             .and_then(|v| v.as_str())
             .filter(|s| !s.trim().is_empty() && s.len() <= MAX_DCR_CLIENT_FIELD_LEN)
             .ok_or_else(refused)?;
-        let client_secret = body
-            .get("client_secret")
-            .and_then(|v| v.as_str())
-            .filter(|s| s.len() <= MAX_DCR_CLIENT_FIELD_LEN)
-            .map(str::to_string);
+        // Symmetric with client_id (ship#2 F4): an over-long secret
+        // refuses the registration; an empty/absent one means a public
+        // client and persists as `None`, never `Some("")`.
+        let client_secret = match body.get("client_secret").and_then(|v| v.as_str()) {
+            None => None,
+            Some("") => None,
+            Some(s) if s.len() <= MAX_DCR_CLIENT_FIELD_LEN => Some(s.to_string()),
+            Some(_) => return Err(refused()),
+        };
         Ok(OAuth2Auth {
             client_id: client_id.to_string(),
             client_secret,
@@ -707,12 +747,12 @@ impl OAuthFlow {
         })
     }
 
-    /// Provider metadata discovery for `begin_code_flow` (the one path
-    /// that resolves its client *before* a manager exists, so DCR can
-    /// run against the discovered registration endpoint). Endpoint
-    /// policy validation happens inside [`Self::configured_manager`]
-    /// and — for the registration endpoint — in `dcr_register` itself,
-    /// before any payload is sent.
+    /// Provider metadata discovery (GET-only via rmcp, over the guarded
+    /// client). This is the single discovery per flow (ship#2 O1): the
+    /// returned metadata is validated once by
+    /// [`Self::validate_metadata`] and threaded into DCR, authorize-URL
+    /// minting, exchange, and refresh — no second discovery (and no
+    /// TOCTOU window) between the DCR validation and the token POSTs.
     async fn discover_metadata(
         &self,
         rec: &McpServerRecord,
@@ -727,32 +767,15 @@ impl OAuthFlow {
         manager.discover_metadata().await.map_err(map_auth_error)
     }
 
-    /// Build the rmcp manager around an *already-resolved* client.
-    /// Callers resolve first: `begin_code_flow` may run DCR, while
-    /// refresh/client-credentials require a stored client — this
-    /// helper itself never registers anything.
-    async fn configured_manager(
+    /// SEC-01 policy + operator-pin validation of discovered endpoints.
+    /// Registration-endpoint validation ALSO happens in `dcr_register`
+    /// itself, before any payload is sent.
+    fn validate_metadata(
         &self,
         rec: &McpServerRecord,
-        resolved: &OAuth2Auth,
-        redirect_uri: &str,
-    ) -> Result<
-        (
-            AuthorizationManager,
-            rmcp::transport::auth::AuthorizationMetadata,
-        ),
-        UpstreamError,
-    > {
-        let server_url = Self::server_url(rec)?;
+        metadata: &rmcp::transport::auth::AuthorizationMetadata,
+    ) -> Result<(), UpstreamError> {
         let record_oauth = rec.auth_config.oauth2.clone().unwrap_or_default();
-        let mut manager = AuthorizationManager::new(server_url)
-            .await
-            .map_err(map_auth_error)?;
-        manager
-            .with_client(self.http.clone())
-            .map_err(map_auth_error)?;
-        tracing::debug!(server_id = %rec.id, "oauth: manager created");
-        let metadata = manager.discover_metadata().await.map_err(map_auth_error)?;
         validate_discovered_endpoint(
             &metadata.token_endpoint,
             record_oauth.token_url.as_deref(),
@@ -765,46 +788,7 @@ impl OAuthFlow {
             &self.allow_cidrs,
             "authorize",
         )?;
-        // rmcp 0.9.1 keeps `metadata` private and only assigns it inside
-        // `OAuthState::start_authorization` / `set_credentials`. The former
-        // also runs rmcp's hidden DCR (`register_client`, hardcoded
-        // `"none"`, discards the issued client as `"mcp-client"` on
-        // failure) — so bootstrap metadata assignment via
-        // `set_credentials` with a throwaway token BEFORE our real
-        // credential store is installed. The dummy token lands only in
-        // rmcp's default in-memory store and is discarded when the
-        // store is replaced below; it never touches `self.backend`.
-        let dummy = OAuthTokenResponse::new(
-            AccessToken::new("fmcp-bootstrap".into()),
-            oauth2::basic::BasicTokenType::Bearer,
-            EmptyExtraTokenFields {},
-        );
-        let mut state = OAuthState::Unauthorized(manager);
-        state
-            .set_credentials(&record_oauth.client_id, dummy)
-            .await
-            .map_err(map_auth_error)?;
-        let mut manager = match state {
-            OAuthState::Authorized(m) => m,
-            _ => {
-                return Err(UpstreamError::Protocol(
-                    "oauth: not in authorized state after set_credentials".into(),
-                ));
-            }
-        };
-        manager.set_credential_store(DbCredentialStore::from_backend(
-            self.backend.clone(),
-            rec.id.clone(),
-        ));
-        manager
-            .configure_client(rmcp::transport::auth::OAuthClientConfig {
-                client_id: resolved.client_id.clone(),
-                client_secret: resolved.client_secret.clone(),
-                scopes: resolved.scopes.clone(),
-                redirect_uri: redirect_uri.to_string(),
-            })
-            .map_err(map_auth_error)?;
-        Ok((manager, metadata))
+        Ok(())
     }
 
     /// Peek the pending code flow for a server without consuming it.
@@ -824,29 +808,42 @@ impl OAuthFlow {
     ) -> Result<PendingAuth, UpstreamError> {
         let callback = self.callback_url()?;
         let metadata = self.discover_metadata(rec).await?;
+        self.validate_metadata(rec, &metadata)?;
         let resolved = self
             .resolve_client_config(rec, &callback, &metadata)
             .await?;
-        let (manager, _metadata) = self.configured_manager(rec, &resolved, &callback).await?;
-        let scope_refs: Vec<&str> = resolved.scopes.iter().map(String::as_str).collect();
-        let url = manager
-            .get_authorization_url(&scope_refs)
-            .await
-            .map_err(map_auth_error)?;
-        let csrf = extract_query_param(&url, "state").unwrap_or_default();
+        let client = build_code_client(
+            &metadata.authorization_endpoint,
+            &metadata.token_endpoint,
+            &callback,
+            &resolved,
+        )?;
+        let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
+        let mut auth_req = client
+            .authorize_url(CsrfToken::new_random)
+            .set_pkce_challenge(pkce_challenge);
+        for scope in &resolved.scopes {
+            auth_req = auth_req.add_scope(Scope::new(scope.clone()));
+        }
+        let (url, csrf_token) = auth_req.url();
+        let csrf = csrf_token.secret().to_string();
+        let url = url.to_string();
         if csrf.is_empty() {
             return Err(UpstreamError::AuthRequired(
                 "oauth provider minted no state parameter".into(),
             ));
         }
         self.pending
-            .insert(
-                server_id.to_string(),
-                manager,
+            .insert(NewPending {
+                server_id: server_id.to_string(),
+                pkce_verifier,
+                oauth: resolved,
+                token_endpoint: metadata.token_endpoint.clone(),
+                redirect_uri: callback,
                 csrf,
-                admin_id.to_string(),
-                url.clone(),
-            )
+                admin_id: admin_id.to_string(),
+                authorize_url: url.clone(),
+            })
             .await;
         Ok(PendingAuth {
             authorize_url: url,
@@ -855,8 +852,9 @@ impl OAuthFlow {
     }
 
     /// Complete the code flow identified by its returned `state`: verify
-    /// against the pending CSRF secret, exchange `code` (PKCE verifier is
-    /// consumed inside rmcp), persist via [`DbCredentialStore`].
+    /// against the pending CSRF secret, exchange `code` over the guarded
+    /// client (ship#2 B2 — never rmcp's internal unguarded client), and
+    /// persist directly through the credential backend.
     ///
     /// The pending entry is taken atomically only when its initiator is
     /// `expected_admin`, it is unexpired, and the incoming state
@@ -878,17 +876,24 @@ impl OAuthFlow {
         if state.is_empty() {
             return Err(UpstreamError::AuthRequired("oauth state mismatch".into()));
         }
-        let (server_id, manager) = self
+        let (server_id, entry) = self
             .pending
             .take_if_state_matches_for_admin(state, expected_admin)
             .await
             .ok_or_else(|| UpstreamError::AuthRequired("oauth state mismatch".into()))?;
-        // rmcp's exchange_code_for_token also compares `state` against its
-        // internal AuthorizationState secret and saves via CredentialStore.
-        manager
-            .exchange_code_for_token(code, state)
+        let client = build_oauth_client(&entry.token_endpoint, &entry.oauth)?;
+        let redirect = RedirectUrl::new(entry.redirect_uri.clone())
+            .map_err(|e| UpstreamError::Protocol(format!("oauth: invalid redirect uri: {e}")))?;
+        let token = client
+            .exchange_code(AuthorizationCode::new(code.to_string()))
+            .set_pkce_verifier(entry.pkce_verifier)
+            .set_redirect_uri(std::borrow::Cow::Owned(redirect))
+            .request_async(&self.http)
             .await
-            .map_err(map_auth_error)?;
+            .map_err(|e| map_token_error(&e, "code exchange"))?;
+        let mut stored = to_stored(&token, &entry.oauth.client_id);
+        stored.client_secret = entry.oauth.client_secret.clone();
+        self.backend.save(&entry.server_id, &stored).await?;
         Ok(server_id)
     }
 
@@ -898,13 +903,8 @@ impl OAuthFlow {
         // Stored client only — never DCR on this grant (design: DCR is
         // authorize-time only for `oauth2_code`).
         let oauth = self.require_stored_client(rec).await?;
-        // rmcp's configure_client always parses the redirect URI; this grant
-        // never uses the redirect, but the manager's own server URL is a
-        // syntactically valid placeholder.
-        let placeholder_redirect = Self::server_url(rec)?;
-        let (_manager, metadata) = self
-            .configured_manager(rec, &oauth, &placeholder_redirect)
-            .await?;
+        let metadata = self.discover_metadata(rec).await?;
+        self.validate_metadata(rec, &metadata)?;
         let token =
             exchange_client_credentials(&metadata.token_endpoint, &oauth, &self.http).await?;
         let mut stored = to_stored(&token, &oauth.client_id.clone());
@@ -914,21 +914,44 @@ impl OAuthFlow {
         Ok(())
     }
 
-    /// Unbounded refresh core: refreshes the stored token via rmcp
-    /// (which persists the new token through [`DbCredentialStore`])
-    /// and returns the new access token. Only ever called behind
-    /// the CT bound in [`Self::refresh_ct`].
+    /// Unbounded refresh core: refreshes the stored token over the
+    /// guarded client and persists through the credential backend.
+    /// Only ever called behind the CT bound in [`Self::refresh_ct`].
     async fn refresh_inner(&self, rec: &McpServerRecord) -> Result<String, UpstreamError> {
         // Stored client only — a background refresh must never
         // register a new client (its placeholder redirect URI would
         // not match the authorize callback).
-        let stored = self.require_stored_client(rec).await?;
-        let placeholder_redirect = Self::server_url(rec)?;
-        let (manager, _metadata) = self
-            .configured_manager(rec, &stored, &placeholder_redirect)
-            .await?;
-        let fresh = manager.refresh_token().await.map_err(map_auth_error)?;
-        Ok(fresh.access_token().secret().to_string())
+        let oauth = self.require_stored_client(rec).await?;
+        let creds = self
+            .backend
+            .load(&rec.id)
+            .await?
+            .ok_or_else(|| UpstreamError::AuthRequired("no oauth credentials".into()))?;
+        let refresh_token = creds
+            .refresh_token
+            .clone()
+            .ok_or_else(|| UpstreamError::AuthRequired("no oauth refresh token".into()))?;
+        let metadata = self.discover_metadata(rec).await?;
+        self.validate_metadata(rec, &metadata)?;
+        let client = build_oauth_client(&metadata.token_endpoint, &oauth)?;
+        let token = client
+            .exchange_refresh_token(&RefreshToken::new(refresh_token))
+            .request_async(&self.http)
+            .await
+            .map_err(|e| map_token_error(&e, "token refresh"))?;
+        let mut stored = to_stored(&token, &oauth.client_id);
+        // Preserve the stored secret + a still-valid refresh token when
+        // the provider rotates only the access token (RFC 6749 §6).
+        stored.client_secret = creds
+            .client_secret
+            .clone()
+            .or_else(|| oauth.client_secret.clone());
+        if stored.refresh_token.is_none() {
+            stored.refresh_token = creds.refresh_token.clone();
+        }
+        let access = stored.access_token.clone();
+        self.backend.save(&rec.id, &stored).await?;
+        Ok(access)
     }
 
     /// Cancellation-bounded token vending for connect paths: when
@@ -1011,15 +1034,80 @@ pub fn select_token_auth_method(
     }
 }
 
-fn extract_query_param(url: &str, name: &str) -> Option<String> {
-    let query = url.split('?').nth(1)?;
-    for pair in query.split('&') {
-        let (k, v) = pair.split_once('=')?;
-        if k == name {
-            return Some(percent_decode_form(v));
-        }
+/// Streaming capped body read (ship#2 B1): accumulates chunks and
+/// returns `None` the moment the running total exceeds `cap`, so the
+/// caller never buffers more than `cap` + one chunk. A `content_length`
+/// fast-reject runs first as belt-and-braces (never as a substitute —
+/// chunked and gzip-expanded bodies lie about their length).
+async fn read_body_capped(mut resp: reqwest::Response, cap: usize) -> Option<Vec<u8>> {
+    if resp.content_length().is_some_and(|n| n > cap as u64) {
+        return None;
     }
-    None
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if buf.len() + chunk.len() > cap {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Some(buf)
+}
+
+/// Full code-flow client (auth + token + redirect), used only to mint
+/// the authorize URL at begin time. The exchange rebuilds a
+/// token-only client from the pending entry — both ride `self.http`.
+fn build_code_client(
+    authorize_endpoint: &str,
+    token_endpoint: &str,
+    redirect_uri: &str,
+    oauth: &OAuth2Auth,
+) -> Result<
+    BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>,
+    UpstreamError,
+> {
+    let auth_url = AuthUrl::new(authorize_endpoint.to_string())
+        .map_err(|e| UpstreamError::Config(format!("invalid authorize url: {e}")))?;
+    let redirect = RedirectUrl::new(redirect_uri.to_string())
+        .map_err(|e| UpstreamError::Config(format!("invalid redirect uri: {e}")))?;
+    let mut builder = BasicClient::new(ClientId::new(oauth.client_id.clone()))
+        .set_auth_uri(auth_url)
+        .set_token_uri(
+            TokenUrl::new(token_endpoint.to_string())
+                .map_err(|e| UpstreamError::Config(format!("invalid token url: {e}")))?,
+        )
+        .set_redirect_uri(redirect);
+    if let Some(secret) = &oauth.client_secret {
+        builder = builder.set_client_secret(ClientSecret::new(secret.clone()));
+    }
+    Ok(builder)
+}
+
+/// Map an `oauth2` token-endpoint failure onto the safe upstream
+/// vocabulary: `invalid_grant` → AuthRequired (re-auth needed);
+/// everything else collapses to a static Protocol string (no provider
+/// body, code, secret, or URL detail ever reaches the error).
+fn map_token_error<E>(
+    err: &RequestTokenError<E, oauth2::basic::BasicErrorResponse>,
+    what: &str,
+) -> UpstreamError
+where
+    E: std::error::Error + 'static,
+{
+    match err {
+        RequestTokenError::ServerResponse(resp) => {
+            tracing::debug!(what, error = %resp.error(), "oauth: token endpoint refused");
+            if resp.error() == &oauth2::basic::BasicErrorResponseType::InvalidGrant {
+                UpstreamError::AuthRequired("oauth grant invalid or expired".into())
+            } else {
+                UpstreamError::Protocol(format!("oauth {what} failed"))
+            }
+        }
+        RequestTokenError::Request(_) => {
+            tracing::debug!(what, "oauth: token request transport failure");
+            UpstreamError::Protocol(format!("oauth {what} failed"))
+        }
+        _ => UpstreamError::Protocol(format!("oauth {what} failed")),
+    }
 }
 
 /// SEC-A1: validate a discovery-minted endpoint against the same policy
@@ -1083,10 +1171,9 @@ async fn exchange_client_credentials(
     for scope in &oauth.scopes {
         req = req.add_scope(Scope::new(scope.clone()));
     }
-    req.request_async(http).await.map_err(|e| {
-        tracing::debug!(err = %e, "oauth: client-credentials exchange failed");
-        UpstreamError::Protocol(format!("client credentials exchange: {e}"))
-    })
+    req.request_async(http)
+        .await
+        .map_err(|e| map_token_error(&e, "client credentials exchange"))
 }
 
 pub(crate) fn map_auth_error(e: AuthError) -> UpstreamError {
@@ -1143,9 +1230,12 @@ mod prune_tests {
         // at 10 min; white-box seeding is the only way to age an entry).
         {
             let mut map = reg.inner.lock().await;
-            let mk = |mgr: AuthorizationManager, expires, server_id: &str| PendingEntry {
+            let mk = |expires, server_id: &str| PendingEntry {
                 server_id: server_id.to_string(),
-                manager: mgr,
+                pkce_verifier: PkceCodeVerifier::new("v".repeat(43)),
+                oauth: OAuth2Auth::default(),
+                token_endpoint: "http://127.0.0.1:9/token".into(),
+                redirect_uri: "http://127.0.0.1:9/callback".into(),
                 state_hash: sha256_hex("state"),
                 admin_id: "admin-1".into(),
                 authorize_url: "http://x/authorize".into(),
@@ -1153,19 +1243,11 @@ mod prune_tests {
             };
             map.insert(
                 "live".into(),
-                mk(
-                    unreachable_manager().await,
-                    std::time::Instant::now() + Duration::from_secs(60),
-                    "live",
-                ),
+                mk(std::time::Instant::now() + Duration::from_secs(60), "live"),
             );
             map.insert(
                 "stale".into(),
-                mk(
-                    unreachable_manager().await,
-                    std::time::Instant::now() - Duration::from_secs(1),
-                    "stale",
-                ),
+                mk(std::time::Instant::now() - Duration::from_secs(1), "stale"),
             );
         }
         reg.prune_expired().await;
@@ -1183,7 +1265,10 @@ mod prune_tests {
                 "srv".into(),
                 PendingEntry {
                     server_id: "srv".into(),
-                    manager: unreachable_manager().await,
+                    pkce_verifier: PkceCodeVerifier::new("v".repeat(43)),
+                    oauth: OAuth2Auth::default(),
+                    token_endpoint: "http://127.0.0.1:9/token".into(),
+                    redirect_uri: "http://127.0.0.1:9/callback".into(),
                     state_hash: sha256_hex("state"),
                     admin_id: "admin-1".into(),
                     authorize_url: "http://x/authorize".into(),
@@ -1324,14 +1409,5 @@ mod prune_tests {
             matches!(err, UpstreamError::Unavailable(_)),
             "expected Unavailable, got {err:?}"
         );
-    }
-
-    async fn unreachable_manager() -> AuthorizationManager {
-        // Real manager (never exercised: prune/take-expiry paths must
-        // drop expired entries BEFORE touching it). new() only parses
-        // the URL — no network.
-        AuthorizationManager::new("http://127.0.0.1:9/mcp")
-            .await
-            .expect("static loopback url")
     }
 }

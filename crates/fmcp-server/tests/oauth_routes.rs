@@ -437,10 +437,10 @@ async fn callback_with_malformed_params_is_generic_failure() {
         format!("code=&state={flow_state}"),             // empty code
     ] {
         let (status, _body) = callback(&router, &query, Some(&alice_cookie)).await;
-        assert_ne!(
+        assert_eq!(
             status,
-            StatusCode::FOUND,
-            "malformed callback must not complete: {query}"
+            StatusCode::FORBIDDEN,
+            "malformed callback must be the generic 403: {query}"
         );
         assert!(
             state.oauth_flow().pending_for(SERVER_ID).await.is_some(),
@@ -590,10 +590,17 @@ async fn authorize_rejects_non_oauth2_code_records() {
             )
             .await
             .unwrap();
-        assert_ne!(
+        assert_eq!(
             resp.status(),
-            StatusCode::OK,
-            "mode {mode:?} must not enter a code flow"
+            StatusCode::BAD_REQUEST,
+            "mode {mode:?} must be rejected with validation_error, not enter a code flow"
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body["error"]["code"].as_str(),
+            Some("validation_error"),
+            "mode {mode:?} rejection body: {body}"
         );
         assert!(
             state.oauth_flow().pending_for(SERVER_ID).await.is_none(),
@@ -768,4 +775,65 @@ async fn old_per_server_callback_route_is_gone() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+/// Ship#2 B3: the default AppState token backend is the encrypted
+/// store repo — after a paste completion through the default wiring
+/// the token must be readable back from `oauth_credentials`, so a
+/// restart (new state over the same DB) keeps the server authorized.
+#[tokio::test]
+async fn default_wiring_persists_token_in_store() {
+    let base = spawn_mock_oauth().await;
+    let (_dir, router, state) = test_app(&base).await;
+    let alice_cookie = login_cookie(&router, ALICE).await;
+    let url = authorize_via_api(&router, &alice_cookie).await;
+    let flow_state = state_of(&url);
+
+    let pasted = format!("code=mock-code&state={flow_state}");
+    let (status, body) = paste_complete(&router, &alice_cookie, &pasted).await;
+    assert_eq!(status, StatusCode::OK, "complete body: {body}");
+
+    let creds =
+        fmcp_store::OAuthCredentialRepo::new(state.store.pool().clone(), state.crypto.clone())
+            .load(SERVER_ID)
+            .await
+            .unwrap()
+            .expect("token persisted in store backend");
+    assert_eq!(creds.access_token, "tok-1");
+    assert_eq!(creds.refresh_token.as_deref(), Some("refresh-1"));
+}
+
+/// Ship#2 test gap: a junk provider `error` pasted through the route
+/// must collapse to the generic reason (never echo attacker text)
+/// and must not consume the flow.
+#[tokio::test]
+async fn paste_junk_provider_error_collapses_without_consuming() {
+    let base = spawn_mock_oauth().await;
+    let (_dir, router, state) = test_app(&base).await;
+    let alice_cookie = login_cookie(&router, ALICE).await;
+    let url = authorize_via_api(&router, &alice_cookie).await;
+    let flow_state = state_of(&url);
+
+    for evil in [
+        "evil%0ASet-Cookie%3A%20pwned%3D1",
+        "access_denied%20EXTRA",
+        "x".repeat(500).as_str(),
+    ] {
+        let pasted =
+            format!("http://127.0.0.1:9/api/oauth/callback?error={evil}&state={flow_state}");
+        let (status, body) = paste_complete(&router, &alice_cookie, &pasted).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "evil={evil} body: {body}");
+        assert!(
+            body.contains("authorization failed"),
+            "junk error must collapse, got {body}"
+        );
+        assert!(
+            !body.contains("pwned") && !body.contains("EXTRA") && !body.contains(&"x".repeat(40)),
+            "attacker text must never echo, got {body}"
+        );
+        assert!(
+            state.oauth_flow().pending_for(SERVER_ID).await.is_some(),
+            "junk provider-error paste must not consume the flow"
+        );
+    }
 }

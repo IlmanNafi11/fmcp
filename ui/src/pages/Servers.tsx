@@ -439,7 +439,7 @@ export function Servers() {
                     </p>
                     <p className="mt-1 text-sm text-muted">{entry.description}</p>
                     <p className="mt-1 text-xs text-muted">
-                      Verified {entry.verified_at}
+                      {entry.verified_at ? `Verified ${entry.verified_at}` : "Not yet verified"}
                       {entry.configured ? " · already configured" : ""}
                     </p>
                   </div>

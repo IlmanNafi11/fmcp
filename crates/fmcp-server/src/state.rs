@@ -167,7 +167,14 @@ impl AppStateBuilder {
             Some(f) => f,
             None => Arc::new(
                 fmcp_mcp::auth::OAuthFlow::try_with_allowlist(
-                    Arc::new(fmcp_mcp::auth::InMemoryBackend::default()),
+                    // Ship#2 B3: the shipped binary's token backend is
+                    // the encrypted store repo, never the in-memory
+                    // fake — access/refresh tokens must survive a
+                    // restart for the OAuth flow to be usable at all.
+                    Arc::new(fmcp_store::OAuthCredentialRepo::new(
+                        store.pool().clone(),
+                        crypto.clone(),
+                    )),
                     Some(Arc::new(fmcp_store::McpServersRepo::new(
                         store.pool().clone(),
                         crypto.clone(),

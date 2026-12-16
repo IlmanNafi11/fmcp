@@ -544,3 +544,97 @@ describe("ServerForm OAuth section", () => {
     expect((submitted as { oauthClearClient?: boolean } | null)?.oauthClearClient).toBe(true);
   });
 });
+
+// Ship#2 test gap: the pending-/api/me claim lives in Servers.tsx
+// (dialog mounts on authorizeState alone; only the callback block
+// waits for me.data). A leaf-prop test cannot catch a re-added
+// me.data gate — mount the page with /api/me hanging forever.
+describe("Servers authorize while /api/me is pending", () => {
+  test("dialog opens with paste field and no callback block", async () => {
+    const { Servers } = await import("../pages/Servers.tsx");
+    const auth = {
+      auth_mode: "oauth2_code",
+      has_api_key: false,
+      api_key_location: null,
+      api_key_header: null,
+      has_oauth_client_secret: false,
+      oauth_client_id: null,
+      header_names: [],
+    };
+    const needsReauth = {
+      id: "srv-reauth",
+      slug: "reauthy",
+      name: "Reauthy",
+      transport: "streamable_http",
+      url: "https://example.com/mcp",
+      command: null,
+      args: [],
+      env_keys: [],
+      auth_mode: "oauth2_code",
+      auth,
+      enabled: true,
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      verified_at: null,
+      status: { status: "needs_reauth" },
+    };
+    const fetchStub = async (input: unknown, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : "";
+      if (url.startsWith("/api/me")) {
+        // Never resolves: /api/me stays pending for the whole test.
+        return new Promise(() => {});
+      }
+      if (url.startsWith("/api/mcp-servers/srv-reauth/oauth/authorize")) {
+        return {
+          status: 200,
+          ok: true,
+          text: async () =>
+            JSON.stringify({ authorize_url: "https://idp.example.com/authorize?state=s1" }),
+        };
+      }
+      if (url.startsWith("/api/mcp-servers")) {
+        return { status: 200, ok: true, text: async () => JSON.stringify([needsReauth]) };
+      }
+      if (url.startsWith("/api/catalog")) {
+        return { status: 200, ok: true, text: async () => JSON.stringify([]) };
+      }
+      void init;
+      return {
+        status: 404,
+        ok: false,
+        text: async () => JSON.stringify({ error: { code: "not_found", message: "no stub" } }),
+      };
+    };
+    Object.defineProperty(globalThis, "fetch", {
+      value: fetchStub,
+      configurable: true,
+      writable: true,
+    });
+    await render(
+      mounted,
+      <QueryClientProvider client={qc()}>
+        <MemoryRouter initialEntries={["/servers"]}>
+          <Servers />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    expect(await waitFor(() => byTestId("server-actions-srv-reauth") !== null)).toBe(true);
+    // Radix menus open on pointerdown, not click (primitives-smoke pattern).
+    const trigger = byTestId("server-actions-srv-reauth")!;
+    trigger.click();
+    await settle(80);
+    trigger.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, cancelable: true, pointerId: 1, pointerType: "mouse", button: 0 }));
+    await settle(80);
+    expect(await waitFor(() => byTestId("server-authorize") !== null)).toBe(true);
+    const item = byTestId("server-authorize")!;
+    item.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, cancelable: true, pointerId: 1, pointerType: "mouse", button: 0 }));
+    await settle(80);
+    item.dispatchEvent(new window.PointerEvent("pointerup", { bubbles: true, cancelable: true, pointerId: 1, pointerType: "mouse", button: 0 }));
+    item.click();
+    await settle(80);
+    expect(await waitFor(() => byTestId("servers-authorize-dialog-panel") !== null)).toBe(true);
+    expect(byTestId("servers-authorize-paste-url")).not.toBeNull();
+    expect(byTestId("servers-authorize-callback-url")).toBeNull();
+    expect(byTestId("servers-authorize-open")).not.toBeNull();
+  });
+});

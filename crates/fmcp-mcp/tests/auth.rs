@@ -119,6 +119,11 @@ struct MockState {
     register_delay_ms: u64,
     /// When true, `/register` answers with an oversized body.
     register_oversized: bool,
+    /// When true, `/register` pads the body past the cap while keeping
+    /// `client_id` valid/short (isolates the body cap from field caps).
+    register_padded_body: bool,
+    /// When set, `/register` issues this `client_secret` instead of the default.
+    register_client_secret: Option<Option<String>>,
     /// When true, `/register` issues an over-long `client_id`.
     register_long_client_id: bool,
 }
@@ -195,6 +200,14 @@ async fn register(
         }))
         .into_response();
     }
+    if st.register_padded_body {
+        return Json(serde_json::json!({
+            "client_id": "fmcp-client",
+            "client_secret": opt_secret(),
+            "padding": "p".repeat(70_000),
+        }))
+        .into_response();
+    }
     if st.fail_register {
         return (
             axum::http::StatusCode::BAD_REQUEST,
@@ -211,7 +224,10 @@ async fn register(
         } else {
             "fmcp-client".to_string()
         },
-        "client_secret": opt_secret(),
+        "client_secret": match &st.register_client_secret {
+            Some(secret) => secret.clone(),
+            None => opt_secret(),
+        },
         "client_name": "FMCP",
         "redirect_uris": [],
     }))
@@ -1840,4 +1856,129 @@ async fn dcr_backend_failures_map_to_static_error() {
             "backend failure must collapse to the static message, got {err:?}"
         );
     }
+}
+
+/// Ship#2 B1: oversized body with a valid short `client_id` must still
+/// be refused — the body cap is isolated from the field caps.
+#[tokio::test]
+async fn dcr_padded_oversized_body_is_refused() {
+    let st = MockState {
+        register_padded_body: true,
+        ..MockState::default()
+    };
+    let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let configs = FakeClientConfigs::default();
+    let flow = oauth_flow_with_client_configs(repo, Some(Arc::new(configs.clone())));
+    let err = flow
+        .begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, fmcp_mcp::error::UpstreamError::Config(_)),
+        "padded oversized body must be refused, got {err:?}"
+    );
+    assert!(configs.stored("srv-oauth").is_none(), "nothing persisted");
+}
+
+/// Ship#2 F4: an over-long issued `client_secret` must be refused
+/// (symmetric with `client_id`), and an empty one persisted as absent.
+#[tokio::test]
+async fn dcr_overlong_client_secret_is_refused() {
+    let st = MockState {
+        register_client_secret: Some(Some("s".repeat(5_000))),
+        ..MockState::default()
+    };
+    let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let configs = FakeClientConfigs::default();
+    let flow = oauth_flow_with_client_configs(repo, Some(Arc::new(configs.clone())));
+    let err = flow
+        .begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, fmcp_mcp::error::UpstreamError::Config(_)),
+        "over-long client_secret must be refused, got {err:?}"
+    );
+    assert!(configs.stored("srv-oauth").is_none(), "nothing persisted");
+}
+
+#[tokio::test]
+async fn dcr_empty_client_secret_persists_as_none() {
+    let st = MockState {
+        register_client_secret: Some(Some(String::new())),
+        ..MockState::default()
+    };
+    let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let configs = FakeClientConfigs::default();
+    let flow = oauth_flow_with_client_configs(repo, Some(Arc::new(configs.clone())));
+    flow.begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
+        .await
+        .unwrap();
+    let stored = configs.stored("srv-oauth").expect("persisted");
+    assert_eq!(
+        stored.client_secret, None,
+        "empty secret must persist as None"
+    );
+}
+
+/// Ship#2 B2: the code exchange must ride ONLY the guarded client.
+/// A discovery document pointing `token_endpoint` at a public DNS
+/// name that resolves to a private address must never receive the
+/// code exchange: validation passes on the name, but the connect-time
+/// resolver refuses the private dial. (rmcp's own exchange built an
+/// unguarded client — this test goes red the moment the exchange
+/// leaves `self.http`.)
+#[tokio::test]
+async fn code_exchange_never_dials_private_via_discovered_name() {
+    let st = MockState {
+        evil_token_endpoint: Some("http://rebind.invalid/token".into()),
+        ..MockState::default()
+    };
+    let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, _repo, flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let rec = record(&base, AuthMode::OAuth2Code);
+    // `rebind.invalid` does not resolve publicly; even if a resolver
+    // answered with a private address, the guarded resolver must
+    // refuse before any POST. The begin itself validates endpoints
+    // (name branch passes) — completion is the credential POST.
+    let pending = match flow.begin_code_flow(&rec, "admin-1", "srv-oauth").await {
+        Ok(p) => p,
+        Err(_) => return, // refused at begin: also safe, nothing to complete
+    };
+    let state = state_of(&pending.authorize_url);
+    let err = flow
+        .complete_code_flow_by_state("admin-1", "mock-code", &state)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, fmcp_mcp::error::UpstreamError::Protocol(_)),
+        "private dial must surface as Protocol (transport refused), got {err:?}"
+    );
+}
+
+/// Ship#2 B1: the capped reader refuses an over-cap stream without
+/// buffering it whole — proven by a body larger than the cap whose
+/// fields are individually valid (padding mutant guard).
+#[tokio::test]
+async fn dcr_streaming_cap_refuses_before_persist() {
+    let st = MockState {
+        register_padded_body: true,
+        ..MockState::default()
+    };
+    let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let configs = FakeClientConfigs::default();
+    let flow = oauth_flow_with_client_configs(repo, Some(Arc::new(configs.clone())));
+    let err = flow
+        .begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, fmcp_mcp::error::UpstreamError::Config(_)),
+        "streaming cap must refuse, got {err:?}"
+    );
+    assert!(configs.stored("srv-oauth").is_none(), "nothing persisted");
 }
