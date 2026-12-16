@@ -708,6 +708,70 @@ async fn production_dcr_begin_complete_persists_issued_client() {
     assert_eq!(oauth.client_secret.as_deref(), Some("cs-secret"));
 }
 
+/// Ship#7 recommended fix: integrated DCR-vs-manual race through the
+/// production route. An admin saves a manual client (the settings PUT
+/// path) while the authorize-time client resolution runs; the client
+/// that wins persistence must also be the one in the minted authorize
+/// URL (manual always wins, DCR never overwrites it).
+#[tokio::test]
+async fn manual_settings_save_wins_over_dcr_issued_client() {
+    let base = spawn_mock_oauth().await;
+    let (_dir, router, state) = test_app(&base).await;
+    let alice_cookie = login_cookie(&router, ALICE).await;
+
+    // Blank-client record: authorize runs DCR against the mock IdP.
+    let repo = state.mcp_servers_repo();
+    repo.delete(SERVER_ID).await.unwrap();
+    repo.insert(&dcr_record(&base)).await.unwrap();
+
+    // Save a manual client through the production settings PUT path.
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/mcp-servers/{SERVER_ID}"))
+                .method("PUT")
+                .header("Cookie", &alice_cookie)
+                .header("host", "127.0.0.1")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "auth_mode": "oauth2_code",
+                        "auth": { "oauth2": {
+                            "client_id": "manual-settings-client",
+                            "client_secret": "manual-settings-secret",
+                            "scopes": ["read"]
+                        }}
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "manual save must succeed");
+
+    // Authorize resolves the stored manual client; DCR must not
+    // re-register (the mock would re-issue client_id=fmcp-client).
+    let url = authorize_via_api(&router, &alice_cookie).await;
+    assert!(
+        url.contains("client_id=manual-settings-client"),
+        "manual client must win and be used in the authorize URL: {url}"
+    );
+    assert!(
+        !url.contains("client_id=fmcp-client"),
+        "DCR must not overwrite the manually saved client: {url}"
+    );
+
+    let stored = repo.get(SERVER_ID).await.unwrap().expect("record");
+    let oauth = stored.auth_config.oauth2.expect("oauth2 block");
+    assert_eq!(oauth.client_id, "manual-settings-client");
+    assert_eq!(
+        oauth.client_secret.as_deref(),
+        Some("manual-settings-secret")
+    );
+}
+
 /// OAuth completion persists its token before reporting a safe apply failure.
 #[tokio::test]
 async fn paste_complete_apply_failure_keeps_saved_token_and_returns_safe_500() {
