@@ -1,4 +1,4 @@
-//! Built-in MCP catalog (T13): six pre-seeded upstream templates.
+//! Built-in MCP catalog (T13): eight pre-seeded upstream templates.
 //!
 //! [`CATALOG`] is the static source of truth; [`CatalogSeeder::seed_catalog`]
 //! inserts every entry that is **absent** from `mcp_servers` (by slug) as a
@@ -43,7 +43,10 @@ pub struct ApiKeyTemplate {
 }
 
 /// Probe-verified 2026-12-09: canva/notion/github 401, exa 406, context7 400 —
-/// all endpoints live.
+/// all endpoints live. Linear/Trello probe-verified 2026-12-16: Linear
+/// `/.well-known/oauth-authorization-server` 200 (with `registration_endpoint`)
+/// and `/mcp` 401; Trello `/.well-known/...` 503 (`no_healthy_upstream`, does
+/// not block inclusion) and `/v1` 401 — both endpoints live.
 pub const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         slug: "canva",
@@ -131,6 +134,32 @@ pub const CATALOG: &[CatalogEntry] = &[
         }),
         doc_url: "https://github.com/github/github-mcp-server",
         verified_at: "2026-12-09T00:00:00Z",
+    },
+    CatalogEntry {
+        slug: "linear",
+        name: "Linear",
+        description: "Issue tracking: search, create, and update Linear issues.",
+        transport: Transport::StreamableHttp,
+        url: Some("https://mcp.linear.app/mcp"),
+        command: None,
+        args: &[],
+        auth_mode: AuthMode::OAuth2Code,
+        api_key: None,
+        doc_url: "https://linear.app/docs/mcp",
+        verified_at: "2026-12-16T00:00:00Z",
+    },
+    CatalogEntry {
+        slug: "trello",
+        name: "Trello",
+        description: "Project boards: manage Trello boards, lists, and cards.",
+        transport: Transport::StreamableHttp,
+        url: Some("https://mcp.trello.com/v1"),
+        command: None,
+        args: &[],
+        auth_mode: AuthMode::OAuth2Code,
+        api_key: None,
+        doc_url: "https://support.atlassian.com/trello/docs/connect-trello-to-ai-assistants-with-trello-mcp/",
+        verified_at: "2026-12-16T00:00:00Z",
     },
 ];
 
@@ -231,7 +260,7 @@ mod tests {
             .fetch_one(seeder.pool())
             .await
             .unwrap();
-        assert_eq!(count, 6, "6 entries after double seed, not 12");
+        assert_eq!(count, 8, "8 entries after double seed, not 16");
     }
 
     #[tokio::test]
@@ -264,7 +293,7 @@ mod tests {
         .fetch_one(seeder.pool())
         .await
         .unwrap();
-        assert_eq!(n, 6);
+        assert_eq!(n, 8);
         assert_eq!(missing, 0, "every entry carries verified_at");
     }
 
@@ -290,7 +319,7 @@ mod tests {
                     assert_eq!(rec.auth_mode, AuthMode::None);
                     assert_eq!(rec.url, None);
                 }
-                "canva" | "notion" => {
+                "canva" | "notion" | "linear" | "trello" => {
                     assert_eq!(rec.transport, Transport::StreamableHttp);
                     assert_eq!(rec.auth_mode, AuthMode::OAuth2Code);
                     assert!(rec.url.as_deref().unwrap().starts_with("https://"));
@@ -307,12 +336,37 @@ mod tests {
                 other => panic!("unexpected catalog entry {other}"),
             }
         }
-        // Static catalog data: 6 entries, all fields present.
-        assert_eq!(CATALOG.len(), 6);
+        // Static catalog data: 8 entries, all fields present.
+        assert_eq!(CATALOG.len(), 8);
         for e in CATALOG {
             assert!(!e.description.is_empty(), "{} has description", e.slug);
             assert!(e.doc_url.starts_with("https://"), "{} has doc_url", e.slug);
         }
+    }
+
+    #[tokio::test]
+    async fn linear_and_trello_are_oauth2_code_with_expected_urls() {
+        let (_d, seeder) = open_seeder().await;
+        seeder.seed_catalog().await.unwrap();
+        let record = registry(&seeder);
+        for (slug, url) in [
+            ("linear", "https://mcp.linear.app/mcp"),
+            ("trello", "https://mcp.trello.com/v1"),
+        ] {
+            let rec = record.get_by_slug(slug).await.unwrap().unwrap();
+            assert_eq!(rec.url.as_deref(), Some(url), "{slug} url");
+            assert_eq!(rec.auth_mode, AuthMode::OAuth2Code, "{slug} auth");
+            assert_eq!(rec.transport, Transport::StreamableHttp, "{slug} transport");
+            assert!(!rec.enabled, "{slug} seeded disabled");
+            assert!(
+                rec.auth_config.oauth2.is_none(),
+                "{slug} carries no OAuth client template (DCR-eligible)"
+            );
+        }
+        assert!(
+            !CATALOG.iter().any(|e| e.slug == "figma"),
+            "figma is intentionally skipped"
+        );
     }
 
     #[tokio::test]

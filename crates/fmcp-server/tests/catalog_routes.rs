@@ -126,14 +126,16 @@ async fn catalog_entry(router: &axum::Router, cookie: &str, slug: &str) -> Value
 }
 
 #[tokio::test]
-async fn boot_seeds_six_disabled_entries() {
+async fn boot_seeds_eight_disabled_entries() {
     let (_dir, router) = test_state().await;
     let cookie = login(&router).await;
     let (status, body) = req_json(&router, &cookie, "GET", "/api/catalog", None).await;
     assert_eq!(status, StatusCode::OK);
     let entries = body.as_array().expect("catalog is a JSON array");
-    assert_eq!(entries.len(), 6, "exactly six built-in entries: {body}");
-    for slug in ["canva", "notion", "context7", "exa", "shadcn", "github"] {
+    assert_eq!(entries.len(), 8, "exactly eight built-in entries: {body}");
+    for slug in [
+        "canva", "notion", "context7", "exa", "shadcn", "github", "linear", "trello",
+    ] {
         let e = entries
             .iter()
             .find(|e| e["slug"] == slug)
