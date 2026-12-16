@@ -487,6 +487,13 @@ impl OAuthFlow {
         &self.allow_cidrs
     }
 
+    /// Whether a [`ClientConfigBackend`] is wired (automatic DCR can
+    /// persist its issued client). Test/wiring introspection, mirroring
+    /// [`Self::allow_cidrs`].
+    pub fn has_client_config_backend(&self) -> bool {
+        self.client_configs.is_some()
+    }
+
     fn callback_url(&self) -> Result<String, UpstreamError> {
         let base = self
             .public_base_url

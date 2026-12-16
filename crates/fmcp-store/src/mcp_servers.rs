@@ -8,9 +8,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use fmcp_core::crypto::Crypto;
 use fmcp_core::error::FmcpError;
-use fmcp_mcp::types::{ApiKeyLocation, AuthConfig, AuthMode, McpServerRecord, is_valid_slug};
+use fmcp_mcp::types::{
+    ApiKeyLocation, AuthConfig, AuthMode, McpServerRecord, OAuth2Auth, is_valid_slug,
+};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
@@ -421,6 +424,40 @@ impl McpServersRepo {
     }
 }
 
+/// Static mapping for every store failure crossing the trait boundary:
+/// internal detail (SQL, storage paths) must never reach the OAuth layer.
+fn client_config_unavailable() -> fmcp_mcp::error::UpstreamError {
+    fmcp_mcp::error::UpstreamError::Config("oauth client config store unavailable".into())
+}
+
+#[async_trait]
+impl fmcp_mcp::auth::ClientConfigBackend for McpServersRepo {
+    async fn load_oauth2(
+        &self,
+        server_id: &str,
+    ) -> Result<Option<OAuth2Auth>, fmcp_mcp::error::UpstreamError> {
+        let rec = McpServersRepo::get(self, server_id)
+            .await
+            .map_err(|_| client_config_unavailable())?;
+        Ok(rec.and_then(|r| r.auth_config.oauth2))
+    }
+
+    async fn save_oauth2(
+        &self,
+        server_id: &str,
+        oauth: &OAuth2Auth,
+    ) -> Result<(), fmcp_mcp::error::UpstreamError> {
+        let mut rec = McpServersRepo::get(self, server_id)
+            .await
+            .map_err(|_| client_config_unavailable())?
+            .ok_or_else(client_config_unavailable)?;
+        rec.auth_config.oauth2 = Some(oauth.clone());
+        McpServersRepo::update(self, &rec)
+            .await
+            .map_err(|_| client_config_unavailable())
+    }
+}
+
 impl fmcp_mcp::manager::ServerRepo for McpServersRepo {
     async fn get(&self, id: &str) -> Result<Option<McpServerRecord>, FmcpError> {
         McpServersRepo::get(self, id).await
@@ -445,6 +482,8 @@ impl fmcp_mcp::manager::ServerRepo for McpServersRepo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fmcp_mcp::auth::ClientConfigBackend as _;
+    use fmcp_mcp::error::UpstreamError;
     use fmcp_mcp::types::{ApiKeyAuth, OAuth2Auth, Transport};
 
     fn test_crypto() -> Arc<Crypto> {
@@ -604,6 +643,76 @@ mod tests {
         assert!(
             env_enc.starts_with("v2:"),
             "expected v2 (AAD-bound) token, got {env_enc}"
+        );
+    }
+
+    #[tokio::test]
+    async fn client_config_backend_roundtrip_persists_encrypted() {
+        let (_d, repo) = open_repo().await;
+        let mut rec = sample_record("id-1", "echo");
+        rec.auth_mode = AuthMode::OAuth2Code;
+        rec.auth_config.oauth2 = Some(OAuth2Auth {
+            client_id: String::new(),
+            client_secret: None,
+            scopes: vec![],
+            authorize_url: None,
+            token_url: None,
+        });
+        repo.insert(&rec).await.unwrap();
+
+        let issued = OAuth2Auth {
+            client_id: "fmcp-issued-client".into(),
+            client_secret: Some("dcr-issued-secret-zzz".into()),
+            scopes: vec!["read".into()],
+            authorize_url: None,
+            token_url: None,
+        };
+        repo.save_oauth2("id-1", &issued).await.unwrap();
+
+        assert_eq!(
+            repo.load_oauth2("id-1").await.unwrap(),
+            Some(issued.clone()),
+            "DCR-issued client must round-trip through the trait"
+        );
+
+        // Every other field of the record is preserved verbatim.
+        let mut expected = rec.clone();
+        expected.auth_config.oauth2 = Some(issued.clone());
+        assert_eq!(repo.get("id-1").await.unwrap().as_ref(), Some(&expected));
+
+        // The raw sealed column must not contain the issued secret.
+        let auth_enc: String =
+            sqlx::query_scalar("SELECT auth_config_enc FROM mcp_servers WHERE id = 'id-1'")
+                .fetch_one(repo.pool())
+                .await
+                .unwrap();
+        assert!(
+            !auth_enc.contains("dcr-issued-secret-zzz"),
+            "auth_config_enc leaked the DCR-issued secret"
+        );
+
+        // Redacted summaries expose only the client_id, never the secret.
+        let summary = McpServersRepo::redacted(&expected);
+        let json = serde_json::to_string(&summary).unwrap();
+        assert!(!json.contains("dcr-issued-secret-zzz"));
+        assert!(summary.auth.has_oauth_client_secret);
+        assert_eq!(
+            summary.auth.oauth_client_id.as_deref(),
+            Some("fmcp-issued-client")
+        );
+    }
+
+    #[tokio::test]
+    async fn client_config_backend_missing_record_is_static_error() {
+        let (_d, repo) = open_repo().await;
+        assert!(repo.load_oauth2("nope").await.unwrap().is_none());
+        let err = repo
+            .save_oauth2("nope", &OAuth2Auth::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, UpstreamError::Config(msg) if msg == "oauth client config store unavailable"),
+            "store errors must collapse to the static safe message, got {err:?}"
         );
     }
 

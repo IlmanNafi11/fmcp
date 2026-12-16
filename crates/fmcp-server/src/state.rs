@@ -168,7 +168,10 @@ impl AppStateBuilder {
             None => Arc::new(
                 fmcp_mcp::auth::OAuthFlow::try_with_allowlist(
                     Arc::new(fmcp_mcp::auth::InMemoryBackend::default()),
-                    None,
+                    Some(Arc::new(fmcp_store::McpServersRepo::new(
+                        store.pool().clone(),
+                        crypto.clone(),
+                    ))),
                     fmcp_mcp::auth::PendingAuthRegistry::new(),
                     cfg.public_base_url.clone(),
                     cfg.upstream_allow_cidrs.clone(),
@@ -410,5 +413,45 @@ mod tests {
             Duration::from_secs(99),
             "injected manager must carry the Config runtime"
         );
+    }
+    #[tokio::test]
+    async fn default_oauth_flow_wires_store_client_config_backend() {
+        // The shipped binary (`serve` goes through this builder default)
+        // must persist DCR-issued clients via McpServersRepo; a `None`
+        // backend would make every automatic registration fail.
+        let dir = tempfile::tempdir().unwrap();
+        let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());
+        let store = store(&dir).await;
+        let state = AppStateBuilder::new()
+            .store(store)
+            .crypto(crypto)
+            .config(Arc::new(Config::from_parts(None, &[]).unwrap()))
+            .build()
+            .unwrap();
+        assert!(
+            state.oauth_flow().has_client_config_backend(),
+            "default OAuthFlow must carry the store client-config backend"
+        );
+    }
+
+    #[tokio::test]
+    async fn injected_oauth_flow_without_client_backend_reports_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());
+        let store = store(&dir).await;
+        let injected = Arc::new(fmcp_mcp::fixture::test_support::oauth_flow_with_allowlist(
+            Arc::new(fmcp_mcp::auth::InMemoryBackend::default()),
+            fmcp_mcp::auth::PendingAuthRegistry::new(),
+            None,
+            Vec::new(),
+        ));
+        let state = AppStateBuilder::new()
+            .store(store)
+            .crypto(crypto)
+            .config(Arc::new(Config::from_parts(None, &[]).unwrap()))
+            .oauth_flow(injected)
+            .build()
+            .unwrap();
+        assert!(!state.oauth_flow().has_client_config_backend());
     }
 }
