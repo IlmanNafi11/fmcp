@@ -263,14 +263,18 @@ pub async fn oauth_callback(
     let caller = resolve_admin_from_cookie(&state, &headers)
         .await
         .ok_or_else(forbidden)?;
-    if !state.oauth_throttle.begin_attempt(&caller.id) {
-        return Err(forbidden());
-    }
     let params = parse_callback_params(&raw_query.unwrap_or_default());
     let (Some(code), Some(flow_state)) = (params.code, params.state) else {
-        state.oauth_throttle.finish_attempt(&caller.id, true);
         return Err(forbidden());
     };
+    if !state
+        .oauth_flow()
+        .has_state_for_admin(&flow_state, &caller.id)
+        .await
+        || !state.oauth_throttle.begin_attempt(&caller.id)
+    {
+        return Err(forbidden());
+    }
     if let Err(e) = complete_and_apply(&state, &caller.id, &code, &flow_state).await {
         state.oauth_throttle.finish_attempt(&caller.id, true);
         tracing::warn!(status = %e.status, error = %e, "oauth: callback completion failed");

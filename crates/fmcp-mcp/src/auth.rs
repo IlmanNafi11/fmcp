@@ -351,6 +351,21 @@ impl PendingAuthRegistry {
         );
     }
 
+    /// Check whether a live pending flow belongs to this initiator and
+    /// matches the supplied state without consuming it.
+    async fn has_state_for_admin(&self, incoming_state: &str, expected_admin: &str) -> bool {
+        if incoming_state.is_empty() || expected_admin.is_empty() {
+            return false;
+        }
+        let incoming_hash = sha256_hex(incoming_state);
+        let mut map = self.inner.lock().await;
+        let now = std::time::Instant::now();
+        map.retain(|_, entry| entry.expires > now);
+        map.values().any(|entry| {
+            ct_eq(&incoming_hash, &entry.state_hash) && entry.admin_id == expected_admin
+        })
+    }
+
     /// Atomically take the pending entry only when the entry's
     /// initiator is `expected_admin`, the entry is unexpired, and the
     /// incoming state's hash matches. Combining the authorization
@@ -1028,6 +1043,12 @@ impl OAuthFlow {
     pub async fn has_pending(&self, server_id: &str) -> bool {
         self.pending.has_pending(server_id).await
     }
+    /// Check whether a callback state matches a live flow owned by this admin.
+    /// This does not consume the flow; completion remains the atomic authority.
+    pub async fn has_state_for_admin(&self, state: &str, admin_id: &str) -> bool {
+        self.pending.has_state_for_admin(state, admin_id).await
+    }
+
     /// Returns the admin identity bound to a pending authorization flow.
     #[cfg(feature = "test-fixtures")]
     pub async fn pending_admin_id(&self, server_id: &str) -> Option<String> {

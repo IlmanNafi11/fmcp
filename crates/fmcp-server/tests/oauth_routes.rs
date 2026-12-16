@@ -358,13 +358,28 @@ async fn callback_by_wrong_admin_is_403_and_initiator_can_complete() {
     assert!(state.oauth_flow().has_pending(SERVER_ID).await);
 
     // Alice (the initiator) completes → 302 to the UI, flow consumed.
-    let (status, _) = callback(
-        &router,
-        &format!("code=mock-code&state={flow_state}"),
-        Some(&alice_cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FOUND);
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/oauth/callback?code=mock-code&state={flow_state}"
+                ))
+                .header("Cookie", &alice_cookie)
+                .header("host", "127.0.0.1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(
+        response
+            .headers()
+            .get("location")
+            .and_then(|value| value.to_str().ok()),
+        Some("/workspace/servers?reauth=ok")
+    );
     assert!(!state.oauth_flow().has_pending(SERVER_ID).await);
 }
 
@@ -644,6 +659,7 @@ async fn paste_complete_disabled_server_consumes_without_reconnect() {
     let pasted = format!("http://127.0.0.1:9/api/oauth/callback?code=mock-code&state={flow_state}");
     let (status, body) = paste_complete(&router, &alice_cookie, &pasted).await;
     assert_eq!(status, StatusCode::OK, "disabled completion body: {body}");
+    assert_eq!(body, r#"{"status":"complete"}"#);
     assert!(!state.oauth_flow().has_pending(SERVER_ID).await);
 }
 
@@ -917,46 +933,36 @@ async fn paste_junk_provider_error_collapses_without_consuming() {
 
 // --- Ship#3 L3: per-admin completion throttle -----------------------------
 
-/// After `MAX_OAUTH_ATTEMPTS` (10) failed callback attempts the
-/// throttle refuses even a *valid* completion with the generic 403
-/// — and the flow stays pending (never burned by the limiter).
+/// Invalid callback states are rejected before reserving an expensive
+/// token-exchange attempt, so cross-site requests cannot exhaust the
+/// initiator's budget for a legitimate callback.
 #[tokio::test]
-async fn callback_throttle_blocks_valid_completion_after_budget() {
+async fn callback_invalid_states_do_not_exhaust_valid_flow_budget() {
     let base = spawn_mock_oauth().await;
     let (_dir, router, state) = test_app(&base).await;
     let alice_cookie = login_cookie(&router, ALICE).await;
     let url = authorize_via_api(&router, &alice_cookie).await;
     let flow_state = state_of(&url);
 
-    // Exhaust the budget with wrong-state attempts (each records a
-    // failure; pending survives every one).
     for _ in 0..10 {
         let (status, _) = callback(
             &router,
-            "code=mock-code&state=wrong-state",
+            "code=mock-code&state=attacker-state",
             Some(&alice_cookie),
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
     }
-    assert!(state.oauth_flow().has_pending(SERVER_ID).await);
 
-    // Budget exhausted: even the correct state gets the generic 403.
+    assert!(state.oauth_flow().has_pending(SERVER_ID).await);
     let (status, body) = callback(
         &router,
         &format!("code=mock-code&state={flow_state}"),
         Some(&alice_cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "throttled body: {body}");
-    assert!(
-        body.contains("Forbidden"),
-        "generic body expected, got {body}"
-    );
-    assert!(
-        state.oauth_flow().has_pending(SERVER_ID).await,
-        "throttle must not burn the pending flow"
-    );
+    assert_eq!(status, StatusCode::FOUND, "valid callback body: {body}");
+    assert!(!state.oauth_flow().has_pending(SERVER_ID).await);
 }
 
 /// The paste endpoint shares the budget: once throttled, a valid
@@ -1002,16 +1008,17 @@ async fn callback_and_paste_share_throttle_budget() {
     let url = authorize_via_api(&router, &alice_cookie).await;
     let flow_state = state_of(&url);
 
-    for _ in 0..5 {
-        let (status, _) = callback(&router, "code=x&state=wrong", Some(&alice_cookie)).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-    }
-    for _ in 0..5 {
+    for _ in 0..10 {
         let (status, _) = paste_complete(&router, &alice_cookie, "code=x&state=wrong").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
     assert!(state.oauth_flow().has_pending(SERVER_ID).await);
-    let valid = format!("code=mock-code&state={flow_state}");
-    let (status, _) = paste_complete(&router, &alice_cookie, &valid).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "shared budget exhausted");
+    let (status, body) = callback(
+        &router,
+        &format!("code=mock-code&state={flow_state}"),
+        Some(&alice_cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "shared budget body: {body}");
+    assert!(state.oauth_flow().has_pending(SERVER_ID).await);
 }
