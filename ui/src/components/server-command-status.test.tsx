@@ -83,6 +83,14 @@ function stubFetch(serversBody: unknown, probeCalls: ProbeCall[]): void {
           }),
       };
     }
+    if (url.startsWith("/api/me")) {
+      return {
+        status: 200,
+        ok: true,
+        text: async () =>
+          JSON.stringify({ email: "a@b.c", public_base_url: "https://pub.example.com" }),
+      };
+    }
     if (url.startsWith("/api/mcp-servers")) {
       return { status: 200, ok: true, text: async () => JSON.stringify(serversBody) };
     }
@@ -453,5 +461,86 @@ describe("ServerForm probe freshness", () => {
     option!.click();
     await settle(80);
     expect(byTestId("server-form-command-status")).toBeNull();
+  });
+});
+
+// /ship test gap M3: the ServerForm OAuth section (global callback URL
+// from `/api/me` + copy, explicit Clear OAuth client) had no component
+// test — only the pure helpers were pinned.
+describe("ServerForm OAuth section", () => {
+  test("oauth2_code shows the global callback URL and copies it", async () => {
+    const { ServerForm, blankForm } = await import("../pages/views/ServerForm.tsx");
+    const calls: ProbeCall[] = [];
+    stubFetch([], calls);
+    const written: string[] = [];
+    Object.defineProperty(navigator, "clipboard", {
+      value: {
+        writeText: async (text: string) => {
+          written.push(text);
+        },
+      },
+      configurable: true,
+      writable: true,
+    });
+    await render(
+      mounted,
+      <QueryClientProvider client={qc()}>
+        <ServerForm
+          initial={blankForm({ transport: "streamable_http", url: "https://example.com/mcp", authMode: "oauth2_code" })}
+          submitLabel="Create server"
+          pending={false}
+          onSubmit={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+    expect(
+      await waitFor(() => byTestId("server-form-oauth-callback-url") !== null),
+    ).toBe(true);
+    expect(byTestId("server-form-oauth-callback-url")?.textContent).toContain(
+      "https://pub.example.com/api/oauth/callback",
+    );
+    byTestId("server-form-oauth-copy-callback")!.click();
+    await settle(60);
+    expect(written).toEqual(["https://pub.example.com/api/oauth/callback"]);
+    // Create mode: no stored client, so no Clear action.
+    expect(byTestId("server-form-oauth-clear")).toBeNull();
+  });
+
+  test("edit with a stored client offers Clear and arms the clear flag", async () => {
+    const { ServerForm, blankForm } = await import("../pages/views/ServerForm.tsx");
+    const calls: ProbeCall[] = [];
+    stubFetch([], calls);
+    let submitted: unknown = null;
+    await render(
+      mounted,
+      <MemoryRouter>
+        <QueryClientProvider client={qc()}>
+          <ServerForm
+            initial={blankForm({ transport: "streamable_http", url: "https://example.com/mcp", authMode: "oauth2_code" })}
+            existing={{ hasApiKey: false, hasOauthSecret: true, hasOauthClientId: true, envKeys: [], headerNames: [] }}
+            submitLabel="Save changes"
+            pending={false}
+            onSubmit={(form) => {
+              submitted = form;
+            }}
+          />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    await settle(60);
+    const clear = byTestId("server-form-oauth-clear") as HTMLButtonElement;
+    expect(clear).not.toBeNull();
+    clear.click();
+    await settle(60);
+    expect(document.body.textContent).toContain("will be cleared on save");
+    // Submit through the form so the armed flag reaches onSubmit.
+    // (happy-dom button clicks do not fire form submit; dispatch it.)
+    const formEl = document.querySelector("form");
+    expect(formEl).not.toBeNull();
+    await act(async () => {
+      formEl!.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await settle(60);
+    expect((submitted as { oauthClearClient?: boolean } | null)?.oauthClearClient).toBe(true);
   });
 });

@@ -35,7 +35,12 @@ export function AuthorizeDialog({
   serverName: string;
   authorizeUrl?: string;
   authorizeError?: string;
-  callbackUrl: string;
+  /**
+   * Global callback URL, when `/api/me` has loaded. Absent while the
+   * me query is pending/failed: the dialog still renders (paste works
+   * without it) and only the callback block is suppressed.
+   */
+  callbackUrl?: string;
   onClose: () => void;
   onComplete: () => void;
   onOpenSettings?: () => void;
@@ -46,6 +51,7 @@ export function AuthorizeDialog({
   const [copied, setCopied] = useState(false);
 
   async function copyCallback(): Promise<void> {
+    if (!callbackUrl) return;
     try {
       await navigator.clipboard.writeText(callbackUrl);
       setCopied(true);
@@ -102,9 +108,13 @@ export function AuthorizeDialog({
               <Label className="block">
                 Paste the redirect URL
                 <div className="mt-1">
+                  {/* type="text", not "url": the server also accepts a
+                      bare query string, which native URL validation
+                      would reject before submit ever fires. */}
                   <Input
                     data-testid="servers-authorize-paste-url"
-                    type="url"
+                    type="text"
+                    inputMode="url"
                     placeholder="https://…/api/oauth/callback?code=…&state=…"
                     value={pastedUrl}
                     onChange={(e) => setPastedUrl(e.target.value)}
@@ -128,6 +138,7 @@ export function AuthorizeDialog({
           </>
         )}
 
+        {callbackUrl && (
         <div className="space-y-1">
           <p className="text-xs font-medium text-muted">Callback URL (register with the provider if manual setup is needed)</p>
           <div className="flex items-center gap-2">
@@ -148,6 +159,7 @@ export function AuthorizeDialog({
             </Button>
           </div>
         </div>
+        )}
 
         <div className="flex gap-2">
           {authorizeError && onOpenSettings && (

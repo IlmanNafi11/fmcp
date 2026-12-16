@@ -427,7 +427,7 @@ impl McpServersRepo {
 /// Static mapping for every store failure crossing the trait boundary:
 /// internal detail (SQL, storage paths) must never reach the OAuth layer.
 fn client_config_unavailable() -> fmcp_mcp::error::UpstreamError {
-    fmcp_mcp::error::UpstreamError::Config("oauth client config store unavailable".into())
+    fmcp_mcp::error::UpstreamError::Config(fmcp_mcp::auth::CLIENT_CONFIG_UNAVAILABLE.into())
 }
 
 #[async_trait]
@@ -451,7 +451,23 @@ impl fmcp_mcp::auth::ClientConfigBackend for McpServersRepo {
             .await
             .map_err(|_| client_config_unavailable())?
             .ok_or_else(client_config_unavailable)?;
-        rec.auth_config.oauth2 = Some(oauth.clone());
+        // Merge, never wholesale-replace: a DCR-issued block carries no
+        // endpoint pins and (usually) no scopes; dropping the operator's
+        // existing pins/scopes here would destroy configuration the
+        // admin deliberately set. Non-empty issued values win.
+        let mut merged = oauth.clone();
+        if let Some(existing) = rec.auth_config.oauth2.as_ref() {
+            if merged.authorize_url.is_none() {
+                merged.authorize_url = existing.authorize_url.clone();
+            }
+            if merged.token_url.is_none() {
+                merged.token_url = existing.token_url.clone();
+            }
+            if merged.scopes.is_empty() {
+                merged.scopes = existing.scopes.clone();
+            }
+        }
+        rec.auth_config.oauth2 = Some(merged);
         McpServersRepo::update(self, &rec)
             .await
             .map_err(|_| client_config_unavailable())
@@ -699,6 +715,55 @@ mod tests {
         assert_eq!(
             summary.auth.oauth_client_id.as_deref(),
             Some("fmcp-issued-client")
+        );
+    }
+
+    /// /ship blocker: `save_oauth2` must merge, not wholesale-replace —
+    /// a DCR-issued block (pins always `None`) must not destroy operator
+    /// endpoint pins/scopes already on the record.
+    #[tokio::test]
+    async fn save_oauth2_preserves_existing_pins_and_scopes_when_issued_empty() {
+        let (_d, repo) = open_repo().await;
+        let mut rec = sample_record("id-1", "echo");
+        rec.auth_mode = AuthMode::OAuth2Code;
+        rec.auth_config.oauth2 = Some(OAuth2Auth {
+            client_id: String::new(),
+            client_secret: None,
+            scopes: vec!["read".into(), "write".into()],
+            authorize_url: Some("https://idp.example.com/authorize".into()),
+            token_url: Some("https://idp.example.com/token".into()),
+        });
+        repo.insert(&rec).await.unwrap();
+
+        let issued = OAuth2Auth {
+            client_id: "fmcp-issued-client".into(),
+            client_secret: Some("dcr-issued-secret-zzz".into()),
+            scopes: vec![],
+            authorize_url: None,
+            token_url: None,
+        };
+        repo.save_oauth2("id-1", &issued).await.unwrap();
+
+        let stored = repo.load_oauth2("id-1").await.unwrap().expect("stored");
+        assert_eq!(stored.client_id, "fmcp-issued-client");
+        assert_eq!(
+            stored.client_secret.as_deref(),
+            Some("dcr-issued-secret-zzz")
+        );
+        assert_eq!(
+            stored.authorize_url.as_deref(),
+            Some("https://idp.example.com/authorize"),
+            "operator authorize pin must survive DCR persistence"
+        );
+        assert_eq!(
+            stored.token_url.as_deref(),
+            Some("https://idp.example.com/token"),
+            "operator token pin must survive DCR persistence"
+        );
+        assert_eq!(
+            stored.scopes,
+            vec!["read".to_string(), "write".to_string()],
+            "operator scopes must survive when issued carries none"
         );
     }
 

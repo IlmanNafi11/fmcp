@@ -113,6 +113,14 @@ struct MockState {
     auth_methods: Option<Vec<String>>,
     /// When true, `/register` refuses with 400 (provider rejects DCR).
     fail_register: bool,
+    /// Last registration request body (M1: proves the auth method sent).
+    register_body: Arc<std::sync::Mutex<Option<String>>>,
+    /// Artificial `/register` latency so concurrent begins truly overlap.
+    register_delay_ms: u64,
+    /// When true, `/register` answers with an oversized body.
+    register_oversized: bool,
+    /// When true, `/register` issues an over-long `client_id`.
+    register_long_client_id: bool,
 }
 
 #[derive(Deserialize)]
@@ -170,9 +178,23 @@ async fn authorize(
     axum::response::Redirect::temporary(&format!("{redirect}?code=mock-code&state={state_param}"))
 }
 
-async fn register(State(st): State<MockState>) -> axum::response::Response {
+async fn register(
+    State(st): State<MockState>,
+    Json(body): Json<serde_json::Value>,
+) -> axum::response::Response {
     use axum::response::IntoResponse as _;
     st.register_count.fetch_add(1, Ordering::SeqCst);
+    *st.register_body.lock().unwrap() = Some(body.to_string());
+    if st.register_delay_ms > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(st.register_delay_ms)).await;
+    }
+    if st.register_oversized {
+        return Json(serde_json::json!({
+            "client_id": "x".repeat(70_000),
+            "client_secret": opt_secret(),
+        }))
+        .into_response();
+    }
     if st.fail_register {
         return (
             axum::http::StatusCode::BAD_REQUEST,
@@ -184,7 +206,11 @@ async fn register(State(st): State<MockState>) -> axum::response::Response {
             .into_response();
     }
     Json(serde_json::json!({
-        "client_id": "fmcp-client",
+        "client_id": if st.register_long_client_id {
+            "y".repeat(5_000)
+        } else {
+            "fmcp-client".to_string()
+        },
         "client_secret": opt_secret(),
         "client_name": "FMCP",
         "redirect_uris": [],
@@ -194,6 +220,14 @@ async fn register(State(st): State<MockState>) -> axum::response::Response {
 
 fn opt_secret() -> Option<String> {
     Some("cs-secret".to_string())
+}
+
+/// Build a mock state advertising exactly these token auth methods.
+fn mock_with_methods(methods: &[&str]) -> MockState {
+    MockState {
+        auth_methods: Some(methods.iter().map(|s| s.to_string()).collect()),
+        ..MockState::default()
+    }
 }
 
 async fn trap(State(st): State<MockState>) -> Json<serde_json::Value> {
@@ -412,6 +446,8 @@ async fn spawn_mock_oauth_dcr(st: MockState) -> (String, Arc<AtomicUsize>, Arc<A
 #[derive(Clone, Default)]
 struct FakeClientConfigs {
     inner: Arc<std::sync::Mutex<BTreeMap<String, OAuth2Auth>>>,
+    fail_load: bool,
+    fail_save: bool,
 }
 
 impl FakeClientConfigs {
@@ -426,6 +462,11 @@ impl ClientConfigBackend for FakeClientConfigs {
         &self,
         server_id: &str,
     ) -> Result<Option<OAuth2Auth>, fmcp_mcp::error::UpstreamError> {
+        if self.fail_load {
+            return Err(fmcp_mcp::error::UpstreamError::Config(
+                "fake load failure".into(),
+            ));
+        }
         Ok(self.stored(server_id))
     }
 
@@ -434,6 +475,11 @@ impl ClientConfigBackend for FakeClientConfigs {
         server_id: &str,
         oauth: &OAuth2Auth,
     ) -> Result<(), fmcp_mcp::error::UpstreamError> {
+        if self.fail_save {
+            return Err(fmcp_mcp::error::UpstreamError::Config(
+                "fake save failure".into(),
+            ));
+        }
         self.inner
             .lock()
             .unwrap()
@@ -1210,6 +1256,8 @@ async fn double_complete_code_flow_second_caller_loses_atomically() {
         .unwrap();
     let state = state_of(&pending.authorize_url);
 
+    // Both callers spawn so they genuinely overlap at the registry
+    // lock (an inline caller could serialize before the spawn runs).
     let flow = Arc::new(flow);
     let flow_a = flow.clone();
     let state_a = state.clone();
@@ -1218,10 +1266,14 @@ async fn double_complete_code_flow_second_caller_loses_atomically() {
             .complete_code_flow_by_state("admin-1", "mock-code", &state_a)
             .await
     });
-    let b = flow
-        .complete_code_flow_by_state("admin-1", "mock-code", &state)
-        .await;
+    let flow_b = flow.clone();
+    let b = tokio::spawn(async move {
+        flow_b
+            .complete_code_flow_by_state("admin-1", "mock-code", &state)
+            .await
+    });
     let a = a.await.unwrap();
+    let b = b.await.unwrap();
 
     let wins = [a.is_ok(), b.is_ok()].iter().filter(|w| **w).count();
     assert_eq!(wins, 1, "exactly one completion may win: a={a:?} b={b:?}");
@@ -1233,6 +1285,44 @@ async fn double_complete_code_flow_second_caller_loses_atomically() {
         ),
         "loser must be AuthRequired (pending already consumed)"
     );
+    assert!(flow.pending_for("srv-oauth").await.is_none());
+}
+
+/// /ship test gap L2: a fresh begin for the same server replaces the
+/// previous pending flow — the old state can no longer complete, the
+/// new one can.
+#[tokio::test]
+async fn second_begin_replaces_pending_flow() {
+    let (base, _refresh, _cc) = spawn_mock_oauth().await;
+    let (_dir, _repo, flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let rec = record(&base, AuthMode::OAuth2Code);
+
+    let first = flow
+        .begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .unwrap();
+    let first_state = state_of(&first.authorize_url);
+    let second = flow
+        .begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .unwrap();
+    let second_state = state_of(&second.authorize_url);
+    assert_ne!(first_state, second_state, "each begin mints fresh state");
+
+    // Old state is dead and must not burn the live flow.
+    let err = flow
+        .complete_code_flow_by_state("admin-1", "mock-code", &first_state)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        fmcp_mcp::error::UpstreamError::AuthRequired(_)
+    ));
+    assert!(flow.pending_for("srv-oauth").await.is_some());
+
+    flow.complete_code_flow_by_state("admin-1", "mock-code", &second_state)
+        .await
+        .unwrap();
     assert!(flow.pending_for("srv-oauth").await.is_none());
 }
 
@@ -1517,4 +1607,237 @@ async fn discovered_token_endpoint_matching_configured_origin_completes() {
         1,
         "token POST issued on match"
     );
+}
+
+/// /ship blocker C1: refresh on a record whose client was cleared must
+/// fail actionable WITHOUT registering a new client (the placeholder
+/// redirect URI would poison the stored client for later authorize).
+#[tokio::test]
+async fn refresh_without_stored_client_never_registers() {
+    let (base, register_count, _trap) = spawn_mock_oauth_dcr(MockState::default()).await;
+    let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let configs = FakeClientConfigs::default();
+    let flow = oauth_flow_with_client_configs(repo, Some(Arc::new(configs.clone())));
+    let rec = dcr_record(&base);
+
+    let err = flow
+        .refresh_ct(&rec, &tokio_util::sync::CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, fmcp_mcp::error::UpstreamError::Config(_)),
+        "blank client on refresh must be a Config error, got {err:?}"
+    );
+    assert_eq!(
+        register_count.load(Ordering::SeqCst),
+        0,
+        "refresh must never POST a registration"
+    );
+    assert!(
+        configs.stored("srv-oauth").is_none(),
+        "refresh must never persist a client"
+    );
+}
+
+/// /ship blocker C1 (second leg): client-credentials on a blank-client
+/// record must likewise never DCR — the design grants DCR to the
+/// authorize path only.
+#[tokio::test]
+async fn client_credentials_without_stored_client_never_registers() {
+    let (base, register_count, _trap) = spawn_mock_oauth_dcr(MockState::default()).await;
+    let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let flow = oauth_flow_with_client_configs(repo, Some(Arc::new(FakeClientConfigs::default())));
+    let mut rec = dcr_record(&base);
+    rec.auth_mode = AuthMode::OAuth2ClientCredentials;
+
+    let err = flow.client_credentials(&rec).await.unwrap_err();
+    assert!(
+        matches!(&err, fmcp_mcp::error::UpstreamError::Config(_)),
+        "blank client on client-credentials must be Config, got {err:?}"
+    );
+    assert_eq!(
+        register_count.load(Ordering::SeqCst),
+        0,
+        "client-credentials must never POST a registration"
+    );
+}
+
+/// /ship blocker (race): two overlapping begins for the same server
+/// must produce exactly one registration POST. The mock delays
+/// `/register` so both begins are inside DCR at once.
+#[tokio::test]
+async fn concurrent_begin_registers_exactly_once() {
+    let st = MockState {
+        register_delay_ms: 250,
+        ..MockState::default()
+    };
+    let (base, register_count, _trap) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let configs = FakeClientConfigs::default();
+    let flow = Arc::new(oauth_flow_with_client_configs(
+        repo,
+        Some(Arc::new(configs.clone())),
+    ));
+    let rec = dcr_record(&base);
+
+    let flow_a = flow.clone();
+    let rec_a = rec.clone();
+    let a =
+        tokio::spawn(async move { flow_a.begin_code_flow(&rec_a, "admin-1", "srv-oauth").await });
+    let b = flow.begin_code_flow(&rec, "admin-2", "srv-oauth").await;
+    let a = a.await.unwrap();
+    a.expect("first concurrent begin succeeds");
+    b.expect("second concurrent begin succeeds");
+    assert_eq!(
+        register_count.load(Ordering::SeqCst),
+        1,
+        "overlapping begins must register exactly once"
+    );
+    assert_eq!(
+        configs.stored("srv-oauth").expect("persisted").client_id,
+        "fmcp-client"
+    );
+}
+
+/// /ship test gap M1: the token auth method actually sent in the DCR
+/// payload must match selection — `"client_secret_basic"` when the
+/// provider advertises only that, `"none"` otherwise.
+#[tokio::test]
+async fn dcr_payload_carries_selected_token_auth_method() {
+    for (methods, expect) in [
+        (
+            vec!["client_secret_post", "client_secret_basic"],
+            "client_secret_basic",
+        ),
+        (
+            vec!["client_secret_post", "client_secret_basic", "none"],
+            "none",
+        ),
+    ] {
+        let body_slot = Arc::new(std::sync::Mutex::new(None));
+        let st = MockState {
+            register_body: body_slot.clone(),
+            ..mock_with_methods(&methods)
+        };
+        let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
+        let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
+        let flow =
+            oauth_flow_with_client_configs(repo, Some(Arc::new(FakeClientConfigs::default())));
+        flow.begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
+            .await
+            .unwrap();
+        let sent: serde_json::Value =
+            serde_json::from_str(&body_slot.lock().unwrap().clone().expect("payload captured"))
+                .unwrap();
+        assert_eq!(
+            sent["token_endpoint_auth_method"].as_str(),
+            Some(expect),
+            "DCR payload must carry the selected method"
+        );
+        assert_eq!(
+            sent["redirect_uris"].as_array().expect("redirect_uris")[0].as_str(),
+            Some(format!("{PUBLIC_BASE}/api/oauth/callback").as_str()),
+            "DCR must register the global callback URI"
+        );
+    }
+}
+
+/// The pins carried into a DCR-issued value at resolve time: a record
+/// with custom endpoint pins keeps them in the persisted client.
+#[tokio::test]
+async fn dcr_begin_carries_operator_endpoint_pins_into_persisted_client() {
+    let (base, _rc, _trap) = spawn_mock_oauth_dcr(MockState::default()).await;
+    let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let configs = FakeClientConfigs::default();
+    let flow = oauth_flow_with_client_configs(repo, Some(Arc::new(configs.clone())));
+    let mut rec = dcr_record(&base);
+    rec.auth_config.oauth2.as_mut().unwrap().authorize_url = Some(format!("{base}/authorize"));
+    rec.auth_config.oauth2.as_mut().unwrap().token_url = Some(format!("{base}/token"));
+
+    flow.begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .unwrap();
+    let stored = configs.stored("srv-oauth").expect("persisted");
+    assert_eq!(
+        stored.authorize_url.as_deref(),
+        Some(format!("{base}/authorize").as_str())
+    );
+    assert_eq!(
+        stored.token_url.as_deref(),
+        Some(format!("{base}/token").as_str())
+    );
+}
+
+/// /ship security Low: an oversized registration response must be
+/// refused before parsing/persisting.
+#[tokio::test]
+async fn dcr_oversized_response_body_is_refused() {
+    let st = MockState {
+        register_oversized: true,
+        ..MockState::default()
+    };
+    let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let configs = FakeClientConfigs::default();
+    let flow = oauth_flow_with_client_configs(repo, Some(Arc::new(configs.clone())));
+    let err = flow
+        .begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, fmcp_mcp::error::UpstreamError::Config(_)),
+        "got {err:?}"
+    );
+    assert!(configs.stored("srv-oauth").is_none(), "nothing persisted");
+}
+
+/// /ship security Low: an over-long issued `client_id` must be refused.
+#[tokio::test]
+async fn dcr_overlong_client_id_is_refused() {
+    let st = MockState {
+        register_long_client_id: true,
+        ..MockState::default()
+    };
+    let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let configs = FakeClientConfigs::default();
+    let flow = oauth_flow_with_client_configs(repo, Some(Arc::new(configs.clone())));
+    let err = flow
+        .begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, fmcp_mcp::error::UpstreamError::Config(_)),
+        "got {err:?}"
+    );
+    assert!(configs.stored("srv-oauth").is_none(), "nothing persisted");
+}
+
+/// /ship test gap M2: a failing backend load during begin surfaces the
+/// static safe error, never the backend's detail; a failing save after
+/// a successful registration likewise refuses the flow.
+#[tokio::test]
+async fn dcr_backend_failures_map_to_static_error() {
+    for configs in [
+        FakeClientConfigs {
+            fail_load: true,
+            ..FakeClientConfigs::default()
+        },
+        FakeClientConfigs {
+            fail_save: true,
+            ..FakeClientConfigs::default()
+        },
+    ] {
+        let (base, _rc, _trap) = spawn_mock_oauth_dcr(MockState::default()).await;
+        let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
+        let flow = oauth_flow_with_client_configs(repo, Some(Arc::new(configs)));
+        let err = flow
+            .begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, fmcp_mcp::error::UpstreamError::Config(m) if m == "oauth client config store unavailable"),
+            "backend failure must collapse to the static message, got {err:?}"
+        );
+    }
 }

@@ -143,6 +143,21 @@ fn record(base: &str) -> McpServerRecord {
     }
 }
 
+/// Blank-client variant: exercises automatic DCR through the
+/// production-wired `AppState` (real `McpServersRepo` backend), not
+/// just the `has_client_config_backend` bool.
+fn dcr_record(base: &str) -> McpServerRecord {
+    let mut rec = record(base);
+    rec.auth_config.oauth2 = Some(OAuth2Auth {
+        client_id: String::new(),
+        client_secret: None,
+        scopes: vec!["read".into()],
+        authorize_url: None,
+        token_url: None,
+    });
+    rec
+}
+
 async fn test_router(base: &str) -> (tempfile::TempDir, axum::Router, AppState) {
     let dir = tempfile::tempdir().unwrap();
     // OAuth flows require public_base_url (it becomes the redirect_uri).
@@ -526,6 +541,209 @@ async fn paste_complete_garbage_is_400() {
         "garbage pastes must not burn the flow"
     );
     let _ = flow_state;
+}
+
+/// /ship blocker: authorize must reject records whose auth mode is not
+/// `oauth2_code` (the old `oauth2.is_none()` guard was removed without
+/// replacement). A stored client on a non-code record must never enter
+/// a code flow.
+#[tokio::test]
+async fn authorize_rejects_non_oauth2_code_records() {
+    for mode in [
+        AuthMode::None,
+        AuthMode::ApiKey,
+        AuthMode::OAuth2ClientCredentials,
+    ] {
+        let base = spawn_mock_oauth().await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::from_parts(None, &[("FMCP_PUBLIC_BASE_URL", "http://127.0.0.1:19090")])
+            .unwrap();
+        let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());
+        let store = Store::open(&dir.path().join("fmcp.sqlite")).await.unwrap();
+        let hash = fmcp_core::crypto::hash_password(PASSWORD).unwrap();
+        store.insert_admin(ALICE, &hash).await.unwrap();
+        let auth = Arc::new(AuthService::new(store.clone(), Duration::from_secs(3600)));
+        let repo = fmcp_store::McpServersRepo::new(store.pool().clone(), crypto.clone());
+        let mut rec = record(&base);
+        rec.auth_mode = mode;
+        repo.insert(&rec).await.unwrap();
+        let state = AppStateBuilder::new()
+            .config(Arc::new(cfg))
+            .crypto(crypto)
+            .store(store)
+            .auth(auth)
+            .build()
+            .unwrap();
+        let router = fmcp_server::router(state.clone());
+        let alice_cookie = login_cookie(&router, ALICE).await;
+
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/mcp-servers/{SERVER_ID}/oauth/authorize"))
+                    .method("POST")
+                    .header("Cookie", alice_cookie)
+                    .header("host", "127.0.0.1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            resp.status(),
+            StatusCode::OK,
+            "mode {mode:?} must not enter a code flow"
+        );
+        assert!(
+            state.oauth_flow().pending_for(SERVER_ID).await.is_none(),
+            "no pending flow for mode {mode:?}"
+        );
+    }
+}
+
+/// /ship test gap L6: completion for a disabled server still persists
+/// the token but must not run `apply_change` (no supervisor reconnect).
+#[tokio::test]
+async fn paste_complete_disabled_server_consumes_without_reconnect() {
+    let base = spawn_mock_oauth().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg =
+        Config::from_parts(None, &[("FMCP_PUBLIC_BASE_URL", "http://127.0.0.1:19090")]).unwrap();
+    let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());
+    let store = Store::open(&dir.path().join("fmcp.sqlite")).await.unwrap();
+    let hash = fmcp_core::crypto::hash_password(PASSWORD).unwrap();
+    store.insert_admin(ALICE, &hash).await.unwrap();
+    let auth = Arc::new(AuthService::new(store.clone(), Duration::from_secs(3600)));
+    let repo = fmcp_store::McpServersRepo::new(store.pool().clone(), crypto.clone());
+    let mut rec = record(&base);
+    rec.enabled = false;
+    repo.insert(&rec).await.unwrap();
+    let state = AppStateBuilder::new()
+        .config(Arc::new(cfg))
+        .crypto(crypto)
+        .store(store)
+        .auth(auth)
+        .build()
+        .unwrap();
+    let router = fmcp_server::router(state.clone());
+    let alice_cookie = login_cookie(&router, ALICE).await;
+    let url = authorize_via_api(&router, &alice_cookie).await;
+    let flow_state = state_of(&url);
+
+    let pasted = format!("http://127.0.0.1:9/api/oauth/callback?code=mock-code&state={flow_state}");
+    let (status, body) = paste_complete(&router, &alice_cookie, &pasted).await;
+    assert_eq!(status, StatusCode::OK, "disabled completion body: {body}");
+    assert!(state.oauth_flow().pending_for(SERVER_ID).await.is_none());
+}
+
+/// /ship test gap M2: begin → DCR → persist → complete through the
+/// default `AppState` wiring (the store repo as client-config
+/// backend). After completion the issued client must be readable
+/// back from the record, encrypted at rest.
+#[tokio::test]
+async fn production_dcr_begin_complete_persists_issued_client() {
+    let base = spawn_mock_oauth().await;
+    let (_dir, router, state) = test_app(&base).await;
+    let alice_cookie = login_cookie(&router, ALICE).await;
+
+    // Swap the seeded manual-client record for a blank-client one.
+    let repo = state.mcp_servers_repo();
+    repo.delete(SERVER_ID).await.unwrap();
+    repo.insert(&dcr_record(&base)).await.unwrap();
+
+    let url = authorize_via_api(&router, &alice_cookie).await;
+    assert!(
+        url.contains("client_id=fmcp-client"),
+        "DCR-issued client must appear in authorize URL: {url}"
+    );
+    let flow_state = state_of(&url);
+    let pasted = format!("code=mock-code&state={flow_state}");
+    let (status, body) = paste_complete(&router, &alice_cookie, &pasted).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "production DCR complete body: {body}"
+    );
+
+    let stored = repo.get(SERVER_ID).await.unwrap().expect("record");
+    let oauth = stored.auth_config.oauth2.expect("persisted oauth2 block");
+    assert_eq!(oauth.client_id, "fmcp-client");
+    assert_eq!(oauth.client_secret.as_deref(), Some("cs-secret"));
+}
+
+/// /ship test gap L3: a bare query string pasted whole (no URL) must
+/// complete through the route, not just the unit parser.
+#[tokio::test]
+async fn paste_complete_raw_query_string_succeeds() {
+    let base = spawn_mock_oauth().await;
+    let (_dir, router, state) = test_app(&base).await;
+    let alice_cookie = login_cookie(&router, ALICE).await;
+    let url = authorize_via_api(&router, &alice_cookie).await;
+    let flow_state = state_of(&url);
+
+    let raw = format!("code=mock-code&state={flow_state}");
+    let (status, body) = paste_complete(&router, &alice_cookie, &raw).await;
+    assert_eq!(status, StatusCode::OK, "raw query paste body: {body}");
+    assert!(state.oauth_flow().pending_for(SERVER_ID).await.is_none());
+}
+
+/// /ship test gap L1: a GET callback carrying only `?error=` collapses
+/// to the generic 403 and never burns the flow.
+#[tokio::test]
+async fn callback_with_provider_error_is_generic_403() {
+    let base = spawn_mock_oauth().await;
+    let (_dir, router, state) = test_app(&base).await;
+    let alice_cookie = login_cookie(&router, ALICE).await;
+    let url = authorize_via_api(&router, &alice_cookie).await;
+    let flow_state = state_of(&url);
+
+    let (status, body) = callback(
+        &router,
+        &format!("error=access_denied&state={flow_state}"),
+        Some(&alice_cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(
+        body.contains("Forbidden"),
+        "generic body expected, got {body}"
+    );
+    assert!(
+        state.oauth_flow().pending_for(SERVER_ID).await.is_some(),
+        "provider-error callback must not burn the flow"
+    );
+}
+
+/// /ship test gap L3: paste without any session cookie is rejected by
+/// the extractor (401), never reaching the completion path.
+#[tokio::test]
+async fn paste_complete_without_cookie_is_rejected() {
+    let base = spawn_mock_oauth().await;
+    let (_dir, router, state) = test_app(&base).await;
+    let alice_cookie = login_cookie(&router, ALICE).await;
+    let url = authorize_via_api(&router, &alice_cookie).await;
+    let flow_state = state_of(&url);
+    let pasted = format!("http://127.0.0.1:9/api/oauth/callback?code=mock-code&state={flow_state}");
+
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/oauth/complete")
+                .method("POST")
+                .header("host", "127.0.0.1")
+                .header("Content-Type", "application/json")
+                .body(Body::from(json!({ "url": pasted }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        state.oauth_flow().pending_for(SERVER_ID).await.is_some(),
+        "unauthenticated paste must not burn the flow"
+    );
 }
 
 #[tokio::test]

@@ -16,6 +16,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use fmcp_core::error::FmcpError;
 use fmcp_core::net::percent_decode_form;
+use fmcp_mcp::types::AuthMode;
 use serde::Deserialize;
 
 use super::{apply_change, repo};
@@ -45,12 +46,32 @@ fn expired_or_invalid() -> ApiError {
     )
 }
 
+/// Map a provider `error` query value onto the text surfaced to the
+/// pasting admin. The value is attacker-controllable (anyone can get
+/// an admin to paste a crafted redirect URL), so only the RFC 6749
+/// §4.1.2.1 codes pass through verbatim; everything else collapses to
+/// a generic reason (no control characters, no unbounded echo).
+fn provider_error_reason(error: &str) -> &str {
+    match error {
+        "access_denied"
+        | "invalid_request"
+        | "unauthorized_client"
+        | "unsupported_response_type"
+        | "invalid_scope"
+        | "server_error"
+        | "temporarily_unavailable" => error,
+        _ => "authorization failed",
+    }
+}
+
 /// `POST /:id/oauth/authorize` → `{ authorize_url }`.
 ///
 /// The authenticated admin is recorded as the flow initiator so the
-/// callback can enforce that only they can complete it. A record
-/// without a stored `oauth2` block is DCR-eligible (automatic client
-/// registration at authorize time) and must be authorizable.
+/// callback can enforce that only they can complete it. Only
+/// `oauth2_code` records may enter a code flow — a record without a
+/// stored `oauth2` block is DCR-eligible (automatic client
+/// registration at authorize time); every other auth mode is rejected
+/// so a stray stored client can never mint/complete a code flow.
 pub async fn oauth_authorize(
     State(state): State<AppState>,
     admin: AuthedAdmin,
@@ -60,6 +81,12 @@ pub async fn oauth_authorize(
         .get(&id)
         .await?
         .ok_or_else(|| ApiError::from(FmcpError::NotFound(format!("mcp server {id}"))))?;
+    if rec.auth_mode != AuthMode::OAuth2Code {
+        return Err(validation(
+            "auth_mode",
+            "authorization is only available for oauth2_code servers",
+        ));
+    }
     let pending = state
         .oauth_flow()
         .begin_code_flow(&rec, &admin.id, &id)
@@ -196,7 +223,10 @@ pub async fn oauth_complete(
     if let Some(error) = params.error {
         return Err(validation(
             "url",
-            &format!("The provider did not grant access: {error}"),
+            &format!(
+                "The provider did not grant access: {}",
+                provider_error_reason(&error)
+            ),
         ));
     }
     let (Some(code), Some(flow_state)) = (params.code, params.state) else {
@@ -218,7 +248,7 @@ pub async fn oauth_complete(
 mod tests {
     use fmcp_core::net::percent_decode_form as percent_decode;
 
-    use super::{CompleteInput, parse_callback_params, query_of_pasted};
+    use super::{CompleteInput, parse_callback_params, provider_error_reason, query_of_pasted};
 
     #[test]
     fn decodes_percent_escapes_and_plus() {
@@ -262,5 +292,40 @@ mod tests {
     fn complete_input_deserializes_url() {
         let input: CompleteInput = serde_json::from_str(r#"{"url":"http://x/cb?code=a"}"#).unwrap();
         assert_eq!(input.url, "http://x/cb?code=a");
+    }
+
+    /// /ship security Low: the provider `error` value is attacker-
+    /// controllable; only RFC 6749 codes pass through verbatim.
+    #[test]
+    fn provider_error_allowlist_passes_rfc_codes() {
+        for code in [
+            "access_denied",
+            "invalid_request",
+            "unauthorized_client",
+            "unsupported_response_type",
+            "invalid_scope",
+            "server_error",
+            "temporarily_unavailable",
+        ] {
+            assert_eq!(provider_error_reason(code), code, "{code}");
+        }
+    }
+
+    #[test]
+    fn provider_error_allowlist_genericizes_everything_else() {
+        for junk in [
+            "",
+            "ACCESS_DENIED",
+            "access denied",
+            "access_denied\nSet-Cookie: evil",
+            "x".repeat(500).as_str(),
+        ] {
+            let shown = provider_error_reason(junk);
+            assert!(!shown.contains('\n'), "control chars stripped: {shown:?}");
+            assert!(
+                shown == "authorization failed" || shown.len() <= 64,
+                "junk must collapse generically, got {shown:?}"
+            );
+        }
     }
 }

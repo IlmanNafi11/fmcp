@@ -604,6 +604,62 @@ async fn update_clear_oauth2_true_clears_stored_client() {
     assert_eq!(fetched["auth"]["oauth_client_id"], Value::Null);
 }
 
+/// /ship test gap L4: an explicit clear wins over an `auth` block sent
+/// in the same update, and `clear_oauth2: false` preserves the client.
+#[tokio::test]
+async fn update_clear_oauth2_semantics() {
+    let (_dir, router) = test_state_with_public_base_url().await;
+    let cookie = login(&router).await;
+
+    let (status, created) = req_json(
+        &router,
+        &cookie,
+        "POST",
+        "/api/mcp-servers",
+        Some(json!({
+            "slug": "clear-sem", "name": "ClearSem", "transport": "streamable_http",
+            "url": "http://127.0.0.1:9/mcp", "enabled": false,
+            "auth_mode": "oauth2_code",
+            "auth": { "oauth2": { "client_id": "manual-cid", "client_secret": "manual-secret" } }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+
+    // clear_oauth2:false preserves the stored client.
+    let (status, kept) = req_json(
+        &router,
+        &cookie,
+        "PUT",
+        &format!("/api/mcp-servers/{id}"),
+        Some(json!({ "clear_oauth2": false, "name": "Kept" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {kept}");
+    assert_eq!(kept["auth"]["oauth_client_id"], json!("manual-cid"));
+
+    // clear_oauth2:true wins over a simultaneously supplied auth block.
+    let (status, cleared) = req_json(
+        &router,
+        &cookie,
+        "PUT",
+        &format!("/api/mcp-servers/{id}"),
+        Some(json!({
+            "clear_oauth2": true,
+            "auth": { "oauth2": { "client_id": "other-cid", "client_secret": "other-secret" } }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {cleared}");
+    assert_eq!(cleared["auth"]["oauth_client_id"], Value::Null);
+    assert!(
+        !cleared["auth"]["has_oauth_client_secret"]
+            .as_bool()
+            .unwrap()
+    );
+}
+
 #[tokio::test]
 async fn create_with_clear_oauth2_true_is_rejected() {
     let (_dir, router) = test_state_with_public_base_url().await;

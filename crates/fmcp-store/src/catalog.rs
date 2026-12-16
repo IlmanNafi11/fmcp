@@ -31,7 +31,9 @@ pub struct CatalogEntry {
     /// key (api_key entries), `None` for stdio and oauth2 entries.
     pub api_key: Option<ApiKeyTemplate>,
     pub doc_url: &'static str,
-    /// RFC3339 instant of the endpoint probe recorded in the design doc.
+    /// RFC3339 instant of the endpoint probe recorded in the design doc;
+    /// empty when the entry's OAuth metadata discovery has not been
+    /// probe-verified live (see the `CATALOG` probe note).
     pub verified_at: &'static str,
 }
 
@@ -43,10 +45,12 @@ pub struct ApiKeyTemplate {
 }
 
 /// Probe-verified 2026-12-09: canva/notion/github 401, exa 406, context7 400 —
-/// all endpoints live. Linear/Trello probe-verified 2026-12-16: Linear
-/// `/.well-known/oauth-authorization-server` 200 (with `registration_endpoint`)
-/// and `/mcp` 401; Trello `/.well-known/...` 503 (`no_healthy_upstream`, does
-/// not block inclusion) and `/v1` 401 — both endpoints live.
+/// all endpoints live. Linear probe-verified 2026-12-16: metadata 200 (with
+/// `registration_endpoint`, so automatic DCR works) and `/mcp` 401. Trello is
+/// included per design decision but NOT probe-verified: `/v1` is alive (401)
+/// while its OAuth metadata discovery returned 503 (`no_healthy_upstream`) at
+/// probe time, so authorize may fail at discovery until Atlassian's edge
+/// recovers — hence its empty `verified_at`.
 pub const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         slug: "canva",
@@ -159,7 +163,9 @@ pub const CATALOG: &[CatalogEntry] = &[
         auth_mode: AuthMode::OAuth2Code,
         api_key: None,
         doc_url: "https://support.atlassian.com/trello/docs/connect-trello-to-ai-assistants-with-trello-mcp/",
-        verified_at: "2026-12-16T00:00:00Z",
+        // Metadata discovery was 503 at probe time (see CATALOG note);
+        // no verification stamp is claimed for this entry.
+        verified_at: "",
     },
 ];
 
@@ -215,7 +221,8 @@ impl CatalogSeeder {
                 enabled: false,
                 created_at: now.clone(),
                 updated_at: now,
-                verified_at: Some(entry.verified_at.to_owned()),
+                // Empty stamp = not probe-verified (see CATALOG note).
+                verified_at: (!entry.verified_at.is_empty()).then(|| entry.verified_at.to_owned()),
             };
             self.repo.insert(&rec).await?;
         }
@@ -294,7 +301,19 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(n, 8);
-        assert_eq!(missing, 0, "every entry carries verified_at");
+        // Every entry except the deliberately unverified Trello carries
+        // a verification stamp (Trello metadata discovery was 503 at
+        // probe time — see the CATALOG note).
+        assert_eq!(
+            missing, 1,
+            "only the unverified Trello entry lacks verified_at"
+        );
+        let trello = registry(&seeder)
+            .get_by_slug("trello")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(trello.verified_at, None, "trello is not probe-verified");
     }
 
     #[tokio::test]

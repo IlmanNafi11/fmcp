@@ -271,4 +271,72 @@ describe("AuthorizeDialog", () => {
     byTestId("servers-authorize-open-settings")!.click();
     expect(openedSettings).toBe(1);
   });
+
+  // /ship blocker: the paste field must accept a bare query string
+  // (cross-device flow). type="url" would block submit natively.
+  test("paste accepts a raw query string (no URL wrapper)", async () => {
+    const calls: { url: string; body: string | null }[] = [];
+    Object.defineProperty(globalThis, "fetch", {
+      value: async (input: unknown, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input !== null && typeof input === "object" && "url" in input && typeof input.url === "string"
+              ? input.url
+              : "";
+        calls.push({ url, body: init?.body ? String(init.body) : null });
+        return {
+          status: 200,
+          ok: true,
+          text: async () => JSON.stringify({ status: "complete" }),
+        };
+      },
+      configurable: true,
+      writable: true,
+    });
+    let completed = 0;
+    const { AuthorizeDialog } = await import("./views/AuthorizeDialog.tsx");
+    await render(
+      mounted,
+      <QueryClientProvider client={qc()}>
+        <AuthorizeDialog
+          serverName="Linear"
+          authorizeUrl="https://provider.example.com/authorize"
+          callbackUrl="https://pub.example.com/api/oauth/callback"
+          onClose={() => {}}
+          onComplete={() => {
+            completed += 1;
+          }}
+        />
+      </QueryClientProvider>,
+    );
+    await settle(60);
+    const input = byTestId("servers-authorize-paste-url") as HTMLInputElement;
+    expect(input.getAttribute("type")).toBe("text");
+    await typeInto("servers-authorize-paste-url", "code=mock-code&state=xyz");
+    byTestId("servers-authorize-paste-submit")!.click();
+    expect(await waitFor(() => completed === 1)).toBe(true);
+    expect(JSON.parse(calls[0].body ?? "{}")).toEqual({ url: "code=mock-code&state=xyz" });
+  });
+
+  // /ship optional: while `/api/me` is pending the dialog must still
+  // render (paste works); only the callback block suppresses itself.
+  test("renders without callbackUrl while /api/me is pending", async () => {
+    const { AuthorizeDialog } = await import("./views/AuthorizeDialog.tsx");
+    await render(
+      mounted,
+      <QueryClientProvider client={qc()}>
+        <AuthorizeDialog
+          serverName="Linear"
+          authorizeUrl="https://provider.example.com/authorize"
+          onClose={() => {}}
+          onComplete={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+    await settle(60);
+    expect(byTestId("servers-authorize-dialog-panel")).not.toBeNull();
+    expect(byTestId("servers-authorize-paste-url")).not.toBeNull();
+    expect(byTestId("servers-authorize-callback-url")).toBeNull();
+  });
 });

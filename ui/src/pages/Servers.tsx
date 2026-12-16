@@ -374,12 +374,15 @@ export function Servers() {
         </div>
       )}
 
-      {authorizeState !== null && callbackUrl !== null && (
+      {/* Render even while `/api/me` is pending: the callback block
+          inside suppresses itself until the URL is known, but the
+          authorize action must never silently no-op. */}
+      {authorizeState !== null && (
         <AuthorizeDialog
           serverName={authorizeState.server.name}
           authorizeUrl={authorizeState.kind === "open" ? authorizeState.authorizeUrl : undefined}
           authorizeError={authorizeState.kind === "failed" ? authorizeState.error : undefined}
-          callbackUrl={callbackUrl}
+          callbackUrl={callbackUrl ?? undefined}
           onClose={() => setAuthorizeState(null)}
           onComplete={onAuthorizeComplete}
           onOpenSettings={onAuthorizeOpenSettings}

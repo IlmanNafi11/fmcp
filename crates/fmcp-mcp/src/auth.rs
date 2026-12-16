@@ -79,6 +79,21 @@ impl std::fmt::Debug for PendingAuth {
     }
 }
 
+/// Static message collapsing every client-config store failure (and
+/// the store unavailable case) at the trait boundary: internal detail
+/// (SQL, storage paths) must never reach the OAuth layer. Single
+/// source of truth shared with the `fmcp-store` implementation.
+pub const CLIENT_CONFIG_UNAVAILABLE: &str = "oauth client config store unavailable";
+
+/// Upper bound on a DCR registration response body; anything larger is
+/// refused before parsing (a hostile/compromised upstream must not be
+/// able to force unbounded memory spend per authorize attempt).
+const MAX_DCR_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Upper bound on issued `client_id` / `client_secret` lengths accepted
+/// from a registration response (bytes).
+const MAX_DCR_CLIENT_FIELD_LEN: usize = 512;
+
 /// Constant-time byte equality (lengths are not secret here: both sides
 /// are sha256 hex digests).
 fn ct_eq(a: &str, b: &str) -> bool {
@@ -361,7 +376,7 @@ impl PendingAuthRegistry {
         map.retain(|_, e| e.expires > now);
         let server_id = map
             .iter()
-            .find(|(_, e)| e.admin_id == expected_admin && ct_eq(&incoming_hash, &e.state_hash))
+            .find(|(_, e)| ct_eq(&incoming_hash, &e.state_hash) && e.admin_id == expected_admin)
             .map(|(id, _)| id.clone())?;
         let entry = map.remove(&server_id)?;
         Some((entry.server_id, entry.manager))
@@ -424,6 +439,13 @@ pub struct OAuthFlow {
     pending: PendingAuthRegistry,
     public_base_url: Option<String>,
     allow_cidrs: Vec<(std::net::IpAddr, u8)>,
+    /// Serializes DCR registration + persistence across concurrent
+    /// begins: without it, two overlapping begins for one server each
+    /// POST a registration (orphaned clients at the provider) and the
+    /// loser's authorize URL would reference a client that was never
+    /// persisted. Registration is rare, so one lock for all servers is
+    /// fine; the waiter re-checks the backend before registering.
+    dcr_lock: Arc<Mutex<()>>,
     http: reqwest::Client,
 }
 
@@ -475,6 +497,7 @@ impl OAuthFlow {
             pending,
             public_base_url,
             allow_cidrs: allow_cidrs.clone(),
+            dcr_lock: Arc::new(Mutex::new(())),
             http: crate::connect::guarded_client_with_timeout(
                 &allow_cidrs,
                 Some(Duration::from_secs(30)),
@@ -511,40 +534,49 @@ impl OAuthFlow {
             .ok_or_else(|| UpstreamError::Config("oauth upstream requires url".into()))
     }
 
-    fn oauth_config(rec: &McpServerRecord) -> Result<&OAuth2Auth, UpstreamError> {
-        rec.auth_config
+    /// Stored-client lookup: the record's own manual client (non-empty
+    /// `client_id`) wins; otherwise the persisted config backend.
+    /// `Ok(None)` = no stored client anywhere. Backend failures
+    /// collapse to [`CLIENT_CONFIG_UNAVAILABLE`].
+    async fn load_stored_client(
+        &self,
+        rec: &McpServerRecord,
+    ) -> Result<Option<OAuth2Auth>, UpstreamError> {
+        if let Some(o) = rec
+            .auth_config
             .oauth2
-            .as_ref()
-            .ok_or_else(|| UpstreamError::Config("oauth upstream requires oauth2 config".into()))
+            .clone()
+            .filter(|o| !o.client_id.trim().is_empty())
+        {
+            return Ok(Some(o));
+        }
+        match &self.client_configs {
+            Some(backend) => Ok(backend
+                .load_oauth2(&rec.id)
+                .await
+                .map_err(|_| UpstreamError::Config(CLIENT_CONFIG_UNAVAILABLE.into()))?
+                .filter(|o| !o.client_id.trim().is_empty())),
+            None => Ok(None),
+        }
     }
 
-    /// Resolve the OAuth client for `rec`: a stored manual client
-    /// (non-empty `client_id`, from the record itself or the persisted
-    /// config backend) wins and is never overwritten; otherwise run
-    /// automatic RFC 7591 registration and persist the issued client
-    /// before returning. Without a wired [`ClientConfigBackend`] the
-    /// DCR path fails actionable — never a throwaway client.
+    /// Resolve the OAuth client for an *authorize* (`begin_code_flow`)
+    /// only: a stored manual client wins and is never overwritten;
+    /// otherwise run automatic RFC 7591 registration and persist the
+    /// issued client before returning. Registration is serialized
+    /// (`dcr_lock`) with a backend re-check inside the lock, so
+    /// concurrent begins register exactly once. Refresh and
+    /// client-credentials must NOT use this — they require a stored
+    /// client via [`Self::require_stored_client`] (design: DCR is an
+    /// authorize-time behavior only).
     pub async fn resolve_client_config(
         &self,
         rec: &McpServerRecord,
         redirect_uri: &str,
         metadata: &rmcp::transport::auth::AuthorizationMetadata,
     ) -> Result<OAuth2Auth, UpstreamError> {
-        let stored = match rec.auth_config.oauth2.clone() {
-            Some(o) if !o.client_id.trim().is_empty() => Some(o),
-            _ => match &self.client_configs {
-                Some(backend) => backend
-                    .load_oauth2(&rec.id)
-                    .await
-                    .map_err(|_| {
-                        UpstreamError::Config("oauth client config store unavailable".into())
-                    })?
-                    .filter(|o| !o.client_id.trim().is_empty()),
-                None => None,
-            },
-        };
-        if let Some(manual) = stored {
-            return Ok(manual);
+        if let Some(stored) = self.load_stored_client(rec).await? {
+            return Ok(stored);
         }
         let backend = self.client_configs.as_ref().ok_or_else(|| {
             UpstreamError::Config(
@@ -552,18 +584,50 @@ impl OAuthFlow {
                     .into(),
             )
         })?;
+        let _guard = self.dcr_lock.lock().await;
+        // A concurrent begin may have registered + persisted while we
+        // waited for the lock; reuse its client instead of registering
+        // a second (orphaned) one.
+        if let Some(stored) = self.load_stored_client(rec).await? {
+            return Ok(stored);
+        }
         let scopes = rec
             .auth_config
             .oauth2
             .as_ref()
             .map(|o| o.scopes.clone())
             .unwrap_or_default();
-        let issued = self.dcr_register(metadata, redirect_uri, scopes).await?;
+        let mut issued = self.dcr_register(metadata, redirect_uri, scopes).await?;
+        // Carry operator pins (authorize/token URLs) into the issued
+        // value so persistence via wholesale save cannot drop them.
+        if let Some(existing) = rec.auth_config.oauth2.as_ref() {
+            if issued.authorize_url.is_none() {
+                issued.authorize_url = existing.authorize_url.clone();
+            }
+            if issued.token_url.is_none() {
+                issued.token_url = existing.token_url.clone();
+            }
+        }
         backend
             .save_oauth2(&rec.id, &issued)
             .await
-            .map_err(|_| UpstreamError::Config("oauth client config store unavailable".into()))?;
+            .map_err(|_| UpstreamError::Config(CLIENT_CONFIG_UNAVAILABLE.into()))?;
         Ok(issued)
+    }
+
+    /// Stored client for non-authorize paths (token refresh,
+    /// client-credentials): never registers. A blank/absent client is
+    /// an actionable Config error, not a silent DCR.
+    async fn require_stored_client(
+        &self,
+        rec: &McpServerRecord,
+    ) -> Result<OAuth2Auth, UpstreamError> {
+        self.load_stored_client(rec).await?.ok_or_else(|| {
+            UpstreamError::Config(
+                "oauth server has no stored client; enter a Client ID in server settings or authorize the server"
+                    .into(),
+            )
+        })
     }
 
     /// RFC 7591 registration POST via the guarded client. The
@@ -617,16 +681,22 @@ impl OAuthFlow {
             tracing::debug!(status = %status, "oauth: DCR refused");
             return Err(refused());
         }
-        let body: serde_json::Value = resp.json().await.map_err(|_| refused())?;
+        // Bounded body read: refuse oversized registration responses
+        // before parsing/persisting anything from them.
+        let bytes = resp.bytes().await.map_err(|_| refused())?;
+        if bytes.len() > MAX_DCR_RESPONSE_BYTES {
+            return Err(refused());
+        }
+        let body: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| refused())?;
         let client_id = body
             .get("client_id")
             .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
+            .filter(|s| !s.trim().is_empty() && s.len() <= MAX_DCR_CLIENT_FIELD_LEN)
             .ok_or_else(refused)?;
         let client_secret = body
             .get("client_secret")
             .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
+            .filter(|s| s.len() <= MAX_DCR_CLIENT_FIELD_LEN)
             .map(str::to_string);
         Ok(OAuth2Auth {
             client_id: client_id.to_string(),
@@ -637,9 +707,34 @@ impl OAuthFlow {
         })
     }
 
+    /// Provider metadata discovery for `begin_code_flow` (the one path
+    /// that resolves its client *before* a manager exists, so DCR can
+    /// run against the discovered registration endpoint). Endpoint
+    /// policy validation happens inside [`Self::configured_manager`]
+    /// and — for the registration endpoint — in `dcr_register` itself,
+    /// before any payload is sent.
+    async fn discover_metadata(
+        &self,
+        rec: &McpServerRecord,
+    ) -> Result<rmcp::transport::auth::AuthorizationMetadata, UpstreamError> {
+        let server_url = Self::server_url(rec)?;
+        let mut manager = AuthorizationManager::new(server_url)
+            .await
+            .map_err(map_auth_error)?;
+        manager
+            .with_client(self.http.clone())
+            .map_err(map_auth_error)?;
+        manager.discover_metadata().await.map_err(map_auth_error)
+    }
+
+    /// Build the rmcp manager around an *already-resolved* client.
+    /// Callers resolve first: `begin_code_flow` may run DCR, while
+    /// refresh/client-credentials require a stored client — this
+    /// helper itself never registers anything.
     async fn configured_manager(
         &self,
         rec: &McpServerRecord,
+        resolved: &OAuth2Auth,
         redirect_uri: &str,
     ) -> Result<
         (
@@ -649,7 +744,7 @@ impl OAuthFlow {
         UpstreamError,
     > {
         let server_url = Self::server_url(rec)?;
-        let oauth = rec.auth_config.oauth2.clone().unwrap_or_default();
+        let record_oauth = rec.auth_config.oauth2.clone().unwrap_or_default();
         let mut manager = AuthorizationManager::new(server_url)
             .await
             .map_err(map_auth_error)?;
@@ -660,13 +755,13 @@ impl OAuthFlow {
         let metadata = manager.discover_metadata().await.map_err(map_auth_error)?;
         validate_discovered_endpoint(
             &metadata.token_endpoint,
-            oauth.token_url.as_deref(),
+            record_oauth.token_url.as_deref(),
             &self.allow_cidrs,
             "token",
         )?;
         validate_discovered_endpoint(
             &metadata.authorization_endpoint,
-            oauth.authorize_url.as_deref(),
+            record_oauth.authorize_url.as_deref(),
             &self.allow_cidrs,
             "authorize",
         )?;
@@ -686,7 +781,7 @@ impl OAuthFlow {
         );
         let mut state = OAuthState::Unauthorized(manager);
         state
-            .set_credentials(&oauth.client_id, dummy)
+            .set_credentials(&record_oauth.client_id, dummy)
             .await
             .map_err(map_auth_error)?;
         let mut manager = match state {
@@ -701,9 +796,6 @@ impl OAuthFlow {
             self.backend.clone(),
             rec.id.clone(),
         ));
-        let resolved = self
-            .resolve_client_config(rec, redirect_uri, &metadata)
-            .await?;
         manager
             .configure_client(rmcp::transport::auth::OAuthClientConfig {
                 client_id: resolved.client_id.clone(),
@@ -731,9 +823,12 @@ impl OAuthFlow {
         server_id: &str,
     ) -> Result<PendingAuth, UpstreamError> {
         let callback = self.callback_url()?;
-        let oauth = rec.auth_config.oauth2.clone().unwrap_or_default();
-        let (manager, _metadata) = self.configured_manager(rec, &callback).await?;
-        let scope_refs: Vec<&str> = oauth.scopes.iter().map(String::as_str).collect();
+        let metadata = self.discover_metadata(rec).await?;
+        let resolved = self
+            .resolve_client_config(rec, &callback, &metadata)
+            .await?;
+        let (manager, _metadata) = self.configured_manager(rec, &resolved, &callback).await?;
+        let scope_refs: Vec<&str> = resolved.scopes.iter().map(String::as_str).collect();
         let url = manager
             .get_authorization_url(&scope_refs)
             .await
@@ -800,12 +895,16 @@ impl OAuthFlow {
     /// Client-credentials grant: POST to the discovered token endpoint,
     /// persist the returned token (this grant issues no refresh token).
     pub async fn client_credentials(&self, rec: &McpServerRecord) -> Result<(), UpstreamError> {
-        let oauth = Self::oauth_config(rec)?.clone();
+        // Stored client only — never DCR on this grant (design: DCR is
+        // authorize-time only for `oauth2_code`).
+        let oauth = self.require_stored_client(rec).await?;
         // rmcp's configure_client always parses the redirect URI; this grant
         // never uses the redirect, but the manager's own server URL is a
         // syntactically valid placeholder.
         let placeholder_redirect = Self::server_url(rec)?;
-        let (_manager, metadata) = self.configured_manager(rec, &placeholder_redirect).await?;
+        let (_manager, metadata) = self
+            .configured_manager(rec, &oauth, &placeholder_redirect)
+            .await?;
         let token =
             exchange_client_credentials(&metadata.token_endpoint, &oauth, &self.http).await?;
         let mut stored = to_stored(&token, &oauth.client_id.clone());
@@ -820,8 +919,14 @@ impl OAuthFlow {
     /// and returns the new access token. Only ever called behind
     /// the CT bound in [`Self::refresh_ct`].
     async fn refresh_inner(&self, rec: &McpServerRecord) -> Result<String, UpstreamError> {
+        // Stored client only — a background refresh must never
+        // register a new client (its placeholder redirect URI would
+        // not match the authorize callback).
+        let stored = self.require_stored_client(rec).await?;
         let placeholder_redirect = Self::server_url(rec)?;
-        let (manager, _metadata) = self.configured_manager(rec, &placeholder_redirect).await?;
+        let (manager, _metadata) = self
+            .configured_manager(rec, &stored, &placeholder_redirect)
+            .await?;
         let fresh = manager.refresh_token().await.map_err(map_auth_error)?;
         Ok(fresh.access_token().secret().to_string())
     }
