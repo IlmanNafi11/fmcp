@@ -4,18 +4,21 @@
 //! production, an in-memory fake in tests).
 //!
 //! Wiring:
-//! - Metadata discovery uses rmcp's `AuthorizationManager` (GET-only).
+//! - Metadata discovery is implemented locally with capped streaming
+//!   reads over the guarded SEC-01 client (ship#3 M1): the same
+//!   well-known/PRM candidate logic rmcp used, but every response body
+//!   is bounded before parsing.
 //! - The authorize URL, code exchange, refresh, and client-credentials
 //!   POSTs are built with the `oauth2` crate over this module's guarded
-//!   SEC-01 client (`self.http`): the pending entry holds our own PKCE
-//!   verifier + CSRF secret, so no credential-bearing POST ever rides
-//!   a client we did not build. (Ship#2 B2: rmcp's
-//!   `exchange_code_for_token` builds its own unguarded reqwest client
-//!   internally — that bypassed the connect-time resolver and is no
-//!   longer called from production paths.)
+//!   SEC-01 client (`self.http`) wrapped in a body-capping transport:
+//!   the pending entry holds our own PKCE verifier + CSRF secret, so no
+//!   credential-bearing POST ever rides a client we did not build.
+//!   (Ship#2 B2: rmcp's `exchange_code_for_token` builds its own
+//!   unguarded reqwest client internally — that bypassed the
+//!   connect-time resolver and is no longer called from production
+//!   paths. Ship#3 removed the now-dead rmcp `CredentialStore` adapter
+//!   that was its last production-adjacent surface.)
 //! - Persistence: tokens save directly through [`CredentialBackend`].
-//!   [`DbCredentialStore`] remains as the rmcp `CredentialStore` adapter
-//!   (public API) but production flows no longer depend on it.
 //! - token vending: [`OAuthFlow::get_valid_token_ct`] returns a live access
 //!   token (refreshing when expired). Refresh needs the discovered token
 //!   endpoint, so it takes the server record; the supervisor (task 5)
@@ -33,15 +36,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use oauth2::basic::BasicClient;
 use oauth2::{
-    AccessToken, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
-    EmptyExtraTokenFields, EndpointNotSet, EndpointSet, PkceCodeChallenge, PkceCodeVerifier,
-    RedirectUrl, RefreshToken, RequestTokenError, Scope, StandardTokenResponse, TokenResponse,
-    TokenUrl,
+    AsyncHttpClient, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointNotSet,
+    EndpointSet, HttpRequest, HttpResponse, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl,
+    RefreshToken, RequestTokenError, Scope, TokenResponse, TokenUrl,
 };
-use rmcp::transport::auth::{
-    AuthError, AuthorizationManager, CredentialStore, OAuthTokenResponse,
-    StoredCredentials as RmcpStoredCredentials,
-};
+use rmcp::transport::auth::{AuthorizationMetadata, OAuthTokenResponse};
 use tokio::sync::Mutex;
 
 use crate::error::UpstreamError;
@@ -96,6 +95,89 @@ const MAX_DCR_RESPONSE_BYTES: usize = 64 * 1024;
 /// from a registration response (bytes).
 const MAX_DCR_CLIENT_FIELD_LEN: usize = 512;
 
+/// Upper bound on a token-endpoint response body (ship#3 M1): the
+/// `oauth2` crate's stock reqwest transport reads token responses with
+/// an unbounded `bytes()`, so a hostile/compromised IdP could force
+/// unbounded allocation before any parse error. Token responses are
+/// small JSON documents; 256 KiB is generous headroom.
+const MAX_TOKEN_RESPONSE_BYTES: usize = 256 * 1024;
+
+/// Upper bound on a discovery/PRM response body (ship#3 M1): metadata
+/// documents are likewise small JSON; anything larger is refused as
+/// "no metadata" rather than buffered whole.
+const MAX_DISCOVERY_RESPONSE_BYTES: usize = 256 * 1024;
+
+/// Transport error for [`CappedHttpClient`]: wraps reqwest transport
+/// failures, and represents an over-cap body with a static message —
+/// provider body content never enters the error string.
+#[derive(Debug)]
+enum CappedHttpError {
+    Transport(reqwest::Error),
+    BodyTooLarge,
+}
+
+impl std::fmt::Display for CappedHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CappedHttpError::Transport(e) => write!(f, "{e}"),
+            CappedHttpError::BodyTooLarge => write!(f, "token response exceeds size cap"),
+        }
+    }
+}
+
+impl std::error::Error for CappedHttpError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            CappedHttpError::Transport(e) => Some(e),
+            CappedHttpError::BodyTooLarge => None,
+        }
+    }
+}
+
+/// [`oauth2::AsyncHttpClient`] wrapper around the guarded SEC-01
+/// reqwest client that streams the response body with a hard byte cap
+/// (ship#3 M1) instead of the oauth2 crate's unbounded `bytes()` read.
+/// The request rides the guarded client untouched (resolver + redirect
+/// policy); only body buffering is bounded. An over-cap body surfaces
+/// as a transport error, which `map_token_error` already collapses to
+/// the static Protocol string.
+struct CappedHttpClient {
+    inner: reqwest::Client,
+    cap: usize,
+}
+
+impl<'c> AsyncHttpClient<'c> for CappedHttpClient {
+    type Error = CappedHttpError;
+    type Future = std::pin::Pin<
+        Box<dyn Future<Output = Result<HttpResponse, Self::Error>> + Send + Sync + 'c>,
+    >;
+
+    fn call(&'c self, request: HttpRequest) -> Self::Future {
+        let inner = self.inner.clone();
+        let cap = self.cap;
+        Box::pin(async move {
+            let reqwest_request: reqwest::Request =
+                request.try_into().map_err(CappedHttpError::Transport)?;
+            let resp = inner
+                .execute(reqwest_request)
+                .await
+                .map_err(CappedHttpError::Transport)?;
+            let status = resp.status();
+            let version = resp.version();
+            let mut builder = http::Response::builder().status(status).version(version);
+            for (name, value) in resp.headers().iter() {
+                builder = builder.header(name, value);
+            }
+            let body = read_body_capped(resp, cap)
+                .await
+                .ok_or(CappedHttpError::BodyTooLarge)?;
+            builder
+                .body(body)
+                .map_err(|_| CappedHttpError::BodyTooLarge)
+        })
+    }
+}
+
 /// Constant-time byte equality (lengths are not secret here: both sides
 /// are sha256 hex digests).
 fn ct_eq(a: &str, b: &str) -> bool {
@@ -130,39 +212,6 @@ pub trait CredentialBackend: Send + Sync {
 pub trait ClientConfigBackend: Send + Sync {
     async fn load_oauth2(&self, server_id: &str) -> Result<Option<OAuth2Auth>, UpstreamError>;
     async fn save_oauth2(&self, server_id: &str, oauth: &OAuth2Auth) -> Result<(), UpstreamError>;
-}
-
-/// Adapts the credential backend to rmcp's `CredentialStore` trait so that
-/// rmcp's token-exchange/refresh paths persist into our encrypted store.
-#[derive(Clone)]
-pub struct DbCredentialStore {
-    backend: Arc<dyn CredentialBackend>,
-    server_id: String,
-}
-
-impl std::fmt::Debug for DbCredentialStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DbCredentialStore")
-            .field("server_id", &self.server_id)
-            .finish_non_exhaustive()
-    }
-}
-
-impl DbCredentialStore {
-    pub fn new<B: CredentialBackend + 'static>(backend: B, server_id: String) -> Self {
-        Self {
-            backend: Arc::new(backend),
-            server_id,
-        }
-    }
-
-    pub fn from_backend(backend: Arc<dyn CredentialBackend>, server_id: String) -> Self {
-        Self { backend, server_id }
-    }
-
-    pub fn backend(&self) -> Arc<dyn CredentialBackend> {
-        self.backend.clone()
-    }
 }
 
 /// Upper bound applied to a provider-supplied `expires_in`: 366 days.
@@ -209,86 +258,6 @@ fn to_stored(token: &OAuthTokenResponse, client_id: &str) -> StoredCredentials {
     }
 }
 
-fn to_rmcp_token(creds: &StoredCredentials) -> OAuthTokenResponse {
-    let mut resp =
-        StandardTokenResponse::<EmptyExtraTokenFields, oauth2::basic::BasicTokenType>::new(
-            AccessToken::new(creds.access_token.clone()),
-            oauth2::basic::BasicTokenType::Bearer,
-            EmptyExtraTokenFields {},
-        );
-    let remaining = parse_rfc3339(&creds.expires_at)
-        .map(|exp| {
-            let delta = exp - time::OffsetDateTime::now_utc();
-            Duration::from_secs(delta.whole_seconds().max(0) as u64)
-        })
-        .unwrap_or(Duration::ZERO);
-    resp.set_expires_in(Some(&remaining));
-    if let Some(rt) = &creds.refresh_token {
-        resp.set_refresh_token(Some(RefreshToken::new(rt.clone())));
-    }
-    if let Some(scope) = &creds.scope {
-        let scopes: Vec<Scope> = scope
-            .split_whitespace()
-            .map(|s| Scope::new(s.to_string()))
-            .collect();
-        if !scopes.is_empty() {
-            resp.set_scopes(Some(scopes));
-        }
-    }
-    resp
-}
-
-fn parse_rfc3339(s: &str) -> Option<time::OffsetDateTime> {
-    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
-}
-
-#[async_trait]
-impl CredentialStore for DbCredentialStore {
-    async fn load(&self) -> Result<Option<RmcpStoredCredentials>, AuthError> {
-        let creds = self
-            .backend
-            .load(&self.server_id)
-            .await
-            .map_err(|e| AuthError::InternalError(e.detail().to_string()))?;
-        Ok(creds.map(|c| RmcpStoredCredentials {
-            client_id: c.client_id.clone(),
-            token_response: Some(to_rmcp_token(&c)),
-        }))
-    }
-
-    async fn save(&self, credentials: RmcpStoredCredentials) -> Result<(), AuthError> {
-        let Some(token) = credentials.token_response.as_ref() else {
-            return Err(AuthError::InternalError(
-                "credential save without token response".into(),
-            ));
-        };
-        let mut stored = to_stored(token, &credentials.client_id);
-        // Refresh saves omit client_secret (rmcp tokens carry none); keep
-        // the stored secret so a refresh never wipes it.
-        if let Ok(Some(existing)) = self.backend.load(&self.server_id).await {
-            stored.client_secret = existing.client_secret.clone();
-            if stored.client_id.is_empty() {
-                stored.client_id = existing.client_id.clone();
-            }
-            // A refresh response may omit a new refresh token; keep the old.
-            if stored.refresh_token.is_none() {
-                stored.refresh_token = existing.refresh_token.clone();
-            }
-        }
-        self.backend
-            .save(&self.server_id, &stored)
-            .await
-            .map_err(|e| AuthError::InternalError(e.detail().to_string()))
-    }
-
-    async fn clear(&self) -> Result<(), AuthError> {
-        self.backend
-            .clear(&self.server_id)
-            .await
-            .map_err(|e| AuthError::InternalError(e.detail().to_string()))
-    }
-}
-
 const PENDING_TTL: Duration = Duration::from_secs(10 * 60);
 
 /// Arguments for `PendingAuthRegistry::insert` (keeps the call site
@@ -301,7 +270,6 @@ struct NewPending {
     redirect_uri: String,
     csrf: String,
     admin_id: String,
-    authorize_url: String,
 }
 
 struct PendingEntry {
@@ -321,8 +289,6 @@ struct PendingEntry {
     state_hash: String,
     /// Admin that began the flow; completion is bound to this initiator.
     admin_id: String,
-    /// Full provider authorize URL minted at begin time.
-    authorize_url: String,
     expires: std::time::Instant,
 }
 
@@ -354,7 +320,6 @@ impl PendingAuthRegistry {
             redirect_uri,
             csrf,
             admin_id,
-            authorize_url,
         } = new;
         // Structural fail-safe: never store an entry whose state hash is
         // sha256("") — a callback with an empty/missing `state` would
@@ -376,7 +341,6 @@ impl PendingAuthRegistry {
                 redirect_uri,
                 state_hash,
                 admin_id,
-                authorize_url,
                 expires: std::time::Instant::now() + PENDING_TTL,
             },
         );
@@ -412,19 +376,15 @@ impl PendingAuthRegistry {
         Some((id, entry))
     }
 
-    /// Peek the pending `PendingAuth` for a server without consuming it.
-    /// Expired entries are pruned first, so a stale URL is never handed
-    /// out. (The URL carries state + PKCE challenge; only the admin
-    /// that began the flow can complete it, and the begin handle already
-    /// exposes the same URL to that admin.)
-    pub async fn pending_for(&self, server_id: &str) -> Option<PendingAuth> {
+    /// Whether a live (unexpired) pending flow exists for a server.
+    /// Deliberately redacted: no authorize URL, state, or admin leaves
+    /// the registry through this peek — the full URL is handed only to
+    /// the initiating admin at begin time (ship#3 L1).
+    async fn has_pending(&self, server_id: &str) -> bool {
         let mut map = self.inner.lock().await;
         let now = std::time::Instant::now();
         map.retain(|_, e| e.expires > now);
-        map.get(server_id).map(|e| PendingAuth {
-            authorize_url: e.authorize_url.clone(),
-            admin_id: e.admin_id.clone(),
-        })
+        map.contains_key(server_id)
     }
 
     async fn prune_expired(&self) {
@@ -474,14 +434,20 @@ pub struct OAuthFlow {
     pending: PendingAuthRegistry,
     public_base_url: Option<String>,
     allow_cidrs: Vec<(std::net::IpAddr, u8)>,
-    /// Serializes DCR registration + persistence across concurrent
-    /// begins: without it, two overlapping begins for one server each
-    /// POST a registration (orphaned clients at the provider) and the
-    /// loser's authorize URL would reference a client that was never
-    /// persisted. Registration is rare, so one lock for all servers is
-    /// fine; the waiter re-checks the backend before registering.
-    dcr_lock: Arc<Mutex<()>>,
+    /// Per-server locks serializing DCR registration + persistence
+    /// across concurrent begins: without it, two overlapping begins
+    /// for one server each POST a registration (orphaned clients at
+    /// the provider) and the loser's authorize URL would reference a
+    /// client that was never persisted. Keyed by server id (ship#3):
+    /// one slow IdP must not serialize registration for every other
+    /// server. The waiter re-checks the backend before registering.
+    /// Entries are created lazily and retained for the process; the
+    /// map is bounded by the number of servers that ever DCR.
+    dcr_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     http: reqwest::Client,
+    /// Body-capping transport over `http` for every token POST
+    /// (ship#3 M1).
+    token_http: CappedHttpClient,
 }
 
 impl std::fmt::Debug for OAuthFlow {
@@ -526,17 +492,58 @@ impl OAuthFlow {
         public_base_url: Option<String>,
         allow_cidrs: Vec<(std::net::IpAddr, u8)>,
     ) -> Result<Self, String> {
+        // One guarded client shared by discovery/DCR and (wrapped in
+        // the capping transport) every token POST — same resolver,
+        // same connection pool.
+        let http = crate::connect::guarded_client_with_timeout(
+            &allow_cidrs,
+            Some(Duration::from_secs(30)),
+        )?;
+        let token_http = CappedHttpClient {
+            inner: http.clone(),
+            cap: MAX_TOKEN_RESPONSE_BYTES,
+        };
         Ok(Self {
             backend,
             client_configs,
             pending,
             public_base_url,
             allow_cidrs: allow_cidrs.clone(),
-            dcr_lock: Arc::new(Mutex::new(())),
-            http: crate::connect::guarded_client_with_timeout(
-                &allow_cidrs,
-                Some(Duration::from_secs(30)),
-            )?,
+            dcr_locks: Arc::new(Mutex::new(HashMap::new())),
+            http,
+            token_http,
+        })
+    }
+
+    /// Test-fixture constructor: like [`Self::try_with_allowlist`] but
+    /// the caller supplies the HTTP client, so integration tests can
+    /// drive a counting/mapping DNS resolver through the real
+    /// [`crate::connect::GuardedResolver`] filter and prove credential
+    /// POSTs ride the guarded transport (ship#3 B2). Gated behind
+    /// `test-fixtures` — production wiring must never supply its own
+    /// client here.
+    #[cfg(feature = "test-fixtures")]
+    pub fn try_with_http_client(
+        backend: Arc<dyn CredentialBackend>,
+        client_configs: Option<Arc<dyn ClientConfigBackend>>,
+        pending: PendingAuthRegistry,
+        public_base_url: Option<String>,
+        allow_cidrs: Vec<(std::net::IpAddr, u8)>,
+        http: reqwest::Client,
+    ) -> Result<Self, String> {
+        let token_http = CappedHttpClient {
+            inner: http.clone(),
+            cap: MAX_TOKEN_RESPONSE_BYTES,
+        };
+        Ok(Self {
+            backend,
+            client_configs,
+            pending,
+            public_base_url,
+            allow_cidrs,
+            dcr_locks: Arc::new(Mutex::new(HashMap::new())),
+            http,
+            token_http,
         })
     }
 
@@ -608,7 +615,7 @@ impl OAuthFlow {
         &self,
         rec: &McpServerRecord,
         redirect_uri: &str,
-        metadata: &rmcp::transport::auth::AuthorizationMetadata,
+        metadata: &AuthorizationMetadata,
     ) -> Result<OAuth2Auth, UpstreamError> {
         if let Some(stored) = self.load_stored_client(rec).await? {
             return Ok(stored);
@@ -619,7 +626,14 @@ impl OAuthFlow {
                     .into(),
             )
         })?;
-        let _guard = self.dcr_lock.lock().await;
+        let dcr_lock = {
+            let mut locks = self.dcr_locks.lock().await;
+            locks
+                .entry(rec.id.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let _guard = dcr_lock.lock().await;
         // A concurrent begin may have registered + persisted while we
         // waited for the lock; reuse its client instead of registering
         // a second (orphaned) one.
@@ -673,7 +687,7 @@ impl OAuthFlow {
     /// logged.
     async fn dcr_register(
         &self,
-        metadata: &rmcp::transport::auth::AuthorizationMetadata,
+        metadata: &AuthorizationMetadata,
         redirect_uri: &str,
         scopes: Vec<String>,
     ) -> Result<OAuth2Auth, UpstreamError> {
@@ -747,24 +761,176 @@ impl OAuthFlow {
         })
     }
 
-    /// Provider metadata discovery (GET-only via rmcp, over the guarded
-    /// client). This is the single discovery per flow (ship#2 O1): the
+    /// Provider metadata discovery, implemented locally over the
+    /// guarded client with capped streaming body reads (ship#3 M1:
+    /// rmcp's discovery fetched candidates with unbounded `text()`).
+    /// Candidate logic mirrors rmcp 0.9.1 exactly — RFC 8414 well-known
+    /// paths for `oauth-authorization-server`, then RFC 9728 protected
+    /// resource metadata (probe + `WWW-Authenticate` extraction) — so
+    /// discovery outcomes do not change; only body buffering is now
+    /// bounded. This is the single discovery per flow (ship#2 O1): the
     /// returned metadata is validated once by
     /// [`Self::validate_metadata`] and threaded into DCR, authorize-URL
     /// minting, exchange, and refresh — no second discovery (and no
-    /// TOCTOU window) between the DCR validation and the token POSTs.
+    /// TOCTOU window) between validation and the token POSTs.
     async fn discover_metadata(
         &self,
         rec: &McpServerRecord,
-    ) -> Result<rmcp::transport::auth::AuthorizationMetadata, UpstreamError> {
+    ) -> Result<AuthorizationMetadata, UpstreamError> {
         let server_url = Self::server_url(rec)?;
-        let mut manager = AuthorizationManager::new(server_url)
+        let base_url = url::Url::parse(&server_url)
+            .map_err(|_| UpstreamError::Protocol("oauth: invalid server url".into()))?;
+        if let Some(metadata) = self.try_discover_oauth_server(&base_url).await {
+            return Ok(metadata);
+        }
+        if let Some(metadata) = self.discover_via_resource_metadata(&base_url).await {
+            return Ok(metadata);
+        }
+        Err(UpstreamError::Config(
+            "upstream does not advertise oauth authorization support".into(),
+        ))
+    }
+
+    /// RFC 8414 well-known candidates for `{base_url}`'s path, in
+    /// rmcp's order (canonical-with-path, path-prefixed, canonical).
+    async fn try_discover_oauth_server(
+        &self,
+        base_url: &url::Url,
+    ) -> Option<AuthorizationMetadata> {
+        for candidate_path in well_known_paths(base_url.path(), "oauth-authorization-server") {
+            let mut discovery_url = base_url.clone();
+            discovery_url.set_query(None);
+            discovery_url.set_fragment(None);
+            discovery_url.set_path(&candidate_path);
+            if let Some(metadata) = self.fetch_metadata_doc(&discovery_url).await {
+                return Some(metadata);
+            }
+        }
+        None
+    }
+
+    /// Fetch and parse one authorization-server metadata document.
+    /// Any failure (transport, non-200, over-cap, malformed) is `None`
+    /// — the caller tries the next candidate, mirroring rmcp.
+    async fn fetch_metadata_doc(&self, url: &url::Url) -> Option<AuthorizationMetadata> {
+        let resp = self
+            .http
+            .get(url.clone())
+            .header("MCP-Protocol-Version", "2024-11-05")
+            .send()
             .await
-            .map_err(map_auth_error)?;
-        manager
-            .with_client(self.http.clone())
-            .map_err(map_auth_error)?;
-        manager.discover_metadata().await.map_err(map_auth_error)
+            .ok()?;
+        if resp.status() != reqwest::StatusCode::OK {
+            return None;
+        }
+        let bytes = read_body_capped(resp, MAX_DISCOVERY_RESPONSE_BYTES).await?;
+        serde_json::from_slice::<AuthorizationMetadata>(&bytes).ok()
+    }
+
+    /// RFC 9728 fallback: locate protected-resource metadata (probe of
+    /// the base URL, then well-known candidates), read its
+    /// `authorization_server(s)`, and discover metadata from each.
+    async fn discover_via_resource_metadata(
+        &self,
+        base_url: &url::Url,
+    ) -> Option<AuthorizationMetadata> {
+        let resource_url = self.discover_resource_metadata_url(base_url).await?;
+        let resource = self.fetch_resource_metadata(&resource_url).await?;
+        let mut candidates: Vec<String> = Vec::new();
+        if let Some(single) = resource.authorization_server {
+            candidates.push(single);
+        }
+        if let Some(list) = resource.authorization_servers {
+            candidates.extend(list);
+        }
+        for candidate in candidates {
+            let candidate = candidate.trim();
+            if candidate.is_empty() {
+                continue;
+            }
+            let candidate_url = match url::Url::parse(candidate) {
+                Ok(u) => u,
+                Err(_) => match resource_url.join(candidate) {
+                    Ok(u) => u,
+                    Err(_) => continue,
+                },
+            };
+            if candidate_url.path().contains("/.well-known/") {
+                if let Some(m) = self.fetch_metadata_doc(&candidate_url).await {
+                    return Some(m);
+                }
+                continue;
+            }
+            if let Some(m) = self.try_discover_oauth_server(&candidate_url).await {
+                return Some(m);
+            }
+        }
+        None
+    }
+
+    /// Locate the protected-resource metadata URL: the base URL itself
+    /// when it answers 200, else the `resource_metadata=` parameter of
+    /// a 401 `WWW-Authenticate`, else the RFC 9728 well-known
+    /// candidates on the base path (same probe order as rmcp).
+    async fn discover_resource_metadata_url(&self, base_url: &url::Url) -> Option<url::Url> {
+        if let Some(u) = self.probe_resource_metadata_url(base_url).await {
+            return Some(u);
+        }
+        for candidate_path in well_known_paths(base_url.path(), "oauth-protected-resource") {
+            let mut discovery_url = base_url.clone();
+            discovery_url.set_query(None);
+            discovery_url.set_fragment(None);
+            discovery_url.set_path(&candidate_path);
+            if let Some(u) = self.probe_resource_metadata_url(&discovery_url).await {
+                return Some(u);
+            }
+        }
+        None
+    }
+
+    /// One PRM probe: `200` → the probed URL is itself the metadata
+    /// URL; `401` → extract `resource_metadata=` from
+    /// `WWW-Authenticate`; anything else → `None`.
+    async fn probe_resource_metadata_url(&self, url: &url::Url) -> Option<url::Url> {
+        let resp = self
+            .http
+            .get(url.clone())
+            .header("MCP-Protocol-Version", "2024-11-05")
+            .send()
+            .await
+            .ok()?;
+        if resp.status() == reqwest::StatusCode::OK {
+            return Some(url.clone());
+        }
+        if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
+            return None;
+        }
+        for value in resp.headers().get_all(reqwest::header::WWW_AUTHENTICATE) {
+            let Ok(value_str) = value.to_str() else {
+                continue;
+            };
+            if let Some(u) = extract_resource_metadata_url(value_str, url) {
+                return Some(u);
+            }
+        }
+        None
+    }
+
+    /// Fetch + parse one protected-resource metadata document
+    /// (capped). Malformed → `None` (next candidate).
+    async fn fetch_resource_metadata(&self, url: &url::Url) -> Option<ResourceServerMetadata> {
+        let resp = self
+            .http
+            .get(url.clone())
+            .header("MCP-Protocol-Version", "2024-11-05")
+            .send()
+            .await
+            .ok()?;
+        if resp.status() != reqwest::StatusCode::OK {
+            return None;
+        }
+        let bytes = read_body_capped(resp, MAX_DISCOVERY_RESPONSE_BYTES).await?;
+        serde_json::from_slice::<ResourceServerMetadata>(&bytes).ok()
     }
 
     /// SEC-01 policy + operator-pin validation of discovered endpoints.
@@ -773,7 +939,7 @@ impl OAuthFlow {
     fn validate_metadata(
         &self,
         rec: &McpServerRecord,
-        metadata: &rmcp::transport::auth::AuthorizationMetadata,
+        metadata: &AuthorizationMetadata,
     ) -> Result<(), UpstreamError> {
         let record_oauth = rec.auth_config.oauth2.clone().unwrap_or_default();
         validate_discovered_endpoint(
@@ -791,9 +957,10 @@ impl OAuthFlow {
         Ok(())
     }
 
-    /// Peek the pending code flow for a server without consuming it.
-    pub async fn pending_for(&self, server_id: &str) -> Option<PendingAuth> {
-        self.pending.pending_for(server_id).await
+    /// Whether a live pending code flow exists for a server
+    /// (redacted peek: no URL/state/admin leaves the registry).
+    pub async fn has_pending(&self, server_id: &str) -> bool {
+        self.pending.has_pending(server_id).await
     }
 
     /// Begin authorization-code + PKCE. Returns the provider authorize URL
@@ -842,7 +1009,6 @@ impl OAuthFlow {
                 redirect_uri: callback,
                 csrf,
                 admin_id: admin_id.to_string(),
-                authorize_url: url.clone(),
             })
             .await;
         Ok(PendingAuth {
@@ -888,7 +1054,7 @@ impl OAuthFlow {
             .exchange_code(AuthorizationCode::new(code.to_string()))
             .set_pkce_verifier(entry.pkce_verifier)
             .set_redirect_uri(std::borrow::Cow::Owned(redirect))
-            .request_async(&self.http)
+            .request_async(&self.token_http)
             .await
             .map_err(|e| map_token_error(&e, "code exchange"))?;
         let mut stored = to_stored(&token, &entry.oauth.client_id);
@@ -906,7 +1072,7 @@ impl OAuthFlow {
         let metadata = self.discover_metadata(rec).await?;
         self.validate_metadata(rec, &metadata)?;
         let token =
-            exchange_client_credentials(&metadata.token_endpoint, &oauth, &self.http).await?;
+            exchange_client_credentials(&metadata.token_endpoint, &oauth, &self.token_http).await?;
         let mut stored = to_stored(&token, &oauth.client_id.clone());
         stored.client_secret = oauth.client_secret.clone();
         tracing::debug!(server_id = %rec.id, "oauth: cc token acquired");
@@ -936,16 +1102,16 @@ impl OAuthFlow {
         let client = build_oauth_client(&metadata.token_endpoint, &oauth)?;
         let token = client
             .exchange_refresh_token(&RefreshToken::new(refresh_token))
-            .request_async(&self.http)
+            .request_async(&self.token_http)
             .await
             .map_err(|e| map_token_error(&e, "token refresh"))?;
         let mut stored = to_stored(&token, &oauth.client_id);
-        // Preserve the stored secret + a still-valid refresh token when
-        // the provider rotates only the access token (RFC 6749 §6).
-        stored.client_secret = creds
-            .client_secret
-            .clone()
-            .or_else(|| oauth.client_secret.clone());
+        // Single source of truth for the client secret (ship#3): the
+        // `oauth` client config that signed this refresh — never the
+        // possibly-stale copy inside the stored credentials. A still-valid
+        // refresh token is preserved when the provider rotates only
+        // the access token (RFC 6749 §6).
+        stored.client_secret = oauth.client_secret.clone();
         if stored.refresh_token.is_none() {
             stored.refresh_token = creds.refresh_token.clone();
         }
@@ -956,14 +1122,14 @@ impl OAuthFlow {
 
     /// Cancellation-bounded token vending for connect paths: when
     /// `ct` fires (probe deadline, supervisor teardown), the whole
-    /// refresh — discovery plus the token POST inside rmcp — stops
-    /// at the next await point instead of running to the HTTP
-    /// client's own timeout in the background. Cancellation maps to
+    /// refresh — discovery plus the token POST — stops at the next
+    /// await point instead of running to the HTTP client's own
+    /// timeout in the background. Cancellation maps to
     /// `Unavailable` (retryable) so a probe deadline reads as a
-    /// timeout, never as an auth failure. The underlying rmcp
-    /// futures are dropped, not aborted server-side: a refresh POST
-    /// already sent may still persist server-side, which is safe
-    /// (the stored token simply rotates).
+    /// timeout, never as an auth failure. In-flight HTTP futures are
+    /// dropped, not aborted server-side: a refresh POST already sent
+    /// may still persist server-side, which is safe (the stored token
+    /// simply rotates).
     pub async fn get_valid_token_ct(
         &self,
         rec: &McpServerRecord,
@@ -1015,9 +1181,7 @@ impl OAuthFlow {
 /// speak: `"none"` when advertised or when the field is absent, else
 /// `"client_secret_basic"` when advertised, else `None` (DCR unsupported
 /// this cycle).
-pub fn select_token_auth_method(
-    metadata: &rmcp::transport::auth::AuthorizationMetadata,
-) -> Option<&'static str> {
+pub fn select_token_auth_method(metadata: &AuthorizationMetadata) -> Option<&'static str> {
     let advertised = metadata
         .additional_fields
         .get("token_endpoint_auth_methods_supported")
@@ -1031,6 +1195,89 @@ pub fn select_token_auth_method(
         Some("client_secret_basic")
     } else {
         None
+    }
+}
+
+/// RFC 8414 well-known candidate paths for a base path + resource
+/// name, deduped, in discovery order (mirrors rmcp 0.9.1):
+/// canonical-with-path, path-prefixed, canonical last.
+fn well_known_paths(base_path: &str, resource: &str) -> Vec<String> {
+    let trimmed = base_path.trim_start_matches('/').trim_end_matches('/');
+    let canonical = format!("/.well-known/{resource}");
+    if trimmed.is_empty() {
+        return vec![canonical];
+    }
+    let mut candidates = Vec::new();
+    for candidate in [
+        format!("{canonical}/{trimmed}"),
+        format!("/{trimmed}/.well-known/{resource}"),
+        canonical,
+    ] {
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+    candidates
+}
+
+/// Protected-resource metadata fields discovery consumes (RFC 9728).
+#[derive(serde::Deserialize)]
+struct ResourceServerMetadata {
+    authorization_server: Option<String>,
+    authorization_servers: Option<Vec<String>>,
+}
+
+/// Extract the `resource_metadata=` URL from a `WWW-Authenticate`
+/// header value (case-insensitive key; quoted or token value;
+/// absolute or relative to `base_url`). Mirrors rmcp 0.9.1.
+fn extract_resource_metadata_url(header: &str, base_url: &url::Url) -> Option<url::Url> {
+    let header_lowercase = header.to_ascii_lowercase();
+    let fragment_key = "resource_metadata=";
+    let mut search_offset = 0;
+    while let Some(pos) = header_lowercase[search_offset..].find(fragment_key) {
+        let global_pos = search_offset + pos + fragment_key.len();
+        let value_slice = &header[global_pos..];
+        if let Some((value, consumed)) = parse_next_header_value(value_slice) {
+            if let Ok(url) = url::Url::parse(&value) {
+                return Some(url);
+            }
+            if let Ok(url) = base_url.join(&value) {
+                return Some(url);
+            }
+            search_offset = global_pos + consumed;
+            continue;
+        }
+        break;
+    }
+    None
+}
+
+/// Parse one auth-param value (quoted-string with escapes, or token
+/// ending at `,`/`;`/whitespace) plus bytes consumed. Mirrors rmcp.
+fn parse_next_header_value(fragment: &str) -> Option<(String, usize)> {
+    let trimmed = fragment.trim_start();
+    let leading_ws = fragment.len() - trimmed.len();
+    if let Some(stripped) = trimmed.strip_prefix('"') {
+        let mut escaped = false;
+        let mut result = String::new();
+        for (idx, ch) in stripped.char_indices() {
+            if escaped {
+                result.push(ch);
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' => escaped = true,
+                '"' => return Some((result, leading_ws + idx + 2)),
+                _ => result.push(ch),
+            }
+        }
+        None
+    } else {
+        let end = trimmed
+            .find(|c: char| c == ',' || c == ';' || c.is_whitespace())
+            .unwrap_or(trimmed.len());
+        Some((trimmed[..end].to_string(), leading_ws + end))
     }
 }
 
@@ -1164,7 +1411,7 @@ fn build_oauth_client(
 async fn exchange_client_credentials(
     token_endpoint: &str,
     oauth: &OAuth2Auth,
-    http: &reqwest::Client,
+    http: &CappedHttpClient,
 ) -> Result<OAuthTokenResponse, UpstreamError> {
     let client = build_oauth_client(token_endpoint, oauth)?;
     let mut req = client.exchange_client_credentials();
@@ -1174,33 +1421,6 @@ async fn exchange_client_credentials(
     req.request_async(http)
         .await
         .map_err(|e| map_token_error(&e, "client credentials exchange"))
-}
-
-pub(crate) fn map_auth_error(e: AuthError) -> UpstreamError {
-    match e {
-        AuthError::AuthorizationRequired | AuthError::TokenRefreshFailed(_) => {
-            UpstreamError::AuthRequired("authorization required".into())
-        }
-        AuthError::NoAuthorizationSupport => {
-            UpstreamError::Config("upstream does not advertise oauth authorization support".into())
-        }
-        AuthError::HttpError(inner) => {
-            let status = inner.status().map(|s| s.as_u16());
-            if matches!(status, Some(401) | Some(403)) {
-                UpstreamError::AuthRequired(format!("http {status:?}"))
-            } else {
-                UpstreamError::Protocol(format!("{inner}"))
-            }
-        }
-        other => {
-            let msg = other.to_string();
-            if msg.contains("401") || msg.contains("Unauthorized") {
-                UpstreamError::AuthRequired(msg)
-            } else {
-                UpstreamError::Protocol(msg)
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1238,7 +1458,6 @@ mod prune_tests {
                 redirect_uri: "http://127.0.0.1:9/callback".into(),
                 state_hash: sha256_hex("state"),
                 admin_id: "admin-1".into(),
-                authorize_url: "http://x/authorize".into(),
                 expires,
             };
             map.insert(
@@ -1271,7 +1490,6 @@ mod prune_tests {
                     redirect_uri: "http://127.0.0.1:9/callback".into(),
                     state_hash: sha256_hex("state"),
                     admin_id: "admin-1".into(),
-                    authorize_url: "http://x/authorize".into(),
                     expires: std::time::Instant::now() - Duration::from_secs(1),
                 },
             );

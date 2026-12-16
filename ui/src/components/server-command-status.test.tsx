@@ -249,6 +249,88 @@ describe("Servers parked-row reason", () => {
     expect(details[0]?.textContent).toContain("managed downloads disabled");
     expect(details[0]?.textContent).not.toContain("upstream_config_error");
   });
+
+  // Ship#3 B4: catalog verified honesty at the RENDER level (the
+  // ship#2 fix was only pinned at prop level). A null `verified_at`
+  // (e.g. Trello) must render the explicit "Not yet verified" branch
+  // — never a blank "Verified " — and a stamped entry must render
+  // its timestamp. Mutation-verified: reverting the conditional in
+  // Servers.tsx turns this red.
+  test("catalog verified_at null renders Not yet verified; stamped renders timestamp", async () => {
+    const { Servers } = await import("../pages/Servers.tsx");
+    const entries = [
+      {
+        slug: "trello",
+        name: "Trello",
+        description: "Boards and cards",
+        transport: "streamable_http",
+        url: "https://mcp.trello.example/mcp",
+        command: null,
+        args: [],
+        auth_mode: "oauth2_code",
+        doc_url: "https://example.com/trello",
+        verified_at: null,
+        configured: false,
+      },
+      {
+        slug: "linear",
+        name: "Linear",
+        description: "Issues and projects",
+        transport: "streamable_http",
+        url: "https://mcp.linear.example/mcp",
+        command: null,
+        args: [],
+        auth_mode: "oauth2_code",
+        doc_url: "https://example.com/linear",
+        verified_at: "2026-12-09T00:00:00Z",
+        configured: false,
+      },
+    ];
+    const fetchStub = async (input: unknown) => {
+      const url = typeof input === "string" ? input : "";
+      if (url.startsWith("/api/me")) {
+        return {
+          status: 200,
+          ok: true,
+          text: async () =>
+            JSON.stringify({ email: "a@b.c", public_base_url: "https://pub.example.com" }),
+        };
+      }
+      if (url.startsWith("/api/mcp-servers")) {
+        return { status: 200, ok: true, text: async () => JSON.stringify([]) };
+      }
+      if (url.startsWith("/api/catalog")) {
+        return { status: 200, ok: true, text: async () => JSON.stringify(entries) };
+      }
+      return {
+        status: 404,
+        ok: false,
+        text: async () => JSON.stringify({ error: { code: "not_found", message: "no stub" } }),
+      };
+    };
+    Object.defineProperty(globalThis, "fetch", { value: fetchStub, configurable: true, writable: true });
+    await render(
+      mounted,
+      <QueryClientProvider client={qc()}>
+        <MemoryRouter initialEntries={["/servers"]}>
+          <Servers />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    await settle(80);
+    // Catalog entries render inside the add-from-catalog dialog.
+    const openBtn = byTestId("servers-add-from-catalog");
+    expect(openBtn).not.toBeNull();
+    await act(async () => {
+      openBtn?.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    });
+    await settle(80);
+    const body = document.body.textContent ?? "";
+    expect(body).toContain("Not yet verified");
+    expect(body).toContain("Verified 2026-12-09T00:00:00Z");
+    expect(body).not.toContain("Verified \n");
+    expect(body).not.toMatch(/Verified\s*(\n|·)/);
+  });
 });
 
 describe("ServerForm command-status ok/failure paths", () => {

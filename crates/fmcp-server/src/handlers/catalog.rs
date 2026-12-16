@@ -53,7 +53,7 @@ pub async fn list(
             args: entry.args.iter().map(|s| (*s).to_owned()).collect(),
             auth_mode: entry.auth_mode,
             doc_url: entry.doc_url.to_owned(),
-            verified_at: (!entry.verified_at.is_empty()).then(|| entry.verified_at.to_owned()),
+            verified_at: entry.verified_at_opt(),
             configured,
         });
     }

@@ -19,10 +19,75 @@ use fmcp_core::net::percent_decode_form;
 use fmcp_mcp::types::AuthMode;
 use serde::Deserialize;
 
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
 use super::{apply_change, repo};
 use crate::api_error::ApiError;
 use crate::middleware::{AuthedAdmin, resolve_admin_from_cookie};
 use crate::state::AppState;
+
+/// Failed completion attempts tolerated per admin inside the window
+/// before further attempts are refused with the same generic surface
+/// (ship#3 L3). Legitimate retries are rare and successes are never
+/// counted, so this bounds state-guessing without punishing the
+/// initiating admin's slow IdP redirects.
+const MAX_OAUTH_ATTEMPTS: usize = 10;
+const OAUTH_ATTEMPT_WINDOW: Duration = Duration::from_secs(60);
+/// Sweep stale admin entries once the map grows past this size.
+const OAUTH_SWEEP_THRESHOLD: usize = 1024;
+
+/// Per-admin failed-completion throttle for the global callback and
+/// the paste endpoint. In-memory only (process restart clears it —
+/// pending flows die with the process too, so no state survives to
+/// guess against).
+pub struct OAuthAttemptThrottle {
+    failures: Mutex<HashMap<String, Vec<Instant>>>,
+}
+
+impl Default for OAuthAttemptThrottle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OAuthAttemptThrottle {
+    pub fn new() -> Self {
+        Self {
+            failures: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// True when `admin_id` has exhausted its failed-attempt budget
+    /// inside the window.
+    pub fn is_limited(&self, admin_id: &str) -> bool {
+        let mut map = self.failures.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        let entry = map.entry(admin_id.to_string()).or_default();
+        entry.retain(|t| now.duration_since(*t) < OAUTH_ATTEMPT_WINDOW);
+        if entry.is_empty() {
+            map.remove(admin_id);
+            return false;
+        }
+        entry.len() >= MAX_OAUTH_ATTEMPTS
+    }
+
+    /// Record one failed completion attempt for `admin_id`.
+    pub fn record_failure(&self, admin_id: &str) {
+        let mut map = self.failures.lock().unwrap_or_else(|p| p.into_inner());
+        if map.len() >= OAUTH_SWEEP_THRESHOLD {
+            let now = Instant::now();
+            map.retain(|_, times| {
+                times.retain(|t| now.duration_since(*t) < OAUTH_ATTEMPT_WINDOW);
+                !times.is_empty()
+            });
+        }
+        map.entry(admin_id.to_string())
+            .or_default()
+            .push(Instant::now());
+    }
+}
 
 fn validation(field: &str, reason: &str) -> ApiError {
     ApiError::new(
@@ -169,18 +234,26 @@ pub async fn oauth_callback(
     let caller = resolve_admin_from_cookie(&state, &headers)
         .await
         .ok_or_else(forbidden)?;
+    // Throttled admins get the same generic 403 as every other
+    // failure — the limiter itself is invisible (ship#3 L3).
+    if state.oauth_throttle.is_limited(&caller.id) {
+        return Err(forbidden());
+    }
     let params = parse_callback_params(&raw_query.unwrap_or_default());
     let (Some(code), Some(flow_state)) = (params.code, params.state) else {
+        state.oauth_throttle.record_failure(&caller.id);
         return Err(forbidden());
     };
     complete_and_apply(&state, &caller.id, &code, &flow_state)
         .await
         .map_err(|e| {
-            if e.status == StatusCode::INTERNAL_SERVER_ERROR {
-                e
-            } else {
-                forbidden()
-            }
+            state.oauth_throttle.record_failure(&caller.id);
+            // Every failure — including a post-exchange apply 500 —
+            // collapses to the generic 403 (ship#3 L3): the callback
+            // surface must never distinguish "no flow" from "exchange
+            // ok, apply failed".
+            let _ = e;
+            forbidden()
         })?;
     // Back to the servers page; the UI refetches and sees the new status.
     Ok((
@@ -219,6 +292,9 @@ pub async fn oauth_complete(
     admin: AuthedAdmin,
     Json(input): Json<CompleteInput>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    if state.oauth_throttle.is_limited(&admin.id) {
+        return Err(expired_or_invalid());
+    }
     let params = parse_callback_params(&query_of_pasted(&input.url));
     if let Some(error) = params.error {
         return Err(validation(
@@ -230,11 +306,13 @@ pub async fn oauth_complete(
         ));
     }
     let (Some(code), Some(flow_state)) = (params.code, params.state) else {
+        state.oauth_throttle.record_failure(&admin.id);
         return Err(validation("url", "missing code or state in pasted URL"));
     };
     complete_and_apply(&state, &admin.id, &code, &flow_state)
         .await
         .map_err(|e| {
+            state.oauth_throttle.record_failure(&admin.id);
             if e.status == StatusCode::INTERNAL_SERVER_ERROR {
                 e
             } else {
@@ -248,7 +326,25 @@ pub async fn oauth_complete(
 mod tests {
     use fmcp_core::net::percent_decode_form as percent_decode;
 
-    use super::{CompleteInput, parse_callback_params, provider_error_reason, query_of_pasted};
+    use super::{
+        CompleteInput, MAX_OAUTH_ATTEMPTS, OAuthAttemptThrottle, parse_callback_params,
+        provider_error_reason, query_of_pasted,
+    };
+
+    /// Ship#3 L3: failures accumulate per admin and trip the limit
+    /// exactly at the budget; other admins are unaffected.
+    #[test]
+    fn oauth_throttle_trips_at_budget_per_admin() {
+        let throttle = OAuthAttemptThrottle::new();
+        assert!(!throttle.is_limited("admin-1"));
+        for _ in 0..MAX_OAUTH_ATTEMPTS - 1 {
+            throttle.record_failure("admin-1");
+        }
+        assert!(!throttle.is_limited("admin-1"), "budget not yet hit");
+        throttle.record_failure("admin-1");
+        assert!(throttle.is_limited("admin-1"), "budget exhausted");
+        assert!(!throttle.is_limited("admin-2"), "per-admin isolation");
+    }
 
     #[test]
     fn decodes_percent_escapes_and_plus() {

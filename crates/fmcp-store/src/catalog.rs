@@ -37,6 +37,15 @@ pub struct CatalogEntry {
     pub verified_at: &'static str,
 }
 
+impl CatalogEntry {
+    /// `Some(stamp)` when probe-verified, `None` when the empty
+    /// sentinel marks a never-verified entry — the single conversion
+    /// every surface (Seeder records, API views) goes through.
+    pub fn verified_at_opt(&self) -> Option<String> {
+        (!self.verified_at.is_empty()).then(|| self.verified_at.to_owned())
+    }
+}
+
 /// Static api-key location/name template (never a value).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ApiKeyTemplate {
@@ -222,7 +231,7 @@ impl CatalogSeeder {
                 created_at: now.clone(),
                 updated_at: now,
                 // Empty stamp = not probe-verified (see CATALOG note).
-                verified_at: (!entry.verified_at.is_empty()).then(|| entry.verified_at.to_owned()),
+                verified_at: entry.verified_at_opt(),
             };
             self.repo.insert(&rec).await?;
         }

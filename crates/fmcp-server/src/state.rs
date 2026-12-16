@@ -42,6 +42,11 @@ pub struct AppState {
     /// read model behind `GET /api/events` (one shared instance so the
     /// append-prune cadence is process-wide).
     pub events: Arc<fmcp_store::EventsRepo>,
+    /// Per-admin throttle on failed OAuth callback/paste completions
+    /// (ship#3 L3): bounds state-guessing against the global callback
+    /// without affecting the initiating admin's legitimate retry
+    /// (successes are never counted).
+    pub oauth_throttle: Arc<crate::handlers::mcp_servers::oauth::OAuthAttemptThrottle>,
 }
 
 impl AppState {
@@ -251,6 +256,9 @@ impl AppStateBuilder {
             session_ttl,
             virtual_keys,
             events,
+            oauth_throttle: Arc::new(
+                crate::handlers::mcp_servers::oauth::OAuthAttemptThrottle::new(),
+            ),
         })
     }
 }

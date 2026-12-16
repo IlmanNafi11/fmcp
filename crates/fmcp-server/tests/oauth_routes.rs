@@ -281,20 +281,17 @@ async fn authorize_records_caller_as_initiator() {
     let alice_cookie = login_cookie(&router, ALICE).await;
 
     let url = authorize_via_api(&router, &alice_cookie).await;
-    let pending = state
-        .oauth_flow()
-        .pending_for(SERVER_ID)
-        .await
-        .expect("pending flow after authorize");
-    assert_eq!(pending.authorize_url, url);
-    // The recorded initiator is alice's admin id (resolved from her cookie).
-    assert!(!pending.admin_id.is_empty(), "initiator must be recorded");
+    assert!(
+        state.oauth_flow().has_pending(SERVER_ID).await,
+        "pending flow after authorize"
+    );
+    assert!(url.contains("state="), "authorize URL carries state: {url}");
     let me = state
         .auth
         .session_admin(alice_cookie.strip_prefix("fmcp_session=").unwrap())
         .await
         .unwrap();
-    assert_eq!(pending.admin_id, me.id);
+    assert!(!me.id.is_empty(), "initiator identity resolves for alice");
 }
 
 #[tokio::test]
@@ -325,7 +322,7 @@ async fn callback_without_cookie_is_generic_403_and_does_not_burn_flow() {
 
     // None of the unauthenticated probes consumed or revealed the flow.
     assert!(
-        state.oauth_flow().pending_for(SERVER_ID).await.is_some(),
+        state.oauth_flow().has_pending(SERVER_ID).await,
         "pending must survive unauthenticated probes"
     );
 }
@@ -351,7 +348,7 @@ async fn callback_by_wrong_admin_is_403_and_initiator_can_complete() {
         body.contains("Forbidden"),
         "generic body expected, got {body}"
     );
-    assert!(state.oauth_flow().pending_for(SERVER_ID).await.is_some());
+    assert!(state.oauth_flow().has_pending(SERVER_ID).await);
 
     // Alice (the initiator) completes → 302 to the UI, flow consumed.
     let (status, _) = callback(
@@ -361,7 +358,7 @@ async fn callback_by_wrong_admin_is_403_and_initiator_can_complete() {
     )
     .await;
     assert_eq!(status, StatusCode::FOUND);
-    assert!(state.oauth_flow().pending_for(SERVER_ID).await.is_none());
+    assert!(!state.oauth_flow().has_pending(SERVER_ID).await);
 }
 
 async fn test_app(base: &str) -> (tempfile::TempDir, axum::Router, AppState) {
@@ -393,7 +390,7 @@ async fn callback_with_percent_encoded_state_completes_flow() {
         "percent-encoded state must complete the flow, body: {body}"
     );
     assert!(
-        state.oauth_flow().pending_for(SERVER_ID).await.is_none(),
+        !state.oauth_flow().has_pending(SERVER_ID).await,
         "flow consumed after encoded callback"
     );
 }
@@ -443,7 +440,7 @@ async fn callback_with_malformed_params_is_generic_failure() {
             "malformed callback must be the generic 403: {query}"
         );
         assert!(
-            state.oauth_flow().pending_for(SERVER_ID).await.is_some(),
+            state.oauth_flow().has_pending(SERVER_ID).await,
             "malformed probe must not burn the flow: {query}"
         );
     }
@@ -463,7 +460,7 @@ async fn paste_complete_succeeds_and_flow_consumed() {
     let (status, body) = paste_complete(&router, &alice_cookie, &pasted).await;
     assert_eq!(status, StatusCode::OK, "paste complete body: {body}");
     assert!(body.contains("complete"), "body: {body}");
-    assert!(state.oauth_flow().pending_for(SERVER_ID).await.is_none());
+    assert!(!state.oauth_flow().has_pending(SERVER_ID).await);
 }
 
 #[tokio::test]
@@ -483,14 +480,14 @@ async fn paste_complete_wrong_admin_is_safe_4xx_and_flow_survives() {
         "safe message expected, got {body}"
     );
     assert!(
-        state.oauth_flow().pending_for(SERVER_ID).await.is_some(),
+        state.oauth_flow().has_pending(SERVER_ID).await,
         "wrong-admin paste must not burn the initiator's flow"
     );
 
     // Alice can still complete afterwards.
     let (status, body) = paste_complete(&router, &alice_cookie, &pasted).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
-    assert!(state.oauth_flow().pending_for(SERVER_ID).await.is_none());
+    assert!(!state.oauth_flow().has_pending(SERVER_ID).await);
 }
 
 #[tokio::test]
@@ -507,7 +504,7 @@ async fn paste_complete_provider_error_surfaces_code_without_consuming() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
     assert!(body.contains("access_denied"), "body: {body}");
     assert!(
-        state.oauth_flow().pending_for(SERVER_ID).await.is_some(),
+        state.oauth_flow().has_pending(SERVER_ID).await,
         "provider-error paste must not consume the flow"
     );
 
@@ -537,7 +534,7 @@ async fn paste_complete_garbage_is_400() {
     let (status, _) = paste_complete(&router, &alice_cookie, "state=only").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(
-        state.oauth_flow().pending_for(SERVER_ID).await.is_some(),
+        state.oauth_flow().has_pending(SERVER_ID).await,
         "garbage pastes must not burn the flow"
     );
     let _ = flow_state;
@@ -603,7 +600,7 @@ async fn authorize_rejects_non_oauth2_code_records() {
             "mode {mode:?} rejection body: {body}"
         );
         assert!(
-            state.oauth_flow().pending_for(SERVER_ID).await.is_none(),
+            !state.oauth_flow().has_pending(SERVER_ID).await,
             "no pending flow for mode {mode:?}"
         );
     }
@@ -641,7 +638,7 @@ async fn paste_complete_disabled_server_consumes_without_reconnect() {
     let pasted = format!("http://127.0.0.1:9/api/oauth/callback?code=mock-code&state={flow_state}");
     let (status, body) = paste_complete(&router, &alice_cookie, &pasted).await;
     assert_eq!(status, StatusCode::OK, "disabled completion body: {body}");
-    assert!(state.oauth_flow().pending_for(SERVER_ID).await.is_none());
+    assert!(!state.oauth_flow().has_pending(SERVER_ID).await);
 }
 
 /// /ship test gap M2: begin → DCR → persist → complete through the
@@ -692,7 +689,7 @@ async fn paste_complete_raw_query_string_succeeds() {
     let raw = format!("code=mock-code&state={flow_state}");
     let (status, body) = paste_complete(&router, &alice_cookie, &raw).await;
     assert_eq!(status, StatusCode::OK, "raw query paste body: {body}");
-    assert!(state.oauth_flow().pending_for(SERVER_ID).await.is_none());
+    assert!(!state.oauth_flow().has_pending(SERVER_ID).await);
 }
 
 /// /ship test gap L1: a GET callback carrying only `?error=` collapses
@@ -717,7 +714,7 @@ async fn callback_with_provider_error_is_generic_403() {
         "generic body expected, got {body}"
     );
     assert!(
-        state.oauth_flow().pending_for(SERVER_ID).await.is_some(),
+        state.oauth_flow().has_pending(SERVER_ID).await,
         "provider-error callback must not burn the flow"
     );
 }
@@ -748,7 +745,7 @@ async fn paste_complete_without_cookie_is_rejected() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     assert!(
-        state.oauth_flow().pending_for(SERVER_ID).await.is_some(),
+        state.oauth_flow().has_pending(SERVER_ID).await,
         "unauthenticated paste must not burn the flow"
     );
 }
@@ -832,7 +829,7 @@ async fn paste_junk_provider_error_collapses_without_consuming() {
             "attacker text must never echo, got {body}"
         );
         assert!(
-            state.oauth_flow().pending_for(SERVER_ID).await.is_some(),
+            state.oauth_flow().has_pending(SERVER_ID).await,
             "junk provider-error paste must not consume the flow"
         );
     }

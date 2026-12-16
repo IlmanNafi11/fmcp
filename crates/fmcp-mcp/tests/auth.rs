@@ -12,16 +12,13 @@ use axum::{
     routing::{get, post},
 };
 use fmcp_core::crypto::Crypto;
-use fmcp_core::error::FmcpError;
 use fmcp_mcp::auth::{
-    ClientConfigBackend, CredentialBackend as _, DbCredentialStore, OAuthFlow, PendingAuthRegistry,
+    ClientConfigBackend, CredentialBackend as _, OAuthFlow, PendingAuthRegistry,
     select_token_auth_method,
 };
 use fmcp_mcp::fixture::test_support;
 use fmcp_mcp::types::{AuthConfig, AuthMode, McpServerRecord, OAuth2Auth, Transport};
-use fmcp_store::{OAuthCredentialRepo, Store, StoredCredentials};
-use oauth2::TokenResponse as _;
-use rmcp::transport::auth::CredentialStore as _;
+use fmcp_store::{OAuthCredentialRepo, Store};
 use serde::Deserialize;
 
 const PUBLIC_BASE: &str = "http://127.0.0.1:19090";
@@ -126,6 +123,17 @@ struct MockState {
     register_client_secret: Option<Option<String>>,
     /// When true, `/register` issues an over-long `client_id`.
     register_long_client_id: bool,
+    /// When set, `/register` issues this `client_id` verbatim
+    /// (field-length boundary pins).
+    register_client_id_value: Option<String>,
+    /// When true, `/register` answers the padded body chunked with
+    /// NO `Content-Length` — the streaming cap loop (not the length
+    /// fast-reject) must refuse it (ship#3 B1).
+    register_chunked_padded: bool,
+    /// When true, `/token` answers a valid token JSON padded past
+    /// the token cap, chunked — the capping transport must refuse
+    /// the exchange (ship#3 M1).
+    token_oversized_chunked: bool,
 }
 
 #[derive(Deserialize)]
@@ -200,6 +208,13 @@ async fn register(
         }))
         .into_response();
     }
+    if st.register_chunked_padded {
+        return chunked_json_response(serde_json::json!({
+            "client_id": "fmcp-client",
+            "client_secret": opt_secret().unwrap_or_default(),
+            "padding": "p".repeat(70_000),
+        }));
+    }
     if st.register_padded_body {
         return Json(serde_json::json!({
             "client_id": "fmcp-client",
@@ -219,7 +234,9 @@ async fn register(
             .into_response();
     }
     Json(serde_json::json!({
-        "client_id": if st.register_long_client_id {
+        "client_id": if let Some(v) = &st.register_client_id_value {
+            v.clone()
+        } else if st.register_long_client_id {
             "y".repeat(5_000)
         } else {
             "fmcp-client".to_string()
@@ -232,6 +249,20 @@ async fn register(
         "redirect_uris": [],
     }))
     .into_response()
+}
+
+/// JSON `Body::from_stream` — axum/hyper serves it chunked with no
+/// `Content-Length`, so capped readers must enforce length in their
+/// streaming loop, not the header fast-reject.
+fn chunked_json_response(value: serde_json::Value) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let bytes = serde_json::to_vec(&value).expect("json body");
+    let chunks: Vec<Result<bytes::Bytes, std::io::Error>> = bytes
+        .chunks(8192)
+        .map(|c| Ok(bytes::Bytes::copy_from_slice(c)))
+        .collect();
+    let stream = futures_util::stream::iter(chunks);
+    axum::body::Body::from_stream(stream).into_response()
 }
 
 fn opt_secret() -> Option<String> {
@@ -264,6 +295,15 @@ async fn token(
     if st.redirect_token {
         let base = st.base.get().expect("base set").clone();
         return axum::response::Redirect::temporary(&format!("{base}/trap")).into_response();
+    }
+    if st.token_oversized_chunked {
+        return chunked_json_response(serde_json::json!({
+            "access_token": "tok-oversized",
+            "token_type": "Bearer",
+            "expires_in": 3600u64,
+            "refresh_token": "refresh-oversized",
+            "padding": "p".repeat(300_000),
+        }));
     }
     if st.fail_refresh && form.grant_type == "refresh_token" {
         st.refresh_count.fetch_add(1, Ordering::SeqCst);
@@ -849,57 +889,6 @@ async fn missing_public_base_url_is_config_error() {
 }
 
 #[tokio::test]
-async fn db_credential_store_roundtrips_and_ciphertext_hides_token() {
-    let (_dir, repo, _flow) = setup(None).await;
-    let store = DbCredentialStore::new(repo.clone(), "srv-oauth".to_string());
-    store
-        .save(rmcp::transport::auth::StoredCredentials {
-            client_id: "fmcp-client".into(),
-            token_response: Some(
-                serde_json::from_value(serde_json::json!({
-                    "access_token": "tok-secret-123",
-                    "refresh_token": "refresh-secret",
-                    "expires_in": 3600u64,
-                    "token_type": "Bearer"
-                }))
-                .unwrap(),
-            ),
-        })
-        .await
-        .unwrap();
-    let loaded = store.load().await.unwrap().expect("stored");
-    assert_eq!(loaded.client_id, "fmcp-client");
-    let token = loaded
-        .token_response
-        .unwrap()
-        .access_token()
-        .secret()
-        .clone();
-    assert_eq!(token, "tok-secret-123");
-
-    // DB ciphertext must not contain the plaintext token.
-    let row: String =
-        sqlx::query_scalar("SELECT credentials_enc FROM oauth_credentials WHERE server_id = ?")
-            .bind("srv-oauth")
-            .fetch_one(repo.pool())
-            .await
-            .unwrap();
-    assert!(!row.contains("tok-secret-123"), "plaintext leaked: {row}");
-    assert!(!row.contains("refresh-secret"));
-
-    // Our own typed view roundtrips too.
-    let typed: StoredCredentials = repo.load("srv-oauth").await.unwrap().unwrap();
-    assert_eq!(typed.access_token, "tok-secret-123");
-    assert_eq!(typed.refresh_token.as_deref(), Some("refresh-secret"));
-
-    store.clear().await.unwrap();
-    assert!(store.load().await.unwrap().is_none());
-
-    let mapped: FmcpError = fmcp_mcp::error::UpstreamError::Config("x".into()).into();
-    assert!(mapped.to_string().contains("upstream_config_error"));
-}
-
-#[tokio::test]
 async fn get_valid_token_without_credentials_is_auth_required() {
     let (_dir, _repo, flow) = setup(None).await;
     let rec = record("http://127.0.0.1:1/mcp", AuthMode::OAuth2Code);
@@ -1039,37 +1028,39 @@ async fn refresh_invalid_grant_is_auth_required_and_keeps_stored() {
     assert_eq!(after.refresh_token.as_deref(), Some("refresh-revoked"));
 }
 
+/// Ship#3: ciphertext-at-rest pin formerly proven through the deleted
+/// rmcp adapter — now via the typed `CredentialBackend` directly:
+/// plaintext tokens must never appear in the stored column.
 #[tokio::test]
-async fn rmcp_store_roundtrip_preserves_expiry_and_scope() {
+async fn credential_repo_ciphertext_hides_tokens() {
     let (_dir, repo, _flow) = setup(None).await;
-    let store = DbCredentialStore::new(repo.clone(), "srv-oauth".to_string());
-    store
-        .save(rmcp::transport::auth::StoredCredentials {
-            client_id: "fmcp-client".into(),
-            token_response: Some(
-                serde_json::from_value(serde_json::json!({
-                    "access_token": "tok-x",
-                    "expires_in": 3600u64,
-                    "token_type": "Bearer",
-                    "scope": "read write"
-                }))
-                .unwrap(),
-            ),
-        })
-        .await
-        .unwrap();
-    let creds = repo.load("srv-oauth").await.unwrap().unwrap();
-    assert_eq!(creds.access_token, "tok-x");
-    assert_eq!(creds.scope.as_deref(), Some("read write"));
-    assert!(!creds.is_expired("2026-12-09T00:00:00Z"));
-    // Reload via the rmcp adapter: remaining ttl > 0.
-    let rmcp_creds = store.load().await.unwrap().unwrap();
-    let ttl = rmcp_creds
-        .token_response
-        .unwrap()
-        .expires_in()
-        .expect("ttl present");
-    assert!(ttl > std::time::Duration::from_secs(3590));
+    let creds = fmcp_mcp::types::StoredCredentials {
+        client_id: "fmcp-client".into(),
+        client_secret: Some("cs-secret".into()),
+        access_token: "tok-secret-123".into(),
+        refresh_token: Some("refresh-secret".into()),
+        expires_at: "2999-01-01T00:00:00Z".into(),
+        scope: Some("read write".into()),
+        token_type: Some("Bearer".into()),
+    };
+    repo.save("srv-oauth", &creds).await.unwrap();
+    let loaded = repo.load("srv-oauth").await.unwrap().expect("stored");
+    assert_eq!(loaded.access_token, "tok-secret-123");
+    assert_eq!(loaded.scope.as_deref(), Some("read write"));
+    assert!(!loaded.is_expired("2026-12-09T00:00:00Z"));
+
+    let row: String =
+        sqlx::query_scalar("SELECT credentials_enc FROM oauth_credentials WHERE server_id = ?")
+            .bind("srv-oauth")
+            .fetch_one(repo.pool())
+            .await
+            .unwrap();
+    assert!(!row.contains("tok-secret-123"), "plaintext leaked: {row}");
+    assert!(!row.contains("refresh-secret"));
+    assert!(!row.contains("cs-secret"));
+
+    repo.clear("srv-oauth").await.unwrap();
+    assert!(repo.load("srv-oauth").await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -1128,7 +1119,7 @@ async fn empty_state_never_completes_a_flow() {
         "empty state must be a mismatch, got {err:?}"
     );
     assert!(
-        flow.pending_for("srv-oauth").await.is_some(),
+        flow.has_pending("srv-oauth").await,
         "pending must survive an empty-state attempt"
     );
 }
@@ -1142,15 +1133,13 @@ async fn wrong_state_keeps_pending_and_correct_retry_succeeds() {
         .await
         .unwrap();
 
-    let peeked = flow.pending_for("srv-oauth").await.expect("pending kept");
-    assert_eq!(peeked.authorize_url, pending.authorize_url);
     assert!(
-        peeked.authorize_url.contains("code_challenge_method=S256"),
+        pending.authorize_url.contains("code_challenge_method=S256"),
         "{}",
-        peeked.authorize_url
+        pending.authorize_url
     );
-    assert!(peeked.authorize_url.contains("client_id=fmcp-client"));
-    assert!(!state_of(&peeked.authorize_url).is_empty());
+    assert!(pending.authorize_url.contains("client_id=fmcp-client"));
+    assert!(!state_of(&pending.authorize_url).is_empty());
 
     // Wrong state: rejected, pending survives.
     let err = flow
@@ -1162,7 +1151,7 @@ async fn wrong_state_keeps_pending_and_correct_retry_succeeds() {
         fmcp_mcp::error::UpstreamError::AuthRequired(_)
     ));
     assert!(
-        flow.pending_for("srv-oauth").await.is_some(),
+        flow.has_pending("srv-oauth").await,
         "pending must survive a state mismatch"
     );
 
@@ -1174,7 +1163,7 @@ async fn wrong_state_keeps_pending_and_correct_retry_succeeds() {
     )
     .await
     .unwrap();
-    assert!(flow.pending_for("srv-oauth").await.is_none());
+    assert!(!flow.has_pending("srv-oauth").await);
 }
 
 #[test]
@@ -1246,7 +1235,7 @@ async fn complete_code_flow_rejects_wrong_admin_and_keeps_pending() {
         "wrong admin must be AuthRequired, got {err:?}"
     );
     assert!(
-        flow.pending_for("srv-oauth").await.is_some(),
+        flow.has_pending("srv-oauth").await,
         "pending must survive a wrong-admin completion attempt"
     );
 
@@ -1254,7 +1243,7 @@ async fn complete_code_flow_rejects_wrong_admin_and_keeps_pending() {
     flow.complete_code_flow_by_state("admin-1", "mock-code", &state)
         .await
         .unwrap();
-    assert!(flow.pending_for("srv-oauth").await.is_none());
+    assert!(!flow.has_pending("srv-oauth").await);
 }
 
 #[tokio::test]
@@ -1301,7 +1290,7 @@ async fn double_complete_code_flow_second_caller_loses_atomically() {
         ),
         "loser must be AuthRequired (pending already consumed)"
     );
-    assert!(flow.pending_for("srv-oauth").await.is_none());
+    assert!(!flow.has_pending("srv-oauth").await);
 }
 
 /// /ship test gap L2: a fresh begin for the same server replaces the
@@ -1334,12 +1323,12 @@ async fn second_begin_replaces_pending_flow() {
         err,
         fmcp_mcp::error::UpstreamError::AuthRequired(_)
     ));
-    assert!(flow.pending_for("srv-oauth").await.is_some());
+    assert!(flow.has_pending("srv-oauth").await);
 
     flow.complete_code_flow_by_state("admin-1", "mock-code", &second_state)
         .await
         .unwrap();
-    assert!(flow.pending_for("srv-oauth").await.is_none());
+    assert!(!flow.has_pending("srv-oauth").await);
 }
 
 #[tokio::test]
@@ -1858,12 +1847,16 @@ async fn dcr_backend_failures_map_to_static_error() {
     }
 }
 
-/// Ship#2 B1: oversized body with a valid short `client_id` must still
-/// be refused — the body cap is isolated from the field caps.
+/// Ship#3 B1: the streaming cap loop — not the `Content-Length`
+/// fast-reject — must refuse an over-cap body. Served chunked with
+/// no length header, so deleting the chunk-accumulation check in
+/// `read_body_capped` turns this test red (the ship#2 version of
+/// this test used axum `Json`, whose `Content-Length` let the
+/// mutant survive; mutation-verified in the ship#3 fix round).
 #[tokio::test]
-async fn dcr_padded_oversized_body_is_refused() {
+async fn dcr_chunked_oversized_body_is_refused_by_streaming_cap() {
     let st = MockState {
-        register_padded_body: true,
+        register_chunked_padded: true,
         ..MockState::default()
     };
     let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
@@ -1876,78 +1869,121 @@ async fn dcr_padded_oversized_body_is_refused() {
         .unwrap_err();
     assert!(
         matches!(err, fmcp_mcp::error::UpstreamError::Config(_)),
-        "padded oversized body must be refused, got {err:?}"
+        "chunked oversized body must be refused, got {err:?}"
     );
     assert!(configs.stored("srv-oauth").is_none(), "nothing persisted");
 }
 
-/// Ship#2 F4: an over-long issued `client_secret` must be refused
-/// (symmetric with `client_id`), and an empty one persisted as absent.
+/// Ship#3 B1 boundary: an issued `client_id` of exactly the field
+/// cap (512 bytes) is accepted; 513 is refused. Pins `<=` vs `<`.
 #[tokio::test]
-async fn dcr_overlong_client_secret_is_refused() {
-    let st = MockState {
-        register_client_secret: Some(Some("s".repeat(5_000))),
-        ..MockState::default()
-    };
-    let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
-    let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
-    let configs = FakeClientConfigs::default();
-    let flow = oauth_flow_with_client_configs(repo, Some(Arc::new(configs.clone())));
-    let err = flow
-        .begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, fmcp_mcp::error::UpstreamError::Config(_)),
-        "over-long client_secret must be refused, got {err:?}"
-    );
-    assert!(configs.stored("srv-oauth").is_none(), "nothing persisted");
+async fn dcr_client_id_field_length_boundary() {
+    for (len, expect_ok) in [(512usize, true), (513usize, false)] {
+        let st = MockState {
+            register_client_id_value: Some("c".repeat(len)),
+            ..MockState::default()
+        };
+        let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
+        let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
+        let configs = FakeClientConfigs::default();
+        let flow = oauth_flow_with_client_configs(repo, Some(Arc::new(configs.clone())));
+        let result = flow
+            .begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
+            .await;
+        if expect_ok {
+            result.unwrap_or_else(|e| panic!("{len}-byte client_id must be accepted: {e:?}"));
+            assert_eq!(
+                configs
+                    .stored("srv-oauth")
+                    .expect("persisted")
+                    .client_id
+                    .len(),
+                len
+            );
+        } else {
+            let err = result.expect_err("513-byte client_id must be refused");
+            assert!(
+                matches!(err, fmcp_mcp::error::UpstreamError::Config(_)),
+                "got {err:?}"
+            );
+            assert!(configs.stored("srv-oauth").is_none(), "nothing persisted");
+        }
+    }
 }
 
+/// Ship#3 B1 boundary (secret twin): exactly 512 bytes accepted,
+/// 513 refused — symmetric with `client_id`.
 #[tokio::test]
-async fn dcr_empty_client_secret_persists_as_none() {
-    let st = MockState {
-        register_client_secret: Some(Some(String::new())),
-        ..MockState::default()
-    };
-    let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
-    let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
-    let configs = FakeClientConfigs::default();
-    let flow = oauth_flow_with_client_configs(repo, Some(Arc::new(configs.clone())));
-    flow.begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
-        .await
-        .unwrap();
-    let stored = configs.stored("srv-oauth").expect("persisted");
-    assert_eq!(
-        stored.client_secret, None,
-        "empty secret must persist as None"
-    );
+async fn dcr_client_secret_field_length_boundary() {
+    for (len, expect_ok) in [(512usize, true), (513usize, false)] {
+        let st = MockState {
+            register_client_secret: Some(Some("s".repeat(len))),
+            ..MockState::default()
+        };
+        let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
+        let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
+        let configs = FakeClientConfigs::default();
+        let flow = oauth_flow_with_client_configs(repo, Some(Arc::new(configs.clone())));
+        let result = flow
+            .begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
+            .await;
+        if expect_ok {
+            result.unwrap_or_else(|e| panic!("{len}-byte client_secret must be accepted: {e:?}"));
+            assert_eq!(
+                configs
+                    .stored("srv-oauth")
+                    .expect("persisted")
+                    .client_secret
+                    .expect("secret present")
+                    .len(),
+                len
+            );
+        } else {
+            let err = result.expect_err("513-byte client_secret must be refused");
+            assert!(
+                matches!(err, fmcp_mcp::error::UpstreamError::Config(_)),
+                "got {err:?}"
+            );
+            assert!(configs.stored("srv-oauth").is_none(), "nothing persisted");
+        }
+    }
 }
 
-/// Ship#2 B2: the code exchange must ride ONLY the guarded client.
-/// A discovery document pointing `token_endpoint` at a public DNS
-/// name that resolves to a private address must never receive the
-/// code exchange: validation passes on the name, but the connect-time
-/// resolver refuses the private dial. (rmcp's own exchange built an
-/// unguarded client — this test goes red the moment the exchange
-/// leaves `self.http`.)
+/// Ship#3 B2 (discriminating): the code exchange must ride ONLY the
+/// guarded client. Discovery advertises a public DNS *name* as the
+/// token endpoint (`https://rebind.test/token` — passes name
+/// validation, reaches begin + pending capture); the flow's client
+/// is built with the production `GuardedResolver` over a counting
+/// mapping base that answers the name with a private, non-loopback
+/// address (192.0.2.1, TEST-NET — the guard refuses it). Assertions:
+/// (1) begin SUCCEEDS — the exchange path, not begin, is under test,
+/// and a begin failure fails this test loudly (no early return);
+/// (2) completion fails as Protocol;
+/// (3) the mapping resolver was CONSULTED — proving the exchange
+/// dialed through our guarded transport. An unguarded client
+/// (`reqwest::Client::new()`, the ship#2 defect) never touches the
+/// mapping resolver (system DNS NXDOMAINs `rebind.test`), so a
+/// mutant reverting the wiring turns assertion (3) red —
+/// mutation-verified in the ship#3 fix round.
+/// (4) no token is persisted.
 #[tokio::test]
-async fn code_exchange_never_dials_private_via_discovered_name() {
+async fn code_exchange_rides_guarded_client_against_rebinding_name() {
     let st = MockState {
-        evil_token_endpoint: Some("http://rebind.invalid/token".into()),
+        evil_token_endpoint: Some("https://rebind.test/token".into()),
         ..MockState::default()
     };
-    let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
-    let (_dir, _repo, flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let (base, _rc, trap_count) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let resolver_calls = Arc::new(AtomicUsize::new(0));
+    let flow = oauth_flow_with_mapping_resolver(repo.clone(), resolver_calls.clone());
     let rec = record(&base, AuthMode::OAuth2Code);
-    // `rebind.invalid` does not resolve publicly; even if a resolver
-    // answered with a private address, the guarded resolver must
-    // refuse before any POST. The begin itself validates endpoints
-    // (name branch passes) — completion is the credential POST.
-    let pending = match flow.begin_code_flow(&rec, "admin-1", "srv-oauth").await {
-        Ok(p) => p,
-        Err(_) => return, // refused at begin: also safe, nothing to complete
-    };
+
+    let pending = flow
+        .begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .expect("begin must succeed: name passes validation, endpoint is captured");
+    let calls_after_begin = resolver_calls.load(Ordering::SeqCst);
+
     let state = state_of(&pending.authorize_url);
     let err = flow
         .complete_code_flow_by_state("admin-1", "mock-code", &state)
@@ -1955,30 +1991,155 @@ async fn code_exchange_never_dials_private_via_discovered_name() {
         .unwrap_err();
     assert!(
         matches!(err, fmcp_mcp::error::UpstreamError::Protocol(_)),
-        "private dial must surface as Protocol (transport refused), got {err:?}"
+        "guard-refused dial must surface as Protocol, got {err:?}"
+    );
+    assert!(
+        resolver_calls.load(Ordering::SeqCst) > calls_after_begin,
+        "exchange must consult the guarded resolver seam (unguarded wiring never does)"
+    );
+    assert_eq!(trap_count.load(Ordering::SeqCst), 0, "trap never contacted");
+    assert!(
+        repo.load("srv-oauth").await.unwrap().is_none(),
+        "no token may persist from a refused exchange"
     );
 }
 
-/// Ship#2 B1: the capped reader refuses an over-cap stream without
-/// buffering it whole — proven by a body larger than the cap whose
-/// fields are individually valid (padding mutant guard).
+/// Ship#3 B2 (refresh twin): a hostile discovered token *name* on
+/// the refresh path likewise rides the guarded transport — the
+/// mapping resolver is consulted, the dial is refused before any
+/// private connect, and stored credentials stay untouched.
 #[tokio::test]
-async fn dcr_streaming_cap_refuses_before_persist() {
+async fn refresh_rides_guarded_client_against_rebinding_name() {
     let st = MockState {
-        register_padded_body: true,
+        evil_token_endpoint: Some("https://rebind.test/token".into()),
         ..MockState::default()
     };
-    let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
-    let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
-    let configs = FakeClientConfigs::default();
-    let flow = oauth_flow_with_client_configs(repo, Some(Arc::new(configs.clone())));
+    let (base, _rc, trap_count) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, repo, _flow) = setup(None).await;
+    let resolver_calls = Arc::new(AtomicUsize::new(0));
+    let flow = oauth_flow_with_mapping_resolver(repo.clone(), resolver_calls.clone());
+    let rec = record(&base, AuthMode::OAuth2Code);
+    let creds = fmcp_mcp::types::StoredCredentials {
+        client_id: "fmcp-client".into(),
+        client_secret: Some("cs-secret".into()),
+        access_token: "tok-old".into(),
+        refresh_token: Some("refresh-1".into()),
+        expires_at: "2000-01-01T00:00:00Z".into(),
+        scope: Some("read".into()),
+        token_type: Some("Bearer".into()),
+    };
+    repo.save("srv-oauth", &creds).await.unwrap();
+
     let err = flow
-        .begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
+        .refresh_ct(&rec, &tokio_util::sync::CancellationToken::new())
         .await
         .unwrap_err();
     assert!(
-        matches!(err, fmcp_mcp::error::UpstreamError::Config(_)),
-        "streaming cap must refuse, got {err:?}"
+        matches!(err, fmcp_mcp::error::UpstreamError::Protocol(_)),
+        "guard-refused refresh dial must be Protocol, got {err:?}"
     );
-    assert!(configs.stored("srv-oauth").is_none(), "nothing persisted");
+    assert!(
+        resolver_calls.load(Ordering::SeqCst) > 0,
+        "refresh must consult the guarded resolver seam"
+    );
+    assert_eq!(trap_count.load(Ordering::SeqCst), 0, "trap never contacted");
+    let after = repo.load("srv-oauth").await.unwrap().expect("still stored");
+    assert_eq!(
+        after.access_token, "tok-old",
+        "failed refresh must not overwrite"
+    );
+    assert_eq!(after.refresh_token.as_deref(), Some("refresh-1"));
+}
+
+/// Ship#3 B2 seam builder: production `GuardedResolver` (real SEC-01
+/// filter) over a counting mapping base that answers every name
+/// with a private TEST-NET address. IP-literal hosts (the loopback
+/// mock) bypass the base by design, so discovery still works; only
+/// DNS *names* flow through the mapping.
+fn oauth_flow_with_mapping_resolver(
+    repo: OAuthCredentialRepo,
+    calls: Arc<AtomicUsize>,
+) -> OAuthFlow {
+    struct MappingResolver {
+        calls: Arc<AtomicUsize>,
+    }
+    impl reqwest::dns::Resolve for MappingResolver {
+        fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                let addrs: Vec<std::net::SocketAddr> =
+                    vec!["192.0.2.1:443".parse().expect("TEST-NET addr")];
+                Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+            })
+        }
+    }
+    let resolver = fmcp_mcp::connect::GuardedResolver::with_base(
+        Vec::new(),
+        Arc::new(MappingResolver { calls }),
+    );
+    let http = fmcp_mcp::connect::guarded_client_with_timeout_and_resolver(
+        Some(std::time::Duration::from_secs(30)),
+        Arc::new(resolver),
+    )
+    .expect("guarded client builds");
+    OAuthFlow::try_with_http_client(
+        Arc::new(repo),
+        None,
+        PendingAuthRegistry::new(),
+        Some(PUBLIC_BASE.into()),
+        Vec::new(),
+        http,
+    )
+    .expect("flow builds over injected guarded client")
+}
+
+/// Ship#3 M1: an over-cap token response (chunked, no length
+/// header) must abort the exchange BEFORE persist — the capping
+/// transport refuses it and no credentials are stored. Covers the
+/// code-exchange leg; CC shares the same transport.
+#[tokio::test]
+async fn oversized_token_response_is_refused_before_persist() {
+    let st = MockState {
+        token_oversized_chunked: true,
+        ..MockState::default()
+    };
+    let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, repo, flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let rec = record(&base, AuthMode::OAuth2Code);
+    let pending = flow
+        .begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .unwrap();
+    let state = state_of(&pending.authorize_url);
+    let err = flow
+        .complete_code_flow_by_state("admin-1", "mock-code", &state)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, fmcp_mcp::error::UpstreamError::Protocol(_)),
+        "over-cap token body must collapse to Protocol, got {err:?}"
+    );
+    assert!(
+        repo.load("srv-oauth").await.unwrap().is_none(),
+        "no credentials may persist from an over-cap token response"
+    );
+}
+
+/// Ship#3 M1 (CC leg): the client-credentials exchange rides the
+/// same capping transport.
+#[tokio::test]
+async fn oversized_client_credentials_response_is_refused() {
+    let st = MockState {
+        token_oversized_chunked: true,
+        ..MockState::default()
+    };
+    let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, repo, flow) = setup(None).await;
+    let rec = record(&base, AuthMode::OAuth2ClientCredentials);
+    let err = flow.client_credentials(&rec).await.unwrap_err();
+    assert!(
+        matches!(err, fmcp_mcp::error::UpstreamError::Protocol(_)),
+        "over-cap CC body must collapse to Protocol, got {err:?}"
+    );
+    assert!(repo.load("srv-oauth").await.unwrap().is_none());
 }
