@@ -382,6 +382,13 @@ impl PendingAuthRegistry {
         map.retain(|_, entry| entry.expires > now);
         map.contains_key(server_id)
     }
+    #[cfg(feature = "test-fixtures")]
+    async fn pending_admin_id(&self, server_id: &str) -> Option<String> {
+        let mut map = self.inner.lock().await;
+        let now = std::time::Instant::now();
+        map.retain(|_, entry| entry.expires > now);
+        map.get(server_id).map(|entry| entry.admin_id.clone())
+    }
 
     async fn prune_expired(&self) {
         let mut map = self.inner.lock().await;
@@ -972,6 +979,11 @@ impl OAuthFlow {
     #[cfg(feature = "test-fixtures")]
     pub async fn has_pending(&self, server_id: &str) -> bool {
         self.pending.has_pending(server_id).await
+    }
+    /// Returns the admin identity bound to a pending authorization flow.
+    #[cfg(feature = "test-fixtures")]
+    pub async fn pending_admin_id(&self, server_id: &str) -> Option<String> {
+        self.pending.pending_admin_id(server_id).await
     }
 
     /// Begin authorization-code + PKCE. Returns the provider authorize URL

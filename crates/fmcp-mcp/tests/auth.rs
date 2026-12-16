@@ -2022,9 +2022,11 @@ async fn discovery_metadata_over_cap_is_refused() {
 
 #[tokio::test]
 async fn prm_candidate_private_ip_is_never_fetched() {
+    let prm_metadata_hits = Arc::new(AtomicUsize::new(0));
     let st = MockState {
         prm_only: true,
         prm_candidates: Some(vec!["http://169.254.169.254/latest/meta-data".into()]),
+        prm_metadata_hits: prm_metadata_hits.clone(),
         ..MockState::default()
     };
     let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
@@ -2035,6 +2037,11 @@ async fn prm_candidate_private_ip_is_never_fetched() {
         .await
         .unwrap_err();
     assert!(matches!(err, fmcp_mcp::error::UpstreamError::Config(_)));
+    assert_eq!(
+        prm_metadata_hits.load(Ordering::SeqCst),
+        1,
+        "the private authorization-server candidate must not be fetched"
+    );
 }
 
 #[tokio::test]

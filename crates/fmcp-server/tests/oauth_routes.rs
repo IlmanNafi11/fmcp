@@ -285,13 +285,21 @@ async fn authorize_records_caller_as_initiator() {
         state.oauth_flow().has_pending(SERVER_ID).await,
         "pending flow after authorize"
     );
-    assert!(url.contains("state="), "authorize URL carries state: {url}");
+    let pending_admin = state
+        .oauth_flow()
+        .pending_admin_id(SERVER_ID)
+        .await
+        .expect("pending OAuth flow stores its initiator");
     let me = state
         .auth
         .session_admin(alice_cookie.strip_prefix("fmcp_session=").unwrap())
         .await
         .unwrap();
-    assert!(!me.id.is_empty(), "initiator identity resolves for alice");
+    assert_eq!(
+        pending_admin, me.id,
+        "initiator must be the authenticated caller"
+    );
+    assert!(url.contains("state="), "authorize URL carries state: {url}");
 }
 
 #[tokio::test]
