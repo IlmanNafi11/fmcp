@@ -106,6 +106,7 @@ const MAX_TOKEN_RESPONSE_BYTES: usize = 256 * 1024;
 /// documents are likewise small JSON; anything larger is refused as
 /// "no metadata" rather than buffered whole.
 const MAX_DISCOVERY_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_DISCOVERY_CANDIDATES: usize = 5;
 
 /// Transport error for [`CappedHttpClient`]: wraps reqwest transport
 /// failures, and represents an over-cap body with a static message —
@@ -119,7 +120,7 @@ enum CappedHttpError {
 impl std::fmt::Display for CappedHttpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            CappedHttpError::Transport(e) => write!(f, "{e}"),
+            CappedHttpError::Transport(_) => write!(f, "token request failed"),
             CappedHttpError::BodyTooLarge => write!(f, "token response exceeds size cap"),
         }
     }
@@ -348,11 +349,9 @@ impl PendingAuthRegistry {
 
     /// Atomically take the pending entry only when the entry's
     /// initiator is `expected_admin`, the entry is unexpired, and the
-    /// incoming state's hash matches. [Review: this is the callback's
-    /// authoritative check — splitting it into a `pending_for` peek
-    /// plus a separate take left a race where a second admin replacing
-    /// the flow mid-callback could be completed under the first
-    /// admin's authority.]
+    /// incoming state's hash matches. Combining the authorization
+    /// check and consumption keeps the operation atomic if a second
+    /// flow replaces the first.
     async fn take_if_state_matches_for_admin(
         &self,
         incoming_state: &str,
@@ -376,14 +375,11 @@ impl PendingAuthRegistry {
         Some((id, entry))
     }
 
-    /// Whether a live (unexpired) pending flow exists for a server.
-    /// Deliberately redacted: no authorize URL, state, or admin leaves
-    /// the registry through this peek — the full URL is handed only to
-    /// the initiating admin at begin time (ship#3 L1).
+    #[cfg(feature = "test-fixtures")]
     async fn has_pending(&self, server_id: &str) -> bool {
         let mut map = self.inner.lock().await;
         let now = std::time::Instant::now();
-        map.retain(|_, e| e.expires > now);
+        map.retain(|_, entry| entry.expires > now);
         map.contains_key(server_id)
     }
 
@@ -710,6 +706,15 @@ impl OAuthFlow {
             .ok_or_else(unsupported)?;
         validate_discovered_endpoint(registration_url, None, &self.allow_cidrs, "registration")
             .map_err(|_| refused())?;
+        if let Some(issuer_origin) = metadata
+            .issuer
+            .as_deref()
+            .and_then(fmcp_core::net::url_origin)
+            && fmcp_core::net::url_origin(registration_url).as_deref()
+                != Some(issuer_origin.as_str())
+        {
+            return Err(refused());
+        }
         let method = select_token_auth_method(metadata).ok_or_else(unsupported)?;
         let payload = serde_json::json!({
             "client_name": "FMCP",
@@ -841,8 +846,9 @@ impl OAuthFlow {
             candidates.push(single);
         }
         if let Some(list) = resource.authorization_servers {
-            candidates.extend(list);
+            candidates.extend(list.into_iter().take(MAX_DISCOVERY_CANDIDATES));
         }
+        candidates.truncate(MAX_DISCOVERY_CANDIDATES);
         for candidate in candidates {
             let candidate = candidate.trim();
             if candidate.is_empty() {
@@ -855,6 +861,11 @@ impl OAuthFlow {
                     Err(_) => continue,
                 },
             };
+            if fmcp_core::net::validate_endpoint_url(candidate_url.as_str(), &self.allow_cidrs)
+                .is_err()
+            {
+                continue;
+            }
             if candidate_url.path().contains("/.well-known/") {
                 if let Some(m) = self.fetch_metadata_doc(&candidate_url).await {
                     return Some(m);
@@ -957,16 +968,13 @@ impl OAuthFlow {
         Ok(())
     }
 
-    /// Whether a live pending code flow exists for a server
-    /// (redacted peek: no URL/state/admin leaves the registry).
+    #[cfg(feature = "test-fixtures")]
     pub async fn has_pending(&self, server_id: &str) -> bool {
         self.pending.has_pending(server_id).await
     }
 
     /// Begin authorization-code + PKCE. Returns the provider authorize URL
     /// (with `code_challenge_method=S256`) and the CSRF state to echo back.
-    /// `admin_id` is the authenticated admin initiating the flow; it is
-    /// stored with the pending entry.
     pub async fn begin_code_flow(
         &self,
         rec: &McpServerRecord,

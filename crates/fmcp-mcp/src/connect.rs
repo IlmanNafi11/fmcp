@@ -92,6 +92,7 @@ impl GuardedResolver {
 
     /// [`Self::new`] with an injected name-resolution base (test seam;
     /// see the `base` field doc). Production wiring never calls this.
+    #[cfg(feature = "test-fixtures")]
     pub fn with_base(
         allow_cidrs: Vec<(std::net::IpAddr, u8)>,
         base: Arc<dyn reqwest::dns::Resolve>,
@@ -217,6 +218,7 @@ pub fn guarded_client_with_timeout(
 /// the real [`GuardedResolver`] filter). Production wiring must use
 /// [`guarded_client_builder`] — this exists so the guard's *use* on a
 /// given path is testable, not so callers can bypass it.
+#[cfg(feature = "test-fixtures")]
 pub fn guarded_client_builder_with_resolver(
     resolver: Arc<dyn reqwest::dns::Resolve>,
 ) -> reqwest::ClientBuilder {
@@ -228,6 +230,7 @@ pub fn guarded_client_builder_with_resolver(
 /// Fail-closed guarded client over an injected resolver — the
 /// resolver-supplied sibling of [`guarded_client_with_timeout`] with
 /// the same primary/fallback build semantics.
+#[cfg(feature = "test-fixtures")]
 pub fn guarded_client_with_timeout_and_resolver(
     timeout: Option<Duration>,
     resolver: Arc<dyn reqwest::dns::Resolve>,

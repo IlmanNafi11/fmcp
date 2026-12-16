@@ -114,11 +114,8 @@ struct MockState {
     register_body: Arc<std::sync::Mutex<Option<String>>>,
     /// Artificial `/register` latency so concurrent begins truly overlap.
     register_delay_ms: u64,
-    /// When true, `/register` answers with an oversized body.
-    register_oversized: bool,
-    /// When true, `/register` pads the body past the cap while keeping
-    /// `client_id` valid/short (isolates the body cap from field caps).
-    register_padded_body: bool,
+    /// Exact response size for DCR body-boundary tests.
+    register_body_size: Option<usize>,
     /// When set, `/register` issues this `client_secret` instead of the default.
     register_client_secret: Option<Option<String>>,
     /// When true, `/register` issues an over-long `client_id`.
@@ -126,14 +123,16 @@ struct MockState {
     /// When set, `/register` issues this `client_id` verbatim
     /// (field-length boundary pins).
     register_client_id_value: Option<String>,
-    /// When true, `/register` answers the padded body chunked with
-    /// NO `Content-Length` — the streaming cap loop (not the length
-    /// fast-reject) must refuse it (ship#3 B1).
+    /// When true, `/register` answers a body exceeding the cap chunked
+    /// without `Content-Length`, pinning the streaming cap.
     register_chunked_padded: bool,
     /// When true, `/token` answers a valid token JSON padded past
     /// the token cap, chunked — the capping transport must refuse
     /// the exchange (ship#3 M1).
     token_oversized_chunked: bool,
+    refresh_oversized_chunked: bool,
+    metadata_oversized_chunked: bool,
+    prm_oversized_chunked: bool,
     /// When true, auth-server well-known 404s and discovery must
     /// fall through to RFC 9728 PRM (probe 401 + header, then doc).
     prm_only: bool,
@@ -185,6 +184,10 @@ async fn well_known(State(st): State<MockState>, uri: axum::http::Uri) -> axum::
         "token_endpoint_auth_methods_supported": auth_methods,
         "scopes_supported": ["read"],
     });
+    if st.metadata_oversized_chunked {
+        doc["padding"] = serde_json::Value::String("p".repeat(300_000));
+        return chunked_json_response(doc);
+    }
     if !st.omit_registration_endpoint {
         let registration_endpoint = st
             .evil_registration_endpoint
@@ -231,6 +234,13 @@ async fn prm_doc(state: State<MockState>) -> axum::response::Response {
     // Default candidates: a well-known URL that 404s in prm_only mode
     // (exercises the fetch-and-continue branch), then a bare AS path
     // whose path-prefixed well-known document serves valid metadata.
+    if st.prm_oversized_chunked {
+        return chunked_json_response(serde_json::json!({
+            "resource": format!("{base}/mcp"),
+            "authorization_servers": [format!("{base}/as")],
+            "padding": "p".repeat(300_000),
+        }));
+    }
     let candidates = st.prm_candidates.clone().unwrap_or_else(|| {
         vec![
             format!("{base}/.well-known/oauth-authorization-server"),
@@ -266,12 +276,8 @@ async fn register(
     if st.register_delay_ms > 0 {
         tokio::time::sleep(std::time::Duration::from_millis(st.register_delay_ms)).await;
     }
-    if st.register_oversized {
-        return Json(serde_json::json!({
-            "client_id": "x".repeat(70_000),
-            "client_secret": opt_secret(),
-        }))
-        .into_response();
+    if let Some(size) = st.register_body_size {
+        return chunked_json_response(padded_registration_body(size));
     }
     if st.register_chunked_padded {
         return chunked_json_response(serde_json::json!({
@@ -279,14 +285,6 @@ async fn register(
             "client_secret": opt_secret().unwrap_or_default(),
             "padding": "p".repeat(70_000),
         }));
-    }
-    if st.register_padded_body {
-        return Json(serde_json::json!({
-            "client_id": "fmcp-client",
-            "client_secret": opt_secret(),
-            "padding": "p".repeat(70_000),
-        }))
-        .into_response();
     }
     if st.fail_register {
         return (
@@ -316,6 +314,25 @@ async fn register(
     .into_response()
 }
 
+fn padded_registration_body(size: usize) -> serde_json::Value {
+    let mut value = serde_json::json!({
+        "client_id": "fmcp-client",
+        "client_secret": "cs-secret",
+        "padding": "",
+    });
+    let overhead = serde_json::to_vec(&value).expect("serialize body").len();
+    let padding_len = size
+        .checked_sub(overhead)
+        .expect("test response size must fit base object");
+    value["padding"] = serde_json::Value::String("p".repeat(padding_len));
+    assert_eq!(
+        serde_json::to_vec(&value)
+            .expect("serialize padded body")
+            .len(),
+        size
+    );
+    value
+}
 /// JSON `Body::from_stream` — axum/hyper serves it chunked with no
 /// `Content-Length`, so capped readers must enforce length in their
 /// streaming loop, not the header fast-reject.
@@ -361,7 +378,9 @@ async fn token(
         let base = st.base.get().expect("base set").clone();
         return axum::response::Redirect::temporary(&format!("{base}/trap")).into_response();
     }
-    if st.token_oversized_chunked {
+    if st.token_oversized_chunked
+        || (st.refresh_oversized_chunked && form.grant_type == "refresh_token")
+    {
         return chunked_json_response(serde_json::json!({
             "access_token": "tok-oversized",
             "token_type": "Bearer",
@@ -851,6 +870,23 @@ fn token_auth_method_selection() {
         }))),
         None
     );
+}
+
+#[tokio::test]
+async fn registration_endpoint_on_other_public_origin_is_refused() {
+    let st = MockState {
+        evil_registration_endpoint: Some("https://other.example/register".into()),
+        ..MockState::default()
+    };
+    let (base, register_count, _trap) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let flow = oauth_flow_with_client_configs(repo, Some(Arc::new(FakeClientConfigs::default())));
+    let err = flow
+        .begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, fmcp_mcp::error::UpstreamError::Config(_)));
+    assert_eq!(register_count.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -1856,29 +1892,6 @@ async fn dcr_begin_carries_operator_endpoint_pins_into_persisted_client() {
     );
 }
 
-/// /ship security Low: an oversized registration response must be
-/// refused before parsing/persisting.
-#[tokio::test]
-async fn dcr_oversized_response_body_is_refused() {
-    let st = MockState {
-        register_oversized: true,
-        ..MockState::default()
-    };
-    let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
-    let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
-    let configs = FakeClientConfigs::default();
-    let flow = oauth_flow_with_client_configs(repo, Some(Arc::new(configs.clone())));
-    let err = flow
-        .begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, fmcp_mcp::error::UpstreamError::Config(_)),
-        "got {err:?}"
-    );
-    assert!(configs.stored("srv-oauth").is_none(), "nothing persisted");
-}
-
 /// /ship security Low: an over-long issued `client_id` must be refused.
 #[tokio::test]
 async fn dcr_overlong_client_id_is_refused() {
@@ -1930,12 +1943,138 @@ async fn dcr_backend_failures_map_to_static_error() {
     }
 }
 
-/// Ship#3 B1: the streaming cap loop — not the `Content-Length`
-/// fast-reject — must refuse an over-cap body. Served chunked with
-/// no length header, so deleting the chunk-accumulation check in
-/// `read_body_capped` turns this test red (the ship#2 version of
-/// this test used axum `Json`, whose `Content-Length` let the
-/// mutant survive; mutation-verified in the ship#3 fix round).
+/// An oversized authorization-server metadata response is refused.
+#[tokio::test]
+async fn discovery_metadata_over_cap_is_refused() {
+    let st = MockState {
+        metadata_oversized_chunked: true,
+        ..MockState::default()
+    };
+    let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let flow = oauth_flow_with_client_configs(repo, Some(Arc::new(FakeClientConfigs::default())));
+    let err = flow
+        .begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, fmcp_mcp::error::UpstreamError::Config(_)));
+}
+
+#[tokio::test]
+async fn prm_candidate_private_ip_is_never_fetched() {
+    let st = MockState {
+        prm_only: true,
+        prm_candidates: Some(vec!["http://169.254.169.254/latest/meta-data".into()]),
+        ..MockState::default()
+    };
+    let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, _repo, flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let rec = record(&format!("{base}/mcp"), AuthMode::OAuth2Code);
+    let err = flow
+        .begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, fmcp_mcp::error::UpstreamError::Config(_)));
+}
+
+#[tokio::test]
+async fn prm_document_over_cap_is_refused() {
+    let st = MockState {
+        prm_only: true,
+        prm_oversized_chunked: true,
+        ..MockState::default()
+    };
+    let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, _repo, flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let rec = record(&format!("{base}/mcp"), AuthMode::OAuth2Code);
+    let err = flow
+        .begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, fmcp_mcp::error::UpstreamError::Config(_)));
+}
+
+#[tokio::test]
+async fn refresh_token_response_over_cap_is_refused_before_persist() {
+    let st = MockState {
+        refresh_oversized_chunked: true,
+        ..MockState::default()
+    };
+    let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, repo, flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let rec = record(&base, AuthMode::OAuth2Code);
+    let pending = flow
+        .begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .unwrap();
+    let state = state_of(&pending.authorize_url);
+    flow.complete_code_flow_by_state("admin-1", "mock-code", &state)
+        .await
+        .unwrap();
+    let mut stored = repo.load("srv-oauth").await.unwrap().unwrap();
+    stored.expires_at = "2000-01-01T00:00:00Z".into();
+    repo.save("srv-oauth", &stored).await.unwrap();
+    let err = flow
+        .get_valid_token_ct(&rec, &tokio_util::sync::CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, fmcp_mcp::error::UpstreamError::Protocol(_)));
+    assert_eq!(
+        repo.load("srv-oauth").await.unwrap().unwrap().access_token,
+        "tok-1"
+    );
+}
+#[tokio::test]
+async fn dcr_body_size_boundary_accepts_cap_and_refuses_cap_plus_one() {
+    for (size, expect_ok) in [(64 * 1024, true), (64 * 1024 + 1, false)] {
+        let st = MockState {
+            register_body_size: Some(size),
+            ..MockState::default()
+        };
+        let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
+        let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
+        let configs = FakeClientConfigs::default();
+        let flow = oauth_flow_with_client_configs(repo, Some(Arc::new(configs.clone())));
+        let result = flow
+            .begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
+            .await;
+        if expect_ok {
+            result.expect("exactly 64 KiB response must be accepted");
+            assert!(configs.stored("srv-oauth").is_some());
+        } else {
+            assert!(matches!(
+                result,
+                Err(fmcp_mcp::error::UpstreamError::Config(_))
+            ));
+            assert!(configs.stored("srv-oauth").is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn dcr_empty_client_secret_persists_as_none() {
+    let st = MockState {
+        register_client_secret: Some(Some(String::new())),
+        ..MockState::default()
+    };
+    let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let configs = FakeClientConfigs::default();
+    let flow = oauth_flow_with_client_configs(repo, Some(Arc::new(configs.clone())));
+    flow.begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
+        .await
+        .unwrap();
+    assert_eq!(
+        configs
+            .stored("srv-oauth")
+            .expect("persisted")
+            .client_secret,
+        None
+    );
+}
+
+/// The DCR response cap must reject chunked over-cap bodies even
+/// when no `Content-Length` header is available.
 #[tokio::test]
 async fn dcr_chunked_oversized_body_is_refused_by_streaming_cap() {
     let st = MockState {
@@ -1950,11 +2089,8 @@ async fn dcr_chunked_oversized_body_is_refused_by_streaming_cap() {
         .begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
         .await
         .unwrap_err();
-    assert!(
-        matches!(err, fmcp_mcp::error::UpstreamError::Config(_)),
-        "chunked oversized body must be refused, got {err:?}"
-    );
-    assert!(configs.stored("srv-oauth").is_none(), "nothing persisted");
+    assert!(matches!(err, fmcp_mcp::error::UpstreamError::Config(_)));
+    assert!(configs.stored("srv-oauth").is_none());
 }
 
 /// Ship#3 B1 boundary: an issued `client_id` of exactly the field

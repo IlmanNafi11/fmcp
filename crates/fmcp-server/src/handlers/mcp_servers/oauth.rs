@@ -248,11 +248,11 @@ pub async fn oauth_callback(
         .await
         .map_err(|e| {
             state.oauth_throttle.record_failure(&caller.id);
+            tracing::warn!(status = %e.status, error = %e, "oauth: callback completion failed");
             // Every failure — including a post-exchange apply 500 —
             // collapses to the generic 403 (ship#3 L3): the callback
             // surface must never distinguish "no flow" from "exchange
             // ok, apply failed".
-            let _ = e;
             forbidden()
         })?;
     // Back to the servers page; the UI refetches and sees the new status.
@@ -285,8 +285,8 @@ fn query_of_pasted(value: &str) -> String {
 ///
 /// Bound to the calling admin: only the initiator can complete, and a
 /// wrong-admin or unknown-state paste gets the same safe 400 without
-/// consuming the real flow. A provider `error` param surfaces its code
-/// (never the flow's state) and leaves the flow usable for a retry.
+/// consuming the real flow. A provider `error` param is sanitized and
+/// leaves the flow usable for a retry.
 pub async fn oauth_complete(
     State(state): State<AppState>,
     admin: AuthedAdmin,
@@ -297,6 +297,7 @@ pub async fn oauth_complete(
     }
     let params = parse_callback_params(&query_of_pasted(&input.url));
     if let Some(error) = params.error {
+        state.oauth_throttle.record_failure(&admin.id);
         return Err(validation(
             "url",
             &format!(
@@ -313,11 +314,8 @@ pub async fn oauth_complete(
         .await
         .map_err(|e| {
             state.oauth_throttle.record_failure(&admin.id);
-            if e.status == StatusCode::INTERNAL_SERVER_ERROR {
-                e
-            } else {
-                expired_or_invalid()
-            }
+            tracing::warn!(status = %e.status, error = %e, "oauth: pasted OAuth completion failed");
+            expired_or_invalid()
         })?;
     Ok(Json(serde_json::json!({ "status": "complete" })))
 }
