@@ -30,7 +30,7 @@
 //! [`UpstreamError`]; token values are never placed in error strings.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -444,9 +444,8 @@ pub struct OAuthFlow {
     /// client that was never persisted. Keyed by server id (ship#3):
     /// one slow IdP must not serialize registration for every other
     /// server. The waiter re-checks the backend before registering.
-    /// Entries are created lazily and retained for the process; the
-    /// map is bounded by the number of servers that ever DCR.
-    dcr_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    /// Idle per-server locks are reclaimed after registration.
+    dcr_locks: Arc<Mutex<HashMap<String, Weak<Mutex<()>>>>>,
     http: reqwest::Client,
     /// Body-capping transport over `http` for every token POST
     /// (ship#3 M1).
@@ -562,6 +561,11 @@ impl OAuthFlow {
         self.client_configs.is_some()
     }
 
+    #[cfg(feature = "test-fixtures")]
+    pub async fn dcr_lock_registry_len(&self) -> usize {
+        self.dcr_locks.lock().await.len()
+    }
+
     fn callback_url(&self) -> Result<String, UpstreamError> {
         let base = self
             .public_base_url
@@ -631,10 +635,15 @@ impl OAuthFlow {
         })?;
         let dcr_lock = {
             let mut locks = self.dcr_locks.lock().await;
-            locks
-                .entry(rec.id.clone())
-                .or_insert_with(|| Arc::new(Mutex::new(())))
-                .clone()
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            match locks.get(&rec.id).and_then(Weak::upgrade) {
+                Some(lock) => lock,
+                None => {
+                    let lock = Arc::new(Mutex::new(()));
+                    locks.insert(rec.id.clone(), Arc::downgrade(&lock));
+                    lock
+                }
+            }
         };
         let _guard = dcr_lock.lock().await;
         // A concurrent begin may have registered + persisted while we
@@ -664,6 +673,16 @@ impl OAuthFlow {
             .save_oauth2(&rec.id, &issued)
             .await
             .map_err(|_| UpstreamError::Config(CLIENT_CONFIG_UNAVAILABLE.into()))?;
+        drop(_guard);
+        if Arc::strong_count(&dcr_lock) == 1 {
+            let mut locks = self.dcr_locks.lock().await;
+            if locks
+                .get(&rec.id)
+                .is_some_and(|lock| lock.strong_count() == 1)
+            {
+                locks.remove(&rec.id);
+            }
+        }
         Ok(issued)
     }
 
@@ -961,18 +980,43 @@ impl OAuthFlow {
         metadata: &AuthorizationMetadata,
     ) -> Result<(), UpstreamError> {
         let record_oauth = rec.auth_config.oauth2.clone().unwrap_or_default();
+        let issuer_origin = metadata
+            .issuer
+            .as_deref()
+            .and_then(fmcp_core::net::url_origin)
+            .ok_or_else(|| {
+                UpstreamError::Config("oauth: invalid authorization server issuer".into())
+            })?;
         validate_discovered_endpoint(
             &metadata.token_endpoint,
             record_oauth.token_url.as_deref(),
             &self.allow_cidrs,
             "token",
         )?;
+        if record_oauth
+            .token_url
+            .as_deref()
+            .is_none_or(|url| url.trim().is_empty())
+        {
+            validate_endpoint_issuer_origin(&metadata.token_endpoint, &issuer_origin, "token")?;
+        }
         validate_discovered_endpoint(
             &metadata.authorization_endpoint,
             record_oauth.authorize_url.as_deref(),
             &self.allow_cidrs,
             "authorize",
         )?;
+        if record_oauth
+            .authorize_url
+            .as_deref()
+            .is_none_or(|url| url.trim().is_empty())
+        {
+            validate_endpoint_issuer_origin(
+                &metadata.authorization_endpoint,
+                &issuer_origin,
+                "authorize",
+            )?;
+        }
         Ok(())
     }
 
@@ -1389,6 +1433,19 @@ where
 /// guarded resolver still bounds every dialed address; this is the
 /// pre-secret policy + pin layer. Error strings are static (never echo
 /// the URL or any credential).
+fn validate_endpoint_issuer_origin(
+    discovered: &str,
+    issuer_origin: &str,
+    what: &str,
+) -> Result<(), UpstreamError> {
+    if fmcp_core::net::url_origin(discovered).as_deref() != Some(issuer_origin) {
+        return Err(UpstreamError::Config(format!(
+            "oauth: discovered {what} endpoint does not match authorization server issuer"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_discovered_endpoint(
     discovered: &str,
     configured: Option<&str>,

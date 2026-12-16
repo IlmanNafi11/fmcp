@@ -19,6 +19,7 @@ use fmcp_mcp::auth::{
 use fmcp_mcp::fixture::test_support;
 use fmcp_mcp::types::{AuthConfig, AuthMode, McpServerRecord, OAuth2Auth, Transport};
 use fmcp_store::{OAuthCredentialRepo, Store};
+use rmcp::transport::auth::AuthorizationMetadata;
 use serde::Deserialize;
 
 const PUBLIC_BASE: &str = "http://127.0.0.1:19090";
@@ -885,7 +886,6 @@ async fn dcr_refuses_registration_when_issuer_is_missing_or_invalid() {
     for issuer_override in [Some(None), Some(Some("not-a-valid-issuer".into()))] {
         let st = MockState {
             issuer_override,
-            evil_registration_endpoint: Some("https://other.example/register".into()),
             ..MockState::default()
         };
         let (base, register_count, _trap) = spawn_mock_oauth_dcr(st).await;
@@ -1680,6 +1680,31 @@ async fn discovered_token_endpoint_must_match_configured_when_set() {
     assert_eq!(cc_count.load(Ordering::SeqCst), 0, "no token POST issued");
 }
 
+/// Without an operator pin, discovery endpoints must still match the
+/// metadata issuer origin before OAuth secrets or authorization are sent.
+#[tokio::test]
+async fn discovered_token_endpoint_must_match_issuer_without_operator_pin() {
+    let (base, cc_count, _trap) =
+        spawn_mock_oauth_evil_token("https://idp.example.com/token").await;
+    let (_dir, _repo, flow) = setup(None).await;
+    let rec = record(&base, AuthMode::OAuth2ClientCredentials);
+    let err = flow.client_credentials(&rec).await.unwrap_err();
+    assert!(matches!(err, fmcp_mcp::error::UpstreamError::Config(_)));
+    assert_eq!(cc_count.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn discovered_authorize_endpoint_must_match_issuer_without_operator_pin() {
+    let base = spawn_mock_oauth_evil_authorize("https://idp.example.com/authorize").await;
+    let (_dir, _repo, flow) = setup(None).await;
+    let rec = record(&base, AuthMode::OAuth2Code);
+    let err = flow
+        .begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, fmcp_mcp::error::UpstreamError::Config(_)));
+}
+
 /// T2: two concurrent refreshes (two sessions hitting an expired token
 /// at once) each run their own rmcp manager; both must land gracefully —
 /// valid token returned, stored credentials coherent afterwards, no
@@ -1881,6 +1906,38 @@ async fn concurrent_begin_registers_exactly_once() {
         configs.stored("srv-oauth").expect("persisted").client_id,
         "fmcp-client"
     );
+}
+
+/// Per-server DCR mutex entries are removed once no caller retains or
+/// waits on the lock, preventing lifetime growth after server churn.
+#[tokio::test]
+async fn dcr_lock_registry_releases_idle_server_entries() {
+    let (base, _register_count, _trap) = spawn_mock_oauth_dcr(MockState::default()).await;
+    let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let configs = FakeClientConfigs::default();
+    let flow = oauth_flow_with_client_configs(repo, Some(Arc::new(configs)));
+    let rec = dcr_record(&base);
+    let metadata = AuthorizationMetadata {
+        authorization_endpoint: format!("{base}/authorize"),
+        token_endpoint: format!("{base}/token"),
+        registration_endpoint: Some(format!("{base}/register")),
+        issuer: Some(base.clone()),
+        jwks_uri: None,
+        scopes_supported: None,
+        additional_fields: Default::default(),
+    };
+    for index in 0..8 {
+        let mut rec = rec.clone();
+        rec.id = format!("srv-oauth-{index}");
+        flow.resolve_client_config(
+            &rec,
+            &format!("{PUBLIC_BASE}/api/oauth/callback"),
+            &metadata,
+        )
+        .await
+        .unwrap();
+        assert!(flow.dcr_lock_registry_len().await <= 1);
+    }
 }
 
 /// /ship test gap M1: the token auth method actually sent in the DCR
@@ -2262,7 +2319,8 @@ async fn code_exchange_rides_guarded_client_against_rebinding_name() {
     let (_dir, repo, _flow) = setup(Some(PUBLIC_BASE.into())).await;
     let resolver_calls = Arc::new(AtomicUsize::new(0));
     let flow = oauth_flow_with_mapping_resolver(repo.clone(), resolver_calls.clone());
-    let rec = record(&base, AuthMode::OAuth2Code);
+    let mut rec = record(&base, AuthMode::OAuth2Code);
+    rec.auth_config.oauth2.as_mut().unwrap().token_url = Some("https://rebind.test/token".into());
 
     let pending = flow
         .begin_code_flow(&rec, "admin-1", "srv-oauth")
@@ -2304,7 +2362,8 @@ async fn refresh_rides_guarded_client_against_rebinding_name() {
     let (_dir, repo, _flow) = setup(None).await;
     let resolver_calls = Arc::new(AtomicUsize::new(0));
     let flow = oauth_flow_with_mapping_resolver(repo.clone(), resolver_calls.clone());
-    let rec = record(&base, AuthMode::OAuth2Code);
+    let mut rec = record(&base, AuthMode::OAuth2Code);
+    rec.auth_config.oauth2.as_mut().unwrap().token_url = Some("https://rebind.test/token".into());
     let creds = fmcp_mcp::types::StoredCredentials {
         client_id: "fmcp-client".into(),
         client_secret: Some("cs-secret".into()),

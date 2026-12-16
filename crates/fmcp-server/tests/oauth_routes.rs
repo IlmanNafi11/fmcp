@@ -920,3 +920,26 @@ async fn paste_throttle_blocks_after_budget_exhausted() {
         "throttled paste must not burn the flow"
     );
 }
+
+/// Callback and paste failures share the same per-admin attempt budget.
+#[tokio::test]
+async fn callback_and_paste_share_throttle_budget() {
+    let base = spawn_mock_oauth().await;
+    let (_dir, router, state) = test_app(&base).await;
+    let alice_cookie = login_cookie(&router, ALICE).await;
+    let url = authorize_via_api(&router, &alice_cookie).await;
+    let flow_state = state_of(&url);
+
+    for _ in 0..5 {
+        let (status, _) = callback(&router, "code=x&state=wrong", Some(&alice_cookie)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    for _ in 0..5 {
+        let (status, _) = paste_complete(&router, &alice_cookie, "code=x&state=wrong").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    assert!(state.oauth_flow().has_pending(SERVER_ID).await);
+    let valid = format!("code=mock-code&state={flow_state}");
+    let (status, _) = paste_complete(&router, &alice_cookie, &valid).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "shared budget exhausted");
+}

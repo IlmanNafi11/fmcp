@@ -38,12 +38,18 @@ const OAUTH_ATTEMPT_WINDOW: Duration = Duration::from_secs(60);
 /// Sweep stale admin entries once the map grows past this size.
 const OAUTH_SWEEP_THRESHOLD: usize = 1024;
 
+#[derive(Default)]
+struct AttemptState {
+    failures: Vec<Instant>,
+    in_flight: usize,
+}
+
 /// Per-admin failed-completion throttle for the global callback and
 /// the paste endpoint. In-memory only (process restart clears it —
 /// pending flows die with the process too, so no state survives to
 /// guess against).
 pub struct OAuthAttemptThrottle {
-    failures: Mutex<HashMap<String, Vec<Instant>>>,
+    failures: Mutex<HashMap<String, AttemptState>>,
 }
 
 impl Default for OAuthAttemptThrottle {
@@ -59,33 +65,56 @@ impl OAuthAttemptThrottle {
         }
     }
 
-    /// True when `admin_id` has exhausted its failed-attempt budget
-    /// inside the window.
-    pub fn is_limited(&self, admin_id: &str) -> bool {
-        let mut map = self.failures.lock().unwrap_or_else(|p| p.into_inner());
-        let now = Instant::now();
-        let entry = map.entry(admin_id.to_string()).or_default();
-        entry.retain(|t| now.duration_since(*t) < OAUTH_ATTEMPT_WINDOW);
-        if entry.is_empty() {
-            map.remove(admin_id);
-            return false;
-        }
-        entry.len() >= MAX_OAUTH_ATTEMPTS
-    }
-
-    /// Record one failed completion attempt for `admin_id`.
-    pub fn record_failure(&self, admin_id: &str) {
+    /// Reserve one completion attempt atomically. Reservations bound
+    /// concurrent requests as well as the number of retained failures.
+    pub fn begin_attempt(&self, admin_id: &str) -> bool {
         let mut map = self.failures.lock().unwrap_or_else(|p| p.into_inner());
         if map.len() >= OAUTH_SWEEP_THRESHOLD {
             let now = Instant::now();
-            map.retain(|_, times| {
-                times.retain(|t| now.duration_since(*t) < OAUTH_ATTEMPT_WINDOW);
-                !times.is_empty()
+            map.retain(|_, state| {
+                state
+                    .failures
+                    .retain(|t| now.duration_since(*t) < OAUTH_ATTEMPT_WINDOW);
+                !state.failures.is_empty() || state.in_flight > 0
             });
         }
-        map.entry(admin_id.to_string())
-            .or_default()
-            .push(Instant::now());
+        let state = map.entry(admin_id.to_string()).or_default();
+        let now = Instant::now();
+        state
+            .failures
+            .retain(|t| now.duration_since(*t) < OAUTH_ATTEMPT_WINDOW);
+        if state.failures.len() + state.in_flight >= MAX_OAUTH_ATTEMPTS {
+            return false;
+        }
+        state.in_flight += 1;
+        true
+    }
+
+    /// Release a reservation, adding a timestamp only for failed attempts.
+    pub fn finish_attempt(&self, admin_id: &str, failed: bool) {
+        let mut map = self.failures.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(state) = map.get_mut(admin_id) else {
+            return;
+        };
+        state.in_flight = state.in_flight.saturating_sub(1);
+        if failed {
+            state.failures.push(Instant::now());
+        }
+        if state.failures.is_empty() && state.in_flight == 0 {
+            map.remove(admin_id);
+        }
+    }
+
+    pub fn is_limited(&self, admin_id: &str) -> bool {
+        let mut map = self.failures.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        let Some(state) = map.get_mut(admin_id) else {
+            return false;
+        };
+        state
+            .failures
+            .retain(|t| now.duration_since(*t) < OAUTH_ATTEMPT_WINDOW);
+        state.failures.len() + state.in_flight >= MAX_OAUTH_ATTEMPTS
     }
 }
 
@@ -234,27 +263,20 @@ pub async fn oauth_callback(
     let caller = resolve_admin_from_cookie(&state, &headers)
         .await
         .ok_or_else(forbidden)?;
-    // Throttled admins get the same generic 403 as every other
-    // failure — the limiter itself is invisible (ship#3 L3).
-    if state.oauth_throttle.is_limited(&caller.id) {
+    if !state.oauth_throttle.begin_attempt(&caller.id) {
         return Err(forbidden());
     }
     let params = parse_callback_params(&raw_query.unwrap_or_default());
     let (Some(code), Some(flow_state)) = (params.code, params.state) else {
-        state.oauth_throttle.record_failure(&caller.id);
+        state.oauth_throttle.finish_attempt(&caller.id, true);
         return Err(forbidden());
     };
-    complete_and_apply(&state, &caller.id, &code, &flow_state)
-        .await
-        .map_err(|e| {
-            state.oauth_throttle.record_failure(&caller.id);
-            tracing::warn!(status = %e.status, error = %e, "oauth: callback completion failed");
-            // Every failure — including a post-exchange apply 500 —
-            // collapses to the generic 403 (ship#3 L3): the callback
-            // surface must never distinguish "no flow" from "exchange
-            // ok, apply failed".
-            forbidden()
-        })?;
+    if let Err(e) = complete_and_apply(&state, &caller.id, &code, &flow_state).await {
+        state.oauth_throttle.finish_attempt(&caller.id, true);
+        tracing::warn!(status = %e.status, error = %e, "oauth: callback completion failed");
+        return Err(forbidden());
+    }
+    state.oauth_throttle.finish_attempt(&caller.id, false);
     // Back to the servers page; the UI refetches and sees the new status.
     Ok((
         StatusCode::FOUND,
@@ -292,12 +314,12 @@ pub async fn oauth_complete(
     admin: AuthedAdmin,
     Json(input): Json<CompleteInput>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if state.oauth_throttle.is_limited(&admin.id) {
+    if !state.oauth_throttle.begin_attempt(&admin.id) {
         return Err(expired_or_invalid());
     }
     let params = parse_callback_params(&query_of_pasted(&input.url));
     if let Some(error) = params.error {
-        state.oauth_throttle.record_failure(&admin.id);
+        state.oauth_throttle.finish_attempt(&admin.id, true);
         return Err(validation(
             "url",
             &format!(
@@ -307,16 +329,15 @@ pub async fn oauth_complete(
         ));
     }
     let (Some(code), Some(flow_state)) = (params.code, params.state) else {
-        state.oauth_throttle.record_failure(&admin.id);
+        state.oauth_throttle.finish_attempt(&admin.id, true);
         return Err(validation("url", "missing code or state in pasted URL"));
     };
-    complete_and_apply(&state, &admin.id, &code, &flow_state)
-        .await
-        .map_err(|e| {
-            state.oauth_throttle.record_failure(&admin.id);
-            tracing::warn!(status = %e.status, error = %e, "oauth: pasted OAuth completion failed");
-            expired_or_invalid()
-        })?;
+    if let Err(e) = complete_and_apply(&state, &admin.id, &code, &flow_state).await {
+        state.oauth_throttle.finish_attempt(&admin.id, true);
+        tracing::warn!(status = %e.status, error = %e, "oauth: pasted OAuth completion failed");
+        return Err(expired_or_invalid());
+    }
+    state.oauth_throttle.finish_attempt(&admin.id, false);
     Ok(Json(serde_json::json!({ "status": "complete" })))
 }
 
@@ -336,12 +357,47 @@ mod tests {
         let throttle = OAuthAttemptThrottle::new();
         assert!(!throttle.is_limited("admin-1"));
         for _ in 0..MAX_OAUTH_ATTEMPTS - 1 {
-            throttle.record_failure("admin-1");
+            assert!(throttle.begin_attempt("admin-1"));
+            throttle.finish_attempt("admin-1", true);
         }
         assert!(!throttle.is_limited("admin-1"), "budget not yet hit");
-        throttle.record_failure("admin-1");
+        assert!(throttle.begin_attempt("admin-1"));
+        throttle.finish_attempt("admin-1", true);
         assert!(throttle.is_limited("admin-1"), "budget exhausted");
         assert!(!throttle.is_limited("admin-2"), "per-admin isolation");
+    }
+
+    #[test]
+    fn oauth_throttle_reserves_budget_atomically_for_concurrent_attempts() {
+        let throttle = std::sync::Arc::new(OAuthAttemptThrottle::new());
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..(MAX_OAUTH_ATTEMPTS * 8) {
+                let throttle = throttle.clone();
+                let accepted = accepted.clone();
+                scope.spawn(move || {
+                    if throttle.begin_attempt("admin-1") {
+                        accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        throttle.finish_attempt("admin-1", true);
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_OAUTH_ATTEMPTS
+        );
+        assert!(throttle.is_limited("admin-1"));
+    }
+
+    #[test]
+    fn oauth_throttle_does_not_charge_successful_attempts() {
+        let throttle = OAuthAttemptThrottle::new();
+        for _ in 0..MAX_OAUTH_ATTEMPTS {
+            assert!(throttle.begin_attempt("admin-1"));
+            throttle.finish_attempt("admin-1", false);
+        }
+        assert!(!throttle.is_limited("admin-1"));
     }
 
     #[test]
