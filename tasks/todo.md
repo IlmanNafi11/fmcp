@@ -19,25 +19,33 @@ migrasi itu di Task 4-nya. (2) DCR dipecah T2 (core) + T3 (persistence/wiring) k
 
 ## Phase 1: Foundation — registry by state
 
-  **Description:** Menambah tiga knob konfigurasi yang dipakai seluruh fitur: aktif/tidaknya managed runtime, lokasi cache, dan batas waktu fetch.
+- [x] Task 1: State-keyed pending registry + global callback URL (fmcp-mcp)
+
+  **Description:** Registry pending flow bisa di-take berdasarkan hash `state` (bukan server id),
+  `PendingEntry` membawa `server_id`, `callback_url()` menjadi global tanpa parameter id, dan
+  completion baru `complete_code_flow_by_state` mengembalikan server id. Slice vertikal terkecil
+  yang teramati: authorize URL hasil `begin_code_flow` langsung membawa `redirect_uri` global,
+  dan caller fmcp-server dimigrasi ke API baru di task yang sama.
 
   **Acceptance criteria:**
-  - [x] `stdio_runtimes_enabled` default `true`; file lalu env `FMCP_STDIO_RUNTIMES_ENABLED` override; nilai bool invalid → `FmcpError::Config`
-  - [x] `stdio_runtime_dir` default `None` (caller me-resolve `<data_dir>/runtimes`); env `FMCP_STDIO_RUNTIME_DIR`
-  - [x] `stdio_fetch_timeout_secs` default `300`; `0` ditolak sebagai config error di jalur file maupun env
+  - [x] Authorize URL dari `begin_code_flow` membawa `redirect_uri={public_base_url}/api/oauth/callback` (trailing slash base di-trim); tidak ada lagi bentuk `/api/mcp-servers/{id}/oauth/callback` yang dibangun di `auth.rs`
+  - [x] `complete_code_flow_by_state(admin, code, state)` mengembalikan `Ok(server_id)`; panggilan kedua dengan state sama → `AuthRequired`; wrong-state dan wrong-admin **tidak** membakar pending flow (retry yang benar tetap sukses)
+  - [x] Raw state tidak pernah disimpan (hanya SHA-256), banding konstan-waktu, kedaluwarsa tetap dibersihkan saat take; `insert` dengan csrf kosong tetap no-op struktural
+  - [x] `OAuth2Auth.client_id` punya `#[serde(default)]` — record lama tanpa blok `oauth2` ter-deserialize sebagai kosong tanpa migrasi
+  - [x] Signature lama `complete_code_flow` dan `take_if_state_matches_for_admin(server_id, …)` terhapus; semua caller (termasuk handler fmcp-server) memakai API baru; workspace tetap compile
 
   **Verification:**
-  - [x] Test lulus: `cargo test -p fmcp-core config::tests::stdio_runtime_defaults_and_overrides`
-  - [x] Build sukses: `cargo build -p fmcp-core`
-  - [x] Suite paket: `cargo test -p fmcp-core` → 52 passed; `cargo clippy -p fmcp-core --all-targets -- -D warnings` bersih
+  - [x] Test lulus: `cargo test -p fmcp-mcp --test auth` (test existing dimigrasi ke API baru + `global_callback_url_is_server_independent`, `complete_by_state_returns_server_id_and_second_caller_loses`)
+  - [x] `cargo test -p fmcp-server` tetap hijau setelah migrasi caller
+  - [x] `npm run check:task`
 
   **Dependencies:** None
 
-  **Files likely touched:** `crates/fmcp-core/src/config.rs`
+  **Files likely touched:** `crates/fmcp-mcp/src/auth.rs`, `crates/fmcp-mcp/src/types.rs`, `crates/fmcp-mcp/tests/auth.rs`, `crates/fmcp-server/src/handlers/mcp_servers/oauth.rs`
 
   **Estimated scope:** M (4 files)
 
-- [x] Task 2: Katalog runtime + deteksi arch/libc + probe non-fetching — **DONE**
+### Checkpoint: Foundation
 
 - [x] `cargo test -p fmcp-mcp --test auth` hijau; build workspace bersih
 - [x] Invariant wrong-admin/wrong-state/empty-state terbukti di API baru
@@ -169,12 +177,6 @@ migrasi itu di Task 4-nya. (2) DCR dipecah T2 (core) + T3 (persistence/wiring) k
   yang memang terekspos — servers.ts:42). Base URL memakai `resolveBaseUrl` existing atas
   `public_base_url` dari `useMe()`. Testid existing dipertahankan; kontrol baru semua punya testid.
 
-## Phase 3: Exposure (API + UI)
-
-- [x] Task 6: Wiring `RuntimeService` + field `command_status` + endpoint preview — **DONE**
-
-  **Description:** `AppStateBuilder` membangun service dari `Config`; `ServerView` mendapat field aditif `command_status`/`command_detail` khusus STDIO; endpoint preview menjawab untuk form yang belum tersimpan, semuanya tanpa download.
-
   **Acceptance criteria:**
   - [x] Klik Authorize → dialog `servers-authorize-dialog` muncul; link `servers-authorize-open` menunjuk authorize_url di tab baru; submit paste sukses menutup dialog, meninvalidate `["mcp-servers"]`, dan menampilkan `servers-reauth-ok`; gagal paste menampilkan `role="alert"` inline dan dialog tetap terbuka
   - [x] URL callback tampil di dialog (`servers-authorize-callback-url`) dan di form edit (`server-form-oauth-callback-url`) dengan tombol copy; nilai = `{base}/api/oauth/callback` dari `resolveBaseUrl(useMe())`
@@ -228,12 +230,10 @@ migrasi itu di Task 4-nya. (2) DCR dipecah T2 (core) + T3 (persistence/wiring) k
   **Description:** Bukti akhir: gate penuh repo dan smoke live di atas jalur nyata (mock IdP
   pattern / row katalog linear). Tidak ada test jaringan-live yang ditambahkan ke suite.
 
-
   **Acceptance criteria:**
   - [x] `npm run check:task` dan `npm run check:full` hijau (fmt, clippy `-D warnings`, semgrep, gitleaks, semua workspace test, `cargo deny`, osv-scan, `check-arch.sh`, release-workflows check); `cd ui && npm run build` sukses
   - [x] Changed-line coverage ≥ 80% dari `cargo llvm-cov --workspace --lcov --output-path target/coverage.lcov` yang di-intersect dengan diff task
   - [ ] Smoke manual: boot dengan `public_base_url`, authorize row katalog → dialog menunjukkan callback global; sign-in di tab baru → redirect `/workspace/servers?reauth=ok` dan server reconnect tanpa restart; ulangi sekali via paste-URL (salin URL address bar sebelum termuat) → berhasil; hasil dicatat di commit/PR description
-
 
   **Verification:**
   - [x] Perintah gate di atas dijalankan setelah edit terakhir; keluaran dicatat apa adanya
@@ -242,28 +242,6 @@ migrasi itu di Task 4-nya. (2) DCR dipecah T2 (core) + T3 (persistence/wiring) k
   **Dependencies:** Task 4, Task 6, Task 7
 
   **Files likely touched:** — (verifikasi saja; fix-forward hanya bila gate/smoke menemukan defect)
-
-  **Estimated scope:** S (4 files)
-
-- [x] Task 9: Bukti E2E Docker smoke + kasus negatif + gates — **DONE**
-
-  **Description:** Membuktikan bug yang dilaporkan benar-benar tertutup pada image slim: STDIO nyata mendownload runtime lalu `connected`, dan kasus negatif parkir dengan alasan. Resep dicatat agar dapat diulang.
-
-  **Acceptance criteria:**
-  - [x] Image slim ter-build dari `Dockerfile` tanpa menambah runtime apa pun ke image (hanya `libstdc++/libgcc/libatomic` — lib sistem yang di-link binary Node musl, bukan runtime)
-  - [x] Registrasi `command=npx` nyata mencapai `connected` dan mendaftar tool; event download→installed terlihat
-  - [x] `FMCP_STDIO_RUNTIMES_ENABLED=false` + cache kosong → status `failed` dengan alasan, tanpa WARN-loop 60 s
-  - [x] Gates hijau: `check:fast` (fmt/clippy bersih; semgrep+gitleaks via tools lokal — `mise`/`semgrep` tidak di PATH), UI test+build; `cargo test --workspace` diblokir error baseline pra-ada `CARGO_BIN_EXE_fmcp-test-echo-mcp` di `fmcp-mcp --test connect` (bukan regresi slice ini; lib 79 + manager 24 + server routes 16 lulus)
-
-  **Verification:**
-  - [x] Manual check: `docker build -t fmcp:stdio-fix .` lalu smoke registrasi + `curl /health`
-  - [x] Test lulus: `cargo test --workspace` kecuali target baseline-broken di atas
-  - [x] Gates: `npm run check:fast`; `cd ui && npm test && npm run build`
-  - [x] Catat perintah dan keluaran smoke di commit message
-
-  **Dependencies:** Task 4, Task 6
-
-  **Files likely touched:** — (verifikasi saja)
 
   **Estimated scope:** XS (0 files)
 
