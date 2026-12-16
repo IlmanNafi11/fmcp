@@ -460,7 +460,7 @@ export function ServerForm({
               </div>
             </div>
           )}
-          {existing?.hasOauthClientId && (
+          {form.authMode === "oauth2_code" && existing?.hasOauthClientId && (
             <div className="space-y-1">
               <Button
                 type="button"

@@ -625,6 +625,32 @@ describe("ServerForm OAuth section", () => {
     await settle(60);
     expect((submitted as { oauthClearClient?: boolean } | null)?.oauthClearClient).toBe(true);
   });
+
+  // Ship#7 recommended fix: Clear OAuth client is authorize-time UX.
+  // In client-credentials mode the client must always exist (the
+  // server rejects an incomplete config), so the button must not
+  // render there.
+  test("clear button is absent in client-credentials mode", async () => {
+    const { ServerForm, blankForm } = await import("../pages/views/ServerForm.tsx");
+    const calls: ProbeCall[] = [];
+    stubFetch([], calls);
+    await render(
+      mounted,
+      <MemoryRouter>
+        <QueryClientProvider client={qc()}>
+          <ServerForm
+            initial={blankForm({ transport: "streamable_http", url: "https://example.com/mcp", authMode: "oauth2_client_credentials" })}
+            existing={{ hasApiKey: false, hasOauthSecret: true, hasOauthClientId: true, envKeys: [], headerNames: [] }}
+            submitLabel="Save changes"
+            pending={false}
+            onSubmit={() => {}}
+          />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    await settle(60);
+    expect(byTestId("server-form-oauth-clear")).toBeNull();
+  });
 });
 
 // Ship#2 test gap: the pending-/api/me claim lives in Servers.tsx
