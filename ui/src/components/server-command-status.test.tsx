@@ -746,6 +746,51 @@ describe("Servers authorize while /api/me is pending", () => {
     expect(byTestId("servers-authorize-open")).not.toBeNull();
   });
 
+  test("callback saved_not_applied shows the reconnect warning", async () => {
+    const { Servers } = await import("../pages/Servers.tsx");
+    const fetchStub = async (input: unknown) => {
+      const url = typeof input === "string" ? input : "";
+      if (url.startsWith("/api/me")) {
+        return {
+          status: 200,
+          ok: true,
+          text: async () =>
+            JSON.stringify({ email: "a@b.c", public_base_url: "https://pub.example.com" }),
+        };
+      }
+      if (url.startsWith("/api/mcp-servers")) {
+        return { status: 200, ok: true, text: async () => JSON.stringify([]) };
+      }
+      if (url.startsWith("/api/catalog")) {
+        return { status: 200, ok: true, text: async () => JSON.stringify([]) };
+      }
+      return {
+        status: 404,
+        ok: false,
+        text: async () => JSON.stringify({ error: { code: "not_found", message: "no stub" } }),
+      };
+    };
+    Object.defineProperty(globalThis, "fetch", {
+      value: fetchStub,
+      configurable: true,
+      writable: true,
+    });
+    await render(
+      mounted,
+      <QueryClientProvider client={qc()}>
+        <MemoryRouter initialEntries={["/servers?reauth=saved_not_applied"]}>
+          <Servers />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    expect(await waitFor(() => byTestId("servers-reauth-saved-not-applied") !== null)).toBe(true);
+    expect(byTestId("servers-reauth-ok")).toBeNull();
+    await act(async () => {
+      byTestId("servers-reauth-saved-not-applied-dismiss")!.click();
+    });
+    expect(await waitFor(() => byTestId("servers-reauth-saved-not-applied") === null)).toBe(true);
+  });
+
   test("reauthorization completes through paste and confirms on the Servers page", async () => {
     const { Servers } = await import("../pages/Servers.tsx");
     const auth = {

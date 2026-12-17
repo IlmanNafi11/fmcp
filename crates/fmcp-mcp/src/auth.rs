@@ -366,6 +366,18 @@ impl PendingAuthRegistry {
         })
     }
 
+    /// Put back a pending entry after a transient exchange failure so
+    /// the initiator can retry once the provider recovers. A newer flow
+    /// for the same server (or an already-expired entry) wins: restore
+    /// never overwrites or resurrects a dead flow.
+    async fn restore(&self, entry: PendingEntry) {
+        if entry.expires <= std::time::Instant::now() {
+            return;
+        }
+        let mut map = self.inner.lock().await;
+        map.entry(entry.server_id.clone()).or_insert(entry);
+    }
+
     /// Atomically take the pending entry only when the entry's
     /// initiator is `expected_admin`, the entry is unexpired, and the
     /// incoming state's hash matches. Combining the authorization
@@ -1119,6 +1131,15 @@ impl OAuthFlow {
     /// admin replacing the flow between the callback's initiator peek
     /// and this call can never be completed under the first admin's
     /// authority, and a wrong/guessed state never burns the real flow.
+    ///
+    /// Exchange-failure semantics: an `invalid_grant` answer means the
+    /// authorization code is dead (expired, replayed, wrong client), so
+    /// the pending entry is consumed. Any other exchange failure
+    /// (transport error, provider 5xx, malformed response) is treated
+    /// as transient and the entry is restored so the same live flow can
+    /// be retried — bounded by the pending TTL and the caller's
+    /// completion throttle. Persistence failures after a successful
+    /// exchange keep the code consumed (the provider already spent it).
     pub async fn complete_code_flow_by_state(
         &self,
         expected_admin: &str,
@@ -1137,16 +1158,45 @@ impl OAuthFlow {
             .take_if_state_matches_for_admin(state, expected_admin)
             .await
             .ok_or_else(|| UpstreamError::AuthRequired("oauth state mismatch".into()))?;
-        let client = build_oauth_client(&entry.token_endpoint, &entry.oauth)?;
-        let redirect = RedirectUrl::new(entry.redirect_uri.clone())
-            .map_err(|e| UpstreamError::Protocol(format!("oauth: invalid redirect uri: {e}")))?;
-        let token = client
+        let client = match build_oauth_client(&entry.token_endpoint, &entry.oauth) {
+            Ok(client) => client,
+            Err(err) => {
+                self.pending.restore(entry).await;
+                return Err(err);
+            }
+        };
+        let redirect = match RedirectUrl::new(entry.redirect_uri.clone()) {
+            Ok(redirect) => redirect,
+            Err(e) => {
+                self.pending.restore(entry).await;
+                return Err(UpstreamError::Protocol(format!(
+                    "oauth: invalid redirect uri: {e}"
+                )));
+            }
+        };
+        // The oauth2 crate's verifier is not Clone; copy its secret so
+        // the pending entry stays intact for a possible restore.
+        let verifier = PkceCodeVerifier::new(entry.pkce_verifier.secret().clone());
+        let token = match client
             .exchange_code(AuthorizationCode::new(code.to_string()))
-            .set_pkce_verifier(entry.pkce_verifier)
+            .set_pkce_verifier(verifier)
             .set_redirect_uri(std::borrow::Cow::Owned(redirect))
             .request_async(&self.token_http)
             .await
-            .map_err(|e| map_token_error(&e, "code exchange"))?;
+        {
+            Ok(token) => token,
+            Err(e) => {
+                let mapped = map_token_error(&e, "code exchange");
+                if !matches!(mapped, UpstreamError::AuthRequired(_)) {
+                    tracing::debug!(
+                        server_id = %server_id,
+                        "oauth: transient code exchange failure; keeping pending flow for retry"
+                    );
+                    self.pending.restore(entry).await;
+                }
+                return Err(mapped);
+            }
+        };
         let mut stored = to_stored(&token, &entry.oauth.client_id);
         stored.client_secret = entry.oauth.client_secret.clone();
         self.backend.save(&entry.server_id, &stored).await?;

@@ -84,6 +84,14 @@ struct MockState {
     /// When true, `/token` rejects refresh grants with `invalid_grant`
     /// (revoked refresh token) — proves the failure maps to AuthRequired.
     fail_refresh: bool,
+    /// When true, `/token` fails authorization_code grants with a
+    /// provider 5xx (transient) — proves a transient exchange failure
+    /// keeps the pending flow retryable. Toggleable so a test can
+    /// recover the provider between attempts.
+    fail_code_exchange: Arc<std::sync::atomic::AtomicBool>,
+    /// When true, `/token` rejects authorization_code grants with
+    /// `invalid_grant` (dead code, terminal).
+    reject_code_exchange: bool,
     /// When true, `/.well-known/oauth-authorization-server` (discovery,
     /// the first leg of a refresh) never answers — proves the
     /// cancellation token bounds discovery too.
@@ -383,6 +391,16 @@ async fn token(
     axum::extract::Form(form): axum::extract::Form<TokenForm>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse as _;
+    if st.fail_code_exchange.load(Ordering::SeqCst) && form.grant_type == "authorization_code" {
+        return (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": "server_error",
+                "error_description": "temporary outage",
+            })),
+        )
+            .into_response();
+    }
     if st.redirect_token {
         let base = st.base.get().expect("base set").clone();
         return axum::response::Redirect::temporary(&format!("{base}/trap")).into_response();
@@ -397,6 +415,16 @@ async fn token(
             "refresh_token": "refresh-oversized",
             "padding": "p".repeat(300_000),
         }));
+    }
+    if st.reject_code_exchange && form.grant_type == "authorization_code" {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "invalid_grant",
+                "error_description": "authorization code expired",
+            })),
+        )
+            .into_response();
     }
     if st.fail_refresh && form.grant_type == "refresh_token" {
         st.refresh_count.fetch_add(1, Ordering::SeqCst);
@@ -1471,7 +1499,52 @@ async fn double_complete_code_flow_second_caller_loses_atomically() {
     assert!(!flow.has_pending("srv-oauth").await);
 }
 
-/// /ship test gap L2: a fresh begin for the same server replaces the
+/// Transient token-exchange failure (provider 5xx / transport / parse)
+/// must keep the pending flow alive so the same callback/state can be
+/// retried once the provider recovers.
+#[tokio::test]
+async fn transient_exchange_failure_keeps_pending_flow_retryable() {
+    let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let st = MockState {
+        fail_code_exchange: failing.clone(),
+        ..MockState::default()
+    };
+    let (base, _register_count, _trap) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, repo, flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let rec = record(&base, AuthMode::OAuth2Code);
+    let pending = flow
+        .begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .unwrap();
+    let state = state_of(&pending.authorize_url);
+
+    let err = flow
+        .complete_code_flow_by_state("admin-1", "mock-code", &state)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, fmcp_mcp::error::UpstreamError::Protocol(_)),
+        "transient provider error maps to Protocol, got {err:?}"
+    );
+    assert!(
+        flow.has_pending("srv-oauth").await,
+        "transient exchange failure must restore the pending flow"
+    );
+    assert!(repo.load("srv-oauth").await.unwrap().is_none());
+
+    // Provider recovers: the very same state now completes the flow.
+    failing.store(false, Ordering::SeqCst);
+    let server_id = flow
+        .complete_code_flow_by_state("admin-1", "mock-code", &state)
+        .await
+        .unwrap();
+    assert_eq!(server_id, "srv-oauth");
+    assert!(!flow.has_pending("srv-oauth").await);
+    let stored = repo.load("srv-oauth").await.unwrap().expect("persisted");
+    assert_eq!(stored.access_token, "tok-1");
+}
+
+/// `/ship` test gap L2: a fresh begin for the same server replaces the
 /// previous pending flow — the old state can no longer complete, the
 /// new one can.
 #[tokio::test]
@@ -1588,6 +1661,38 @@ async fn complete_by_state_returns_server_id_and_second_caller_loses() {
         matches!(err, fmcp_mcp::error::UpstreamError::AuthRequired(_)),
         "second completion must be AuthRequired, got {err:?}"
     );
+}
+
+/// `invalid_grant` from the token endpoint means the authorization code
+/// is dead; retrying cannot help, so the pending flow is consumed.
+#[tokio::test]
+async fn invalid_grant_exchange_consumes_pending_flow() {
+    let st = MockState {
+        reject_code_exchange: true,
+        ..MockState::default()
+    };
+    let (base, _register_count, _trap) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, repo, flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let rec = record(&base, AuthMode::OAuth2Code);
+    let pending = flow
+        .begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .unwrap();
+    let state = state_of(&pending.authorize_url);
+
+    let err = flow
+        .complete_code_flow_by_state("admin-1", "mock-code", &state)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, fmcp_mcp::error::UpstreamError::AuthRequired(_)),
+        "invalid_grant maps to AuthRequired, got {err:?}"
+    );
+    assert!(
+        !flow.has_pending("srv-oauth").await,
+        "a dead authorization code must consume the pending flow"
+    );
+    assert!(repo.load("srv-oauth").await.unwrap().is_none());
 }
 
 /// Like [`spawn_mock_oauth`] but discovery advertises `evil_token` as the

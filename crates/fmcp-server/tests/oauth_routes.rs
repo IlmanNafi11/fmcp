@@ -91,6 +91,43 @@ async fn token(
     }
 }
 
+async fn token_failing(
+    axum::extract::Form(form): axum::extract::Form<TokenForm>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    match form.grant_type.as_str() {
+        "authorization_code" => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "error": "server_error",
+                "error_description": "temporary outage",
+            })),
+        ),
+        other => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": format!("unsupported grant {other}")})),
+        ),
+    }
+}
+
+async fn spawn_mock_oauth_failing_exchange() -> String {
+    let st = MockState::default();
+    let app = Router::new()
+        .route("/.well-known/oauth-authorization-server", get(well_known))
+        .route("/.well-known/oauth-protected-resource", get(well_known))
+        .route("/authorize", get(authorize))
+        .route("/register", post(register))
+        .route("/token", post(token_failing))
+        .with_state(st.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let _ = st.base.set(base.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    base
+}
+
 async fn spawn_mock_oauth() -> String {
     let st = MockState::default();
     let app = Router::new()
@@ -1070,6 +1107,195 @@ async fn paste_throttle_blocks_after_budget_exhausted() {
     assert!(
         state.oauth_flow().has_pending(SERVER_ID).await,
         "throttled paste must not burn the flow"
+    );
+}
+
+/// Provider `error=access_denied` for a live flow is a real failure and
+/// consumes one attempt; a crafted provider error with no/random state
+/// must not drain the initiator's budget.
+#[tokio::test]
+async fn provider_error_without_live_flow_does_not_consume_budget() {
+    let base = spawn_mock_oauth().await;
+    let (_dir, router, state) = test_app(&base).await;
+    let alice_cookie = login_cookie(&router, ALICE).await;
+    let url = authorize_via_api(&router, &alice_cookie).await;
+    let flow_state = state_of(&url);
+
+    for _ in 0..20 {
+        let denied = "http://127.0.0.1:9/api/oauth/callback?error=access_denied&state=random-state";
+        let (status, body) = paste_complete(&router, &alice_cookie, denied).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    }
+    let denied = "http://127.0.0.1:9/api/oauth/callback?error=access_denied";
+    let (status, _) = paste_complete(&router, &alice_cookie, denied).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Budget untouched: the live flow completes normally.
+    let good = format!("http://127.0.0.1:9/api/oauth/callback?code=mock-code&state={flow_state}");
+    let (status, body) = paste_complete(&router, &alice_cookie, &good).await;
+    assert_eq!(status, StatusCode::OK, "valid paste body: {body}");
+    assert!(!state.oauth_flow().has_pending(SERVER_ID).await);
+}
+
+/// A provider denial tied to the live flow is charged: repeated denials
+/// exhaust the budget, and a much later valid paste is refused until
+/// the 60s window expires (here the admin stays throttled).
+#[tokio::test]
+async fn provider_error_for_live_flow_consumes_budget() {
+    let base = spawn_mock_oauth().await;
+    let (_dir, router, state) = test_app(&base).await;
+    let alice_cookie = login_cookie(&router, ALICE).await;
+    let url = authorize_via_api(&router, &alice_cookie).await;
+    let flow_state = state_of(&url);
+
+    for _ in 0..10 {
+        let denied =
+            format!("http://127.0.0.1:9/api/oauth/callback?error=access_denied&state={flow_state}");
+        let (status, body) = paste_complete(&router, &alice_cookie, &denied).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    }
+    let good = format!("http://127.0.0.1:9/api/oauth/callback?code=mock-code&state={flow_state}");
+    let (status, body) = paste_complete(&router, &alice_cookie, &good).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body.contains("Authorization expired or invalid"),
+        "body: {body}"
+    );
+    assert!(state.oauth_flow().has_pending(SERVER_ID).await);
+}
+
+/// Transient token exchange failure keeps the paste flow retryable.
+#[tokio::test]
+async fn paste_transient_exchange_failure_keeps_flow_retryable() {
+    let base = spawn_mock_oauth_failing_exchange().await;
+    let (_dir, router, state) = test_app(&base).await;
+    let alice_cookie = login_cookie(&router, ALICE).await;
+    let url = authorize_via_api(&router, &alice_cookie).await;
+    let flow_state = state_of(&url);
+
+    let pasted = format!("http://127.0.0.1:9/api/oauth/callback?code=mock-code&state={flow_state}");
+    let (status, body) = paste_complete(&router, &alice_cookie, &pasted).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert!(
+        state.oauth_flow().has_pending(SERVER_ID).await,
+        "transient failure must keep the pending flow for retry"
+    );
+
+    // A second attempt with the same pasted URL is also a safe 400 and
+    // still leaves the flow pending (still transiently failing).
+    let (status, _) = paste_complete(&router, &alice_cookie, &pasted).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(state.oauth_flow().has_pending(SERVER_ID).await);
+}
+
+/// Concurrent duplicate callbacks with the same live state: exactly one
+/// wins the completion; the other gets the generic surface without
+/// burning or exposing the flow.
+#[tokio::test]
+async fn duplicate_concurrent_callbacks_only_one_completes() {
+    let base = spawn_mock_oauth().await;
+    let (_dir, router, state) = test_app(&base).await;
+    let alice_cookie = login_cookie(&router, ALICE).await;
+    let url = authorize_via_api(&router, &alice_cookie).await;
+    let flow_state = state_of(&url);
+
+    let query = format!("code=mock-code&state={flow_state}");
+    let (a, b) = tokio::join!(
+        callback(&router, &query, Some(&alice_cookie)),
+        callback(&router, &query, Some(&alice_cookie))
+    );
+    let found = [a.0, b.0]
+        .iter()
+        .filter(|s| **s == StatusCode::FOUND)
+        .count();
+    assert_eq!(
+        found, 1,
+        "exactly one callback may complete: a={a:?} b={b:?}"
+    );
+    let loser = if a.0 == StatusCode::FOUND { b } else { a };
+    assert_eq!(loser.0, StatusCode::FORBIDDEN);
+    assert!(
+        loser.1.contains("Forbidden"),
+        "generic loser body: {}",
+        loser.1
+    );
+    assert!(!state.oauth_flow().has_pending(SERVER_ID).await);
+}
+
+/// A `saved_not_applied` apply failure after a saved token surfaces to
+/// the UI as `?reauth=saved_not_applied` (302), not the generic 403.
+#[tokio::test]
+async fn callback_saved_not_applied_redirects_with_reauth_signal() {
+    let base = spawn_mock_oauth().await;
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let cfg =
+        Config::from_parts(None, &[("FMCP_PUBLIC_BASE_URL", "http://127.0.0.1:19090")]).unwrap();
+    let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());
+    let store = Store::open(&dir.path().join("fmcp.sqlite")).await.unwrap();
+    store
+        .insert_admin(ALICE, &fmcp_core::crypto::hash_password(PASSWORD).unwrap())
+        .await
+        .unwrap();
+    let auth = Arc::new(AuthService::new(store.clone(), Duration::from_secs(3600)));
+    let repo = fmcp_store::McpServersRepo::new(store.pool().clone(), crypto.clone());
+    repo.insert(&record(&base)).await.unwrap();
+
+    let other_crypto = Arc::new(Crypto::resolve(None, other.path()).unwrap());
+    let other_store = Store::open(&other.path().join("fmcp.sqlite"))
+        .await
+        .unwrap();
+    let detached_repo = fmcp_store::McpServersRepo::new(other_store.pool().clone(), other_crypto);
+    let token_backend = Arc::new(InMemoryBackend::default());
+    let oauth = Arc::new(test_support::oauth_flow_from_backend(
+        token_backend.clone(),
+        PendingAuthRegistry::new(),
+        cfg.public_base_url.clone(),
+    ));
+    let upstreams = Arc::new(test_support::upstream_manager(
+        detached_repo,
+        crypto.clone(),
+        oauth.clone(),
+    ));
+    let state = AppStateBuilder::new()
+        .config(Arc::new(cfg))
+        .crypto(crypto)
+        .store(store)
+        .auth(auth)
+        .oauth_flow(oauth)
+        .upstreams(upstreams)
+        .build()
+        .unwrap();
+    let router = router(state.clone());
+    let alice_cookie = login_cookie(&router, ALICE).await;
+    let url = authorize_via_api(&router, &alice_cookie).await;
+    let flow_state = state_of(&url);
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/oauth/callback?code=mock-code&state={flow_state}"
+                ))
+                .header("Cookie", &alice_cookie)
+                .header("host", "127.0.0.1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(
+        response
+            .headers()
+            .get("location")
+            .and_then(|value| value.to_str().ok()),
+        Some("/workspace/servers?reauth=saved_not_applied")
+    );
+    assert!(
+        token_backend.load(SERVER_ID).await.unwrap().is_some(),
+        "token must still be persisted"
     );
 }
 

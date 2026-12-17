@@ -470,6 +470,15 @@ fn client_config_unavailable() -> fmcp_mcp::error::UpstreamError {
     fmcp_mcp::error::UpstreamError::Config(fmcp_mcp::auth::CLIENT_CONFIG_UNAVAILABLE.into())
 }
 
+/// Bounded CAS retries for [`McpServersRepo::save_oauth2`]: a continuously
+/// changing row must surface an explicit retryable conflict rather than
+/// spin forever.
+const SAVE_OAUTH2_MAX_ATTEMPTS: usize = 5;
+
+fn client_config_conflict() -> fmcp_mcp::error::UpstreamError {
+    fmcp_mcp::error::UpstreamError::Config("oauth client config changed concurrently; retry".into())
+}
+
 #[async_trait]
 impl fmcp_mcp::auth::ClientConfigBackend for McpServersRepo {
     async fn load_oauth2(
@@ -490,7 +499,8 @@ impl fmcp_mcp::auth::ClientConfigBackend for McpServersRepo {
         // Compare-and-swap the ciphertext read with the write. A concurrent
         // settings update wins the first CAS; retry against its latest value
         // so DCR cannot overwrite a manual client or unrelated auth fields.
-        loop {
+        // Retries are bounded so a constantly-mutated row fails loudly.
+        for _ in 0..SAVE_OAUTH2_MAX_ATTEMPTS {
             let row: Option<Row> =
                 sqlx::query_as(&format!("SELECT {COLUMNS} FROM mcp_servers WHERE id = ?"))
                     .bind(server_id)
@@ -535,6 +545,7 @@ impl fmcp_mcp::auth::ClientConfigBackend for McpServersRepo {
                 return Ok(merged);
             }
         }
+        Err(client_config_conflict())
     }
 }
 
@@ -986,6 +997,53 @@ mod tests {
             stored.scopes,
             vec!["read".to_string(), "write".to_string()],
             "operator scopes must survive when issued carries none"
+        );
+    }
+
+    /// A row rewritten before every CAS attempt must fail loudly after
+    /// the bounded retry count instead of spinning forever.
+    #[tokio::test]
+    async fn save_oauth2_fails_explicitly_after_bounded_cas_retries() {
+        let (_d, repo) = open_repo().await;
+        let mut rec = sample_record("id-spin", "spin");
+        rec.auth_mode = AuthMode::OAuth2Code;
+        rec.auth_config.oauth2 = Some(OAuth2Auth {
+            client_id: String::new(),
+            client_secret: None,
+            scopes: vec!["read".into()],
+            authorize_url: None,
+            token_url: None,
+        });
+        repo.insert(&rec).await.unwrap();
+
+        // RAISE(IGNORE) aborts every row update for this id, so each
+        // CAS statement reports rows_affected = 0 and the loop must
+        // exhaust its bounded attempts with an explicit conflict.
+        sqlx::query(
+            "CREATE TRIGGER always_race BEFORE UPDATE OF auth_config_enc ON mcp_servers \
+             WHEN OLD.id = 'id-spin' \
+             BEGIN SELECT RAISE(IGNORE); END",
+        )
+        .execute(repo.pool())
+        .await
+        .unwrap();
+
+        let issued = OAuth2Auth {
+            client_id: "dcr-client".into(),
+            client_secret: Some("dcr-secret".into()),
+            scopes: vec![],
+            authorize_url: None,
+            token_url: None,
+        };
+        let err = repo.save_oauth2("id-spin", &issued).await.unwrap_err();
+        assert!(
+            err.detail().contains("changed concurrently"),
+            "explicit conflict expected, got {err:?}"
+        );
+        let stored = repo.load_oauth2("id-spin").await.unwrap().unwrap();
+        assert!(
+            stored.client_id.is_empty(),
+            "no partial write after exhausted retries"
         );
     }
 

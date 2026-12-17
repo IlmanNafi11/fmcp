@@ -72,7 +72,9 @@ import {
  * redirects back to `/workspace/servers?reauth=ok`; that param shows
  * a confirmation and is stripped from the URL so a refresh doesn't
  * re-announce it. A successful paste shows the same confirmation
- * locally (no navigation involved).
+ * locally (no navigation involved). When the token saved but the live
+ * reconnect failed, the callback redirects with `?reauth=saved_not_applied`
+ * and the page shows a warning telling the admin to retry/restart.
  */
 
 type FormMode =
@@ -111,7 +113,9 @@ export function Servers() {
     return oauthCallbackUrl(resolveBaseUrl(me.data, "", window.location.origin));
   }, [me.data]);
 
-  const reauthOk = searchParams.get("reauth") === "ok" || pasteReauthOk;
+  const reauthParam = searchParams.get("reauth");
+  const reauthOk = reauthParam === "ok" || pasteReauthOk;
+  const reauthSavedNotApplied = reauthParam === "saved_not_applied";
   const updateServer = useUpdateServer(formMode.kind === "edit" ? formMode.server.id : "");
 
   const toolsQuery = useServerTools(toolsFor?.id ?? null);
@@ -241,6 +245,22 @@ export function Servers() {
           <button
             type="button"
             data-testid="servers-reauth-dismiss"
+            className="ml-2 underline"
+            onClick={dismissReauth}
+          >
+            Dismiss
+          </button>
+        </Alert>
+      )}
+
+      {reauthSavedNotApplied && (
+        <Alert variant="warning" className="mt-3 flex items-center justify-between">
+          <span data-testid="servers-reauth-saved-not-applied">
+            Authorization saved, but the server did not reconnect. Retry or restart the server.
+          </span>
+          <button
+            type="button"
+            data-testid="servers-reauth-saved-not-applied-dismiss"
             className="ml-2 underline"
             onClick={dismissReauth}
           >

@@ -20,7 +20,7 @@ use fmcp_mcp::types::AuthMode;
 use serde::Deserialize;
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::{apply_change, repo};
@@ -44,12 +44,17 @@ struct AttemptState {
     in_flight: usize,
 }
 
+/// Clock seam for the throttle so window expiry and sweeping can be
+/// tested deterministically without sleeping.
+type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
 /// Per-admin failed-completion throttle for the global callback and
 /// the paste endpoint. In-memory only (process restart clears it —
 /// pending flows die with the process too, so no state survives to
 /// guess against).
 pub struct OAuthAttemptThrottle {
     failures: Mutex<HashMap<String, AttemptState>>,
+    now: Clock,
 }
 
 impl Default for OAuthAttemptThrottle {
@@ -60,9 +65,18 @@ impl Default for OAuthAttemptThrottle {
 
 impl OAuthAttemptThrottle {
     pub fn new() -> Self {
+        Self::with_clock(Arc::new(Instant::now))
+    }
+
+    fn with_clock(now: Clock) -> Self {
         Self {
             failures: Mutex::new(HashMap::new()),
+            now,
         }
+    }
+
+    fn now(&self) -> Instant {
+        (self.now)()
     }
 
     /// Reserve one completion attempt atomically. Reservations bound
@@ -70,7 +84,7 @@ impl OAuthAttemptThrottle {
     pub fn begin_attempt(&self, admin_id: &str) -> bool {
         let mut map = self.failures.lock().unwrap_or_else(|p| p.into_inner());
         if map.len() >= OAUTH_SWEEP_THRESHOLD {
-            let now = Instant::now();
+            let now = self.now();
             map.retain(|_, state| {
                 state
                     .failures
@@ -79,7 +93,7 @@ impl OAuthAttemptThrottle {
             });
         }
         let state = map.entry(admin_id.to_string()).or_default();
-        let now = Instant::now();
+        let now = self.now();
         state
             .failures
             .retain(|t| now.duration_since(*t) < OAUTH_ATTEMPT_WINDOW);
@@ -98,7 +112,7 @@ impl OAuthAttemptThrottle {
         };
         state.in_flight = state.in_flight.saturating_sub(1);
         if failed {
-            state.failures.push(Instant::now());
+            state.failures.push(self.now());
         }
         if state.failures.is_empty() && state.in_flight == 0 {
             map.remove(admin_id);
@@ -107,7 +121,7 @@ impl OAuthAttemptThrottle {
 
     pub fn is_limited(&self, admin_id: &str) -> bool {
         let mut map = self.failures.lock().unwrap_or_else(|p| p.into_inner());
-        let now = Instant::now();
+        let now = self.now();
         let Some(state) = map.get_mut(admin_id) else {
             return false;
         };
@@ -115,6 +129,14 @@ impl OAuthAttemptThrottle {
             .failures
             .retain(|t| now.duration_since(*t) < OAUTH_ATTEMPT_WINDOW);
         state.failures.len() + state.in_flight >= MAX_OAUTH_ATTEMPTS
+    }
+
+    #[cfg(test)]
+    fn tracked_admins(&self) -> usize {
+        self.failures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
     }
 }
 
@@ -276,8 +298,19 @@ pub async fn oauth_callback(
         return Err(forbidden());
     }
     if let Err(e) = complete_and_apply(&state, &caller.id, &code, &flow_state).await {
-        state.oauth_throttle.finish_attempt(&caller.id, true);
         tracing::warn!(status = %e.status, error = %e, "oauth: callback completion failed");
+        if e.body.error.code == "saved_not_applied" {
+            // The token was saved and the flow consumed; the only gap is
+            // the live reconnect. Surface it to the UI instead of
+            // collapsing it into the generic 403.
+            state.oauth_throttle.finish_attempt(&caller.id, false);
+            return Ok((
+                StatusCode::FOUND,
+                [("Location", "/workspace/servers?reauth=saved_not_applied")],
+            )
+                .into_response());
+        }
+        state.oauth_throttle.finish_attempt(&caller.id, true);
         return Err(forbidden());
     }
     state.oauth_throttle.finish_attempt(&caller.id, false);
@@ -318,12 +351,26 @@ pub async fn oauth_complete(
     admin: AuthedAdmin,
     Json(input): Json<CompleteInput>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if !state.oauth_throttle.begin_attempt(&admin.id) {
-        return Err(expired_or_invalid());
-    }
     let params = parse_callback_params(&query_of_pasted(&input.url));
     if let Some(error) = params.error {
-        state.oauth_throttle.finish_attempt(&admin.id, true);
+        // A provider denial is a real failed authorization only when it
+        // references a live flow owned by this admin. A crafted paste
+        // with a random/absent state must not drain the admin's budget.
+        let matches_live_flow = match params.state.as_deref() {
+            Some(flow_state) => {
+                state
+                    .oauth_flow()
+                    .has_state_for_admin(flow_state, &admin.id)
+                    .await
+            }
+            None => false,
+        };
+        if matches_live_flow {
+            if !state.oauth_throttle.begin_attempt(&admin.id) {
+                return Err(expired_or_invalid());
+            }
+            state.oauth_throttle.finish_attempt(&admin.id, true);
+        }
         return Err(validation(
             "url",
             &format!(
@@ -333,15 +380,18 @@ pub async fn oauth_complete(
         ));
     }
     let (Some(code), Some(flow_state)) = (params.code, params.state) else {
-        state.oauth_throttle.finish_attempt(&admin.id, true);
         return Err(validation("url", "missing code or state in pasted URL"));
     };
+    if !state.oauth_throttle.begin_attempt(&admin.id) {
+        return Err(expired_or_invalid());
+    }
     if let Err(e) = complete_and_apply(&state, &admin.id, &code, &flow_state).await {
-        state.oauth_throttle.finish_attempt(&admin.id, true);
         tracing::warn!(status = %e.status, error = %e, "oauth: pasted OAuth completion failed");
         if e.body.error.code == "saved_not_applied" {
+            state.oauth_throttle.finish_attempt(&admin.id, false);
             return Err(e);
         }
+        state.oauth_throttle.finish_attempt(&admin.id, true);
         return Err(expired_or_invalid());
     }
     state.oauth_throttle.finish_attempt(&admin.id, false);
@@ -353,8 +403,8 @@ mod tests {
     use fmcp_core::net::percent_decode_form as percent_decode;
 
     use super::{
-        CompleteInput, MAX_OAUTH_ATTEMPTS, OAuthAttemptThrottle, parse_callback_params,
-        provider_error_reason, query_of_pasted,
+        CompleteInput, MAX_OAUTH_ATTEMPTS, OAUTH_SWEEP_THRESHOLD, OAuthAttemptThrottle,
+        parse_callback_params, provider_error_reason, query_of_pasted,
     };
 
     /// Ship#3 L3: failures accumulate per admin and trip the limit
@@ -405,6 +455,58 @@ mod tests {
             throttle.finish_attempt("admin-1", false);
         }
         assert!(!throttle.is_limited("admin-1"));
+    }
+
+    /// Injectable clock pins the 60s window boundary and the sweep:
+    /// failures at t=0 release exactly at t=60s, and stale admin entries
+    /// are dropped once the map passes the sweep threshold.
+    #[test]
+    fn oauth_throttle_window_expires_and_sweeps_stale_admins() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{Duration, Instant};
+
+        let base = Instant::now();
+        let millis = Arc::new(AtomicU64::new(0));
+        let clock_millis = millis.clone();
+        let throttle = OAuthAttemptThrottle::with_clock(Arc::new(move || {
+            base + Duration::from_millis(clock_millis.load(Ordering::SeqCst))
+        }));
+
+        for _ in 0..MAX_OAUTH_ATTEMPTS {
+            assert!(throttle.begin_attempt("admin-window"));
+            throttle.finish_attempt("admin-window", true);
+        }
+        assert!(throttle.is_limited("admin-window"));
+
+        // One millisecond before the window closes the budget is still
+        // exhausted; at exactly 60s the failures age out.
+        millis.store(59_999, Ordering::SeqCst);
+        assert!(throttle.is_limited("admin-window"));
+        millis.store(60_000, Ordering::SeqCst);
+        assert!(!throttle.is_limited("admin-window"));
+        assert!(throttle.begin_attempt("admin-window"));
+        throttle.finish_attempt("admin-window", false);
+
+        // Seed stale admins up to the sweep threshold, advance past the
+        // window, and verify the next begin prunes them.
+        for i in 0..OAUTH_SWEEP_THRESHOLD {
+            let admin = format!("stale-{i}");
+            assert!(throttle.begin_attempt(&admin));
+            throttle.finish_attempt(&admin, true);
+        }
+        assert_eq!(
+            throttle.tracked_admins(),
+            OAUTH_SWEEP_THRESHOLD,
+            "all admins tracked before the sweep"
+        );
+        millis.store(120_000, Ordering::SeqCst);
+        assert!(throttle.begin_attempt("fresh-admin"));
+        assert_eq!(
+            throttle.tracked_admins(),
+            1,
+            "stale entries must be swept past the threshold"
+        );
     }
 
     #[test]
