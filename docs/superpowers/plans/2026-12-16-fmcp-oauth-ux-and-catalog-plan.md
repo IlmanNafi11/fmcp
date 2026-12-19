@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - rmcp pinned `=0.9.1`; rmcp usage stays inside crate `fmcp-mcp` — `sh scripts/check-arch.sh` zero violations (production `src/` strictly; test/bench/example scanned too).
-- `CONSTRAINTS.md`: `cargo clippy --workspace --all-targets -- -D warnings` zero warnings, `cargo fmt --all -- --check` zero diffs, no new suppression comments (`#[allow]`, `eslint-disable`, …), no stubs (`todo!()`/`unimplemented!()`), no skipped/deleted tests without a reason in the commit message, no secrets in source/logs/responses.
+- `CONSTRAINTS.md`: `cargo clippy --workspace --all-targets -- -D warnings` zero warnings, `cargo fmt --all -- --check` zero diffs, no new lint suppression directives, no stub placeholders, no skipped/deleted tests without a reason in the commit message, no secrets in source/logs/responses.
 - Changed-line coverage ≥ 80% (`cargo llvm-cov --workspace --lcov --output-path target/coverage.lcov` intersected with `git diff`); `cargo test --workspace` all pass; run `npm run check:task` at each task end.
 - `auth_config` encrypted at rest; API responses never return `client_secret`/tokens; raw `state`, `code`, and provider response bodies never logged.
 - `public_base_url` remains required for `oauth2_code` (it is the origin of the global callback `{public_base_url}/api/oauth/callback`, trailing slash trimmed).
