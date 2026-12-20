@@ -547,6 +547,67 @@ impl fmcp_mcp::auth::ClientConfigBackend for McpServersRepo {
         }
         Err(client_config_conflict())
     }
+
+    async fn replace_oauth2(
+        &self,
+        server_id: &str,
+        expected_client_id: &str,
+        oauth: &OAuth2Auth,
+    ) -> Result<OAuth2Auth, fmcp_mcp::error::UpstreamError> {
+        // Same ciphertext CAS as `save_oauth2`, but the stored client is
+        // replaced instead of preserved. `expected_client_id` is
+        // compared inside the CAS window, so a concurrent manual edit
+        // wins and this cannot silently overwrite a client the admin
+        // just entered.
+        for _ in 0..SAVE_OAUTH2_MAX_ATTEMPTS {
+            let row: Option<Row> =
+                sqlx::query_as(&format!("SELECT {COLUMNS} FROM mcp_servers WHERE id = ?"))
+                    .bind(server_id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(|_| client_config_unavailable())?;
+            let row = row.ok_or_else(client_config_unavailable)?;
+            let previous_ciphertext = row.auth_config_enc.clone();
+            let mut rec = self
+                .row_to_record(&row)
+                .map_err(|_| client_config_unavailable())?;
+            let mut merged = oauth.clone();
+            match rec.auth_config.oauth2.as_ref() {
+                Some(existing) if existing.client_id != expected_client_id => {
+                    return Err(client_config_conflict());
+                }
+                Some(existing) => {
+                    if merged.authorize_url.is_none() {
+                        merged.authorize_url.clone_from(&existing.authorize_url);
+                    }
+                    if merged.token_url.is_none() {
+                        merged.token_url.clone_from(&existing.token_url);
+                    }
+                    if merged.scopes.is_empty() {
+                        merged.scopes.clone_from(&existing.scopes);
+                    }
+                }
+                None => return Err(client_config_conflict()),
+            }
+            rec.auth_config.oauth2 = Some(merged.clone());
+            let auth_enc = self
+                .seal_json_ctx(&rec.auth_config, &Self::auth_context(server_id))
+                .map_err(|_| client_config_unavailable())?;
+            let result = sqlx::query(
+                "UPDATE mcp_servers SET auth_config_enc = ? WHERE id = ? AND auth_config_enc = ?",
+            )
+            .bind(auth_enc)
+            .bind(server_id)
+            .bind(previous_ciphertext)
+            .execute(&self.pool)
+            .await
+            .map_err(|_| client_config_unavailable())?;
+            if result.rows_affected() == 1 {
+                return Ok(merged);
+            }
+        }
+        Err(client_config_conflict())
+    }
 }
 
 impl fmcp_mcp::manager::ServerRepo for McpServersRepo {
@@ -790,6 +851,69 @@ mod tests {
         assert_eq!(
             summary.auth.oauth_client_id.as_deref(),
             Some("fmcp-issued-client")
+        );
+    }
+
+    /// The redirect-repair path replaces a registered-but-refused client
+    /// even though the stored one looks "manual" (it was), and only while
+    /// the stored `client_id` still matches what the caller read: a
+    /// concurrent edit must win, like the CAS in `save_oauth2`.
+    #[tokio::test]
+    async fn replace_oauth2_overwrites_matching_client_and_conflicts_on_change() {
+        let (_d, repo) = open_repo().await;
+        let mut rec = sample_record("id-repair", "repair");
+        rec.auth_mode = AuthMode::OAuth2Code;
+        rec.auth_config.oauth2 = Some(OAuth2Auth {
+            client_id: "legacy-client".into(),
+            client_secret: None,
+            scopes: vec![],
+            authorize_url: None,
+            token_url: None,
+        });
+        repo.insert(&rec).await.unwrap();
+        let replacement = OAuth2Auth {
+            client_id: "fresh-client".into(),
+            client_secret: None,
+            scopes: vec![],
+            authorize_url: None,
+            token_url: None,
+        };
+
+        // A concurrent edit between read and write must win: the stored
+        // client no longer matches, so nothing is overwritten.
+        assert!(
+            repo.replace_oauth2("id-repair", "other-client", &replacement)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            repo.load_oauth2("id-repair")
+                .await
+                .unwrap()
+                .unwrap()
+                .client_id,
+            "legacy-client"
+        );
+
+        let winner = repo
+            .replace_oauth2("id-repair", "legacy-client", &replacement)
+            .await
+            .unwrap();
+        assert_eq!(winner.client_id, "fresh-client");
+        assert_eq!(
+            repo.load_oauth2("id-repair").await.unwrap().unwrap(),
+            replacement
+        );
+
+        // Absent oauth2 block: nothing to replace, refuse.
+        let mut bare = sample_record("id-bare", "bare");
+        bare.auth_mode = AuthMode::OAuth2Code;
+        bare.auth_config.oauth2 = None;
+        repo.insert(&bare).await.unwrap();
+        assert!(
+            repo.replace_oauth2("id-bare", "legacy-client", &replacement)
+                .await
+                .is_err()
         );
     }
 
