@@ -193,7 +193,7 @@ Conventions:
    key missing at boot → refuse to start. No env → generate key file on first boot.
 7. **Upstream auth**: `none`, `api_key`, `oauth2` (PKCE auth-code + client credentials, auto-refresh,
    `needs_reauth` state) per server; one credential per server owned by admins. OAuth callback at
-   `<public_base_url>/api/mcp-servers/<id>/oauth/callback`.
+   `<public_base_url>/api/oauth/callback` (global; the flow is identified by `state`).
 8. **Failure semantics**: disconnected upstream keeps serving cached `tools/list` (marked stale in UI);
    calls error `upstream unavailable`; `needs_reauth` hides tools until re-auth. One failing upstream
    never affects others; reconnect with exponential backoff.

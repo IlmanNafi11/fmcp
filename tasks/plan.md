@@ -1,92 +1,131 @@
-# Implementation Plan: FMCP STDIO Runtime — Managed On-Demand Runtimes
+# Implementation Plan: FMCP OAuth UX & Catalog — Global Callback, Automatic DCR, Paste-URL Fallback
 
 ## Overview
 
-STDIO upstreams fail permanently in the slim `fmcp:beta` image because the Alpine runtime has no Node, Python, uv, Git, or Bash for FMCP to spawn. This plan makes a single `docker run` work by resolving each STDIO `command` through a pinned, checksum-verified, on-demand managed runtime cache stored in the data directory — no sidecar per upstream, no bloated image, non-root preserved. It also fixes the hazards that hid the bug: spawn failures map to `Config` and park as `failed` instead of retrying every 60 s forever, raw detail goes to tracing only, and the API/UI probe reports whether a command is resolvable (`host` / `managed` / `missing`) without ever downloading.
+Menghubungkan MCP server OAuth2 di FMCP hari ini butuh kerja developer: callback URL per-server
+(`{public_base_url}/api/mcp-servers/{uuid}/oauth/callback`) yang harus dirakit manual dari UUID,
+`client_id` yang wajib diisi dari portal developer provider, dan katalog tanpa Linear/Trello.
+Plan ini membalik semuanya: satu callback global `{public_base_url}/api/oauth/callback` yang
+mengidentifikasi flow lewat `state`, automatic DCR (RFC 7591) sebagai jalur pertama dengan
+credencial manual selalu tersedia, fallback paste-URL untuk sign-in lintas-device, dan dua entri
+katalog baru (Linear, Trello) — supaya user normal bisa menambah server OAuth dari katalog dan
+langsung sign-in.
 
-Rujukan: `docs/superpowers/specs/2026-12-14-fmcp-stdio-runtime-design.md` (keputusan D1–D14) dan `docs/superpowers/plans/2026-12-14-fmcp-stdio-runtime-plan.md` (interface, aset, checksum). Bila keduanya konflik, spec yang mengikat.
-
-Setiap task adalah vertical slice yang dapat diamati operator sendiri-sendiri: config yang bisa disetel, command yang bisa di-probe, runtime yang terinstall, proses yang ter-spawn, kegagalan yang parkir dengan alasan, kejujuran API/UI, dokumentasi, dan bukti Docker. Tidak ada layer horizontal yang dibangun membabi buta sebelum jalur pengguna bekerja.
+Rujukan: `docs/superpowers/specs/2026-12-16-fmcp-oauth-ux-and-catalog-design.md` (spec menang bila
+konflik) dan `docs/superpowers/plans/2026-12-16-fmcp-oauth-ux-and-catalog-plan.md` (kontrak
+interface per task). Landmark kode diverifikasi ulang di worktree ini pada 2026-12-16.
 
 ## Architecture Decisions
 
-- **Pendekatan B (managed on-demand) dipilih; A (image gemuk) dan C (container per upstream via Docker socket) ditolak** — hanya B yang memenuhi sekaligus: user-friendly tanpa sidecar, model non-root `USER fmcp` utuh, dan semangat single-binary. (Spec D1, §Approaches.)
-- **Katalog ter-pin, bukan installer generik.** Hanya nama launcher yang dikenal (node/npm/npx, uv/uvx/python, bun/bunx) yang boleh diunduh; URL resmi + SHA-256 per `(arch, libc)`. Command tak dikenal hanya lewat path/host `PATH`. (Spec D2.)
-- **Aset dikunci per `(arch, libc)`.** Terverifikasi 2026-12-14: Node tidak punya build `linux-arm64-musl`, Deno tidak punya build musl sama sekali — keduanya parkir dengan alasan tepat pada kombinasi yang tidak ada asetnya, bukan fetch yang 404.
-- **Python lewat uv** (keputusan owner, spec Q2): katalog hanya menambah uv; mekanisme shim `python3` dipin oleh spike di T3. Gagal spike → STOP & lapor, fallback entri CPython standalone, bukan diam-diam memperluas scope.
-- **Dependensi arsip baru disetujui owner** (spec Q1): `tar`, `flate2`, `xz2`, `zip` ter-pin exact. Bila `zip` gagal `cargo deny`, Bun dibuang dari katalog — `deny.toml` tidak dilemahkan.
-- **Park berdasarkan varian error, bukan transport.** `UpstreamError::Config` dari transport mana pun parkir sebagai `ServerStatus::Failed` via `park()` yang sudah ada (pola `NeedsReauth`); tidak ada varian status atau kode wire baru. (Spec D3/D12.)
-- **Raw detail hanya ke tracing.** Kontrak terverifikasi: `Event.detail` "stable codes only" (`events.rs:68`), SPEC melarang detail internal ke client/key holder. Event/API hanya membawa kode stabil dan teks terkurasi bebas rahasia. (Spec D10.)
-- **Probe tidak pernah download.** Status adalah cek stat/`PATH` non-fetching; download hanya terjadi di jalur connect. (Spec D14.)
-- **`HOME`/`TMPDIR` per-server hanya untuk spawn terkelola.** Command hasil resolusi host menjaga environment persis hari ini — binary mode tidak berubah. (Spec D8.)
-- **Runtime adalah cache yang dapat diregenerasi** di `<data_dir>/runtimes`, single-writer, di luar unit backup, tidak pernah dihapus otomatis siklus ini. (Spec D6/D11.)
+- **Callback global + lookup by `state` (spec G1, Approach A).** Registry tetap keyed by server id
+  (satu pending flow per server, replace semantics tak berubah); `PendingEntry` membawa `server_id`,
+  dan take baru `take_if_state_matches_for_admin(incoming_state, expected_admin)` memindai hash
+  SHA-256 state dalam satu lock secara atomik. Clean cutover: route per-server dihapus tanpa alias.
+- **`complete_code_flow_by_state(admin, code, state) -> Result<String /*server_id*/>`** menggantikan
+  `complete_code_flow` (signature lama dihapus; semua caller dimigrasi di task yang sama supaya
+  workspace tetap compile per task).
+- **DCR ditulis sendiri, jebakan rmcp dibuang.** `OAuthState::start_authorization` (auth.rs:537)
+  memanggil `register_client` internal dengan `token_endpoint_auth_method: "none"` hardcoded dan
+  membuang hasilnya menjadi `"mcp-client"`. Implementasi: discover → `validate_discovered_endpoint`
+  (token/authorize/registration) → POST RFC 7591 lewat `self.http` yang sudah guarded →
+  `configure_client`. Pilihan auth method: `"none"` bila diadvertise/absent, else
+  `"client_secret_basic"` bila diadvertise, else DCR unsupported → error manual yang actionable.
+- **Persistensi DCR lewat trait baru `ClientConfigBackend`** di `fmcp-mcp::auth` (di samping
+  `CredentialBackend` yang sudah ada), diimplementasikan `McpServersRepo` di fmcp-store dan
+  di-inject sebagai parameter baru `OAuthFlow::try_with_allowlist`. Crate boundary terjaga:
+  fmcp-mcp tetap tidak bergantung ke fmcp-store (`scripts/check-arch.sh` nol pelanggaran).
+  Token `CredentialBackend` **tidak** diubah (di luar scope; prod saat ini `InMemoryBackend`,
+  state.rs:169 — dicatat, tidak diperbaiki diam-diam).
+- **Stored `client_id` selalu menang.** DCR tidak pernah menimpa `client_id` yang tersimpan;
+  re-register hanya lewat sinyal eksplisit `clear_oauth2: true` pada update (`ServerInput`).
+  Form edit yang menghilangkan `auth` (secret kosong) **tidak** pernah dianggap clear.
+- **`POST /api/oauth/complete` authenticated** memakai completion path yang sama persis dengan
+  callback HTTP, terikat admin pemanggil (initiator). Provider `error` param → 400 tanpa konsumsi
+  flow; flow salah/kedaluwarsa → pesan aman generik. Completion memicu
+  `apply_change(Change::Updated)` untuk server enabled (gagal → `saved_not_applied`, bukan sukses palsu).
+- **Katalog hanya data.** Linear + Trello sebagai entri `oauth2_code` dengan template kosong;
+  tidak ada hardcoding provider di flow OAuth; Figma sengaja di-skip. Trait `OAuth2Auth.client_id`
+  mendapat `#[serde(default)]` agar row canva/notion lama (tanpa blok `oauth2`) tetap usable
+  tanpa migrasi.
+- **UI: dialog, bukan redirect tab.** Authorize membuka `DialogShell`: link sign-in tab baru,
+  input paste-URL, URL callback global + copy. Base URL dibangun dari helper yang sudah ada
+  (`resolveBaseUrl` di `ui/src/lib/connect.ts` atas `public_base_url` dari `/api/me`), bukan helper baru.
 
 ## Dependency Graph
 
 ```mermaid
 graph TD
-    T1[T1 Config DONE] --> T2[T2 Catalog + probe]
-    T2 --> T3[T3 Fetch/install]
-    T1 --> T4
-    T2 --> T4
+    T1[T1 State-keyed registry + global callback URL] --> T2[T2 DCR core: client resolution]
+    T1 --> T4[T4 HTTP cutover: global callback + paste-complete]
+    T2 --> T3[T3 DCR persistence + wiring]
     T3 --> T4
-    T4 --> T5[T5 Park Config]
-    T2 --> T6[T6 API probe]
+    T1 -.-> T5[T5 Validation + clear_oauth2]
+    T2 -.-> T5
+    T3 --> T6[T6 UI dialog + form surfaces]
     T5 --> T6
-    T6 --> T7[T7 UI status]
-    T4 --> T9[T9 Docker smoke + gates]
-    T6 --> T9
-    T9 -.-> T8[T8 Docs]
+    T4 --> T6
+    T5 --> T7[T7 Catalog Linear/Trello]
+    T6 --> T8[T8 Gate + smoke]
+    T7 --> T8
+    T4 --> T8
 ```
 
-- T2 → T3 (katalog & probe mendefinisikan apa yang diunduh dan layout cache)
-- T1, T2, T3 → T4 (config root/enabled/timeout, katalog, pipeline install dipakai resolusi spawn)
-- T4 → T5 (mapping spawn `Config` adalah pemicu park)
-- T2, T5 → T6 (probe untuk field API; perilaku park menentukan status yang dilaporkan)
-- T6 → T7 (kontrak `command_status` dipakai UI)
-- T4, T6 → T9 (smoke butuh spawn + API); T9 → T8 (dokumentasi menulis mekanisme yang terbukti)
+Keterangan graph:
+
+- T1 → T2: DCR butuh `callback_url()` global sebagai `redirect_uris` registrasi.
+- T1, T3 → T4: handler HTTP butuh `complete_code_flow_by_state` (T1) dan `OAuthFlow` yang sudah
+  ter-wire `ClientConfigBackend` (T3) agar authorize via API benar-benar DCR.
+- T2 → T3: trait + `resolve_client_config` (T2) baru bisa diimplementasikan `McpServersRepo`
+  dan di-wire di `state.rs`/`main.rs` (T3).
+- T1, T2 → T5 (soft): validasi longgar (`client_id` opsional) aman segera setelah registry/DCR core,
+  tetapi dipasang sebelum T7 karena seeder katalog menghasilkan record tanpa `client_id`.
+- T4, T5 → T6: dialog UI butuh `POST /api/oauth/complete` (T4) dan field `clear_oauth2` (T5).
+- T6, T7, T4 → T8: gate penuh + smoke live butuh seluruh jalur pengguna terhubung.
 
 ## Task List
 
-### Phase 1: Foundation
+### Phase 1: Foundation — registry by state
 
-- [x] Task 1: Config keys untuk runtime cache — DONE `c48f720`
-- [x] Task 2: Katalog runtime + deteksi arch/libc + probe non-fetching — DONE
+- [ ] Task 1: State-keyed pending registry + global callback URL (fmcp-mcp)
 
 ### Checkpoint: Foundation
 
-- [x] Test T1 + T2 hijau; build bersih; katalog ter-pin persis spec (termasuk tidak adanya entri arm64-musl Node)
+- [ ] `cargo test -p fmcp-mcp --test auth` hijau; authorize URL membawa `redirect_uri` global
+- [ ] Wrong-admin/wrong-state tetap tidak membakar pending flow (invariant lama, API baru)
+- [ ] Review dengan human sebelum Phase 2
 
-### Phase 2: Core Runtime
+### Phase 2: Core — automatic DCR
 
-- [x] Task 3: Download + verifikasi + ekstraksi + install atomik — DONE
-- [x] Task 4: Resolve sebelum spawn + environment child terkelola — DONE
-- [x] Task 5: Park kegagalan `Config`; raw detail hanya ke tracing — DONE
+- [ ] Task 2: DCR core di fmcp-mcp — client resolution manual/DCR, trait `ClientConfigBackend`, jebakan `start_authorization` dibuang
+- [ ] Task 3: Persistence DCR di fmcp-store + wiring `state.rs`/`main.rs`
 
-### Checkpoint: Core Runtime
+### Checkpoint: Core
 
-- [x] `cargo deny check` hijau; concurrent first-connect = 1 download; host-resolved STDIO tidak berubah; command hilang parkir sebagai `failed` dan bangun via `ReconnectNow`
-- [x] Review dengan human sebelum Phase 3 — APPROVED 2026-12-14
+- [ ] `cargo test -p fmcp-mcp --test auth` + store round-trip hijau; `register_count` membuktikan DCR/manual
+- [ ] Registration endpoint di host metadata berbahaya ditolak sebelum payload dikirim (trap = 0)
+- [ ] `sh scripts/check-arch.sh` nol `rmcp::` di luar fmcp-mcp
 
-### Phase 3: Exposure (API + UI)
+### Phase 3: Exposure — HTTP, validasi, katalog, UI
 
-- [x] Task 6: Wiring `RuntimeService` + field `command_status` + endpoint preview — DONE
-- [x] Task 7: UI status line form + alasan baris terparkir — DONE
+- [ ] Task 4: HTTP cutover — `GET /api/oauth/callback` + `POST /api/oauth/complete`, route lama dihapus
+- [ ] Task 5: Validasi `oauth2_code` dilonggarkan + sinyal eksplisit `clear_oauth2`
+- [ ] Task 6: UI authorize dialog (paste-URL) + permukaan callback URL di form
+- [ ] Task 7: Katalog Linear + Trello (6 → 8 entri)
 
 ### Checkpoint: Exposure
 
-- [x] `cargo test --workspace` hijau; UI test + build hijau; probe terbukti tidak pernah memanggil fetcher
+- [ ] Test oauth_routes/admin_routes/catalog/UI hijau; route lama 404; paste-complete wrong-admin aman 4xx dan flow selamat
+- [ ] Blank secret di edit form tidak menghapus stored client; hanya clear eksplisit yang menghapus
 
-### Phase 4: Polish & Proof
+### Phase 4: Proof
 
-- [x] Task 8: Dokumentasi (README, release runbook, SPEC, CHANGELOG) — DONE
-- [x] Task 9: Bukti E2E Docker smoke + kasus negatif + gates — DONE
+- [x] Task 8: Full gate (`check:task` + `check:full`) + live smoke callback & paste-URL
 
 ### Checkpoint: Complete
 
-- [x] Semua acceptance T1–T9 terpenuhi; T1 tetap `[x]`
-- [x] Docker smoke: STDIO nyata `connected` + tools terdaftar; kasus negatif parkir dengan alasan, tanpa WARN-loop
-- [x] Review dengan human sebelum merge — APPROVED 2026-12-14; tanpa push/merge tanpa izin eksplisit terpisah
+- [ ] Semua acceptance T1–T7 terpenuhi; coverage changed-lines ≥ 80%
+- [ ] Smoke: sign-in tab baru reconnect tanpa restart; paste-URL lintas-device berhasil
+- [ ] Review dengan human sebelum merge; tanpa push/merge tanpa izin eksplisit terpisah
 
 Detail per task (acceptance criteria, verification, dependencies, files, scope) ada di `tasks/todo.md`.
 
@@ -94,19 +133,26 @@ Detail per task (acceptance criteria, verification, dependencies, files, scope) 
 
 | Risk | Impact | Mitigation |
 |------|--------|------------|
-| Shim `python3`-via-uv gagal handshake STDIO di musl | High | Spike di awal T3 sebelum wiring; gagal → STOP & lapor, fallback entri CPython standalone (spec Q2) |
-| Celah katalog: Node tanpa `arm64-musl`, Deno gnu-only | Med | Kunci aset per `(arch, libc)` di T2; kombinasi tanpa aset parkir dengan alasan, bukan fetch 404 |
-| Lisensi crate `zip` gagal `cargo deny` | Med | Gate di T3: buang Bun dari katalog, jangan lemahkan `deny.toml` |
-| Deployment offline tidak bisa fetch saat connect pertama kali | Med | State parkir eksplisit dengan alasan (T5); resep pre-seed didokumentasikan (T8) |
-| Raw detail bocor ke event/API/client | High | Kontrak stable-code di T5/T6; dijaga test `mcp_error_abstraction` yang sudah ada |
-| Dua proses `fmcp serve` berbagi satu runtime dir | Low | Single-writer didokumentasikan (D11); `.ok` + checksum membuat kegagalan terburuk hanya download redundan |
+| rmcp 0.9.1 `configure_client` ternyata butuh metadata internal terisi setelah `start_authorization` dibuang | High | Verifikasi sumber vendored 0.9.1 di T2 sebelum implementasi; jalur satu-satunya tetap discover → validate → `configure_client`; gagal total → STOP & lapor |
+| Registration endpoint hasil discovery menunjuk host internal (SSRF) | High | `validate_discovered_endpoint` untuk registration **sebelum** POST apa pun (T2); test trap-counter = 0 |
+| Admin kedua / state tebakan membakar pending flow orang lain | High | Take atomik satu lock + cek admin + hash konstan-waktu (T1); test wrong-admin flow-stays-alive di T1 & T4 |
+| DCR loop: re-register tiap authorize/refresh | Med | Stored `client_id` selalu menang; persist sebelum flow dimulai (T2/T3); test `register_count == 1` lalu 0 |
+| Edit form blank-secret tidak sengaja me-clear stored client | Med | `clear_oauth2` hanya dari tombol Clear eksplisit; `auth` omitted ≠ clear (T5 + T6, dua test penjaga) |
+| Metadata Trello 503 saat probe implementasi | Low | `verified_at` di-stamp dari probe nyata; DCR dicoba, manual fallback tetap jalan (T7) |
+| Coverage < 80% karena wiring/route baru | Med | Test terarah per task (auth routes, store round-trip, UI unit/component); coverage diukur eksplisit di T8 |
 
 ## Open Questions
 
-Tidak ada yang memblokir. Q1 (dependensi arsip baru) dan Q2 (Python via uv) diputuskan owner 2026-12-14; Q3 (carrier probe) dan Q4 (bun di katalog, deno host-only di Alpine) dipin builder di spec; Q5 (scope remap spawn-error) terverifikasi tertutup.
+Tidak ada yang memblokir. Keputusan yang sudah diambil owner (spec 2026-12-16): callback global
+satu URL + cutover bersih tanpa alias; DCR automatic-first dengan manual selalu didukung; paste-URL
+fallback authenticated; Figma di-skip. Dua hal sengaja tidak dipin di plan ini dan diputuskan
+builder dalam batas invariant spec: (1) detail urutan rmcp-internal di T2, (2) apakah dialog
+authorize auto-close saat completion terjadi di tab lain — baseline polling status sudah cukup,
+auto-close bersifat opsional.
 
 ## Parallelization Opportunities
 
-- **Aman paralel:** T8 (dokumentasi draf) bersama T9; penulisan test untuk T7 setelah kontrak T6 beku.
-- **Harus sekuensial:** T2 → T3 → T4 → T5 → T6 → T7 (rantai interface `RuntimeService`).
-- **Perlu koordinasi:** T6 ↔ T7 berbagi kontrak `command_status`/`command_detail` — definisikan dulu di T6, lalu paralelkan.
+- **Aman paralel:** T7 (katalog, data murni) setelah T5; penulisan test UI T6 setelah kontrak T4/T5 beku.
+- **Harus sekuensial:** T1 → T2 → T3 → T4 → T6 (rantai `OAuthFlow` → route → dialog).
+- **Perlu koordinasi:** T4 ↔ T6 berbagi kontrak `POST /api/oauth/complete`; T2 ↔ T3 berbagi trait
+  `ClientConfigBackend` — definisikan di T2, implementasikan di T3.

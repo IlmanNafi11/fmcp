@@ -1,9 +1,8 @@
 //! Encrypted OAuth2 credential store (`oauth_credentials`).
 //!
 //! One row per upstream server; the entire payload is JSON sealed with
-//! AES-256-GCM via [`Crypto`] — the DB only sees ciphertext. `fmcp-mcp`'s
-//! `DbCredentialStore` adapts this repo to rmcp's `CredentialStore` trait;
-//! this module is the only store-side encryption touchpoint.
+//! AES-256-GCM via [`Crypto`] — the DB only sees ciphertext. This module
+//! is the only store-side encryption touchpoint.
 
 use std::sync::Arc;
 

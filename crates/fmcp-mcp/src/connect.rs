@@ -61,15 +61,45 @@ pub(crate) fn lock_recover<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<
 /// an allowlist, and the single-origin stdio bridge validates its fixed
 /// origin pre-dial. Dial paths that skip registration validation must
 /// validate their URL the same way.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct GuardedResolver {
     allow_cidrs: Arc<Vec<(std::net::IpAddr, u8)>>,
+    /// Optional name-resolution base consulted before the SEC-01
+    /// filter. `None` (every production wiring) resolves via the
+    /// system resolver; tests inject a counting/mapping resolver so a
+    /// DNS-rebinding name can be driven through the real filter
+    /// without touching the host DNS. The filter always runs on
+    /// whatever the base returns — the seam cannot weaken it.
+    base: Option<Arc<dyn reqwest::dns::Resolve>>,
+}
+
+impl std::fmt::Debug for GuardedResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuardedResolver")
+            .field("allow_cidrs", &self.allow_cidrs)
+            .field("base", &self.base.is_some())
+            .finish()
+    }
 }
 
 impl GuardedResolver {
     pub fn new(allow_cidrs: Vec<(std::net::IpAddr, u8)>) -> Self {
         Self {
             allow_cidrs: Arc::new(allow_cidrs),
+            base: None,
+        }
+    }
+
+    /// [`Self::new`] with an injected name-resolution base (test seam;
+    /// see the `base` field doc). Production wiring never calls this.
+    #[cfg(feature = "test-fixtures")]
+    pub fn with_base(
+        allow_cidrs: Vec<(std::net::IpAddr, u8)>,
+        base: Arc<dyn reqwest::dns::Resolve>,
+    ) -> Self {
+        Self {
+            allow_cidrs: Arc::new(allow_cidrs),
+            base: Some(base),
         }
     }
 
@@ -94,18 +124,34 @@ impl reqwest::dns::Resolve for GuardedResolver {
         Box::pin(async move {
             let host = name.as_str().to_owned();
             // IP-literal hosts are checked directly; names go through the
-            // system resolver, then every candidate is vetted.
+            // base resolver (system DNS in production, an injected
+            // mapping in tests), then every candidate is vetted.
             let addrs: Vec<std::net::SocketAddr> =
                 match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
                     Ok(ip) => vec![std::net::SocketAddr::new(ip, 0)],
-                    Err(_) => tokio::net::lookup_host((host.as_str(), 0))
-                        .await
-                        .map_err(|e| {
-                            Box::<dyn std::error::Error + Send + Sync>::from(format!(
-                                "dns lookup failed: {e}"
-                            ))
-                        })?
-                        .collect(),
+                    Err(_) => match &guard.base {
+                        Some(base) => base
+                            .resolve(host.parse().map_err(|e| {
+                                Box::<dyn std::error::Error + Send + Sync>::from(format!(
+                                    "dns name: {e}"
+                                ))
+                            })?)
+                            .await
+                            .map_err(|e| {
+                                Box::<dyn std::error::Error + Send + Sync>::from(format!(
+                                    "dns lookup failed: {e}"
+                                ))
+                            })?
+                            .collect(),
+                        None => tokio::net::lookup_host((host.as_str(), 0))
+                            .await
+                            .map_err(|e| {
+                                Box::<dyn std::error::Error + Send + Sync>::from(format!(
+                                    "dns lookup failed: {e}"
+                                ))
+                            })?
+                            .collect(),
+                    },
                 };
             if addrs.is_empty() {
                 return Err(Box::<dyn std::error::Error + Send + Sync>::from(format!(
@@ -160,6 +206,44 @@ pub fn guarded_client_with_timeout(
         .map_err(|e| format!("guarded client build: {e}"));
     let fallback = || {
         with_timeout(guarded_client_builder(allow_cidrs))
+            .tls_built_in_root_certs(false)
+            .build()
+            .map_err(|e| format!("guarded client fallback build: {e}"))
+    };
+    client_or_guarded_fallback(primary, fallback)
+}
+
+/// [`guarded_client_builder`] with an injected resolver (test seam:
+/// lets integration tests drive a counting/mapping DNS base through
+/// the real [`GuardedResolver`] filter). Production wiring must use
+/// [`guarded_client_builder`] — this exists so the guard's *use* on a
+/// given path is testable, not so callers can bypass it.
+#[cfg(feature = "test-fixtures")]
+pub fn guarded_client_builder_with_resolver(
+    resolver: Arc<dyn reqwest::dns::Resolve>,
+) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver2(resolver)
+}
+
+/// Fail-closed guarded client over an injected resolver — the
+/// resolver-supplied sibling of [`guarded_client_with_timeout`] with
+/// the same primary/fallback build semantics.
+#[cfg(feature = "test-fixtures")]
+pub fn guarded_client_with_timeout_and_resolver(
+    timeout: Option<Duration>,
+    resolver: Arc<dyn reqwest::dns::Resolve>,
+) -> Result<reqwest::Client, String> {
+    let with_timeout = |b: reqwest::ClientBuilder| match timeout {
+        Some(t) => b.timeout(t),
+        None => b,
+    };
+    let primary = with_timeout(guarded_client_builder_with_resolver(resolver.clone()))
+        .build()
+        .map_err(|e| format!("guarded client build: {e}"));
+    let fallback = move || {
+        with_timeout(guarded_client_builder_with_resolver(resolver))
             .tls_built_in_root_certs(false)
             .build()
             .map_err(|e| format!("guarded client fallback build: {e}"))
@@ -1079,6 +1163,28 @@ impl Connector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ship#3 coverage: `GuardedResolver` Debug shows allowlist +
+    /// base presence, never resolves or leaks resolver internals.
+    #[test]
+    fn guarded_resolver_debug_shows_shape() {
+        let plain = GuardedResolver::new(Vec::new());
+        let rendered = format!("{plain:?}");
+        assert!(rendered.contains("GuardedResolver"), "{rendered}");
+        assert!(rendered.contains("base: false"), "{rendered}");
+        let with_base =
+            GuardedResolver::with_base(Vec::new(), std::sync::Arc::new(TrivialResolver));
+        let rendered = format!("{with_base:?}");
+        assert!(rendered.contains("base: true"), "{rendered}");
+    }
+
+    struct TrivialResolver;
+
+    impl reqwest::dns::Resolve for TrivialResolver {
+        fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            Box::pin(async { Ok(Box::new(std::iter::empty()) as reqwest::dns::Addrs) })
+        }
+    }
 
     #[test]
     fn auth_secrets_debug_redacts_values() {

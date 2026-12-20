@@ -9,6 +9,10 @@ Release channels and promotion (`dev` → `staging` → `main`) are described in
 tag (`vX.Y.Z`); unreleased work accumulates under **Unreleased**.
 
 ## [Unreleased]
+- **OAuth discovered endpoints are issuer-bound unless explicitly pinned**: token and authorization endpoints advertised by authorization-server metadata must share the issuer origin before credentials or users are sent there. Operators that intentionally use another endpoint origin must configure the corresponding endpoint pin; private-address and redirect protections remain in force.
+- **OAuth completion throttling is concurrency-bounded**: callback and paste requests reserve the same per-admin attempt budget atomically, preventing concurrent failures from exceeding the retained-attempt cap.
+- **DCR coordination locks are reclaimed after successful registration**: per-server locks no longer remain strongly retained for every server that ever used automatic registration.
+
 
 - **STDIO upstreams now work in the slim image via managed runtimes**:
   the Alpine image ships no Node/Python/uv, so bare `command=npx` (and

@@ -82,6 +82,35 @@ async fn login(router: &axum::Router) -> String {
     set_cookie.split(';').next().unwrap().to_owned()
 }
 
+/// State with `FMCP_PUBLIC_BASE_URL` configured, for oauth2_code tests:
+/// create/validation of oauth2_code requires the deployment origin.
+async fn test_state_with_public_base_url() -> (tempfile::TempDir, axum::Router) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg =
+        Config::from_parts(None, &[("FMCP_PUBLIC_BASE_URL", "http://127.0.0.1:19090")]).unwrap();
+    let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());
+    let store = Store::open(&dir.path().join("fmcp.sqlite")).await.unwrap();
+    store
+        .insert_admin(EMAIL, &fmcp_core::crypto::hash_password(PASSWORD).unwrap())
+        .await
+        .unwrap();
+    let oauth = Arc::new(test_support::oauth_flow(
+        InMemoryBackend::default(),
+        PendingAuthRegistry::new(),
+        cfg.public_base_url.clone(),
+    ));
+    let repo = fmcp_store::McpServersRepo::new(store.pool().clone(), crypto.clone());
+    let upstreams = Arc::new(test_support::upstream_manager(repo, crypto.clone(), oauth));
+    let state = AppStateBuilder::new()
+        .config(Arc::new(cfg))
+        .crypto(crypto)
+        .store(store)
+        .upstreams(upstreams)
+        .build()
+        .unwrap();
+    (dir, router(state))
+}
+
 /// Authenticated JSON request helper returning (status, body).
 async fn req_json(
     router: &axum::Router,
@@ -400,6 +429,311 @@ async fn oauth2_client_credentials_requires_full_config() {
             .to_lowercase()
             .contains("oauth"),
         "validation names the offending field: {err}"
+    );
+}
+
+/// Task 5 (oauth2_code relaxation): a record with no stored client at
+/// all is valid — automatic DCR at authorize time fills it in.
+#[tokio::test]
+async fn create_oauth2_code_without_auth_block_succeeds() {
+    let (_dir, router) = test_state_with_public_base_url().await;
+    let cookie = login(&router).await;
+
+    let (status, created) = req_json(
+        &router,
+        &cookie,
+        "POST",
+        "/api/mcp-servers",
+        Some(json!({
+            "slug": "dcr-no-auth", "name": "DCR", "transport": "streamable_http",
+            "url": "http://127.0.0.1:9/mcp", "enabled": false,
+            "auth_mode": "oauth2_code"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    assert_eq!(created["auth"]["oauth_client_id"], Value::Null);
+    assert!(
+        !created["auth"]["has_oauth_client_secret"]
+            .as_bool()
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn create_oauth2_code_with_blank_client_id_succeeds() {
+    let (_dir, router) = test_state_with_public_base_url().await;
+    let cookie = login(&router).await;
+
+    let (status, created) = req_json(
+        &router,
+        &cookie,
+        "POST",
+        "/api/mcp-servers",
+        Some(json!({
+            "slug": "dcr-blank", "name": "DCRBlank", "transport": "streamable_http",
+            "url": "http://127.0.0.1:9/mcp", "enabled": false,
+            "auth_mode": "oauth2_code",
+            "auth": { "oauth2": { "client_id": "" } }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    assert_eq!(created["auth"]["oauth_client_id"], json!(""));
+}
+
+/// The global callback still needs a deployment origin: without
+/// `public_base_url` configured, oauth2_code stays rejected on that
+/// field even though client_id is now optional.
+#[tokio::test]
+async fn create_oauth2_code_without_public_base_url_still_rejected() {
+    let (_dir, router) = test_state().await;
+    let cookie = login(&router).await;
+
+    let (status, err) = req_json(
+        &router,
+        &cookie,
+        "POST",
+        "/api/mcp-servers",
+        Some(json!({
+            "slug": "dcr-no-base", "name": "NoBase", "transport": "streamable_http",
+            "url": "http://127.0.0.1:9/mcp", "enabled": false,
+            "auth_mode": "oauth2_code",
+            "auth": { "oauth2": { "client_id": "cid" } }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {err}");
+    assert_eq!(err["error"]["code"], "validation_error");
+    assert!(
+        serde_json::to_string(&err)
+            .unwrap()
+            .contains("public_base_url"),
+        "validation names public_base_url: {err}"
+    );
+}
+
+/// Clearing the client must be an explicit signal: a PUT that omits
+/// `auth` (edit form with blank secret) keeps the stored client.
+#[tokio::test]
+async fn update_without_auth_keeps_stored_oauth_client() {
+    let (_dir, router) = test_state_with_public_base_url().await;
+    let cookie = login(&router).await;
+
+    let (status, created) = req_json(
+        &router,
+        &cookie,
+        "POST",
+        "/api/mcp-servers",
+        Some(json!({
+            "slug": "keep-client", "name": "Keep", "transport": "streamable_http",
+            "url": "http://127.0.0.1:9/mcp", "enabled": false,
+            "auth_mode": "oauth2_code",
+            "auth": { "oauth2": { "client_id": "manual-cid", "client_secret": "manual-secret" } }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["auth"]["oauth_client_id"], json!("manual-cid"));
+
+    let (status, updated) = req_json(
+        &router,
+        &cookie,
+        "PUT",
+        &format!("/api/mcp-servers/{id}"),
+        Some(json!({ "name": "Renamed" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {updated}");
+    assert_eq!(updated["auth"]["oauth_client_id"], json!("manual-cid"));
+    assert!(
+        updated["auth"]["has_oauth_client_secret"]
+            .as_bool()
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn update_clear_oauth2_true_clears_stored_client() {
+    let (_dir, router) = test_state_with_public_base_url().await;
+    let cookie = login(&router).await;
+
+    let (status, created) = req_json(
+        &router,
+        &cookie,
+        "POST",
+        "/api/mcp-servers",
+        Some(json!({
+            "slug": "clear-client", "name": "Clear", "transport": "streamable_http",
+            "url": "http://127.0.0.1:9/mcp", "enabled": false,
+            "auth_mode": "oauth2_code",
+            "auth": { "oauth2": { "client_id": "manual-cid", "client_secret": "manual-secret" } }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+
+    let (status, updated) = req_json(
+        &router,
+        &cookie,
+        "PUT",
+        &format!("/api/mcp-servers/{id}"),
+        Some(json!({ "clear_oauth2": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {updated}");
+    assert_eq!(updated["auth"]["oauth_client_id"], Value::Null);
+    assert!(
+        !updated["auth"]["has_oauth_client_secret"]
+            .as_bool()
+            .unwrap()
+    );
+
+    // Persisted, not just echoed: a fresh GET shows the same.
+    let (status, fetched) = req_json(
+        &router,
+        &cookie,
+        "GET",
+        &format!("/api/mcp-servers/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fetched["auth"]["oauth_client_id"], Value::Null);
+}
+
+/// /ship test gap L4: an explicit clear wins over an `auth` block sent
+/// in the same update, and `clear_oauth2: false` preserves the client.
+#[tokio::test]
+async fn update_clear_oauth2_semantics() {
+    let (_dir, router) = test_state_with_public_base_url().await;
+    let cookie = login(&router).await;
+
+    let (status, created) = req_json(
+        &router,
+        &cookie,
+        "POST",
+        "/api/mcp-servers",
+        Some(json!({
+            "slug": "clear-sem", "name": "ClearSem", "transport": "streamable_http",
+            "url": "http://127.0.0.1:9/mcp", "enabled": false,
+            "auth_mode": "oauth2_code",
+            "auth": { "oauth2": { "client_id": "manual-cid", "client_secret": "manual-secret" } }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+
+    // clear_oauth2:false preserves the stored client.
+    let (status, kept) = req_json(
+        &router,
+        &cookie,
+        "PUT",
+        &format!("/api/mcp-servers/{id}"),
+        Some(json!({ "clear_oauth2": false, "name": "Kept" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {kept}");
+    assert_eq!(kept["auth"]["oauth_client_id"], json!("manual-cid"));
+
+    // clear_oauth2:true wins over a simultaneously supplied auth block.
+    let (status, cleared) = req_json(
+        &router,
+        &cookie,
+        "PUT",
+        &format!("/api/mcp-servers/{id}"),
+        Some(json!({
+            "clear_oauth2": true,
+            "auth": { "oauth2": { "client_id": "other-cid", "client_secret": "other-secret" } }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {cleared}");
+    assert_eq!(cleared["auth"]["oauth_client_id"], Value::Null);
+    assert!(
+        !cleared["auth"]["has_oauth_client_secret"]
+            .as_bool()
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn create_with_clear_oauth2_true_is_rejected() {
+    let (_dir, router) = test_state_with_public_base_url().await;
+    let cookie = login(&router).await;
+
+    let (status, err) = req_json(
+        &router,
+        &cookie,
+        "POST",
+        "/api/mcp-servers",
+        Some(json!({
+            "slug": "bad-clear", "name": "BadClear", "transport": "streamable_http",
+            "url": "http://127.0.0.1:9/mcp", "enabled": false,
+            "auth_mode": "oauth2_code", "clear_oauth2": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {err}");
+    assert_eq!(err["error"]["code"], "validation_error");
+    assert!(
+        serde_json::to_string(&err)
+            .unwrap()
+            .contains("clear_oauth2"),
+        "validation names clear_oauth2: {err}"
+    );
+}
+
+/// The relaxation is oauth2_code-only: client_credentials still
+/// demands client_id + client_secret + token_url.
+#[tokio::test]
+async fn create_oauth2_client_credentials_still_requires_full_config() {
+    let (_dir, router) = test_state_with_public_base_url().await;
+    let cookie = login(&router).await;
+
+    // Blank client_id → rejected on client_id.
+    let (status, err) = req_json(
+        &router,
+        &cookie,
+        "POST",
+        "/api/mcp-servers",
+        Some(json!({
+            "slug": "cc-blank", "name": "CCBlank", "transport": "streamable_http",
+            "url": "http://127.0.0.1:9/mcp", "enabled": false,
+            "auth_mode": "oauth2_client_credentials",
+            "auth": { "oauth2": {
+                "client_id": "", "client_secret": "s",
+                "token_url": "https://example.com/token"
+            } }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {err}");
+    assert!(
+        serde_json::to_string(&err).unwrap().contains("client_id"),
+        "validation names client_id: {err}"
+    );
+
+    // No oauth2 block at all → rejected on auth.oauth2.
+    let (status, err) = req_json(
+        &router,
+        &cookie,
+        "POST",
+        "/api/mcp-servers",
+        Some(json!({
+            "slug": "cc-none", "name": "CCNone", "transport": "streamable_http",
+            "url": "http://127.0.0.1:9/mcp", "enabled": false,
+            "auth_mode": "oauth2_client_credentials"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {err}");
+    assert!(
+        serde_json::to_string(&err).unwrap().contains("oauth2"),
+        "validation names oauth2: {err}"
     );
 }
 

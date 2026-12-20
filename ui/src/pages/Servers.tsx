@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useSearchParams } from "react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { MoreHorizontal } from "lucide-react";
 import {
   catalogPrefill,
   failedReason,
+  oauthCallbackUrl,
   toServerInput,
   useAuthorizeServer,
   useCatalog,
@@ -21,6 +22,9 @@ import {
   type TestResult,
 } from "../api/servers";
 import { blankForm, formFromServer, ServerForm } from "./views/ServerForm";
+import { AuthorizeDialog } from "./views/AuthorizeDialog";
+import { useMe } from "../lib/session";
+import { resolveBaseUrl } from "../lib/connect";
 import { ServerStatusBadge } from "./views/ServerStatusBadge";
 import { EmptyState } from "@/components/EmptyState";
 import { LoadingState } from "@/components/LoadingState";
@@ -63,15 +67,24 @@ import {
  * All legacy `server-*` / `servers-*` testids are preserved; only the
  * presentation changed (shared Table/DropdownMenu/Dialog primitives).
  *
- * The OAuth callback redirects back to `/workspace/servers?reauth=ok`
- * (see `handlers/mcp_servers.rs`); that param shows a confirmation and
- * is stripped from the URL so a refresh doesn't re-announce it.
+ * Authorize opens `AuthorizeDialog` (sign-in in a new tab + paste-URL
+ * fallback) instead of navigating this tab away. The global callback
+ * redirects back to `/workspace/servers?reauth=ok`; that param shows
+ * a confirmation and is stripped from the URL so a refresh doesn't
+ * re-announce it. A successful paste shows the same confirmation
+ * locally (no navigation involved). When the token saved but the live
+ * reconnect failed, the callback redirects with `?reauth=saved_not_applied`
+ * and the page shows a warning telling the admin to retry/restart.
  */
 
 type FormMode =
   | { kind: "closed" }
   | { kind: "create"; initial: FormState }
   | { kind: "edit"; server: ServerView };
+
+type AuthorizeState =
+  | { kind: "open"; server: ServerView; authorizeUrl: string }
+  | { kind: "failed"; server: ServerView; error: string };
 
 export function Servers() {
   const queryClient = useQueryClient();
@@ -91,8 +104,18 @@ export function Servers() {
   const [deleteTarget, setDeleteTarget] = useState<ServerView | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [authorizeState, setAuthorizeState] = useState<AuthorizeState | null>(null);
+  const [pasteReauthOk, setPasteReauthOk] = useState(false);
+  const me = useMe();
 
-  const reauthOk = searchParams.get("reauth") === "ok";
+  const callbackUrl = useMemo(() => {
+    if (!me.data) return null;
+    return oauthCallbackUrl(resolveBaseUrl(me.data, "", window.location.origin));
+  }, [me.data]);
+
+  const reauthParam = searchParams.get("reauth");
+  const reauthOk = reauthParam === "ok" || pasteReauthOk;
+  const reauthSavedNotApplied = reauthParam === "saved_not_applied";
   const updateServer = useUpdateServer(formMode.kind === "edit" ? formMode.server.id : "");
 
   const toolsQuery = useServerTools(toolsFor?.id ?? null);
@@ -138,10 +161,30 @@ export function Servers() {
     setActionError(null);
     try {
       const { authorize_url } = await authorizeServer.mutateAsync(server.id);
-      window.location.href = authorize_url;
+      setAuthorizeState({ kind: "open", server, authorizeUrl: authorize_url });
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Could not start authorization.");
+      // Actionable failure (e.g. DCR refused): keep the dialog as the
+      // surface with the settings escape hatch, not a page-level alert.
+      setAuthorizeState({
+        kind: "failed",
+        server,
+        error: err instanceof Error ? err.message : "Could not start authorization.",
+      });
     }
+  }
+
+  function onAuthorizeComplete() {
+    setAuthorizeState(null);
+    setPasteReauthOk(true);
+    void queryClient.invalidateQueries({ queryKey: ["mcp-servers"] });
+  }
+
+  function onAuthorizeOpenSettings() {
+    if (authorizeState === null) return;
+    const server = authorizeState.server;
+    setAuthorizeState(null);
+    setFormError(null);
+    setFormMode({ kind: "edit", server });
   }
 
   async function onToggleEnabled(server: ServerView) {
@@ -169,6 +212,7 @@ export function Servers() {
   }
 
   function dismissReauth() {
+    setPasteReauthOk(false);
     const next = new URLSearchParams(searchParams);
     next.delete("reauth");
     setSearchParams(next, { replace: true });
@@ -201,6 +245,22 @@ export function Servers() {
           <button
             type="button"
             data-testid="servers-reauth-dismiss"
+            className="ml-2 underline"
+            onClick={dismissReauth}
+          >
+            Dismiss
+          </button>
+        </Alert>
+      )}
+
+      {reauthSavedNotApplied && (
+        <Alert variant="warning" className="mt-3 flex items-center justify-between">
+          <span data-testid="servers-reauth-saved-not-applied">
+            Authorization saved, but the server did not reconnect. Retry or restart the server.
+          </span>
+          <button
+            type="button"
+            data-testid="servers-reauth-saved-not-applied-dismiss"
             className="ml-2 underline"
             onClick={dismissReauth}
           >
@@ -334,6 +394,21 @@ export function Servers() {
         </div>
       )}
 
+      {/* Render even while `/api/me` is pending: the callback block
+          inside suppresses itself until the URL is known, but the
+          authorize action must never silently no-op. */}
+      {authorizeState !== null && (
+        <AuthorizeDialog
+          serverName={authorizeState.server.name}
+          authorizeUrl={authorizeState.kind === "open" ? authorizeState.authorizeUrl : undefined}
+          authorizeError={authorizeState.kind === "failed" ? authorizeState.error : undefined}
+          callbackUrl={callbackUrl ?? undefined}
+          onClose={() => setAuthorizeState(null)}
+          onComplete={onAuthorizeComplete}
+          onOpenSettings={onAuthorizeOpenSettings}
+        />
+      )}
+
       {formMode.kind !== "closed" && (
         <DialogShell
           title={formMode.kind === "create" ? "Add server" : `Edit ${formMode.server.name}`}
@@ -384,7 +459,7 @@ export function Servers() {
                     </p>
                     <p className="mt-1 text-sm text-muted">{entry.description}</p>
                     <p className="mt-1 text-xs text-muted">
-                      Verified {entry.verified_at}
+                      {entry.verified_at ? `Verified ${entry.verified_at}` : "Not yet verified"}
                       {entry.configured ? " · already configured" : ""}
                     </p>
                   </div>

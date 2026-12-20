@@ -126,14 +126,16 @@ async fn catalog_entry(router: &axum::Router, cookie: &str, slug: &str) -> Value
 }
 
 #[tokio::test]
-async fn boot_seeds_six_disabled_entries() {
+async fn boot_seeds_eight_disabled_entries() {
     let (_dir, router) = test_state().await;
     let cookie = login(&router).await;
     let (status, body) = req_json(&router, &cookie, "GET", "/api/catalog", None).await;
     assert_eq!(status, StatusCode::OK);
     let entries = body.as_array().expect("catalog is a JSON array");
-    assert_eq!(entries.len(), 6, "exactly six built-in entries: {body}");
-    for slug in ["canva", "notion", "context7", "exa", "shadcn", "github"] {
+    assert_eq!(entries.len(), 8, "exactly eight built-in entries: {body}");
+    for slug in [
+        "canva", "notion", "context7", "exa", "shadcn", "github", "linear", "trello",
+    ] {
         let e = entries
             .iter()
             .find(|e| e["slug"] == slug)
@@ -240,4 +242,28 @@ async fn unknown_slug_put_is_404() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Ship#2 B4: Trello was never probe-verified (discovery 503), so the
+/// API must surface `verified_at: null` for it — never an empty string
+/// the UI would render as a bare "Verified ".
+#[tokio::test]
+async fn trello_verified_at_is_null_not_empty() {
+    let (_dir, router) = test_state().await;
+    let cookie = login(&router).await;
+    let trello = catalog_entry(&router, &cookie, "trello").await;
+    assert!(
+        trello["verified_at"].is_null(),
+        "trello verified_at must be null, got {}",
+        trello["verified_at"]
+    );
+    // Verified entries keep their real stamp.
+    let linear = catalog_entry(&router, &cookie, "linear").await;
+    assert!(
+        linear["verified_at"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "linear verified_at must be a timestamp, got {}",
+        linear["verified_at"]
+    );
 }

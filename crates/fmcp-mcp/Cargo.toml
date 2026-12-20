@@ -30,6 +30,9 @@ tracing = { workspace = true }
 thiserror = { workspace = true }
 async-trait = { workspace = true }
 oauth2 = { workspace = true }
+# Direct dep for the capping token transport's HttpRequest/HttpResponse
+# types (already transitive via oauth2/reqwest at this exact version).
+http = "=1.6.0"
 time = { workspace = true }
 rand = { workspace = true }
 url = { workspace = true }

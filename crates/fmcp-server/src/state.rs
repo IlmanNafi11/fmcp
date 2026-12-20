@@ -42,6 +42,11 @@ pub struct AppState {
     /// read model behind `GET /api/events` (one shared instance so the
     /// append-prune cadence is process-wide).
     pub events: Arc<fmcp_store::EventsRepo>,
+    /// Per-admin throttle on failed OAuth callback/paste completions
+    /// (ship#3 L3): bounds state-guessing against the global callback
+    /// without affecting the initiating admin's legitimate retry
+    /// (successes are never counted).
+    pub oauth_throttle: Arc<crate::handlers::mcp_servers::oauth::OAuthAttemptThrottle>,
 }
 
 impl AppState {
@@ -167,7 +172,18 @@ impl AppStateBuilder {
             Some(f) => f,
             None => Arc::new(
                 fmcp_mcp::auth::OAuthFlow::try_with_allowlist(
-                    Arc::new(fmcp_mcp::auth::InMemoryBackend::default()),
+                    // Ship#2 B3: the shipped binary's token backend is
+                    // the encrypted store repo, never the in-memory
+                    // fake — access/refresh tokens must survive a
+                    // restart for the OAuth flow to be usable at all.
+                    Arc::new(fmcp_store::OAuthCredentialRepo::new(
+                        store.pool().clone(),
+                        crypto.clone(),
+                    )),
+                    Some(Arc::new(fmcp_store::McpServersRepo::new(
+                        store.pool().clone(),
+                        crypto.clone(),
+                    ))),
                     fmcp_mcp::auth::PendingAuthRegistry::new(),
                     cfg.public_base_url.clone(),
                     cfg.upstream_allow_cidrs.clone(),
@@ -240,6 +256,9 @@ impl AppStateBuilder {
             session_ttl,
             virtual_keys,
             events,
+            oauth_throttle: Arc::new(
+                crate::handlers::mcp_servers::oauth::OAuthAttemptThrottle::new(),
+            ),
         })
     }
 }
@@ -409,5 +428,45 @@ mod tests {
             Duration::from_secs(99),
             "injected manager must carry the Config runtime"
         );
+    }
+    #[tokio::test]
+    async fn default_oauth_flow_wires_store_client_config_backend() {
+        // The shipped binary (`serve` goes through this builder default)
+        // must persist DCR-issued clients via McpServersRepo; a `None`
+        // backend would make every automatic registration fail.
+        let dir = tempfile::tempdir().unwrap();
+        let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());
+        let store = store(&dir).await;
+        let state = AppStateBuilder::new()
+            .store(store)
+            .crypto(crypto)
+            .config(Arc::new(Config::from_parts(None, &[]).unwrap()))
+            .build()
+            .unwrap();
+        assert!(
+            state.oauth_flow().has_client_config_backend(),
+            "default OAuthFlow must carry the store client-config backend"
+        );
+    }
+
+    #[tokio::test]
+    async fn injected_oauth_flow_without_client_backend_reports_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());
+        let store = store(&dir).await;
+        let injected = Arc::new(fmcp_mcp::fixture::test_support::oauth_flow_with_allowlist(
+            Arc::new(fmcp_mcp::auth::InMemoryBackend::default()),
+            fmcp_mcp::auth::PendingAuthRegistry::new(),
+            None,
+            Vec::new(),
+        ));
+        let state = AppStateBuilder::new()
+            .store(store)
+            .crypto(crypto)
+            .config(Arc::new(Config::from_parts(None, &[]).unwrap()))
+            .oauth_flow(injected)
+            .build()
+            .unwrap();
+        assert!(!state.oauth_flow().has_client_config_backend());
     }
 }

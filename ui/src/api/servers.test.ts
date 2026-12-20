@@ -5,6 +5,7 @@ import {
   catalogPrefill,
   commandStatusMessage,
   failedReason,
+  oauthCallbackUrl,
   probeCommandStatus,
   statusLabel,
   toServerEnabledInput,
@@ -59,6 +60,7 @@ function form(overrides: Partial<FormState> = {}): FormState {
     apiKeyValue: "sekret",
     oauthClientId: "",
     oauthClientSecret: "",
+    oauthClearClient: false,
     oauthScopes: "",
     oauthAuthorizeUrl: "",
     oauthTokenUrl: "",
@@ -190,6 +192,7 @@ describe("toServerInput (edit, existing secrets)", () => {
   const existing: EditServerForms = {
     hasApiKey: true,
     hasOauthSecret: true,
+    hasOauthClientId: true,
     envKeys: ["OLD_KEY"],
     headerNames: ["X-Old"],
   };
@@ -224,6 +227,49 @@ describe("toServerInput (edit, existing secrets)", () => {
   test("none auth mode on edit omits auth (no-op server-side, nothing to replace)", () => {
     const input = toServerInput(form({ authMode: "none", apiKeyValue: "" }), { mode: "edit", existing });
     assert.equal("auth" in input, false);
+  });
+
+  test("blank secret without clear flag omits auth and clear_oauth2 (stored client survives)", () => {
+    const input = toServerInput(
+      form({ authMode: "oauth2_code", oauthClientSecret: "" }),
+      { mode: "edit", existing },
+    );
+    assert.equal("auth" in input, false);
+    assert.equal("clear_oauth2" in input, false);
+  });
+
+  test("clear flag sends clear_oauth2: true and no auth (explicit signal only)", () => {
+    const input = toServerInput(
+      form({ authMode: "oauth2_code", oauthClientSecret: "", oauthClearClient: true }),
+      { mode: "edit", existing },
+    );
+    assert.equal(input.clear_oauth2, true);
+    assert.equal("auth" in input, false);
+  });
+
+  test("clear flag on create is never sent (server rejects it there)", () => {
+    const input = toServerInput(
+      form({ authMode: "oauth2_code", oauthClientSecret: "s", oauthClearClient: true }),
+      { mode: "create" },
+    );
+    assert.equal("clear_oauth2" in input, false);
+  });
+});
+
+describe("oauthCallbackUrl", () => {
+  test("trims trailing slashes from the public base and appends the global path", () => {
+    assert.equal(
+      oauthCallbackUrl("https://pub.example.com/"),
+      "https://pub.example.com/api/oauth/callback",
+    );
+    assert.equal(
+      oauthCallbackUrl("https://pub.example.com///"),
+      "https://pub.example.com/api/oauth/callback",
+    );
+    assert.equal(
+      oauthCallbackUrl("https://pub.example.com"),
+      "https://pub.example.com/api/oauth/callback",
+    );
   });
 });
 

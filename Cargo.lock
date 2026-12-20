@@ -937,6 +937,7 @@ dependencies = [
  "fmcp-mcp",
  "fmcp-store",
  "futures-util",
+ "http",
  "oauth2",
  "rand 0.9.3",
  "reqwest",
@@ -987,6 +988,7 @@ dependencies = [
  "tower",
  "tower-http 0.7.1",
  "tracing",
+ "url",
  "uuid",
 ]
 

@@ -1,6 +1,7 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   commandStatusMessage,
+  oauthCallbackUrl,
   probeCommandStatus,
   type CommandStatus,
   type EditServerForms,
@@ -8,6 +9,9 @@ import {
   type KvRow,
   type ServerView,
 } from "../../api/servers";
+import { useMe } from "../../lib/session";
+import { resolveBaseUrl } from "../../lib/connect";
+import { copyLabel } from "@/lib/clipboard";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -129,6 +133,7 @@ export function blankForm(prefill?: Partial<FormState>): FormState {
     apiKeyValue: "",
     oauthClientId: "",
     oauthClientSecret: "",
+    oauthClearClient: false,
     oauthScopes: "",
     oauthAuthorizeUrl: "",
     oauthTokenUrl: "",
@@ -155,6 +160,7 @@ export function formFromServer(server: ServerView): { form: FormState; existing:
       apiKeyValue: "",
       oauthClientId: server.auth.oauth_client_id ?? "",
       oauthClientSecret: "",
+      oauthClearClient: false,
       oauthScopes: "",
       oauthAuthorizeUrl: "",
       oauthTokenUrl: "",
@@ -164,6 +170,7 @@ export function formFromServer(server: ServerView): { form: FormState; existing:
     existing: {
       hasApiKey: server.auth.has_api_key,
       hasOauthSecret: server.auth.has_oauth_client_secret,
+      hasOauthClientId: server.auth.oauth_client_id !== null && server.auth.oauth_client_id.length > 0,
       envKeys: server.env_keys,
       headerNames: server.auth.header_names,
     },
@@ -192,6 +199,22 @@ export function ServerForm({
   const keepOauthHint = existing?.hasOauthSecret
     ? "Leave blank to keep the stored secret. Type a new value to replace it."
     : undefined;
+  const me = useMe();
+  const callbackUrl = useMemo(() => {
+    if (!me.data) return null;
+    return oauthCallbackUrl(resolveBaseUrl(me.data, "", window.location.origin));
+  }, [me.data]);
+  const [callbackCopied, setCallbackCopied] = useState(false);
+
+  async function copyCallbackUrl(): Promise<void> {
+    if (callbackUrl === null) return;
+    try {
+      await navigator.clipboard.writeText(callbackUrl);
+      setCallbackCopied(true);
+    } catch {
+      setCallbackCopied(false);
+    }
+  }
 
   const set = <K extends keyof FormState>(key: K, value: FormState[K]) =>
     setForm((prev) => ({ ...prev, [key]: value }));
@@ -399,13 +422,64 @@ export function ServerForm({
 
       {(form.authMode === "oauth2_client_credentials" || form.authMode === "oauth2_code") && (
         <div className="space-y-4 rounded-md border border-line p-3">
-          <Field label="Client ID">
+          <Field
+            label="Client ID"
+            hint={
+              form.authMode === "oauth2_code"
+                ? "Leave blank to auto-register when the provider supports it."
+                : undefined
+            }
+          >
             <Input
               data-testid="server-form-oauth-client-id"
               value={form.oauthClientId}
               onChange={(e) => set("oauthClientId", e.target.value)}
             />
           </Field>
+          {form.authMode === "oauth2_code" && callbackUrl !== null && (
+            <div className="space-y-1">
+              <p className="text-xs font-medium text-muted">
+                Callback URL (register this with the provider for manual setup)
+              </p>
+              <div className="flex items-center gap-2">
+                <code
+                  data-testid="server-form-oauth-callback-url"
+                  className="break-all rounded-md bg-black/5 px-2 py-1.5 font-mono text-xs"
+                >
+                  {callbackUrl}
+                </code>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  data-testid="server-form-oauth-copy-callback"
+                  onClick={() => void copyCallbackUrl()}
+                >
+                  {copyLabel(callbackCopied)}
+                </Button>
+              </div>
+            </div>
+          )}
+          {form.authMode === "oauth2_code" && existing?.hasOauthClientId && (
+            <div className="space-y-1">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                data-testid="server-form-oauth-clear"
+                disabled={form.oauthClearClient}
+                onClick={() => set("oauthClearClient", true)}
+              >
+                Clear OAuth client
+              </Button>
+              {form.oauthClearClient && (
+                <p className="text-xs text-muted" role="status">
+                  The stored OAuth client will be cleared on save; a new one will be
+                  auto-registered on the next authorization.
+                </p>
+              )}
+            </div>
+          )}
           <Field label="Client secret" hint={keepOauthHint}>
             <Input
               data-testid="server-form-oauth-client-secret"
