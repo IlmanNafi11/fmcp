@@ -1083,6 +1083,11 @@ async fn code_flow_persists_credentials_and_refreshes() {
         "pkce missing: {}",
         pending.authorize_url
     );
+    assert!(
+        pending.authorize_url.contains("prompt=select_account"),
+        "authorize must ask the IdP for its account picker: {}",
+        pending.authorize_url
+    );
     let state = state_of(&pending.authorize_url);
     assert!(!state.is_empty(), "csrf/state required");
     assert_eq!(pending.admin_id, "admin-1");

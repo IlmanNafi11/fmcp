@@ -1161,7 +1161,11 @@ impl OAuthFlow {
         let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
         let mut auth_req = client
             .authorize_url(CsrfToken::new_random)
-            .set_pkce_challenge(pkce_challenge);
+            .set_pkce_challenge(pkce_challenge)
+            // Ask the IdP to show its account picker: a re-authorize after
+            // a disconnect should be able to land on a different account.
+            // A provider that ignores the hint still has the paste-URL path.
+            .add_extra_param("prompt", "select_account");
         for scope in &resolved.scopes {
             auth_req = auth_req.add_scope(Scope::new(scope.clone()));
         }

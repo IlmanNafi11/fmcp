@@ -346,6 +346,18 @@ async fn authorize_records_caller_as_initiator() {
         "initiator must be the authenticated caller"
     );
     assert!(url.contains("state="), "authorize URL carries state: {url}");
+    // Criterion 6: the account picker rides alongside the existing params.
+    for needle in [
+        "prompt=select_account",
+        "code_challenge_method=S256",
+        "redirect_uri=",
+        "scope=read",
+    ] {
+        assert!(
+            url.contains(needle),
+            "authorize URL missing {needle}: {url}"
+        );
+    }
 }
 
 #[tokio::test]
