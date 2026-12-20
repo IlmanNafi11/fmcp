@@ -11,6 +11,7 @@ import {
   useCatalog,
   useCreateServer,
   useDeleteServer,
+  useDisconnectServer,
   useServers,
   useServerTools,
   useSetServerEnabled,
@@ -93,6 +94,7 @@ export function Servers() {
   const { data: catalog } = useCatalog();
   const createServer = useCreateServer();
   const deleteServer = useDeleteServer();
+  const disconnectServer = useDisconnectServer();
   const testServer = useTestServer();
   const authorizeServer = useAuthorizeServer();
   const setServerEnabled = useSetServerEnabled();
@@ -102,6 +104,7 @@ export function Servers() {
   const [toolsFor, setToolsFor] = useState<ServerView | null>(null);
   const [testResults, setTestResults] = useState<Record<string, TestResult>>({});
   const [deleteTarget, setDeleteTarget] = useState<ServerView | null>(null);
+  const [disconnectTarget, setDisconnectTarget] = useState<ServerView | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [authorizeState, setAuthorizeState] = useState<AuthorizeState | null>(null);
@@ -208,6 +211,16 @@ export function Servers() {
       });
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Delete failed.");
+    }
+  }
+
+  async function onDisconnect(server: ServerView) {
+    setActionError(null);
+    try {
+      await disconnectServer.mutateAsync(server.id);
+      setDisconnectTarget(null);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Disconnect failed.");
     }
   }
 
@@ -367,12 +380,21 @@ export function Servers() {
                           >
                             Tools
                           </DropdownMenuItem>
-                          {server.status.status === "needs_reauth" && (
+                          {server.auth_mode === "oauth2_code" && (
                             <DropdownMenuItem
                               data-testid="server-authorize"
                               onSelect={() => void onAuthorize(server)}
                             >
                               Authorize
+                            </DropdownMenuItem>
+                          )}
+                          {server.auth_mode !== "none" && (
+                            <DropdownMenuItem
+                              data-testid="server-disconnect"
+                              className="text-red-700 focus:bg-red-50 focus:text-red-800"
+                              onSelect={() => setDisconnectTarget(server)}
+                            >
+                              Disconnect account
                             </DropdownMenuItem>
                           )}
                           <DropdownMenuSeparator />
@@ -531,6 +553,36 @@ export function Servers() {
               }}
             >
               Confirm delete
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog
+        open={disconnectTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setDisconnectTarget(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Disconnect account?</AlertDialogTitle>
+            <AlertDialogDescription>
+              {disconnectTarget
+                ? `The stored credential for “${disconnectTarget.name}” is removed locally and the server is reconnected without it. You are not signed out at the provider; authorize again to pick an account.`
+                : ""}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel data-testid="server-disconnect-cancel">Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              data-testid="server-disconnect-confirm"
+              disabled={disconnectServer.isPending}
+              onClick={() => {
+                if (disconnectTarget) void onDisconnect(disconnectTarget);
+              }}
+            >
+              Disconnect
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
