@@ -41,6 +41,11 @@ pub use backoff::Backoff;
 /// the next tick when its `ping` fails.
 pub const DEFAULT_HEALTH_INTERVAL: Duration = Duration::from_secs(30);
 
+/// How long a quiesced supervisor may take to exit after cancellation
+/// before it is aborted (spec: 5 s; distinct from `reconnect_now`'s
+/// 15 s ack budget).
+const QUIESCE_BOUND: Duration = Duration::from_secs(5);
+
 /// Registry reads the supervisor needs. `fmcp_store::McpServersRepo`
 /// implements this (impl lives in `fmcp-store`).
 pub trait ServerRepo: Send + Sync + 'static {
@@ -561,6 +566,35 @@ impl<R: ServerRepo> UpstreamManager<R> {
         }
         self.close_sessions(server_id).await;
         self.spawn_supervisor(&rec, self.root_ct.clone()).await
+    }
+
+    /// Stop one upstream without respawning it: remove its handle,
+    /// cancel the supervisor, await its exit (bounded), abort on
+    /// timeout, then close layer-2 sessions. A second call is a no-op.
+    /// The bound keeps a supervisor stuck in a download from holding
+    /// an HTTP request; tests inject a shorter one.
+    #[cfg(feature = "test-fixtures")]
+    pub async fn quiesce_with_timeout(&self, server_id: &str, bound: Duration) {
+        self.quiesce_bounded(server_id, bound).await;
+    }
+
+    pub async fn quiesce(&self, server_id: &str) {
+        self.quiesce_bounded(server_id, QUIESCE_BOUND).await;
+    }
+
+    async fn quiesce_bounded(&self, server_id: &str, bound: Duration) {
+        let old = lock_recover(&self.servers).remove(server_id);
+        if let Some(h) = old {
+            h.ct.cancel();
+            // Timeout consumes the JoinHandle, and dropping it only
+            // detaches the task; abort through a handle taken first.
+            let abort = h.task.abort_handle();
+            if tokio::time::timeout(bound, h.task).await.is_err() {
+                abort.abort();
+                tracing::warn!(server_id = %server_id, "supervisor ignored cancel; aborted at bound");
+            }
+        }
+        self.close_sessions(server_id).await;
     }
 
     async fn teardown(&self, server_id: &str) {
@@ -1764,5 +1798,81 @@ mod client_stamp_tests {
             "ack bound must fire promptly, took {:?}",
             started.elapsed()
         );
+    }
+
+    /// A supervisor parked in backoff exits promptly on cancel (no
+    /// abort needed), the handle is gone, and a second quiesce is a
+    /// no-op.
+    #[tokio::test]
+    async fn quiesce_cancels_a_parked_supervisor_and_is_idempotent() {
+        let m = manager();
+        let ct = CancellationToken::new();
+        let parked_ct = ct.clone();
+        // Stands in for the supervisor's backoff sleep: exits only on
+        // cancellation.
+        let task = tokio::spawn(async move {
+            parked_ct.cancelled().await;
+        });
+        let (cmd_tx, _cmd_rx) = mpsc::channel(1);
+        let (status_tx, status_rx) = watch::channel(ServerStatus::Reconnecting {
+            attempt: 3,
+            last_error: "backoff".into(),
+        });
+        lock_recover(&m.servers).insert(
+            "srv-parked".into(),
+            ServerHandle {
+                cmd_tx,
+                status_tx,
+                status_rx,
+                ct,
+                last_seen: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
+                task,
+            },
+        );
+        let started = std::time::Instant::now();
+        m.quiesce_with_timeout("srv-parked", Duration::from_secs(5))
+            .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "a parked supervisor must exit on cancel, took {:?}",
+            started.elapsed()
+        );
+        assert!(m.status("srv-parked").is_none(), "handle must be removed");
+        // Second call: no handle, no-op, no panic.
+        m.quiesce_with_timeout("srv-parked", Duration::from_secs(5))
+            .await;
+    }
+
+    /// A supervisor that ignores cancellation is aborted at the bound
+    /// instead of holding the request forever.
+    #[tokio::test]
+    async fn quiesce_aborts_a_never_acking_supervisor_at_the_bound() {
+        let m = manager();
+        let task = tokio::spawn(async {
+            // Ignores cancellation entirely.
+            std::future::pending::<()>().await;
+        });
+        let (cmd_tx, _cmd_rx) = mpsc::channel(1);
+        let (status_tx, status_rx) = watch::channel(ServerStatus::Connecting);
+        lock_recover(&m.servers).insert(
+            "srv-stuck".into(),
+            ServerHandle {
+                cmd_tx,
+                status_tx,
+                status_rx,
+                ct: CancellationToken::new(),
+                last_seen: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
+                task,
+            },
+        );
+        let started = std::time::Instant::now();
+        m.quiesce_with_timeout("srv-stuck", Duration::from_millis(100))
+            .await;
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_millis(100) && took < Duration::from_secs(2),
+            "must wait the bound then abort, took {took:?}"
+        );
+        assert!(m.status("srv-stuck").is_none());
     }
 }
