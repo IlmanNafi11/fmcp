@@ -86,7 +86,7 @@ export interface CatalogEntry {
   args: string[];
   auth_mode: AuthMode;
   doc_url: string;
-  verified_at: string;
+  verified_at: string | null;
   configured: boolean;
 }
 
@@ -137,6 +137,8 @@ export interface ServerInput {
   env?: Record<string, string>;
   auth_mode: AuthMode;
   auth?: AuthConfigInput;
+  /** Update-only explicit clear of the stored OAuth client; omitted otherwise. */
+  clear_oauth2?: boolean;
   enabled: boolean;
 }
 
@@ -174,6 +176,8 @@ export interface FormState {
   oauthClientId: string;
   /** Blank on edit = keep stored secret (omitted from payload). */
   oauthClientSecret: string;
+  /** Edit-only: explicit "Clear OAuth client" pressed (sends clear_oauth2). */
+  oauthClearClient: boolean;
   /** Whitespace-separated scope list. */
   oauthScopes: string;
   oauthAuthorizeUrl: string;
@@ -190,6 +194,8 @@ export interface FormState {
 export interface EditServerForms {
   hasApiKey: boolean;
   hasOauthSecret: boolean;
+  /** Stored client_id presence (non-secret): gates the Clear action. */
+  hasOauthClientId: boolean;
   envKeys: string[];
   headerNames: string[];
 }
@@ -291,6 +297,7 @@ export function catalogPrefill(entry: CatalogEntry): FormState {
     apiKeyValue: "",
     oauthClientId: "",
     oauthClientSecret: "",
+    oauthClearClient: false,
     oauthScopes: "",
     oauthAuthorizeUrl: "",
     oauthTokenUrl: "",
@@ -378,6 +385,13 @@ export function toServerInput(
   }
 
   // oauth2_client_credentials | oauth2_code
+  // Explicit clear (edit only) is the ONE signal that may wipe the
+  // stored client; it wins over a simultaneously typed replacement,
+  // matching the server update merge order.
+  if (ctx.mode === "edit" && form.oauthClearClient) {
+    input.clear_oauth2 = true;
+    return input;
+  }
   if (ctx.mode === "edit" && blank(form.oauthClientSecret)) return input; // keep stored secret
   input.auth = {
     api_key: null,
@@ -395,6 +409,18 @@ export function toServerInput(
 
 export const SERVERS_QUERY_KEY = ["mcp-servers"] as const;
 export const CATALOG_QUERY_KEY = ["catalog"] as const;
+
+/**
+ * Global OAuth callback URL shown to the admin (authorize dialog +
+ * edit form): the single redirect URI every `oauth2_code` server
+ * shares, derived from the deployment origin (`/api/me`
+ * `public_base_url` via `resolveBaseUrl`, or the page origin).
+ * Trailing slashes on the base are trimmed, matching the server's
+ * `callback_url()` construction.
+ */
+export function oauthCallbackUrl(base: string): string {
+  return `${base.trim().replace(/\/+$/, "")}/api/oauth/callback`;
+}
 
 /**
  * Server list, polled every 5 s so supervisor status changes (connect,
@@ -506,7 +532,23 @@ export function useServerTools(id: string | null) {
   });
 }
 
-/** Begin the OAuth2 code flow; caller redirects to `authorize_url`. */
+/**
+ * Complete a pending OAuth2 code flow by pasting the provider's
+ * redirect URL (cross-device / unreachable-callback fallback).
+ * Same completion path server-side as the GET callback; success
+ * response is `{"status":"complete"}`.
+ */
+export function useCompleteOAuth() {
+  return useMutation({
+    mutationFn: (url: string) =>
+      api<{ status: string }>("/api/oauth/complete", {
+        method: "POST",
+        body: JSON.stringify({ url }),
+      }),
+  });
+}
+
+/** Begin the OAuth2 code flow; caller opens `authorize_url` in a new tab. */
 export function useAuthorizeServer() {
   return useMutation({
     mutationFn: (id: string) =>

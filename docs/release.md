@@ -12,6 +12,12 @@ Pipelines: `.github/workflows/release.yml` (binaries + GitHub Release) and
 `npm run check:fast` and `npm run check:task` before packaging; binaries embed
 the UI (`--features embed-ui`, built with `npm ci`).
 
+**OAuth callback log redaction:** the global callback carries provider
+`code` and CSRF `state` in its query string. Configure every TLS reverse proxy,
+access log, APM agent, and request-tracing layer to omit or redact the query
+string for `/api/oauth/callback`; never retain or export those parameter
+values. FMCP's application callback logs do not include the raw query string.
+
 **Gate coverage limits:** `check:fast` / `check:task` / `check:full` never
 touch the live network — managed-runtime downloads are exercised only
 against loopback fixtures and pinned-digest fakes, so a broken upstream

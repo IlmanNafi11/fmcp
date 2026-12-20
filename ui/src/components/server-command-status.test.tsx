@@ -83,6 +83,14 @@ function stubFetch(serversBody: unknown, probeCalls: ProbeCall[]): void {
           }),
       };
     }
+    if (url.startsWith("/api/me")) {
+      return {
+        status: 200,
+        ok: true,
+        text: async () =>
+          JSON.stringify({ email: "a@b.c", public_base_url: "https://pub.example.com" }),
+      };
+    }
     if (url.startsWith("/api/mcp-servers")) {
       return { status: 200, ok: true, text: async () => JSON.stringify(serversBody) };
     }
@@ -240,6 +248,88 @@ describe("Servers parked-row reason", () => {
     expect(details.length).toBe(1);
     expect(details[0]?.textContent).toContain("managed downloads disabled");
     expect(details[0]?.textContent).not.toContain("upstream_config_error");
+  });
+
+  // Ship#3 B4: catalog verified honesty at the RENDER level (the
+  // ship#2 fix was only pinned at prop level). A null `verified_at`
+  // (e.g. Trello) must render the explicit "Not yet verified" branch
+  // — never a blank "Verified " — and a stamped entry must render
+  // its timestamp. Mutation-verified: reverting the conditional in
+  // Servers.tsx turns this red.
+  test("catalog verified_at null renders Not yet verified; stamped renders timestamp", async () => {
+    const { Servers } = await import("../pages/Servers.tsx");
+    const entries = [
+      {
+        slug: "trello",
+        name: "Trello",
+        description: "Boards and cards",
+        transport: "streamable_http",
+        url: "https://mcp.trello.example/mcp",
+        command: null,
+        args: [],
+        auth_mode: "oauth2_code",
+        doc_url: "https://example.com/trello",
+        verified_at: null,
+        configured: false,
+      },
+      {
+        slug: "linear",
+        name: "Linear",
+        description: "Issues and projects",
+        transport: "streamable_http",
+        url: "https://mcp.linear.example/mcp",
+        command: null,
+        args: [],
+        auth_mode: "oauth2_code",
+        doc_url: "https://example.com/linear",
+        verified_at: "2026-12-09T00:00:00Z",
+        configured: false,
+      },
+    ];
+    const fetchStub = async (input: unknown) => {
+      const url = typeof input === "string" ? input : "";
+      if (url.startsWith("/api/me")) {
+        return {
+          status: 200,
+          ok: true,
+          text: async () =>
+            JSON.stringify({ email: "a@b.c", public_base_url: "https://pub.example.com" }),
+        };
+      }
+      if (url.startsWith("/api/mcp-servers")) {
+        return { status: 200, ok: true, text: async () => JSON.stringify([]) };
+      }
+      if (url.startsWith("/api/catalog")) {
+        return { status: 200, ok: true, text: async () => JSON.stringify(entries) };
+      }
+      return {
+        status: 404,
+        ok: false,
+        text: async () => JSON.stringify({ error: { code: "not_found", message: "no stub" } }),
+      };
+    };
+    Object.defineProperty(globalThis, "fetch", { value: fetchStub, configurable: true, writable: true });
+    await render(
+      mounted,
+      <QueryClientProvider client={qc()}>
+        <MemoryRouter initialEntries={["/servers"]}>
+          <Servers />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    await settle(80);
+    // Catalog entries render inside the add-from-catalog dialog.
+    const openBtn = byTestId("servers-add-from-catalog");
+    expect(openBtn).not.toBeNull();
+    await act(async () => {
+      openBtn?.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    });
+    await settle(80);
+    const body = document.body.textContent ?? "";
+    expect(body).toContain("Not yet verified");
+    expect(body).toContain("Verified 2026-12-09T00:00:00Z");
+    expect(body).not.toContain("Verified \n");
+    expect(body).not.toMatch(/Verified\s*(\n|·)/);
   });
 });
 
@@ -453,5 +543,375 @@ describe("ServerForm probe freshness", () => {
     option!.click();
     await settle(80);
     expect(byTestId("server-form-command-status")).toBeNull();
+  });
+});
+
+// /ship test gap M3: the ServerForm OAuth section (global callback URL
+// from `/api/me` + copy, explicit Clear OAuth client) had no component
+// test — only the pure helpers were pinned.
+describe("ServerForm OAuth section", () => {
+  test("oauth2_code shows the global callback URL and copies it", async () => {
+    const { ServerForm, blankForm } = await import("../pages/views/ServerForm.tsx");
+    const calls: ProbeCall[] = [];
+    stubFetch([], calls);
+    const written: string[] = [];
+    Object.defineProperty(navigator, "clipboard", {
+      value: {
+        writeText: async (text: string) => {
+          written.push(text);
+        },
+      },
+      configurable: true,
+      writable: true,
+    });
+    await render(
+      mounted,
+      <QueryClientProvider client={qc()}>
+        <ServerForm
+          initial={blankForm({ transport: "streamable_http", url: "https://example.com/mcp", authMode: "oauth2_code" })}
+          submitLabel="Create server"
+          pending={false}
+          onSubmit={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+    expect(
+      await waitFor(() => byTestId("server-form-oauth-callback-url") !== null),
+    ).toBe(true);
+    expect(byTestId("server-form-oauth-callback-url")?.textContent).toContain(
+      "https://pub.example.com/api/oauth/callback",
+    );
+    byTestId("server-form-oauth-copy-callback")!.click();
+    await settle(60);
+    expect(written).toEqual(["https://pub.example.com/api/oauth/callback"]);
+    // Create mode: no stored client, so no Clear action.
+    expect(byTestId("server-form-oauth-clear")).toBeNull();
+  });
+
+  test("edit with a stored client offers Clear and arms the clear flag", async () => {
+    const { ServerForm, blankForm } = await import("../pages/views/ServerForm.tsx");
+    const calls: ProbeCall[] = [];
+    stubFetch([], calls);
+    let submitted: unknown = null;
+    await render(
+      mounted,
+      <MemoryRouter>
+        <QueryClientProvider client={qc()}>
+          <ServerForm
+            initial={blankForm({ transport: "streamable_http", url: "https://example.com/mcp", authMode: "oauth2_code" })}
+            existing={{ hasApiKey: false, hasOauthSecret: true, hasOauthClientId: true, envKeys: [], headerNames: [] }}
+            submitLabel="Save changes"
+            pending={false}
+            onSubmit={(form) => {
+              submitted = form;
+            }}
+          />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    await settle(60);
+    const clear = byTestId("server-form-oauth-clear") as HTMLButtonElement;
+    expect(clear).not.toBeNull();
+    clear.click();
+    await settle(60);
+    expect(document.body.textContent).toContain("will be cleared on save");
+    // Submit through the form so the armed flag reaches onSubmit.
+    // (happy-dom button clicks do not fire form submit; dispatch it.)
+    const formEl = document.querySelector("form");
+    expect(formEl).not.toBeNull();
+    await act(async () => {
+      formEl!.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await settle(60);
+    expect((submitted as { oauthClearClient?: boolean } | null)?.oauthClearClient).toBe(true);
+  });
+
+  // Ship#7 recommended fix: Clear OAuth client is authorize-time UX.
+  // In client-credentials mode the client must always exist (the
+  // server rejects an incomplete config), so the button must not
+  // render there.
+  test("clear button is absent in client-credentials mode", async () => {
+    const { ServerForm, blankForm } = await import("../pages/views/ServerForm.tsx");
+    const calls: ProbeCall[] = [];
+    stubFetch([], calls);
+    await render(
+      mounted,
+      <MemoryRouter>
+        <QueryClientProvider client={qc()}>
+          <ServerForm
+            initial={blankForm({ transport: "streamable_http", url: "https://example.com/mcp", authMode: "oauth2_client_credentials" })}
+            existing={{ hasApiKey: false, hasOauthSecret: true, hasOauthClientId: true, envKeys: [], headerNames: [] }}
+            submitLabel="Save changes"
+            pending={false}
+            onSubmit={() => {}}
+          />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    await settle(60);
+    expect(byTestId("server-form-oauth-clear")).toBeNull();
+  });
+});
+
+// Ship#2 test gap: the pending-/api/me claim lives in Servers.tsx
+// (dialog mounts on authorizeState alone; only the callback block
+// waits for me.data). A leaf-prop test cannot catch a re-added
+// me.data gate — mount the page with /api/me hanging forever.
+describe("Servers authorize while /api/me is pending", () => {
+  test("dialog opens with paste field and no callback block", async () => {
+    const { Servers } = await import("../pages/Servers.tsx");
+    const auth = {
+      auth_mode: "oauth2_code",
+      has_api_key: false,
+      api_key_location: null,
+      api_key_header: null,
+      has_oauth_client_secret: false,
+      oauth_client_id: null,
+      header_names: [],
+    };
+    const needsReauth = {
+      id: "srv-reauth",
+      slug: "reauthy",
+      name: "Reauthy",
+      transport: "streamable_http",
+      url: "https://example.com/mcp",
+      command: null,
+      args: [],
+      env_keys: [],
+      auth_mode: "oauth2_code",
+      auth,
+      enabled: true,
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      verified_at: null,
+      status: { status: "needs_reauth" },
+    };
+    const fetchStub = async (input: unknown, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : "";
+      if (url.startsWith("/api/me")) {
+        // Never resolves: /api/me stays pending for the whole test.
+        return new Promise(() => {});
+      }
+      if (url.startsWith("/api/mcp-servers/srv-reauth/oauth/authorize")) {
+        return {
+          status: 200,
+          ok: true,
+          text: async () =>
+            JSON.stringify({ authorize_url: "https://idp.example.com/authorize?state=s1" }),
+        };
+      }
+      if (url.startsWith("/api/mcp-servers")) {
+        return { status: 200, ok: true, text: async () => JSON.stringify([needsReauth]) };
+      }
+      if (url.startsWith("/api/catalog")) {
+        return { status: 200, ok: true, text: async () => JSON.stringify([]) };
+      }
+      void init;
+      return {
+        status: 404,
+        ok: false,
+        text: async () => JSON.stringify({ error: { code: "not_found", message: "no stub" } }),
+      };
+    };
+    Object.defineProperty(globalThis, "fetch", {
+      value: fetchStub,
+      configurable: true,
+      writable: true,
+    });
+    await render(
+      mounted,
+      <QueryClientProvider client={qc()}>
+        <MemoryRouter initialEntries={["/servers"]}>
+          <Servers />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    expect(await waitFor(() => byTestId("server-actions-srv-reauth") !== null)).toBe(true);
+    // Radix menus open on pointerdown, not click (primitives-smoke pattern).
+    const trigger = byTestId("server-actions-srv-reauth")!;
+    trigger.click();
+    await settle(80);
+    trigger.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, cancelable: true, pointerId: 1, pointerType: "mouse", button: 0 }));
+    await settle(80);
+    expect(await waitFor(() => byTestId("server-authorize") !== null)).toBe(true);
+    const item = byTestId("server-authorize")!;
+    item.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, cancelable: true, pointerId: 1, pointerType: "mouse", button: 0 }));
+    await settle(80);
+    item.dispatchEvent(new window.PointerEvent("pointerup", { bubbles: true, cancelable: true, pointerId: 1, pointerType: "mouse", button: 0 }));
+    item.click();
+    await settle(80);
+    expect(await waitFor(() => byTestId("servers-authorize-dialog-panel") !== null)).toBe(true);
+    expect(byTestId("servers-authorize-paste-url")).not.toBeNull();
+    expect(byTestId("servers-authorize-callback-url")).toBeNull();
+    expect(byTestId("servers-authorize-open")).not.toBeNull();
+  });
+
+  test("callback saved_not_applied shows the reconnect warning", async () => {
+    const { Servers } = await import("../pages/Servers.tsx");
+    const fetchStub = async (input: unknown) => {
+      const url = typeof input === "string" ? input : "";
+      if (url.startsWith("/api/me")) {
+        return {
+          status: 200,
+          ok: true,
+          text: async () =>
+            JSON.stringify({ email: "a@b.c", public_base_url: "https://pub.example.com" }),
+        };
+      }
+      if (url.startsWith("/api/mcp-servers")) {
+        return { status: 200, ok: true, text: async () => JSON.stringify([]) };
+      }
+      if (url.startsWith("/api/catalog")) {
+        return { status: 200, ok: true, text: async () => JSON.stringify([]) };
+      }
+      return {
+        status: 404,
+        ok: false,
+        text: async () => JSON.stringify({ error: { code: "not_found", message: "no stub" } }),
+      };
+    };
+    Object.defineProperty(globalThis, "fetch", {
+      value: fetchStub,
+      configurable: true,
+      writable: true,
+    });
+    await render(
+      mounted,
+      <QueryClientProvider client={qc()}>
+        <MemoryRouter initialEntries={["/servers?reauth=saved_not_applied"]}>
+          <Servers />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    expect(await waitFor(() => byTestId("servers-reauth-saved-not-applied") !== null)).toBe(true);
+    expect(byTestId("servers-reauth-ok")).toBeNull();
+    await act(async () => {
+      byTestId("servers-reauth-saved-not-applied-dismiss")!.click();
+    });
+    expect(await waitFor(() => byTestId("servers-reauth-saved-not-applied") === null)).toBe(true);
+  });
+
+  test("reauthorization completes through paste and confirms on the Servers page", async () => {
+    const { Servers } = await import("../pages/Servers.tsx");
+    const auth = {
+      auth_mode: "oauth2_code",
+      has_api_key: false,
+      api_key_location: null,
+      api_key_header: null,
+      has_oauth_client_secret: false,
+      oauth_client_id: null,
+      header_names: [],
+    };
+    const needsReauth = {
+      id: "srv-reauth",
+      slug: "reauthy",
+      name: "Reauthy",
+      transport: "streamable_http",
+      url: "https://example.com/mcp",
+      command: null,
+      args: [],
+      env_keys: [],
+      auth_mode: "oauth2_code",
+      auth,
+      enabled: true,
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      verified_at: null,
+      status: { status: "needs_reauth" },
+    };
+    const calls: { url: string; method: string; body: string | null }[] = [];
+    let serverLoads = 0;
+    const fetchStub = async (input: unknown, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : "";
+      const method = init?.method ?? "GET";
+      calls.push({ url, method, body: init?.body ? String(init.body) : null });
+      if (url.startsWith("/api/me")) {
+        return {
+          status: 200,
+          ok: true,
+          text: async () => JSON.stringify({ email: "a@b.c", public_base_url: "https://pub.example.com" }),
+        };
+      }
+      if (url.startsWith("/api/mcp-servers/srv-reauth/oauth/authorize")) {
+        return {
+          status: 200,
+          ok: true,
+          text: async () => JSON.stringify({ authorize_url: "https://idp.example.com/authorize?state=s1" }),
+        };
+      }
+      if (url === "/api/oauth/complete") {
+        return {
+          status: 200,
+          ok: true,
+          text: async () => JSON.stringify({ status: "complete" }),
+        };
+      }
+      if (url.startsWith("/api/mcp-servers")) {
+        serverLoads += 1;
+        return { status: 200, ok: true, text: async () => JSON.stringify([needsReauth]) };
+      }
+      if (url.startsWith("/api/catalog")) {
+        return { status: 200, ok: true, text: async () => JSON.stringify([]) };
+      }
+      return {
+        status: 404,
+        ok: false,
+        text: async () => JSON.stringify({ error: { code: "not_found", message: "no stub" } }),
+      };
+    };
+    Object.defineProperty(globalThis, "fetch", {
+      value: fetchStub,
+      configurable: true,
+      writable: true,
+    });
+    await render(
+      mounted,
+      <QueryClientProvider client={qc()}>
+        <MemoryRouter initialEntries={["/servers"]}>
+          <Servers />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(await waitFor(() => byTestId("server-actions-srv-reauth") !== null)).toBe(true);
+    const trigger = byTestId("server-actions-srv-reauth")!;
+    await act(async () => {
+      trigger.click();
+    });
+    await settle(80);
+    await act(async () => {
+      trigger.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, cancelable: true, pointerId: 1, pointerType: "mouse", button: 0 }));
+    });
+    await settle(80);
+    expect(await waitFor(() => byTestId("server-authorize") !== null)).toBe(true);
+    const authorize = byTestId("server-authorize")!;
+    await act(async () => {
+      authorize.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, cancelable: true, pointerId: 1, pointerType: "mouse", button: 0 }));
+    });
+    await settle(80);
+    await act(async () => {
+      authorize.dispatchEvent(new window.PointerEvent("pointerup", { bubbles: true, cancelable: true, pointerId: 1, pointerType: "mouse", button: 0 }));
+      authorize.click();
+    });
+
+    expect(await waitFor(() => byTestId("servers-authorize-dialog-panel") !== null)).toBe(true);
+    expect((byTestId("servers-authorize-open") as HTMLAnchorElement).href).toBe(
+      "https://idp.example.com/authorize?state=s1",
+    );
+    expect(await waitFor(() => byTestId("servers-authorize-callback-url") !== null)).toBe(true);
+    const redirectUrl = "https://pub.example.com/api/oauth/callback?code=code1&state=s1";
+    await typeInto("servers-authorize-paste-url", redirectUrl);
+    const form = byTestId("servers-authorize-paste-submit")!.closest("form");
+    expect(form).not.toBeNull();
+    await act(async () => {
+      form!.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+    });
+
+    expect(await waitFor(() => byTestId("servers-reauth-ok") !== null)).toBe(true);
+    expect(byTestId("servers-authorize-dialog-panel")).toBeNull();
+    const completion = calls.find((call) => call.url === "/api/oauth/complete");
+    expect(completion?.method).toBe("POST");
+    expect(JSON.parse(completion?.body ?? "null")).toEqual({ url: redirectUrl });
+    expect(await waitFor(() => serverLoads > 1)).toBe(true);
   });
 });

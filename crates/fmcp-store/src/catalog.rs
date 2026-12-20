@@ -1,4 +1,4 @@
-//! Built-in MCP catalog (T13): six pre-seeded upstream templates.
+//! Built-in MCP catalog (T13): eight pre-seeded upstream templates.
 //!
 //! [`CATALOG`] is the static source of truth; [`CatalogSeeder::seed_catalog`]
 //! inserts every entry that is **absent** from `mcp_servers` (by slug) as a
@@ -31,8 +31,19 @@ pub struct CatalogEntry {
     /// key (api_key entries), `None` for stdio and oauth2 entries.
     pub api_key: Option<ApiKeyTemplate>,
     pub doc_url: &'static str,
-    /// RFC3339 instant of the endpoint probe recorded in the design doc.
+    /// RFC3339 instant of the endpoint probe recorded in the design doc;
+    /// empty when the entry's OAuth metadata discovery has not been
+    /// probe-verified live (see the `CATALOG` probe note).
     pub verified_at: &'static str,
+}
+
+impl CatalogEntry {
+    /// `Some(stamp)` when probe-verified, `None` when the empty
+    /// sentinel marks a never-verified entry — the single conversion
+    /// every surface (Seeder records, API views) goes through.
+    pub fn verified_at_opt(&self) -> Option<String> {
+        (!self.verified_at.is_empty()).then(|| self.verified_at.to_owned())
+    }
 }
 
 /// Static api-key location/name template (never a value).
@@ -43,7 +54,12 @@ pub struct ApiKeyTemplate {
 }
 
 /// Probe-verified 2026-12-09: canva/notion/github 401, exa 406, context7 400 —
-/// all endpoints live.
+/// all endpoints live. Linear probe-verified 2026-12-16: metadata 200 (with
+/// `registration_endpoint`, so automatic DCR works) and `/mcp` 401. Trello is
+/// included per design decision but NOT probe-verified: `/v1` is alive (401)
+/// while its OAuth metadata discovery returned 503 (`no_healthy_upstream`) at
+/// probe time, so authorize may fail at discovery until Atlassian's edge
+/// recovers — hence its empty `verified_at`.
 pub const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         slug: "canva",
@@ -132,6 +148,34 @@ pub const CATALOG: &[CatalogEntry] = &[
         doc_url: "https://github.com/github/github-mcp-server",
         verified_at: "2026-12-09T00:00:00Z",
     },
+    CatalogEntry {
+        slug: "linear",
+        name: "Linear",
+        description: "Issue tracking: search, create, and update Linear issues.",
+        transport: Transport::StreamableHttp,
+        url: Some("https://mcp.linear.app/mcp"),
+        command: None,
+        args: &[],
+        auth_mode: AuthMode::OAuth2Code,
+        api_key: None,
+        doc_url: "https://linear.app/docs/mcp",
+        verified_at: "2026-12-16T00:00:00Z",
+    },
+    CatalogEntry {
+        slug: "trello",
+        name: "Trello",
+        description: "Project boards: manage Trello boards, lists, and cards.",
+        transport: Transport::StreamableHttp,
+        url: Some("https://mcp.trello.com/v1"),
+        command: None,
+        args: &[],
+        auth_mode: AuthMode::OAuth2Code,
+        api_key: None,
+        doc_url: "https://support.atlassian.com/trello/docs/connect-trello-to-ai-assistants-with-trello-mcp/",
+        // Metadata discovery was 503 at probe time (see CATALOG note);
+        // no verification stamp is claimed for this entry.
+        verified_at: "",
+    },
 ];
 
 /// Seeds [`CATALOG`] into `mcp_servers`; reuses the registry repo so inserted
@@ -186,7 +230,8 @@ impl CatalogSeeder {
                 enabled: false,
                 created_at: now.clone(),
                 updated_at: now,
-                verified_at: Some(entry.verified_at.to_owned()),
+                // Empty stamp = not probe-verified (see CATALOG note).
+                verified_at: entry.verified_at_opt(),
             };
             self.repo.insert(&rec).await?;
         }
@@ -231,7 +276,7 @@ mod tests {
             .fetch_one(seeder.pool())
             .await
             .unwrap();
-        assert_eq!(count, 6, "6 entries after double seed, not 12");
+        assert_eq!(count, 8, "8 entries after double seed, not 16");
     }
 
     #[tokio::test]
@@ -264,8 +309,20 @@ mod tests {
         .fetch_one(seeder.pool())
         .await
         .unwrap();
-        assert_eq!(n, 6);
-        assert_eq!(missing, 0, "every entry carries verified_at");
+        assert_eq!(n, 8);
+        // Every entry except the deliberately unverified Trello carries
+        // a verification stamp (Trello metadata discovery was 503 at
+        // probe time — see the CATALOG note).
+        assert_eq!(
+            missing, 1,
+            "only the unverified Trello entry lacks verified_at"
+        );
+        let trello = registry(&seeder)
+            .get_by_slug("trello")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(trello.verified_at, None, "trello is not probe-verified");
     }
 
     #[tokio::test]
@@ -290,7 +347,7 @@ mod tests {
                     assert_eq!(rec.auth_mode, AuthMode::None);
                     assert_eq!(rec.url, None);
                 }
-                "canva" | "notion" => {
+                "canva" | "notion" | "linear" | "trello" => {
                     assert_eq!(rec.transport, Transport::StreamableHttp);
                     assert_eq!(rec.auth_mode, AuthMode::OAuth2Code);
                     assert!(rec.url.as_deref().unwrap().starts_with("https://"));
@@ -307,12 +364,37 @@ mod tests {
                 other => panic!("unexpected catalog entry {other}"),
             }
         }
-        // Static catalog data: 6 entries, all fields present.
-        assert_eq!(CATALOG.len(), 6);
+        // Static catalog data: 8 entries, all fields present.
+        assert_eq!(CATALOG.len(), 8);
         for e in CATALOG {
             assert!(!e.description.is_empty(), "{} has description", e.slug);
             assert!(e.doc_url.starts_with("https://"), "{} has doc_url", e.slug);
         }
+    }
+
+    #[tokio::test]
+    async fn linear_and_trello_are_oauth2_code_with_expected_urls() {
+        let (_d, seeder) = open_seeder().await;
+        seeder.seed_catalog().await.unwrap();
+        let record = registry(&seeder);
+        for (slug, url) in [
+            ("linear", "https://mcp.linear.app/mcp"),
+            ("trello", "https://mcp.trello.com/v1"),
+        ] {
+            let rec = record.get_by_slug(slug).await.unwrap().unwrap();
+            assert_eq!(rec.url.as_deref(), Some(url), "{slug} url");
+            assert_eq!(rec.auth_mode, AuthMode::OAuth2Code, "{slug} auth");
+            assert_eq!(rec.transport, Transport::StreamableHttp, "{slug} transport");
+            assert!(!rec.enabled, "{slug} seeded disabled");
+            assert!(
+                rec.auth_config.oauth2.is_none(),
+                "{slug} carries no OAuth client template (DCR-eligible)"
+            );
+        }
+        assert!(
+            !CATALOG.iter().any(|e| e.slug == "figma"),
+            "figma is intentionally skipped"
+        );
     }
 
     #[tokio::test]

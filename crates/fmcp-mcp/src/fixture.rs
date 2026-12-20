@@ -321,7 +321,7 @@ pub mod test_support {
         public_base_url: Option<String>,
         allow_cidrs: Vec<(std::net::IpAddr, u8)>,
     ) -> OAuthFlow {
-        OAuthFlow::try_with_allowlist(backend, pending, public_base_url, allow_cidrs)
+        OAuthFlow::try_with_allowlist(backend, None, pending, public_base_url, allow_cidrs)
             .unwrap_or_else(|e| panic!("SEC-01 guarded OAuth client must build in tests: {e}"))
     }
 

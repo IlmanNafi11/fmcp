@@ -44,8 +44,12 @@ pub fn router(state: AppState) -> Router {
             axum::routing::post(handlers::mcp_servers::oauth_authorize),
         )
         .route(
-            "/api/mcp-servers/{id}/oauth/callback",
+            "/api/oauth/callback",
             axum::routing::get(handlers::mcp_servers::oauth_callback),
+        )
+        .route(
+            "/api/oauth/complete",
+            axum::routing::post(handlers::mcp_servers::oauth_complete),
         )
         .route(
             "/api/mcp-servers/by-slug/{slug}",
