@@ -426,6 +426,14 @@ impl PendingAuthRegistry {
         let now = std::time::Instant::now();
         map.retain(|_, e| e.expires > now);
     }
+
+    /// Drop any pending flow for `server_id` (disconnect path): a
+    /// pasted/callback completion after this finds no entry. A flow
+    /// already taken out of the registry is covered by the credential
+    /// generation fence, not by this removal.
+    async fn remove(&self, server_id: &str) {
+        self.inner.lock().await.remove(server_id);
+    }
 }
 
 /// Test/fake backend (also handy for single-process tools).
@@ -481,6 +489,23 @@ pub struct OAuthFlow {
     /// Body-capping transport over `http` for every token POST
     /// (ship#3 M1).
     token_http: CappedHttpClient,
+    /// Per-server credential fence (disconnect path): a save captures
+    /// the generation before its network work and, inside this lock,
+    /// re-checks it right before `backend.save`; `clear_credentials`
+    /// takes the same lock, bumps the generation and deletes the row.
+    /// A save either finishes first (and is deleted) or sees the bump
+    /// (and is dropped) — never resurrects a cleared row. Keyed by
+    /// server id so one slow clear never blocks another server. The
+    /// map holds only weak handles; entries are reclaimed once no
+    /// save/clear is in flight (same pattern as `dcr_locks`).
+    credential_fences: Arc<Mutex<HashMap<String, Weak<Mutex<u64>>>>>,
+}
+
+/// A fence handle plus the generation read from it, held across a save
+/// path's network work so the generation cannot be reclaimed mid-flight.
+struct FenceSnapshot {
+    fence: Arc<Mutex<u64>>,
+    generation: u64,
 }
 
 impl std::fmt::Debug for OAuthFlow {
@@ -543,6 +568,7 @@ impl OAuthFlow {
             public_base_url,
             allow_cidrs: allow_cidrs.clone(),
             dcr_locks: Arc::new(Mutex::new(HashMap::new())),
+            credential_fences: Arc::new(Mutex::new(HashMap::new())),
             http,
             token_http,
         })
@@ -575,6 +601,7 @@ impl OAuthFlow {
             public_base_url,
             allow_cidrs,
             dcr_locks: Arc::new(Mutex::new(HashMap::new())),
+            credential_fences: Arc::new(Mutex::new(HashMap::new())),
             http,
             token_http,
         })
@@ -595,6 +622,50 @@ impl OAuthFlow {
     #[cfg(feature = "test-fixtures")]
     pub async fn dcr_lock_registry_len(&self) -> usize {
         self.dcr_locks.lock().await.len()
+    }
+
+    /// Pick (or create) the per-server fence handle. Idle weak entries
+    /// are reclaimed here so the map does not grow with server count.
+    async fn fence_for(&self, server_id: &str) -> Arc<Mutex<u64>> {
+        let mut fences = self.credential_fences.lock().await;
+        fences.retain(|_, fence| fence.strong_count() > 0);
+        match fences.get(server_id).and_then(Weak::upgrade) {
+            Some(fence) => fence,
+            None => {
+                let fence = Arc::new(Mutex::new(0));
+                fences.insert(server_id.to_string(), Arc::downgrade(&fence));
+                fence
+            }
+        }
+    }
+
+    /// Snapshot of a server's fence taken before its network work and
+    /// held until the save finishes: the held handle keeps the map entry
+    /// (and with it the generation) alive, so a clear in between can
+    /// never reclaim it and hand a later save a fresh generation 0.
+    async fn credential_generation(&self, server_id: &str) -> FenceSnapshot {
+        let fence = self.fence_for(server_id).await;
+        let generation = *fence.lock().await;
+        FenceSnapshot { fence, generation }
+    }
+
+    /// Persist `creds` only when the fence generation still matches the
+    /// one captured before the network work. Check + save are inside the
+    /// fence lock, so a concurrent `clear_credentials` either finishes
+    /// first (this save is dropped) or runs after (and deletes the row).
+    async fn save_fenced(
+        &self,
+        server_id: &str,
+        snapshot: &FenceSnapshot,
+        creds: &StoredCredentials,
+    ) -> Result<(), UpstreamError> {
+        let generation = snapshot.fence.lock().await;
+        if *generation != snapshot.generation {
+            return Err(UpstreamError::AuthRequired(
+                "oauth credentials were cleared; re-authorize".into(),
+            ));
+        }
+        self.backend.save(server_id, creds).await
     }
 
     fn callback_url(&self) -> Result<String, UpstreamError> {
@@ -1158,6 +1229,10 @@ impl OAuthFlow {
             .take_if_state_matches_for_admin(state, expected_admin)
             .await
             .ok_or_else(|| UpstreamError::AuthRequired("oauth state mismatch".into()))?;
+        // Capture before the exchange: a disconnect during it bumps the
+        // generation and the save below is dropped.
+        let generation = self.credential_generation(&entry.server_id).await;
+
         let client = match build_oauth_client(&entry.token_endpoint, &entry.oauth) {
             Ok(client) => client,
             Err(err) => {
@@ -1199,7 +1274,9 @@ impl OAuthFlow {
         };
         let mut stored = to_stored(&token, &entry.oauth.client_id);
         stored.client_secret = entry.oauth.client_secret.clone();
-        self.backend.save(&entry.server_id, &stored).await?;
+        // Fenced: a disconnect while the exchange was in flight wins.
+        self.save_fenced(&entry.server_id, &generation, &stored)
+            .await?;
         Ok(server_id)
     }
 
@@ -1211,12 +1288,13 @@ impl OAuthFlow {
         let oauth = self.require_stored_client(rec).await?;
         let metadata = self.discover_metadata(rec).await?;
         self.validate_metadata(rec, &metadata)?;
+        let generation = self.credential_generation(&rec.id).await;
         let token =
             exchange_client_credentials(&metadata.token_endpoint, &oauth, &self.token_http).await?;
         let mut stored = to_stored(&token, &oauth.client_id.clone());
         stored.client_secret = oauth.client_secret.clone();
         tracing::debug!(server_id = %rec.id, "oauth: cc token acquired");
-        self.backend.save(&rec.id, &stored).await?;
+        self.save_fenced(&rec.id, &generation, &stored).await?;
         Ok(())
     }
 
@@ -1237,6 +1315,9 @@ impl OAuthFlow {
             .refresh_token
             .clone()
             .ok_or_else(|| UpstreamError::AuthRequired("no oauth refresh token".into()))?;
+        // Captured before discovery + the refresh POST: a disconnect
+        // during them bumps the generation and this save is dropped.
+        let generation = self.credential_generation(&rec.id).await;
         let metadata = self.discover_metadata(rec).await?;
         self.validate_metadata(rec, &metadata)?;
         let client = build_oauth_client(&metadata.token_endpoint, &oauth)?;
@@ -1256,7 +1337,7 @@ impl OAuthFlow {
             stored.refresh_token = creds.refresh_token.clone();
         }
         let access = stored.access_token.clone();
-        self.backend.save(&rec.id, &stored).await?;
+        self.save_fenced(&rec.id, &generation, &stored).await?;
         Ok(access)
     }
 
@@ -1311,9 +1392,48 @@ impl OAuthFlow {
         }
     }
 
-    /// Forget stored credentials (revoke/logout path).
-    pub async fn clear(&self, server_id: &str) -> Result<(), UpstreamError> {
+    /// Invalidate any pending code flow for `server_id` (disconnect
+    /// path, before [`Self::clear_credentials`]): a later callback or
+    /// paste with the old `state` finds no entry. A flow whose entry was
+    /// already taken is caught by the generation fence instead.
+    pub async fn cancel_pending(&self, server_id: &str) {
+        self.pending.remove(server_id).await;
+    }
+
+    /// Forget stored credentials under the per-server fence: bump the
+    /// generation, then delete the row, both inside the fence lock. A
+    /// save that captured the old generation is dropped (see
+    /// [`Self::save_fenced`]); one that completed before this call is
+    /// deleted. Idempotent.
+    pub async fn clear_credentials(&self, server_id: &str) -> Result<(), UpstreamError> {
+        let fence = self.fence_for(server_id).await;
+        let mut generation = fence.lock().await;
+        *generation = generation.wrapping_add(1);
         self.backend.clear(server_id).await
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub async fn load_for_test(&self, server_id: &str) -> Option<StoredCredentials> {
+        self.backend.load(server_id).await.ok().flatten()
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub async fn backend_save_for_test(
+        &self,
+        server_id: &str,
+        access_token: &str,
+        refresh_token: Option<&str>,
+    ) {
+        let creds = StoredCredentials {
+            client_id: "fmcp-client".into(),
+            client_secret: None,
+            access_token: access_token.into(),
+            refresh_token: refresh_token.map(str::to_string),
+            expires_at: "2000-01-01T00:00:00Z".into(),
+            scope: None,
+            token_type: Some("Bearer".into()),
+        };
+        self.backend.save(server_id, &creds).await.unwrap();
     }
 }
 
