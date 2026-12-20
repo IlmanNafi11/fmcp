@@ -568,6 +568,21 @@ impl<R: ServerRepo> UpstreamManager<R> {
         self.spawn_supervisor(&rec, self.root_ct.clone()).await
     }
 
+    /// Ask the live supervisor for `server_id` to reconnect and wait
+    /// for its acknowledgement, bounded. `Ok(())` means the command was
+    /// accepted (the supervisor has published a status by then), not
+    /// that the next connect attempt succeeded. Used after a credential
+    /// change so the endpoint answers with an observed status instead
+    /// of the spawn-time `Connecting`.
+    pub async fn ack_reconnect(
+        &self,
+        server_id: &str,
+        ack_timeout: Duration,
+    ) -> Result<(), UpstreamError> {
+        self.reconnect_now_with_timeout(server_id, ack_timeout)
+            .await
+    }
+
     /// Stop one upstream without respawning it: remove its handle,
     /// cancel the supervisor, await its exit (bounded), abort on
     /// timeout, then close layer-2 sessions. A second call is a no-op.
