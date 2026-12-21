@@ -346,6 +346,18 @@ async fn authorize_records_caller_as_initiator() {
         "initiator must be the authenticated caller"
     );
     assert!(url.contains("state="), "authorize URL carries state: {url}");
+    // Criterion 6: the account picker rides alongside the existing params.
+    for needle in [
+        "prompt=select_account",
+        "code_challenge_method=S256",
+        "redirect_uri=",
+        "scope=read",
+    ] {
+        assert!(
+            url.contains(needle),
+            "authorize URL missing {needle}: {url}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1321,4 +1333,50 @@ async fn callback_and_paste_share_throttle_budget() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "shared budget body: {body}");
     assert!(state.oauth_flow().has_pending(SERVER_ID).await);
+}
+
+// --- Disconnect vs pending flow -------------------------------------------
+
+/// Criterion 5: begin an authorize flow, disconnect, then complete with the
+/// old state → 4xx, token row stays empty, no pending flow remains.
+#[tokio::test]
+async fn disconnect_cancels_pending_flow_and_old_state_cannot_complete() {
+    let base = spawn_mock_oauth().await;
+    let (_dir, router, state) = test_app(&base).await;
+    let alice_cookie = login_cookie(&router, ALICE).await;
+    let url = authorize_via_api(&router, &alice_cookie).await;
+    let flow_state = state_of(&url);
+    assert!(state.oauth_flow().has_pending(SERVER_ID).await);
+
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/mcp-servers/{SERVER_ID}/disconnect"))
+                .method("POST")
+                .header("Cookie", &alice_cookie)
+                .header("host", "127.0.0.1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        !state.oauth_flow().has_pending(SERVER_ID).await,
+        "disconnect must cancel the pending flow"
+    );
+
+    let pasted = format!("code=mock-code&state={flow_state}");
+    let (status, body) = paste_complete(&router, &alice_cookie, &pasted).await;
+    assert!(
+        status == StatusCode::BAD_REQUEST || status == StatusCode::FORBIDDEN,
+        "late callback must be refused, got {status}: {body}"
+    );
+    let creds =
+        fmcp_store::OAuthCredentialRepo::new(state.store.pool().clone(), state.crypto.clone())
+            .load(SERVER_ID)
+            .await
+            .unwrap();
+    assert!(creds.is_none(), "token row must stay empty, got {creds:?}");
 }

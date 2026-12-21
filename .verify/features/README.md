@@ -1,14 +1,35 @@
 # Feature map
 
-One file per user-facing feature. Each answers: sub-features, how a user
-reaches it, how to drive it with this harness, and gotchas. The map is the
-maintained source of truth for verification; a proof that drives one entry
-point is incomplete when the map lists others.
+The maintained source of truth for what the harness verifies. One file
+per user-facing feature; each names its sub-features, how a user
+reaches it, how the harness drives it, and the gotchas that make the
+drive fragile or currently incomplete.
 
-Files:
+A proof that drives one convenient entry point is incomplete when a
+feature lists other entry points: extend the drive rather than
+narrowing the map.
 
-- `admin-auth.md` — admin login/session
-- `server-catalog.md` — catalog-seeded server registration
-- `oauth-authorization.md` — OAuth2 code flow with redirect-policy fallback
-- `virtual-keys.md` — virtual key lifecycle
-- `admin-ui.md` — the embedded React admin UI (SPA)
+## The map
+
+| Feature | Surface | Drive | File |
+|---|---|---|---|
+| Servers | UI + REST | `drive/servers.mjs` | [servers.md](servers.md) |
+| Virtual keys & grants | UI + REST | `drive/keys-and-mcp.mjs` | [virtual-keys.md](virtual-keys.md) |
+| MCP inbound endpoint | MCP protocol | `drive/api.sh` | [mcp-inbound.md](mcp-inbound.md) |
+| CLI and STDIO bridge | CLI + protocol | `drive/api.sh` | [cli-and-bridge.md](cli-and-bridge.md) |
+
+Driven by the redirect-policy smoke (`.verify/helpers/smoke.sh`, see
+[../README.md](../README.md)) rather than a drive here:
+
+- [admin-auth.md](admin-auth.md) — admin login/session
+- [server-catalog.md](server-catalog.md) — catalog-seeded server registration
+- [oauth-authorization.md](oauth-authorization.md) — OAuth2 code flow with redirect-policy fallback
+- [admin-ui.md](admin-ui.md) — the embedded React admin UI (SPA)
+
+Not yet mapped (candidates, each needs its own drive first): Virtual
+MCP editor (UI), Logs page, catalog onboarding from the UI, OAuth
+authorize/disconnect for `oauth2_code` against a real provider.
+
+Adding a feature: create `<feature>.md` from the sections below, add a
+row here and in `.verify/README.md`'s Drive table, and make sure a drive
+actually exercises it.

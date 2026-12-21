@@ -36,6 +36,10 @@ pub fn router(state: AppState) -> Router {
             axum::routing::post(handlers::mcp_servers::test_connection),
         )
         .route(
+            "/api/mcp-servers/{id}/disconnect",
+            axum::routing::post(handlers::mcp_servers::disconnect),
+        )
+        .route(
             "/api/mcp-servers/{id}/tools",
             axum::routing::get(handlers::mcp_servers::tools),
         )

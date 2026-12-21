@@ -915,3 +915,190 @@ describe("Servers authorize while /api/me is pending", () => {
     expect(await waitFor(() => serverLoads > 1)).toBe(true);
   });
 });
+
+// --- Disconnect account (credential lifecycle) -----------------------------
+
+/** OAuth server view fixture; `status` overrides the supervisor status. */
+function oauthServer(id: string, status: unknown) {
+  return {
+    id,
+    slug: id,
+    name: `Name ${id}`,
+    transport: "streamable_http",
+    url: "https://example.com/mcp",
+    command: null,
+    args: [],
+    env_keys: [],
+    auth_mode: "oauth2_code",
+    auth: {
+      has_api_key: false,
+      api_key_location: null,
+      api_key_header: null,
+      has_oauth2: true,
+      oauth_client_id: "fmcp-client",
+      has_oauth_secret: false,
+      oauth_scopes: ["read"],
+      header_names: [],
+    },
+    enabled: true,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+    verified_at: null,
+    status,
+  };
+}
+
+/** Stub the API for a one-server list; `onDisconnect` records the call. */
+function stubDisconnectFetch(
+  server: unknown,
+  calls: { disconnect: number },
+  disconnectResponse?: { status: number; body: unknown },
+): void {
+  const fetchStub = async (input: unknown, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : "";
+    if (url.startsWith("/api/me")) {
+      return {
+        status: 200,
+        ok: true,
+        text: async () =>
+          JSON.stringify({ email: "a@b.c", public_base_url: "https://pub.example.com" }),
+      };
+    }
+    if (url.endsWith("/disconnect") && init?.method === "POST") {
+      calls.disconnect += 1;
+      const resp = disconnectResponse ?? { status: 200, body: server };
+      return {
+        status: resp.status,
+        ok: resp.status >= 200 && resp.status < 300,
+        text: async () => JSON.stringify(resp.body),
+      };
+    }
+    if (url.startsWith("/api/mcp-servers")) {
+      return { status: 200, ok: true, text: async () => JSON.stringify([server]) };
+    }
+    if (url.startsWith("/api/catalog")) {
+      return { status: 200, ok: true, text: async () => JSON.stringify([]) };
+    }
+    return {
+      status: 404,
+      ok: false,
+      text: async () => JSON.stringify({ error: { code: "not_found", message: "no stub" } }),
+    };
+  };
+  Object.defineProperty(globalThis, "fetch", {
+    value: fetchStub,
+    configurable: true,
+    writable: true,
+  });
+}
+
+/** Open the row's dropdown and fire the Radix pointer sequence on `itemId`. */
+async function openMenuAndPress(serverId: string, itemId: string): Promise<void> {
+  const trigger = byTestId(`server-actions-${serverId}`)!;
+  trigger.click();
+  await settle(80);
+  trigger.dispatchEvent(
+    new window.PointerEvent("pointerdown", {
+      bubbles: true,
+      cancelable: true,
+      pointerId: 1,
+      pointerType: "mouse",
+      button: 0,
+    }),
+  );
+  await settle(80);
+  expect(await waitFor(() => byTestId(itemId) !== null)).toBe(true);
+  const item = byTestId(itemId)!;
+  for (const type of ["pointerdown", "pointerup"]) {
+    item.dispatchEvent(
+      new window.PointerEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        pointerId: 1,
+        pointerType: "mouse",
+        button: 0,
+      }),
+    );
+  }
+  item.click();
+  await settle(80);
+}
+
+test("disconnect action confirms, calls the endpoint, and closes", async () => {
+  const { Servers } = await import("../pages/Servers.tsx");
+  const server = oauthServer("srv-disc", { status: "needs_reauth" });
+  const calls = { disconnect: 0 };
+  stubDisconnectFetch(server, calls);
+  await render(
+    mounted,
+    <QueryClientProvider client={qc()}>
+      <MemoryRouter initialEntries={["/servers"]}>
+        <Servers />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  expect(await waitFor(() => byTestId("server-actions-srv-disc") !== null, 15000)).toBe(true);
+  await openMenuAndPress("srv-disc", "server-disconnect");
+  // The confirm dialog opens with its copy; nothing is called yet.
+  expect(await waitFor(() => byTestId("server-disconnect-confirm") !== null, 15000)).toBe(true);
+  expect(calls.disconnect).toBe(0);
+  expect(document.body.textContent).toContain("not signed out");
+  byTestId("server-disconnect-confirm")!.click();
+  expect(await waitFor(() => calls.disconnect === 1, 15000)).toBe(true);
+  expect(byTestId("servers-action-error")).toBeNull();
+  await settle(400);
+  expect(calls.disconnect).toBe(1);
+});
+
+test("disconnect failure surfaces at servers-action-error", async () => {
+  const { Servers } = await import("../pages/Servers.tsx");
+  const server = oauthServer("srv-fail", { status: "connected", tools: 1, since: "t" });
+  const calls = { disconnect: 0 };
+  stubDisconnectFetch(server, calls, {
+    status: 500,
+    body: { error: { code: "internal_error", message: "disconnect exploded" } },
+  });
+  await render(
+    mounted,
+    <QueryClientProvider client={qc()}>
+      <MemoryRouter initialEntries={["/servers"]}>
+        <Servers />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  expect(await waitFor(() => byTestId("server-actions-srv-fail") !== null)).toBe(true);
+  await openMenuAndPress("srv-fail", "server-disconnect");
+  expect(await waitFor(() => byTestId("server-disconnect-confirm") !== null, 15000)).toBe(true);
+  byTestId("server-disconnect-confirm")!.click();
+  expect(await waitFor(() => byTestId("servers-action-error") !== null)).toBe(true);
+});
+
+test("authorize is available for a connected oauth2_code server", async () => {
+  const { Servers } = await import("../pages/Servers.tsx");
+  const server = oauthServer("srv-live", { status: "connected", tools: 1, since: "t" });
+  const calls = { disconnect: 0 };
+  stubDisconnectFetch(server, calls);
+  await render(
+    mounted,
+    <QueryClientProvider client={qc()}>
+      <MemoryRouter initialEntries={["/servers"]}>
+        <Servers />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  expect(await waitFor(() => byTestId("server-actions-srv-live") !== null, 15000)).toBe(true);
+  const trigger = byTestId("server-actions-srv-live")!;
+  trigger.click();
+  await settle(80);
+  trigger.dispatchEvent(
+    new window.PointerEvent("pointerdown", {
+      bubbles: true,
+      cancelable: true,
+      pointerId: 1,
+      pointerType: "mouse",
+      button: 0,
+    }),
+  );
+  await settle(80);
+  expect(await waitFor(() => byTestId("server-authorize") !== null, 15000)).toBe(true);
+});

@@ -505,6 +505,23 @@ export function useDeleteServer() {
   });
 }
 
+/**
+ * Drop the stored credential (OAuth token or API key value) and reconnect:
+ * the server re-parks in `needs_reauth`. Returns the fresh view.
+ */
+export function useDisconnectServer() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) =>
+      api<ServerView>(`/api/mcp-servers/${encodeURIComponent(id)}/disconnect`, {
+        method: "POST",
+      }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: SERVERS_QUERY_KEY });
+    },
+  });
+}
+
 /** Force a fresh connect and report status + tool count. */
 export function useTestServer() {
   return useMutation({

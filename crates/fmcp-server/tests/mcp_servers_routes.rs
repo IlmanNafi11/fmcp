@@ -1126,3 +1126,281 @@ async fn list_view_carries_command_status_for_stdio_records() {
         "LIST probe detail names the command: {list}"
     );
 }
+
+// --- Disconnect (credential lifecycle) --------------------------------------
+
+/// State whose OAuthFlow shares the store token backend, returned so
+/// tests can seed and inspect the `oauth_credentials` row.
+async fn disconnect_state() -> (
+    tempfile::TempDir,
+    axum::Router,
+    fmcp_server::AppState,
+    std::sync::Arc<fmcp_mcp::auth::OAuthFlow>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg =
+        Config::from_parts(None, &[("FMCP_PUBLIC_BASE_URL", "http://127.0.0.1:19090")]).unwrap();
+    let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());
+    let store = Store::open(&dir.path().join("fmcp.sqlite")).await.unwrap();
+    store
+        .insert_admin(EMAIL, &fmcp_core::crypto::hash_password(PASSWORD).unwrap())
+        .await
+        .unwrap();
+    let repo = fmcp_store::McpServersRepo::new(store.pool().clone(), crypto.clone());
+    let oauth = Arc::new(test_support::oauth_flow(
+        fmcp_store::OAuthCredentialRepo::new(store.pool().clone(), crypto.clone()),
+        PendingAuthRegistry::new(),
+        cfg.public_base_url.clone(),
+    ));
+    let upstreams = Arc::new(test_support::upstream_manager(
+        repo,
+        crypto.clone(),
+        oauth.clone(),
+    ));
+    let state = AppStateBuilder::new()
+        .config(Arc::new(cfg))
+        .crypto(crypto)
+        .store(store)
+        .upstreams(upstreams)
+        .oauth_flow(oauth.clone())
+        .build()
+        .unwrap();
+    let router = router(state.clone());
+    (dir, router, state, oauth)
+}
+
+async fn token_row(
+    state: &fmcp_server::AppState,
+    id: &str,
+) -> Option<fmcp_mcp::types::StoredCredentials> {
+    fmcp_store::OAuthCredentialRepo::new(state.store.pool().clone(), state.crypto.clone())
+        .load(id)
+        .await
+        .unwrap()
+}
+
+async fn seed_token(state: &fmcp_server::AppState, id: &str) {
+    fmcp_store::OAuthCredentialRepo::new(state.store.pool().clone(), state.crypto.clone())
+        .save(
+            id,
+            &fmcp_mcp::types::StoredCredentials {
+                client_id: "fmcp-client".into(),
+                client_secret: None,
+                access_token: "tok-seed".into(),
+                refresh_token: Some("refresh-seed".into()),
+                expires_at: "2000-01-01T00:00:00Z".into(),
+                scope: None,
+                token_type: Some("Bearer".into()),
+            },
+        )
+        .await
+        .unwrap();
+}
+
+async fn disconnect(router: &axum::Router, cookie: Option<&str>, id: &str) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(format!("/api/mcp-servers/{id}/disconnect"))
+        .header("host", "127.0.0.1");
+    if let Some(cookie) = cookie {
+        builder = builder.header(COOKIE, cookie);
+    }
+    let resp = router
+        .clone()
+        .oneshot(builder.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (status, body)
+}
+
+/// Wait (bounded) for the supervisor to publish `pred`.
+async fn wait_status(
+    state: &fmcp_server::AppState,
+    id: &str,
+    pred: impl Fn(&fmcp_mcp::types::ServerStatus) -> bool,
+) -> fmcp_mcp::types::ServerStatus {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(s) = state.upstreams.status(id)
+            && pred(&s)
+        {
+            return s;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "status never matched; last = {:?}",
+            state.upstreams.status(id)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn disconnect_oauth2_code_clears_token_and_needs_reauth() {
+    let (_dir, router, state, _oauth) = disconnect_state().await;
+    let cookie = login(&router).await;
+    // Enabled oauth2_code server whose upstream refuses the connection:
+    // after the token is gone the connect fails auth.
+    let (status, created) = req_json(
+        &router,
+        &cookie,
+        "POST",
+        "/api/mcp-servers",
+        Some(json!({
+            "slug": "disc-code", "name": "D", "transport": "streamable_http",
+            "url": "http://127.0.0.1:9/mcp", "enabled": true, "auth_mode": "oauth2_code",
+            "auth": { "oauth2": { "client_id": "fmcp-client", "scopes": ["read"] } }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    seed_token(&state, &id).await;
+    assert!(token_row(&state, &id).await.is_some());
+
+    let (status, view) = disconnect(&router, Some(&cookie), &id).await;
+    assert_eq!(status, StatusCode::OK, "body: {view}");
+    assert!(
+        token_row(&state, &id).await.is_none(),
+        "token row must be gone"
+    );
+    let s = wait_status(&state, &id, |s| {
+        matches!(s, fmcp_mcp::types::ServerStatus::NeedsReauth)
+    })
+    .await;
+    assert!(matches!(s, fmcp_mcp::types::ServerStatus::NeedsReauth));
+
+    // Idempotent: clearing nothing still 200s.
+    let (status, _) = disconnect(&router, Some(&cookie), &id).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn disconnect_client_credentials_keeps_oauth_client() {
+    let (_dir, router, state, _oauth) = disconnect_state().await;
+    let cookie = login(&router).await;
+    let (status, created) = req_json(
+        &router,
+        &cookie,
+        "POST",
+        "/api/mcp-servers",
+        Some(json!({
+            "slug": "disc-cc", "name": "D", "transport": "streamable_http",
+            "url": "http://127.0.0.1:9/mcp", "enabled": false,
+            "auth_mode": "oauth2_client_credentials",
+            "auth": { "oauth2": { "client_id": "cc-client", "client_secret": "cc-secret", "token_url": "http://127.0.0.1:9/token" } }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    seed_token(&state, &id).await;
+
+    let (status, view) = disconnect(&router, Some(&cookie), &id).await;
+    assert_eq!(status, StatusCode::OK, "body: {view}");
+    assert!(token_row(&state, &id).await.is_none());
+    // The stored OAuth client survives.
+    let rec = state.mcp_servers_repo().get(&id).await.unwrap().unwrap();
+    let oauth = rec.auth_config.oauth2.expect("oauth client kept");
+    assert_eq!(oauth.client_id, "cc-client");
+    assert_eq!(oauth.client_secret.as_deref(), Some("cc-secret"));
+}
+
+#[tokio::test]
+async fn disconnect_api_key_clears_value_keeps_headers() {
+    let (_dir, router, state, _oauth) = disconnect_state().await;
+    let cookie = login(&router).await;
+    let (status, created) = req_json(
+        &router,
+        &cookie,
+        "POST",
+        "/api/mcp-servers",
+        Some(json!({
+            "slug": "disc-key", "name": "D", "transport": "streamable_http",
+            "url": "http://127.0.0.1:9/mcp", "enabled": false, "auth_mode": "api_key",
+            "auth": {
+                "api_key": { "location": "header", "name": "X-Custom-Key", "value": "sk-live" },
+                "headers": { "X-Tenant": "t1" }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+
+    let (status, view) = disconnect(&router, Some(&cookie), &id).await;
+    assert_eq!(status, StatusCode::OK, "body: {view}");
+    assert_eq!(view["auth"]["has_api_key"], json!(false));
+    let rec = state.mcp_servers_repo().get(&id).await.unwrap().unwrap();
+    assert!(rec.auth_config.api_key.is_none(), "key value must be gone");
+    assert_eq!(rec.auth_config.headers.get("X-Tenant").unwrap(), "t1");
+}
+
+#[tokio::test]
+async fn disconnect_disabled_server_stays_disabled() {
+    let (_dir, router, state, _oauth) = disconnect_state().await;
+    let cookie = login(&router).await;
+    let (status, created) = req_json(
+        &router,
+        &cookie,
+        "POST",
+        "/api/mcp-servers",
+        Some(json!({
+            "slug": "disc-off", "name": "D", "transport": "streamable_http",
+            "url": "http://127.0.0.1:9/mcp", "enabled": false, "auth_mode": "oauth2_code",
+            "auth": { "oauth2": { "client_id": "fmcp-client" } }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    seed_token(&state, &id).await;
+
+    let (status, view) = disconnect(&router, Some(&cookie), &id).await;
+    assert_eq!(status, StatusCode::OK, "body: {view}");
+    assert_eq!(view["status"]["status"], json!("disabled"));
+    assert!(token_row(&state, &id).await.is_none());
+}
+
+#[tokio::test]
+async fn disconnect_rejects_unknown_none_mode_and_missing_cookie() {
+    let (_dir, router, state, _oauth) = disconnect_state().await;
+    let cookie = login(&router).await;
+
+    let (status, body) = disconnect(&router, Some(&cookie), "no-such-id").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
+
+    let (status, created) = req_json(
+        &router,
+        &cookie,
+        "POST",
+        "/api/mcp-servers",
+        Some(json!({
+            "slug": "disc-none", "name": "N", "transport": "streamable_http",
+            "url": "http://127.0.0.1:9/mcp", "enabled": false, "auth_mode": "none"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let (status, body) = disconnect(&router, Some(&cookie), &id).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("auth_mode"),
+        "error must name auth_mode: {body}"
+    );
+
+    let (status, _) = disconnect(&router, None, &id).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let _ = state;
+}

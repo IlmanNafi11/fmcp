@@ -96,6 +96,9 @@ struct MockState {
     /// the first leg of a refresh) never answers — proves the
     /// cancellation token bounds discovery too.
     hang_discovery: bool,
+    /// When set, `/token` parks a refresh grant until the latch is
+    /// opened (fence test: refresh in flight while a clear runs).
+    refresh_gate: Option<Arc<RefreshGate>>,
     /// When set, discovery advertises this `token_endpoint` instead of
     /// `{base}/token` (SEC-A1): client_secret must never be POSTed there.
     evil_token_endpoint: Option<String>,
@@ -492,6 +495,12 @@ async fn token(
         )
             .into_response();
     }
+    if form.grant_type == "refresh_token"
+        && let Some(gate) = &st.refresh_gate
+    {
+        gate.hits.fetch_add(1, Ordering::SeqCst);
+        gate.open.notified().await;
+    }
     if st.fail_refresh && form.grant_type == "refresh_token" {
         st.refresh_count.fetch_add(1, Ordering::SeqCst);
         return (
@@ -555,6 +564,49 @@ async fn spawn_mock_oauth() -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
         axum::serve(listener, app).await.unwrap();
     });
     (base, st.refresh_count.clone(), st.cc_count.clone())
+}
+
+/// Latch for [`spawn_mock_oauth_gated_refresh`]: `hits` counts refresh
+/// grants that reached it, `open` releases them.
+#[derive(Default)]
+struct RefreshGate {
+    hits: AtomicUsize,
+    open: tokio::sync::Notify,
+}
+
+impl RefreshGate {
+    fn release(&self) {
+        self.open.notify_waiters();
+        self.open.notify_one();
+    }
+}
+
+/// Like [`spawn_mock_oauth`] but `/token` parks refresh grants until
+/// the returned latch is opened.
+async fn spawn_mock_oauth_gated_refresh() -> (String, Arc<RefreshGate>) {
+    let gate = Arc::new(RefreshGate::default());
+    let st = MockState {
+        refresh_gate: Some(gate.clone()),
+        ..MockState::default()
+    };
+    let app = Router::new()
+        .route("/.well-known/oauth-authorization-server", get(well_known))
+        .route("/.well-known/oauth-protected-resource", get(prm_doc))
+        .route("/mcp", get(prm_probe))
+        .route("/as-metadata", get(well_known))
+        .route("/authorize", get(authorize))
+        .route("/register", post(register))
+        .route("/token", post(token))
+        .route("/trap", post(trap).get(trap))
+        .with_state(st.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let _ = st.base.set(base.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (base, gate)
 }
 
 /// Like [`spawn_mock_oauth`] but `/token` answers 302 → `/trap`.
@@ -1117,6 +1169,11 @@ async fn code_flow_persists_credentials_and_refreshes() {
     assert!(
         pending.authorize_url.contains("code_challenge_method=S256"),
         "pkce missing: {}",
+        pending.authorize_url
+    );
+    assert!(
+        pending.authorize_url.contains("prompt=select_account"),
+        "authorize must ask the IdP for its account picker: {}",
         pending.authorize_url
     );
     let state = state_of(&pending.authorize_url);
@@ -2806,6 +2863,114 @@ async fn discover_with_invalid_server_url_is_protocol_error() {
         matches!(err, fmcp_mcp::error::UpstreamError::Protocol(_)),
         "got {err:?}"
     );
+}
+fn flow_with_backend(
+    backend: Arc<dyn fmcp_mcp::auth::CredentialBackend>,
+) -> fmcp_mcp::auth::OAuthFlow {
+    fmcp_mcp::fixture::test_support::oauth_flow_from_backend(
+        backend,
+        fmcp_mcp::auth::PendingAuthRegistry::new(),
+        Some(PUBLIC_BASE.into()),
+    )
+}
+
+/// Criterion 4: a refresh that captured the generation before the
+/// clear and only re-checks it inside the per-server lock after the
+/// clear dropped it must never resurrect the deleted row. The gated
+/// token response stands in for "network work finished after the clear".
+#[tokio::test]
+async fn clear_credentials_beats_inflight_refresh_no_resurrection() {
+    let (base, gate) = spawn_mock_oauth_gated_refresh().await;
+    let backend = Arc::new(fmcp_mcp::auth::InMemoryBackend::default());
+    let flow = Arc::new(flow_with_backend(backend));
+    let rec = record(&base, AuthMode::OAuth2Code);
+    // Expired seed: the refresh path loads it and goes to the network.
+    flow.backend_save_for_test("srv-oauth", "seed-tok", Some("seed-refresh"))
+        .await;
+
+    // The refresh parks inside the token POST, before the fence.
+    let refresh_flow = flow.clone();
+    let ref_task = tokio::spawn(async move {
+        refresh_flow
+            .refresh_ct(&rec, &tokio_util::sync::CancellationToken::new())
+            .await
+    });
+    // Wait until the refresh is parked in the gated POST, then clear:
+    // the clear takes the fence first and bumps the generation.
+    while gate.hits.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    flow.clear_credentials("srv-oauth").await.unwrap();
+
+    gate.release();
+    let res = ref_task.await.unwrap();
+    assert!(
+        matches!(res, Err(fmcp_mcp::error::UpstreamError::AuthRequired(_))),
+        "fenced save must be dropped as AuthRequired, got {res:?}"
+    );
+    assert_eq!(
+        flow.load_for_test("srv-oauth").await,
+        None,
+        "token row must stay absent after the released refresh"
+    );
+}
+
+/// Criterion 5: a callback completing with the pre-disconnect `state`
+/// finds no pending flow (cancel_pending) or a bumped generation
+/// (already-taken entry) and fails with the row left empty.
+#[tokio::test]
+async fn disconnect_cancels_pending_late_callback_fails() {
+    let (base, _refresh, _cc) = spawn_mock_oauth().await;
+    let backend = Arc::new(fmcp_mcp::auth::InMemoryBackend::default());
+    let flow = flow_with_backend(backend);
+    let rec = record(&base, AuthMode::OAuth2Code);
+
+    let pending = flow
+        .begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .unwrap();
+    assert!(flow.has_pending("srv-oauth").await);
+
+    // The endpoint's order: cancel the pending flow, then clear.
+    flow.cancel_pending("srv-oauth").await;
+    flow.clear_credentials("srv-oauth").await.unwrap();
+    assert!(
+        !flow.has_pending("srv-oauth").await,
+        "cancel_pending must remove the pending flow"
+    );
+
+    let state = state_of(&pending.authorize_url);
+    let err = flow
+        .complete_code_flow_by_state("admin-1", "mock-code", &state)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        fmcp_mcp::error::UpstreamError::AuthRequired(_)
+    ));
+    assert_eq!(flow.load_for_test("srv-oauth").await, None);
+}
+
+/// cancel_pending removes the pending entry but leaves credentials
+/// untouched — the fence is the only thing it invalidates.
+#[tokio::test]
+async fn cancel_pending_keeps_stored_credentials() {
+    let (base, _refresh, _cc) = spawn_mock_oauth().await;
+    let (_dir, repo, flow) = setup(Some(PUBLIC_BASE.into())).await;
+    let rec = record(&base, AuthMode::OAuth2Code);
+    let pending = flow
+        .begin_code_flow(&rec, "admin-1", "srv-oauth")
+        .await
+        .unwrap();
+    flow.complete_code_flow_by_state("admin-1", "mock-code", &state_of(&pending.authorize_url))
+        .await
+        .unwrap();
+    assert!(repo.load("srv-oauth").await.unwrap().is_some());
+
+    flow.cancel_pending("srv-oauth").await;
+    assert!(!flow.has_pending("srv-oauth").await);
+    // Credentials survive a pure cancel.
+    assert!(repo.load("srv-oauth").await.unwrap().is_some());
 }
 
 // ---- Redirect policy: providers that refuse the deployment callback ----

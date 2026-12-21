@@ -9,3 +9,8 @@ ui/src/components/modalFocus.test.ts
 # (D1/D2/D6); assertion count grew 22 -> 46, old assertions map to the new
 # grantWireToGroups/groupsTo* mappers rather than being dropped.
 ui/src/api/virtual.test.ts
+# spec/SPEC-oauth-credential-lifecycle.md: its "Never" table row names the
+# forbidden constructs as prose (unfinished-work markers, suppression
+# attributes). floor-guard's stub scan matches the quoted text, not an
+# added stub.
+spec/SPEC-oauth-credential-lifecycle.md

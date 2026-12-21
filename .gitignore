@@ -12,7 +12,8 @@ secret.key
 data/
 
 *.profraw
-# Verification harness scratch + captured evidence (may contain throwaway
-# instance tokens; never commit).
+
+# Verification harness scratch + captured evidence (screenshots, run logs,
+# throwaway instance tokens): kept on disk, never committed.
 .verify/run/
 .verify/evidence/

@@ -1,252 +1,150 @@
-# FMCP OAuth UX & Catalog — Task List (per `planning-and-task-breakdown`)
+# OAuth credential lifecycle (disconnect + re-authorize) - Task List
 
-Plan: `tasks/plan.md`. Rujukan: `docs/superpowers/specs/2026-12-16-fmcp-oauth-ux-and-catalog-design.md`
-(spec menang bila konflik) dan `docs/superpowers/plans/2026-12-16-fmcp-oauth-ux-and-catalog-plan.md`
-(interface per task). Landmark diverifikasi di worktree ini 2026-12-16.
+Spec: `spec/SPEC-oauth-credential-lifecycle.md`. Plan: `tasks/plan.md`.
+Sebelumnya: `tasks/archive/2026-12-16-oauth-ux-and-catalog/` (21-22 acceptance item unchecked di sana;
+diarsipkan utuh, tidak ditimpa).
 
-Aturan yang berlaku: `CONSTRAINTS.md` tidak dilemahkan (clippy `-D warnings`, fmt bersih, tanpa
+Aturan: `CONSTRAINTS.md` tidak dilemahkan (clippy `-D warnings`, fmt bersih, tanpa
 suppression/stub, coverage changed-lines ≥ 80%); rmcp hanya di crate `fmcp-mcp`
-(`sh scripts/check-arch.sh`); `auth_config` terenkripsi at-rest, response API tidak pernah
-mengembalikan secret; raw `state`/`code`/body provider tidak pernah di-log; cutover bersih tanpa
-alias route lama; satu commit atomik per task, pesan commit English; `npm run check:task` di akhir
-setiap task.
+(`sh scripts/check-arch.sh`); token/secret tidak pernah di-log atau dikembalikan ke client; satu
+commit atomik per unit; `npm run check:task` di akhir setiap unit.
 
-Catatan deviasi dari plan rujukan (terverifikasi di kode): (1) Task 1 ikut memigrasi caller
-fmcp-server ke API completion baru agar workspace tetap compile per task — plan rujukan menaruh
-migrasi itu di Task 4-nya. (2) DCR dipecah T2 (core) + T3 (persistence/wiring) karena plan rujukan
->5 file. (3) UI memakai `resolveBaseUrl` yang sudah ada (`ui/src/lib/connect.ts`) dan flag
-`oauth_client_id` dari `AuthSummary` yang memang terekspos (bukan secret) — bukan field baru.
+## Phase 1: Credential fence (risk-first)
 
-## Phase 1: Foundation — registry by state
+- [x] U0: Credential fence + pending cancellation in `OAuthFlow`
 
-- [x] Task 1: State-keyed pending registry + global callback URL (fmcp-mcp)
+  **Does:** make a credential write impossible after a clear, and give the pending-flow registry
+  a removal path.
 
-  **Description:** Registry pending flow bisa di-take berdasarkan hash `state` (bukan server id),
-  `PendingEntry` membawa `server_id`, `callback_url()` menjadi global tanpa parameter id, dan
-  completion baru `complete_code_flow_by_state` mengembalikan server id. Slice vertikal terkecil
-  yang teramati: authorize URL hasil `begin_code_flow` langsung membawa `redirect_uri` global,
-  dan caller fmcp-server dimigrasi ke API baru di task yang sama.
+  **Done when:**
+  - `OAuthFlow::clear_credentials(server_id)` deletes the backend row under a per-server async
+    lock after bumping a per-server generation; `cancel_pending(server_id)` removes any pending
+    entry.
+  - A save from `refresh_inner` or `complete_code_flow_by_state` that captured the generation
+    before the clear and re-checks it inside the lock after it is dropped (no row resurrected).
+  - Test with a backend whose `save` blocks: clear completes, then the blocked save returns
+    without writing; a late callback with the old `state` fails and leaves the row empty.
 
-  **Acceptance criteria:**
-  - [x] Authorize URL dari `begin_code_flow` membawa `redirect_uri={public_base_url}/api/oauth/callback` (trailing slash base di-trim); tidak ada lagi bentuk `/api/mcp-servers/{id}/oauth/callback` yang dibangun di `auth.rs`
-  - [x] `complete_code_flow_by_state(admin, code, state)` mengembalikan `Ok(server_id)`; panggilan kedua dengan state sama → `AuthRequired`; wrong-state dan wrong-admin **tidak** membakar pending flow (retry yang benar tetap sukses)
-  - [x] Raw state tidak pernah disimpan (hanya SHA-256), banding konstan-waktu, kedaluwarsa tetap dibersihkan saat take; `insert` dengan csrf kosong tetap no-op struktural
-  - [x] `OAuth2Auth.client_id` punya `#[serde(default)]` — record lama tanpa blok `oauth2` ter-deserialize sebagai kosong tanpa migrasi
-  - [x] Signature lama `complete_code_flow` dan `take_if_state_matches_for_admin(server_id, …)` terhapus; semua caller (termasuk handler fmcp-server) memakai API baru; workspace tetap compile
+  **Proof:** `cargo test -p fmcp-mcp --test auth`
 
-  **Verification:**
-  - [x] Test lulus: `cargo test -p fmcp-mcp --test auth` (test existing dimigrasi ke API baru + `global_callback_url_is_server_independent`, `complete_by_state_returns_server_id_and_second_caller_loses`)
-  - [x] `cargo test -p fmcp-server` tetap hijau setelah migrasi caller
-  - [x] `npm run check:task`
+  **Touches:** `crates/fmcp-mcp/src/auth.rs`, `crates/fmcp-mcp/tests/auth.rs`
 
-  **Dependencies:** None
+  **Depends on:** none
 
-  **Files likely touched:** `crates/fmcp-mcp/src/auth.rs`, `crates/fmcp-mcp/src/types.rs`, `crates/fmcp-mcp/tests/auth.rs`, `crates/fmcp-server/src/handlers/mcp_servers/oauth.rs`
+  **Scope:** M (2 files)
 
-  **Estimated scope:** M (4 files)
+- [x] U1: `Manager::quiesce` stops one upstream and awaits its exit
 
-### Checkpoint: Foundation
+  **Does:** remove a server's supervisor handle, cancel it, await its task (5 s bound, abort after),
+  and close layer-2 sessions - without re-spawning.
 
-- [x] `cargo test -p fmcp-mcp --test auth` hijau; build workspace bersih
-- [x] Invariant wrong-admin/wrong-state/empty-state terbukti di API baru
-- [ ] Review dengan human sebelum Phase 2
+  **Done when:**
+  - `quiesce(server_id)` returns after the supervisor task finished or was aborted; `status(id)`
+    reports no handle for it; a second call is a no-op.
+  - A supervisor parked in backoff exits promptly (cancellation), and a never-acking fixture
+    supervisor is aborted at the 5 s bound (test uses a shorter injected bound via a test seam).
 
-## Phase 2: Core — automatic DCR
+  **Proof:** `cargo test -p fmcp-mcp manager`
 
-- [x] Task 2: DCR core di fmcp-mcp — client resolution manual/DCR + trait `ClientConfigBackend`
+  **Touches:** `crates/fmcp-mcp/src/manager.rs`
 
-  **Description:** `configured_manager` berhenti memanggil `OAuthState::start_authorization`
-  (auth.rs:537 — jebakan register internal rmcp yang membuang client ter-register menjadi
-  `"mcp-client"`). Diganti urutan eksplisit: discover metadata → validasi endpoint
-  token/authorize/registration → resolusi client (manual tersimpan menang; selain itu DCR RFC 7591
-  via `self.http` guarded) → `configure_client`. Auth method dipilih `none` → `client_secret_basic`
-  → unsupported (error actionable). Trait `ClientConfigBackend` didefinisikan di sini; implementasi
-  store-nya Task 3. Test memakai fake in-memory backend + mock IdP yang sudah mengiklankan
-  `registration_endpoint` (auth.rs test harness, baris ~88).
+  **Depends on:** U0 (same crate build, no shared symbol)
 
-  **Acceptance criteria:**
-  - [x] Record tanpa `client_id` hasil begin membawa `client_id` terbitan DCR (bukan `"mcp-client"`), `register_count == 1`, dan config tersimpan di fake backend berisi client terbitan sebelum authorize URL dikembalikan
-  - [x] Record dengan `client_id` tersimpan melewati DCR sepenuhnya (`register_count == 0`) — manual path existing tetap hijau, termasuk SEC-A1 pin tests
-  - [x] Tanpa `registration_endpoint`, atau provider menolak registrasi, atau hanya `client_secret_post` yang diadvertise → error actionable berisi "enter a Client ID in server settings"; body provider mentah tidak terekspos ke client maupun log
-  - [x] `registration_endpoint` di host berbahaya (mis. `169.254.169.254`) ditolak oleh `validate_discovered_endpoint` **sebelum** payload dikirim — trap counter tetap 0
-  - [x] `select_token_auth_method`: field absent → `"none"`; list berisi `none` → `"none"`; tanpa `none` tapi berisi `client_secret_basic` → `"client_secret_basic"`; selain itu `None`
-  - [x] Tanpa `ClientConfigBackend` ter-wire, jalur DCR gagal dengan error actionable (tidak pernah lanjut dengan client sekali-pakai)
+  **Scope:** S (1 file)
 
-  **Verification:**
-  - [x] Test lulus: `cargo test -p fmcp-mcp --test auth` (test baru: registers/persists/uses issued client, skips DCR saat manual, actionable tanpa registration endpoint, token-auth-method selection, registration-on-metadata-host-never-posted)
-  - [x] `sh scripts/check-arch.sh` nol pelanggaran
-  - [x] `npm run check:task`
+### Checkpoint 1
 
-  **Dependencies:** Task 1
+- [x] `cargo test -p fmcp-mcp` hijau; `sh scripts/check-arch.sh` nol pelanggaran
 
-  **Files likely touched:** `crates/fmcp-mcp/src/auth.rs`, `crates/fmcp-mcp/tests/auth.rs`
+## Phase 2: Admin surface
 
-  **Estimated scope:** M (2 files)
+- [x] U2: `POST /api/mcp-servers/{id}/disconnect` endpoint
 
-- [x] Task 3: Persistence DCR di fmcp-store + wiring produksi
+  **Does:** the admin action from the spec: cancel pending, quiesce, clear token (OAuth modes) or
+  CAS-clear the API key value, re-register via `apply_change(Updated)` (skipped when disabled),
+  return the fresh `ServerView`.
 
-  **Description:** `McpServersRepo` mengimplementasikan `ClientConfigBackend` (load/save blok
-  `oauth2` pada record, field lain utuh, enkripsi lewat jalur existing), konstruktor
-  `OAuthFlow` menerima backend baru, dan jalur produksi (`state.rs` default builder + `main.rs`)
-  me-wire repo asli sehingga DCR benar-benar persist di binary yang dikirim. Token
-  `CredentialBackend` sengaja tidak diubah (out of scope, dicatat di plan).
+  **Done when:**
+  - oauth2_code: 200, token row gone, status `needs_reauth` within 10 s (enabled server).
+  - oauth2_client_credentials: token row gone, `oauth_client_id` unchanged.
+  - api_key: 200, `has_api_key == false`, header names unchanged.
+  - disabled server: status stays `disabled`.
+  - unknown id 404; `auth_mode: none` 400 naming `auth_mode`; no cookie 401; second call 200.
 
-  **Acceptance criteria:**
-  - [x] Round-trip store: save via trait → reload by id → `client_id`/`client_secret` sama; byte kolom `auth_config_enc` mentah tidak mengandung secret plaintext
-  - [x] `redacted()`/summary API tetap tidak mengembalikan `client_secret`
-  - [x] AppState default di `state.rs` dan `main.rs::serve` meneruskan `Some(McpServersRepo)`; konstruktor lama (`try_new`/`try_from_backend`) tetap jalan dengan `None` untuk test/fixture
-  - [x] Error store dipetakan ke pesan statis aman (`UpstreamError::Config("oauth client config store unavailable")`), detail internal tidak bocor
+  **Proof:** `cargo test -p fmcp-server --test mcp_servers_routes`
 
-  **Verification:**
-  - [x] Test lulus: `cargo test -p fmcp-store mcp_servers` + `cargo test -p fmcp-mcp --test auth`
-  - [x] `sh scripts/check-arch.sh` nol pelanggaran (fmcp-mcp tetap tidak impor fmcp-store)
-  - [x] `npm run check:task`
+  **Touches:** `crates/fmcp-server/src/lib.rs`, `crates/fmcp-server/src/handlers/mcp_servers.rs`,
+  `crates/fmcp-server/tests/mcp_servers_routes.rs`, `crates/fmcp-server/tests/oauth_routes.rs`
 
-  **Dependencies:** Task 2
+  **Depends on:** U1
 
-  **Files likely touched:** `crates/fmcp-store/src/mcp_servers.rs`, `crates/fmcp-mcp/src/auth.rs`, `crates/fmcp-mcp/src/fixture.rs`, `crates/fmcp-server/src/state.rs`, `crates/fmcp/src/main.rs`
+  **Scope:** M (4 files)
 
-  **Estimated scope:** M (5 files)
+- [x] U3: `prompt=select_account` on the authorize URL
 
-### Checkpoint: Core
+  **Does:** add the prompt parameter in `begin_code_flow` without touching state, PKCE, scopes or
+  redirect_uri.
 
-- [x] Semua test auth + store hijau; DCR terbukti end-to-end di mock (register → persist → authorize URL)
-- [x] Tidak ada `rmcp::` di luar fmcp-mcp; tidak ada secret di log/response
-- [ ] Review dengan human sebelum Phase 3
+  **Done when:** the authorize URL from `POST /:id/oauth/authorize` contains
+  `prompt=select_account` alongside the existing `code_challenge_method=S256`, `state`,
+  `redirect_uri`, and scopes (route test), and `begin_code_flow` unit test asserts it too.
 
-## Phase 3: Exposure — HTTP, validasi, katalog, UI
+  **Proof:** `cargo test -p fmcp-server --test oauth_routes` and `cargo test -p fmcp-mcp --test auth`
 
-- [x] Task 4: HTTP cutover — global callback route + paste-URL completion
+  **Touches:** `crates/fmcp-mcp/src/auth.rs`, `crates/fmcp-mcp/tests/auth.rs`,
+  `crates/fmcp-server/tests/oauth_routes.rs`
 
-  **Description:** Route per-server `GET /api/mcp-servers/{id}/oauth/callback` dihapus tanpa alias;
-  diganti `GET /api/oauth/callback` (cookie admin, lookup by state, 302 ke
-  `/workspace/servers?reauth=ok`) dan endpoint terautentikasi `POST /api/oauth/complete` untuk
-  paste-URL. Keduanya berbagi tail yang sama: complete → `apply_change(Change::Updated)` bila
-  enabled (gagal → `saved_not_applied`). Authorize endpoint tidak berubah bentuk wire, kecuali
-  penolakan record tanpa blok `oauth2` dicabut (record DCR-eligible harus bisa authorize).
+  **Depends on:** none (dikerjakan setelah U2 agar rebase mudah di `auth.rs`)
 
-  **Acceptance criteria:**
-  - [x] `GET /api/oauth/callback` tanpa cookie / admin salah / state salah → generic 403 identik; pending flow initiator asli tetap hidup setelah percobaan salah
-  - [x] Sukses callback maupun paste → token tersimpan, `apply_change(Updated)` terpanggil untuk server enabled, dan reconnect terjadi tanpa restart; gagal apply setelah token tersimpan → error `saved_not_applied`, bukan sukses
-  - [x] `POST /api/oauth/complete` dengan `error=access_denied` di URL → 400 memuat kode error saja, flow **tidak** terkonsumsi; string sampah/bukan URL → 400; code/state kosong → 400 `validation_error`
-  - [x] Wrong-admin paste → 400 pesan aman "Authorization expired or invalid. Start authorization again." tanpa membocorkan keberadaan flow admin lain; flow tetap bisa diselesaikan initiator sesudahnya
-  - [x] Route lama → 404; tidak ada referensi tersisa ke URI per-server di `crates/`, `ui/`, `SPEC.md` (grep bersih; satu-satunya sisa adalah URI negative-test `old_per_server_callback_route_is_gone` itu sendiri)
+  **Scope:** S (3 files)
 
-  **Verification:**
-  - [x] Test lulus: `cargo test -p fmcp-server --test oauth_routes --test admin_routes` (helper URI dimigrasi; test baru: paste sukses+apply, paste wrong-admin flow survives, paste provider-error, paste garbage 400, old route 404)
-  - [x] `npm run check:task`
+### Checkpoint 2
 
-  **Dependencies:** Task 1, Task 3
+- [x] `cargo test -p fmcp-server --test mcp_servers_routes --test oauth_routes` hijau
+- [x] `npm run check:task` hijau
 
-  **Files likely touched:** `crates/fmcp-server/src/lib.rs`, `crates/fmcp-server/src/handlers/mcp_servers/oauth.rs`, `crates/fmcp-server/src/handlers/mcp_servers.rs`, `crates/fmcp-server/tests/oauth_routes.rs`, `crates/fmcp-server/tests/admin_routes.rs`, `SPEC.md`
+## Phase 3: UI + proof
 
-  **Estimated scope:** M (5 files)
+- [x] U4: UI disconnect action + Authorize availability
 
-- [x] Task 5: Validasi `oauth2_code` dilonggarkan + sinyal eksplisit `clear_oauth2`
+  **Does:** add `useDisconnectServer`, the "Disconnect account" row action with a destructive
+  confirm dialog for oauth2_code / oauth2_client_credentials / api_key, and show Authorize for
+  every `oauth2_code` server.
 
-  **Description:** `validate_auth` arm `OAuth2Code` tidak lagi mewajibkan `client_id` (mcp_servers.rs:295):
-  blok `oauth2` opsional, `public_base_url` tetap wajib, URL token/authorize tetap divalidasi bila
-  ada. `ServerInput.clear_oauth2: Option<bool>` baru: pada update ia mengosongkan `auth_config.oauth2`
-  **sebelum** validasi; pada create ditolak eksplisit. Merge existing "absent `auth` = pertahankan"
-  tidak berubah — inilah kontrak yang membuat blank-field di form aman.
+  **Done when:**
+  - `server-disconnect` opens `server-disconnect-confirm`; confirming calls the endpoint,
+    invalidates `["mcp-servers"]`, closes the dialog; failure shows `servers-action-error`.
+  - Copy states the credential is removed locally and the provider session is not signed out.
+  - `server-authorize` is rendered for an `oauth2_code` server whose status is `connected`.
+  - `useDisconnectServer` unit test (fetch path + returned view) and a component test for the
+    dialog/action pass.
 
-  **Acceptance criteria:**
-  - [x] Create `oauth2_code` tanpa `client_id` (dan varian tanpa `auth` sama sekali) → 201 dan round-trip sebagai record DCR-eligible
-  - [x] Create `oauth2_code` tanpa `public_base_url` tetap 400 pada field `public_base_url`
-  - [x] PUT tanpa `auth` mempertahankan stored client persis; PUT `{clear_oauth2: true}` mengosongkan client (`oauth_client_id` summary null) tanpa menyentuh token row
-  - [x] Create dengan `{clear_oauth2: true}` → 400; arm `OAuth2ClientCredentials` tidak berubah (tetap wajib client_id+secret+token_url)
+  **Proof:** `cd ui && npm run typecheck && npm test && npm run test:components && npm run typecheck:test`
 
-  **Verification:**
-  - [x] Test lulus: `cargo test -p fmcp-server mcp_servers` (test inline handler: create-tanpa-client-id, tanpa-public-base-url tetap ditolak, blank-secret keeps stored, clear-true clears, create+clear ditolak)
-  - [x] `npm run check:task`
+  **Touches:** `ui/src/api/servers.ts`, `ui/src/api/servers.test.ts`,
+  `ui/src/pages/Servers.tsx`, `ui/src/components/server-command-status.test.tsx`
 
-  **Dependencies:** Task 1 (soft: aman setelah registry baru; keras sebelum Task 7)
+  **Depends on:** U2, U3
 
-  **Files likely touched:** `crates/fmcp-server/src/handlers/mcp_servers.rs`
+  **Scope:** M (4 files)
 
-  **Estimated scope:** S (1 file)
+- [x] U5: Changed-line coverage and full gate
 
-- [x] Task 6: UI authorize dialog + permukaan callback URL
+  **Does:** prove the finished change against the repo gates and the spec's coverage floor.
 
-  **Description:** `onAuthorize` tidak lagi menavigasi tab saat ini (`window.location.href`,
-  Servers.tsx:137). Ia memanggil authorize lalu membuka `DialogShell`: link "Open sign-in page"
-  (tab baru), URL callback global + copy, input paste-URL + submit ke `POST /api/oauth/complete`,
-  dan jalur actionable saat authorize gagal (pesan + callback URL + tombol ke settings). ServerForm
-  OAuth section mendapat hint client-id opsional, tampilan callback URL copyable, dan tombol
-  "Clear OAuth client" eksplisit (hanya edit mode, digate `oauth_client_id` dari `AuthSummary`
-  yang memang terekspos — servers.ts:42). Base URL memakai `resolveBaseUrl` existing atas
-  `public_base_url` dari `useMe()`. Testid existing dipertahankan; kontrol baru semua punya testid.
+  **Done when:** `cargo llvm-cov` intersect diff ≥ 80% for changed lines, and the full gate is
+  green with the output recorded.
 
-  **Acceptance criteria:**
-  - [x] Klik Authorize → dialog `servers-authorize-dialog` muncul; link `servers-authorize-open` menunjuk authorize_url di tab baru; submit paste sukses menutup dialog, meninvalidate `["mcp-servers"]`, dan menampilkan `servers-reauth-ok`; gagal paste menampilkan `role="alert"` inline dan dialog tetap terbuka
-  - [x] URL callback tampil di dialog (`servers-authorize-callback-url`) dan di form edit (`server-form-oauth-callback-url`) dengan tombol copy; nilai = `{base}/api/oauth/callback` dari `resolveBaseUrl(useMe())`
-  - [x] Authorize gagal (DCR ditolak provider) → pesan actionable + callback URL + tombol `servers-authorize-open-settings` yang membuka form edit server; bukan dead-end
-  - [x] `toServerInput`: flag clear hanya terkirim bila tombol Clear ditekan (`clear_oauth2: true`); flag false + secret kosong → body **tanpa** `auth` dan **tanpa** `clear_oauth2` (stored client aman)
-  - [x] Hint Client ID form: "Leave blank to auto-register when the provider supports it."; testid form existing (`server-form-oauth-client-id`, dst.) utuh
+  **Proof:** `npm run check:full` and
+  `cargo llvm-cov --workspace --lcov --output-path target/coverage.lcov`
 
-  **Verification:**
-  - [x] Test lulus: `cd ui && npm run typecheck && npm test && npm run test:components && npm run typecheck:test` (unit: `resolveBaseUrl`+`/api/oauth/callback`, `toServerInput` clear/omit; komponen bila harness memungkinkan)
+  **Touches:** none (verification only; fix-forward only for defects found)
 
-  **Dependencies:** Task 4, Task 5
+  **Depends on:** U4
 
-  **Files likely touched:** `ui/src/api/servers.ts`, `ui/src/api/servers.test.ts`, `ui/src/pages/Servers.tsx`, `ui/src/pages/views/ServerForm.tsx`, `ui/src/pages/views/AuthorizeDialog.tsx` (baru, bila ekstrak dialog)
+  **Scope:** XS (0 files)
 
-  **Estimated scope:** M (4–5 files)
+### Checkpoint 3 (complete)
 
-- [x] Task 7: Katalog Linear + Trello (6 → 8 entri)
-
-  **Description:** Dua entri statis `oauth2_code` ditambahkan ke `CATALOG`
-  (`crates/fmcp-store/src/catalog.rs`): `linear` → `https://mcp.linear.app/mcp`,
-  `trello` → `https://mcp.trello.com/v1`, keduanya template OAuth kosong (DCR saat authorize).
-  `verified_at` di-stamp dari probe nyata saat implementasi (metadata Linear + 401 di `/mcp`;
-  401 di `/v1` Trello = hidup — metadata 503 tidak memblokir inklusi). Seeder tidak diubah
-  perilakunya terhadap row existing.
-
-  **Acceptance criteria:**
-  - [x] `CATALOG.len() == 8`; kedua slug hadir dengan URL, auth_mode, dan doc_url persis spec
-  - [x] Hasil seeding: kedua record `enabled=false`, `auth_config.oauth2` kosong/`None` (DCR-eligible tanpa migrasi)
-  - [x] `verified_at` kedua entri = tanggal probe implementasi; tidak ada entri Figma
-
-  **Verification:**
-  - [x] Test lulus: `cargo test -p fmcp-store catalog` (count 6→8 di `seeding_is_idempotent`, `all_entries_have_verification_date`, oauth arm diperluas ke linear/trello; pin `boot_seeds_*` di `catalog_routes.rs` ikut 6→8)
-  - [x] Manual check: probe dicatat (Linear metadata 200 + `registration_endpoint`, `/mcp` 401; Trello metadata 503 `no_healthy_upstream`, `/v1` 401) sebelum stamp `2026-12-16T00:00:00Z`; `npm run check:task` hijau
-
-  **Dependencies:** Task 5
-
-  **Files likely touched:** `crates/fmcp-store/src/catalog.rs`
-
-  **Estimated scope:** S (1 file)
-
-### Checkpoint: Exposure
-
-- [x] Route lama 404, callback global + paste-complete hijau di oauth_routes; katalog 8 entri
-- [x] UI typecheck + test + komponen hijau; blank-secret terbukti tidak me-clear stored client
-- [ ] Review dengan human sebelum Phase 4
-
-## Phase 4: Proof
-
-- [x] Task 8: Full gate + live smoke
-
-  **Description:** Bukti akhir: gate penuh repo dan smoke live di atas jalur nyata (mock IdP
-  pattern / row katalog linear). Tidak ada test jaringan-live yang ditambahkan ke suite.
-
-  **Acceptance criteria:**
-  - [x] `npm run check:task` dan `npm run check:full` hijau (fmt, clippy `-D warnings`, semgrep, gitleaks, semua workspace test, `cargo deny`, osv-scan, `check-arch.sh`, release-workflows check); `cd ui && npm run build` sukses
-  - [x] Changed-line coverage ≥ 80% dari `cargo llvm-cov --workspace --lcov --output-path target/coverage.lcov` yang di-intersect dengan diff task
-  - [ ] Smoke manual: boot dengan `public_base_url`, authorize row katalog → dialog menunjukkan callback global; sign-in di tab baru → redirect `/workspace/servers?reauth=ok` dan server reconnect tanpa restart; ulangi sekali via paste-URL (salin URL address bar sebelum termuat) → berhasil; hasil dicatat di commit/PR description
-
-  **Verification:**
-  - [x] Perintah gate di atas dijalankan setelah edit terakhir; keluaran dicatat apa adanya
-  - [x] Manual check smoke dua jalur (callback tab + paste) teramati langsung
-
-  **Dependencies:** Task 4, Task 6, Task 7
-
-  **Files likely touched:** — (verifikasi saja; fix-forward hanya bila gate/smoke menemukan defect)
-
-  **Estimated scope:** XS (0 files)
-
-### Checkpoint: Complete
-
-- [ ] Semua acceptance T1–T7 terpenuhi; tidak ada unchecked task tersisa
-- [ ] Smoke dua jalur hijau; gate penuh hijau; coverage ≥ 80%
-- [ ] Review dengan human sebelum merge; tanpa push/merge tanpa izin eksplisit terpisah
+- [x] U0-U5 semua checked; gate penuh dan coverage hijau
+- [x] Review dengan human sebelum merge

@@ -1,35 +1,46 @@
-# Virtual keys
+# Feature: Virtual keys & grants
+
+Per-holder credentials (`fmk_…`, shown once) whose grants decide which
+servers/VMCPs and tools a key sees.
 
 ## Sub-features
-- Create (`POST /api/virtual-keys` {name, expires_at?}) → the only
-  response that ever carries the plaintext `fmk_…` token (`Cache-Control:
-  no-store`).
-- List (`GET /api/virtual-keys`), revoke in place (`DELETE …/:id`,
-  record kept for audit).
-- Grants editor (`GET/PUT …/:id/grants`): per-server / per-VMCP grants,
-  tool patterns, allow/deny.
-- Consumption: MCP clients call the mount with `fmk_…` (virtual key →
-  visible servers/tools).
+
+- Create a key (name, optional expiry); the token dialog is the only
+  place the token appears.
+- Grants editor per key: target kind (server / virtual MCP), target,
+  all / include / exclude tool modes.
+- Revoke (audit trail: revoked keys stay in the table, action hidden).
+- Status badge: active / expired / revoked.
 
 ## How to get to it (user POV)
-- Virtual Keys page (`VirtualKeys.tsx`): "Add" (`virtual-keys-add`) →
-  name + optional expiry (`virtual-key-create-name`) → token shown once.
+
+Side nav "Virtual Keys" (`/workspace/virtual-keys`). Row menu "…"
+(`virtual-key-actions-<id>`): Grants, Revoke.
 
 ## Driving it with the harness
-```bash
-source .verify/run/env
-curl -H 'Host: fmcp-verify.example.com' -b .verify/run/cookies.txt \
-  -H 'Content-Type: application/json' -d '{"name":"verify-key"}' \
-  "$BASE/api/virtual-keys"          # 201, {"token":"fmk_…", …}
-curl -H 'Host: fmcp-verify.example.com' -b .verify/run/cookies.txt \
-  "$BASE/api/virtual-keys"          # listed row "verify-key"
-```
 
-The smoke asserts token shape in the create response and the name in the
-list (evidence `vk-create.json`, `vk-list.json`).
+`bun .verify/drive/keys-and-mcp.mjs`:
+
+1. `virtual-keys-add` → name → `virtual-key-create-submit` → read the
+   token from `key-created-token` (asserts the `fmk_` prefix).
+2. Row menu → `virtual-key-grants` → pick the `Echo` server in
+   `grant-target` → `grants-save` → `virtual-key-grants-saved`.
+3. Over `/mcp` with that token: `tools/list` is exactly
+   `["__echo__echo"]`; a granted `tools/call` echoes; an ungranted name
+   is JSON-RPC `-32601`.
+4. Row menu → `virtual-key-revoke` → confirm → badge `Revoked`; the
+   token's `initialize` is then 401 `invalid_api_key`.
+
+The redirect-policy smoke also creates a key over the REST API
+(`POST /api/virtual-keys`, the endpoint the UI calls) and asserts it is
+listed (evidence `vk-create.json`, `vk-list.json`).
 
 ## Gotchas
-- The token is shown exactly once; the harness evidence file is the only
-  copy (gitignored, throwaway instance).
-- Grant editing is a separate modal (`virtual-key-grants-modal`) and not
-  yet driven by the smoke — extend the map before relying on it.
+
+- The grants dialog's save button sits under the fading overlay right
+  after opening; always go through `clickTestId` (hit-target wait).
+- Key names are unique per run (`drive-key-<timestamp>`) because
+  revoked keys stay listed.
+- The token is shown once: the drive captures it from the dialog
+  before closing it.
+- A key with no grants sees no tools: grant before listing.
