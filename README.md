@@ -30,11 +30,13 @@ All four benchmarks are measured-only (`CONSTRAINTS.md`): they run manually
 (locally or via `.github/workflows/bench.yml`, `workflow_dispatch`) and never
 gate a build, because criterion numbers are runner-noise-sensitive. Every
 table quotes measured values verbatim from its run — re-runs replace the
-rows, they do not get rounded toward expectations. The inbound/concurrency
-benches ride real loopback Streamable HTTP, so their raw numbers include a
-common-mode ~40 ms delayed-ACK stall (rmcp SSE transport); read the deltas
-and the flat-across-levels shapes, not the absolute loopback milliseconds,
-as the forwarding cost.
+rows, they do not get rounded toward expectations. Since 2026-12-21 every
+listener (production `main.rs`, fixtures, benches) sets `TCP_NODELAY`
+(`axum::serve` on a raw `TcpListener` never did — see `PERF.md`), so rows
+from that date measure the forwarding path directly. Rows recorded before
+then carry a common-mode ~40 ms Nagle/delayed-ACK stall (rmcp SSE
+transport): read those rows' deltas and flat-across-levels shapes, not
+their absolute loopback milliseconds, as the forwarding cost.
 
 ### `proxy_overhead` — layer-2 forwarding overhead (fmcp-mcp)
 
@@ -48,17 +50,21 @@ defaults per plan 03 (sample 100, warmup 1 s, measurement 10 s).
 |------|--------|------|--------------------------|----------------------------|
 | 2026-12-14 | `7760e99` | reused session, `call_tool` only | +0.14 ms | +0.23 ms |
 | 2026-12-14 | `7760e99` | fresh session + `call_tool` + close | −4.26 ms | −10.89 ms |
+| 2026-12-21 | `42366717` | reused session, `call_tool` only | +5.24 µs | +412 ns |
+| 2026-12-21 | `42366717` | fresh session + `call_tool` + close | +37.83 µs | +7.70 µs |
 
 Accepted: overhead mean < 2 ms (margin under the < 5 ms p99 spec target).
-Paired pass (n=100, reused pair, back-to-back): p50 −40.609 ms,
-p95 −39.804 ms, p99 −39.488 ms — passes the < 5 ms line, but the
-paired direct call shows the ~40 ms stall while layer-2 does not,
-so the paired deltas are dominated by loopback transport timing,
-not forwarding cost. Criterion raw means (direct_reused 41.775 ms,
-layer2_reused 41.918 ms, direct_fresh 13.546 ms, layer2_fresh
-9.285 ms) likewise include that loopback stall on the reused pair
-(rmcp SSE transport, present on both sides there). Quote these
-numbers, not expectations, on re-runs.
+2026-12-14 rows carry the listener Nagle stall described above; from
+2026-12-21 (TCP_NODELAY on every listener) the pairs measure the
+forwarding path itself: criterion means 2026-12-21 (direct_reused
+246.2 µs, layer2_reused 251.6 µs, direct_fresh 879.4 µs,
+layer2_fresh 917.3 µs). Paired pass (n=100, reused pair,
+back-to-back), four alternating rounds 2026-12-21: p50 −0.004…+0.002 ms,
+p95 0.031…0.140 ms, p99 0.107…2.200 ms — two orders of magnitude under
+the 5 ms line. Pre-2026-12-21 paired passes (p50 −40.609 ms, p95
+−39.804 ms, p99 −39.488 ms) show the same stall on both sides (the
+negative sign means layer-2 ran fractionally faster, not that the proxy
+was free); quote current numbers, not expectations, on re-runs.
 Reproduce: `mise exec -- cargo bench -p fmcp-mcp --bench proxy_overhead`.
 
 ### `visible_tools` — grant matcher, pure (fmcp-core)
@@ -110,6 +116,18 @@ auth overhead.
 | 2026-12-14 | `c54376a` | mode_a/medium/scope_resolution | 142.55 µs |
 | 2026-12-14 | `c54376a` | mode_b/medium/list_cache_hit | 42.516 ms |
 | 2026-12-14 | `c54376a` | mode_b/medium/call_allowed | 42.828 ms |
+| 2026-12-21 | `42366717` | mode_a/small/list_cache_hit | 319.3 µs |
+| 2026-12-21 | `42366717` | mode_a/small/list_cache_miss | 460.1 µs |
+| 2026-12-21 | `42366717` | mode_a/small/call_allowed | 636.5 µs |
+| 2026-12-21 | `42366717` | mode_a/small/call_unknown | 345.4 µs |
+| 2026-12-21 | `42366717` | mode_a/small/scope_resolution | 92.7 µs |
+| 2026-12-21 | `42366717` | mode_a/medium/list_cache_hit | 1.143 ms |
+| 2026-12-21 | `42366717` | mode_a/medium/list_cache_miss | 2.422 ms |
+| 2026-12-21 | `42366717` | mode_a/medium/call_allowed | 874.3 µs |
+| 2026-12-21 | `42366717` | mode_a/medium/call_denied | 560.8 µs |
+| 2026-12-21 | `42366717` | mode_a/medium/scope_resolution | 238.4 µs |
+| 2026-12-21 | `42366717` | mode_b/medium/list_cache_hit | 683.1 µs |
+| 2026-12-21 | `42366717` | mode_b/medium/call_allowed | 502.4 µs |
 
 Recorded-label correction (2026-12-14 ship review): the small pair's
 `mode_a/small/call_denied` row above measures the upstream-miss `-32601`
@@ -161,11 +179,19 @@ bound.
 | 2026-12-14 | `7c86371` | 10 | 2235 | 0 | 44.187/46.703/47.583 ms | 44.405/47.086/47.978 ms |
 | 2026-12-14 | `7c86371` | 50 | 11658 | 0 | 42.084/43.702/44.885 ms | 42.397/44.240/45.625 ms |
 | 2026-12-14 | `7c86371` | 100 | 22464 | 0 | 42.596/49.497/52.836 ms | 42.887/50.039/53.113 ms |
+| 2026-12-21 | `42366717` | 10 | 28690 | 0 | 3.134/5.490/7.357 ms | 3.022/5.647/7.813 ms |
+| 2026-12-21 | `42366717` | 50 | 24172 | 0 | 19.487/29.822/36.138 ms | 19.462/29.817/36.140 ms |
+| 2026-12-21 | `42366717` | 100 | 32930 | 0 | 29.209/34.065/39.184 ms | 29.319/34.147/39.439 ms |
 
-Verbatim run lines:
+Verbatim run lines (2026-12-14 rows predate TCP_NODELAY; 2026-12-21 rows
+measure the forwarding path — latencies now scale with load because the
+10-client level is throughput-bound, not stall-bound):
 `level=10 secs=10 ops=2235 errors=0 list_p50=44.187ms list_p95=46.703ms list_p99=47.583ms call_p50=44.405ms call_p95=47.086ms call_p99=47.978ms`;
 `level=50 secs=10 ops=11658 errors=0 list_p50=42.084ms list_p95=43.702ms list_p99=44.885ms call_p50=42.397ms call_p95=44.240ms call_p99=45.625ms`;
-`level=100 secs=10 ops=22464 errors=0 list_p50=42.596ms list_p95=49.497ms list_p99=52.836ms call_p50=42.887ms call_p95=50.039ms call_p99=53.113ms`.
+`level=100 secs=10 ops=22464 errors=0 list_p50=42.596ms list_p95=49.497ms list_p99=52.836ms call_p50=42.887ms call_p95=50.039ms call_p99=53.113ms`;
+`level=10 secs=10 ops=28690 errors=0 list_p50=3.134ms list_p95=5.490ms list_p99=7.357ms call_p50=3.022ms call_p95=5.647ms call_p99=7.813ms`;
+`level=50 secs=10 ops=24172 errors=0 list_p50=19.487ms list_p95=29.822ms list_p99=36.138ms call_p50=19.462ms call_p95=29.817ms call_p99=36.140ms`;
+`level=100 secs=10 ops=32930 errors=0 list_p50=29.209ms list_p95=34.065ms list_p99=39.184ms call_p50=29.319ms call_p95=34.147ms call_p99=39.439ms`.
 2026-12-14 ship-review re-run (`FMCP_BENCH_SECS=1`, proves the harness still
 runs after the view-pin and warm-up fixes; not comparable to the 10 s rows):
 `level=10 secs=1 ops=216 errors=0 list_p50=42.973ms list_p95=44.736ms
