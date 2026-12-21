@@ -12,3 +12,7 @@ secret.key
 data/
 
 *.profraw
+
+# Verification harness evidence (screenshots, run logs): kept on disk,
+# never committed.
+.verify/evidence/

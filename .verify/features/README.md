@@ -1,0 +1,27 @@
+# Feature map
+
+The maintained source of truth for what the harness verifies. One file
+per user-facing feature; each names its sub-features, how a user
+reaches it, how the harness drives it, and the gotchas that make the
+drive fragile or currently incomplete.
+
+A proof that drives one convenient entry point is incomplete when a
+feature lists other entry points: extend the drive rather than
+narrowing the map.
+
+## The map
+
+| Feature | Surface | Drive | File |
+|---|---|---|---|
+| Servers | UI + REST | `drive/servers.mjs` | [servers.md](servers.md) |
+| Virtual keys & grants | UI + REST | `drive/keys-and-mcp.mjs` | [virtual-keys.md](virtual-keys.md) |
+| MCP inbound endpoint | MCP protocol | `drive/api.sh` | [mcp-inbound.md](mcp-inbound.md) |
+| CLI and STDIO bridge | CLI + protocol | `drive/api.sh` | [cli-and-bridge.md](cli-and-bridge.md) |
+
+Not yet mapped (candidates, each needs its own drive first): Virtual
+MCP editor (UI), Logs page, catalog onboarding from the UI, OAuth
+authorize/disconnect for `oauth2_code` against a real provider.
+
+Adding a feature: create `<feature>.md` from the sections below, add a
+row here and in `.verify/README.md`'s Drive table, and make sure a drive
+actually exercises it.

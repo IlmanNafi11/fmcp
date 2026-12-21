@@ -9,6 +9,17 @@ Release channels and promotion (`dev` → `staging` → `main`) are described in
 tag (`vX.Y.Z`); unreleased work accumulates under **Unreleased**.
 
 ## [Unreleased]
+- **Disconnect account for upstream credentials**: a new row action on the
+  Servers page (and `POST /api/mcp-servers/{id}/disconnect`) removes the
+  stored OAuth token (`oauth2_code`, `oauth2_client_credentials`) or the
+  API key value, stops the upstream, and reconnects without it — the
+  server parks in `needs_reauth` (a disabled server stays disabled). The
+  server is not deleted and headers/OAuth client config are kept. A late
+  OAuth callback or in-flight token refresh can no longer resurrect the
+  removed credential. "Authorize" is now offered for every `oauth2_code`
+  server, and the authorize URL asks the IdP for its account picker
+  (`prompt=select_account`). The credential is removed locally only; the
+  account is not signed out at the provider.
 - **OAuth discovered endpoints are issuer-bound unless explicitly pinned**: token and authorization endpoints advertised by authorization-server metadata must share the issuer origin before credentials or users are sent there. Operators that intentionally use another endpoint origin must configure the corresponding endpoint pin; private-address and redirect protections remain in force.
 - **OAuth completion throttling is concurrency-bounded**: callback and paste requests reserve the same per-admin attempt budget atomically, preventing concurrent failures from exceeding the retained-attempt cap.
 - **DCR coordination locks are reclaimed after successful registration**: per-server locks no longer remain strongly retained for every server that ever used automatic registration.
