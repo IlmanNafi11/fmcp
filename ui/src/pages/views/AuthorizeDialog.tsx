@@ -8,6 +8,29 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 
 /**
+ * Whether the provider sign-in URL carries a loopback `redirect_uri`, i.e.
+ * the flow will end on a URL the browser can only open when FMCP runs on
+ * the same machine (RFC 8252 §7.3). Read from the URL itself: the server
+ * decides the redirect per provider, so the dialog must not assume.
+ */
+export function isLoopbackCallback(authorizeUrl: string | undefined): boolean {
+  if (!authorizeUrl) return false;
+  let redirect: string | null = null;
+  try {
+    redirect = new URL(authorizeUrl).searchParams.get("redirect_uri");
+  } catch {
+    return false;
+  }
+  if (!redirect) return false;
+  try {
+    const host = new URL(redirect).hostname;
+    return host === "127.0.0.1" || host === "::1" || host === "localhost";
+  } catch {
+    return false;
+  }
+}
+
+/**
  * OAuth2 authorization dialog (appears after `POST .../oauth/authorize`
  * succeeds, instead of navigating the current tab away): the sign-in
  * page opens in a new tab so this tab keeps the paste field, the
@@ -87,6 +110,19 @@ export function AuthorizeDialog({
               Sign in at the provider, then return here. If the redirect cannot reach this
               browser, paste the full redirect URL from the address bar below.
             </p>
+            {isLoopbackCallback(authorizeUrl) && (
+              // Providers such as Canva only authorize a loopback redirect
+              // for registered clients. On a hosted deployment the browser
+              // cannot connect back to 127.0.0.1, so the sign-in tab ends
+              // on a "can't be reached" page — expected, not a failure: the
+              // address bar still holds the code, and that is what gets
+              // pasted here.
+              <Alert data-testid="servers-authorize-loopback-hint">
+                This provider only accepts a loopback redirect. After signing in, the sign-in
+                tab may fail to load <code>127.0.0.1</code>; that is expected. Copy that
+                address from the tab and paste it below.
+              </Alert>
+            )}
             <div>
               <a
                 data-testid="servers-authorize-open"
@@ -115,7 +151,7 @@ export function AuthorizeDialog({
                     data-testid="servers-authorize-paste-url"
                     type="text"
                     inputMode="url"
-                    placeholder="https://…/api/oauth/callback?code=…&state=…"
+                    placeholder="…/api/oauth/callback?code=…&state=…"
                     value={pastedUrl}
                     onChange={(e) => setPastedUrl(e.target.value)}
                     required
