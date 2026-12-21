@@ -31,6 +31,10 @@ Side nav "Virtual Keys" (`/workspace/virtual-keys`). Row menu "…"
 4. Row menu → `virtual-key-revoke` → confirm → badge `Revoked`; the
    token's `initialize` is then 401 `invalid_api_key`.
 
+The redirect-policy smoke also creates a key over the REST API
+(`POST /api/virtual-keys`, the endpoint the UI calls) and asserts it is
+listed (evidence `vk-create.json`, `vk-list.json`).
+
 ## Gotchas
 
 - The grants dialog's save button sits under the fading overlay right

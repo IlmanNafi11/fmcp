@@ -108,6 +108,54 @@ const MAX_TOKEN_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_DISCOVERY_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_DISCOVERY_CANDIDATES: usize = 5;
 
+/// Loopback redirect candidate for providers that refuse every public
+/// callback host at authorize time. Canva is the concrete case: it
+/// advertises RFC 7591 registration and echoes the requested
+/// `redirect_uris`, then rejects any non-loopback redirect with HTTP 400
+/// `Invalid redirect URI.` (probed 2026-12-20; Notion and Linear accept a
+/// public callback from the same client shape). RFC 8252 §7.3 says a
+/// loopback redirect's port is not part of the registration check, so the
+/// port is left out: any port the browser lands on is accepted.
+///
+/// Completion still works when the browser is not on the FMCP host — the
+/// provider appends `code`/`state` to this URL, the address bar keeps it,
+/// and the authorize dialog's paste field completes the flow.
+const LOOPBACK_CALLBACK: &str = "http://127.0.0.1/api/oauth/callback";
+
+/// Upper bound on a redirect probe's response body. The probe only needs
+/// the status line; the body is drained (never inspected) so the
+/// connection can be reused.
+const MAX_PROBE_RESPONSE_BYTES: usize = 16 * 1024;
+
+/// RFC 8252 §7.3 loopback host forms a redirect may use.
+fn is_loopback_callback(uri: &str) -> bool {
+    url::Url::parse(uri)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .is_some_and(|host| {
+            let host = host.trim_start_matches('[').trim_end_matches(']');
+            host == "127.0.0.1" || host == "localhost" || host == "::1"
+        })
+}
+
+/// Outcome of one provider authorize probe (see
+/// [`OAuthFlow::probe_authorize_redirect`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedirectProbe {
+    /// The provider accepted this `redirect_uri` (2xx/3xx: consent page or
+    /// a redirect to the provider's own login).
+    Accepted,
+    /// The provider answered `400`: RFC 6749 §4.1.2.1 requires an invalid
+    /// redirect to be reported directly instead of by redirecting, and
+    /// 400 is that report (Canva: `Invalid redirect URI.`). Only this
+    /// status may be read as "this URI is refused" — 401/403 is far more
+    /// often bot protection or a login wall in front of a fine URI.
+    Rejected,
+    /// No verdict: transport failure, 5xx, 401/403, or a challenge. Never
+    /// read as acceptance or as a refusal.
+    Inconclusive,
+}
+
 /// Transport error for [`CappedHttpClient`]: wraps reqwest transport
 /// failures, and represents an over-cap body with a static message —
 /// provider body content never enters the error string.
@@ -215,6 +263,19 @@ pub trait ClientConfigBackend: Send + Sync {
     async fn save_oauth2(
         &self,
         server_id: &str,
+        oauth: &OAuth2Auth,
+    ) -> Result<OAuth2Auth, UpstreamError>;
+    /// Overwrite the stored client even when the record already holds a
+    /// manual one, but only while the stored `client_id` still equals
+    /// `expected`. `Err` means a concurrent edit changed the client
+    /// first; the caller keeps what it had. Used solely to replace a
+    /// registered client the provider refuses to authorize with (see
+    /// `authorize_target`), never on the normal DCR path — that one must
+    /// keep preserving manual clients.
+    async fn replace_oauth2(
+        &self,
+        server_id: &str,
+        expected_client_id: &str,
         oauth: &OAuth2Auth,
     ) -> Result<OAuth2Auth, UpstreamError>;
 }
@@ -735,18 +796,7 @@ impl OAuthFlow {
                     .into(),
             )
         })?;
-        let dcr_lock = {
-            let mut locks = self.dcr_locks.lock().await;
-            locks.retain(|_, lock| lock.strong_count() > 0);
-            match locks.get(&rec.id).and_then(Weak::upgrade) {
-                Some(lock) => lock,
-                None => {
-                    let lock = Arc::new(Mutex::new(()));
-                    locks.insert(rec.id.clone(), Arc::downgrade(&lock));
-                    lock
-                }
-            }
-        };
+        let dcr_lock = self.registration_lock(&rec.id).await;
         let _guard = dcr_lock.lock().await;
         // A concurrent begin may have registered + persisted while we
         // waited for the lock; reuse its client instead of registering
@@ -776,16 +826,36 @@ impl OAuthFlow {
             .await
             .map_err(|_| UpstreamError::Config(CLIENT_CONFIG_UNAVAILABLE.into()))?;
         drop(_guard);
-        if Arc::strong_count(&dcr_lock) == 1 {
-            let mut locks = self.dcr_locks.lock().await;
-            if locks
-                .get(&rec.id)
-                .is_some_and(|lock| lock.strong_count() == 1)
-            {
-                locks.remove(&rec.id);
+        self.release_registration_lock(&rec.id).await;
+        Ok(issued)
+    }
+
+    /// Per-server registration lock, so concurrent begins (and the
+    /// repair path) register exactly once. Weakly held: the map is
+    /// pruned of finished locks on every acquire and the last release.
+    async fn registration_lock(&self, server_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.dcr_locks.lock().await;
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        match locks.get(server_id).and_then(Weak::upgrade) {
+            Some(lock) => lock,
+            None => {
+                let lock = Arc::new(Mutex::new(()));
+                locks.insert(server_id.to_string(), Arc::downgrade(&lock));
+                lock
             }
         }
-        Ok(issued)
+    }
+
+    /// Drop a registration lock nobody else is waiting on, so the map
+    /// does not retain an entry per server that ever registered.
+    async fn release_registration_lock(&self, server_id: &str) {
+        let mut locks = self.dcr_locks.lock().await;
+        if locks
+            .get(server_id)
+            .is_some_and(|lock| lock.strong_count() == 1)
+        {
+            locks.remove(server_id);
+        }
     }
 
     /// Stored client for non-authorize paths (token refresh,
@@ -809,6 +879,16 @@ impl OAuthFlow {
     /// registration at a metadata host must never receive the POST).
     /// Provider error bodies are never surfaced — only the status is
     /// logged.
+    ///
+    /// The registration asks for BOTH the deployment callback and
+    /// [`LOOPBACK_CALLBACK`]: the redirect a provider permits is not
+    /// visible in its metadata, and some (Canva) accept a public URI at
+    /// registration then refuse it at authorize. Registering the
+    /// loopback form up front is what lets
+    /// [`Self::resolve_redirect_uri`] fall back to it without a second
+    /// registration. A provider that refuses the loopback URI (4xx)
+    /// gets one retry carrying the deployment callback alone, so
+    /// registration never regresses for providers that worked before.
     async fn dcr_register(
         &self,
         metadata: &AuthorizationMetadata,
@@ -843,32 +923,51 @@ impl OAuthFlow {
             return Err(refused());
         }
         let method = select_token_auth_method(metadata).ok_or_else(unsupported)?;
-        let payload = serde_json::json!({
-            "client_name": "FMCP",
-            "redirect_uris": [redirect_uri],
-            "grant_types": ["authorization_code", "refresh_token"],
-            "response_types": ["code"],
-            "token_endpoint_auth_method": method,
-        });
-        let resp = self
-            .http
-            .post(registration_url)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|_| refused())?;
-        let status = resp.status();
-        if !status.is_success() {
-            tracing::debug!(status = %status, "oauth: DCR refused");
-            return Err(refused());
+        // Ask for the deployment callback first (index 0 is the value
+        // providers echo back), then the loopback form when it differs.
+        let mut attempts = vec![vec![redirect_uri.to_string()]];
+        if !is_loopback_callback(redirect_uri) {
+            attempts[0].push(LOOPBACK_CALLBACK.to_string());
+            attempts.push(vec![redirect_uri.to_string()]);
         }
-        // Streaming bounded read (ship#2 B1): accumulate chunks and
-        // refuse the moment the running total crosses the cap, so a
-        // hostile/compromised upstream cannot force unbounded memory
-        // spend (including gzip expansion) before the refusal.
-        let bytes = read_body_capped(resp, MAX_DCR_RESPONSE_BYTES)
-            .await
-            .ok_or_else(refused)?;
+        let mut body_bytes = None;
+        for (attempt, redirect_uris) in attempts.iter().enumerate() {
+            let payload = serde_json::json!({
+                "client_name": "FMCP",
+                "redirect_uris": redirect_uris,
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": method,
+            });
+            let resp = self
+                .http
+                .post(registration_url)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|_| refused())?;
+            let status = resp.status();
+            if status.is_success() {
+                // Streaming bounded read (ship#2 B1): accumulate chunks
+                // and refuse the moment the running total crosses the
+                // cap, so a hostile/compromised upstream cannot force
+                // unbounded memory spend (including gzip expansion)
+                // before the refusal.
+                body_bytes = Some(
+                    read_body_capped(resp, MAX_DCR_RESPONSE_BYTES)
+                        .await
+                        .ok_or_else(refused)?,
+                );
+                break;
+            }
+            tracing::debug!(status = %status, attempt, "oauth: DCR refused");
+            // Only a 4xx refusal can mean "this provider dislikes the
+            // loopback URI"; a 5xx or transport error would just repeat.
+            if !status.is_client_error() || attempt + 1 == attempts.len() {
+                return Err(refused());
+            }
+        }
+        let bytes = body_bytes.ok_or_else(refused)?;
         let body: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| refused())?;
         let client_id = body
             .get("client_id")
@@ -1152,10 +1251,15 @@ impl OAuthFlow {
         let resolved = self
             .resolve_client_config(rec, &callback, &metadata)
             .await?;
+        // The provider, not the config, decides which redirect this
+        // client may authorize with; the exchange reuses this exact value.
+        let (resolved, redirect_uri) = self
+            .authorize_target(rec, &metadata, resolved, &callback)
+            .await?;
         let client = build_code_client(
             &metadata.authorization_endpoint,
             &metadata.token_endpoint,
-            &callback,
+            &redirect_uri,
             &resolved,
         )?;
         let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
@@ -1183,7 +1287,7 @@ impl OAuthFlow {
                 pkce_verifier,
                 oauth: resolved,
                 token_endpoint: metadata.token_endpoint.clone(),
-                redirect_uri: callback,
+                redirect_uri,
                 csrf,
                 admin_id: admin_id.to_string(),
             })
@@ -1192,6 +1296,178 @@ impl OAuthFlow {
             authorize_url: url,
             admin_id: admin_id.to_string(),
         })
+    }
+
+    /// Choose the client and `redirect_uri` this flow will authorize with.
+    ///
+    /// Providers do not advertise redirect-URI policy, and one (Canva)
+    /// accepts any URI at RFC 7591 registration yet refuses every
+    /// non-loopback one at authorize with HTTP 400 `Invalid redirect
+    /// URI.` — the browser, not FMCP, sees that refusal, so the server
+    /// has to know before it hands the admin a sign-in link. The only
+    /// faithful question is the provider's own authorize endpoint, asked
+    /// with the exact parameter set and a throwaway `state`/PKCE pair:
+    /// 2xx/3xx accepts the URI, 400 refuses it, anything else decides
+    /// nothing.
+    ///
+    /// The deployment callback is tried first and wins on acceptance, so
+    /// the flow is unchanged for every provider that accepts it. The
+    /// loopback candidate (registered alongside it at DCR time) is used
+    /// only when it alone is accepted. When the provider refuses both,
+    /// the deployment callback is returned unchanged, so the admin sees
+    /// the provider's own refusal instead of a redirect the provider
+    /// never approved.
+    async fn authorize_target(
+        &self,
+        rec: &McpServerRecord,
+        metadata: &AuthorizationMetadata,
+        resolved: OAuth2Auth,
+        callback: &str,
+    ) -> Result<(OAuth2Auth, String), UpstreamError> {
+        if is_loopback_callback(callback) {
+            return Ok((resolved, callback.to_string()));
+        }
+        let endpoint = &metadata.authorization_endpoint;
+        let public = self
+            .probe_authorize_redirect(endpoint, &resolved, callback)
+            .await;
+        if public == RedirectProbe::Accepted {
+            return Ok((resolved, callback.to_string()));
+        }
+        if self
+            .probe_authorize_redirect(endpoint, &resolved, LOOPBACK_CALLBACK)
+            .await
+            == RedirectProbe::Accepted
+        {
+            tracing::info!(
+                provider = %endpoint,
+                "oauth: provider refuses the deployment callback; using the loopback redirect (the admin pastes the returned URL)"
+            );
+            return Ok((resolved, LOOPBACK_CALLBACK.to_string()));
+        }
+        // Refused on both. A client registered before the loopback
+        // candidate existed (every pre-existing deployment) is in exactly
+        // this state: Canva answers 400 for the deployment callback and
+        // 500 for the unregistered loopback one. Repair means registering
+        // again, which is only safe for a public client: a confidential
+        // client came from a provider portal and a fresh DCR would drop
+        // the secret the admin entered.
+        if public != RedirectProbe::Rejected || resolved.client_secret.is_some() {
+            return Ok((resolved, callback.to_string()));
+        }
+        let Some(replacement) = self
+            .register_replacement(rec, metadata, callback, &resolved.client_id)
+            .await?
+        else {
+            return Ok((resolved, callback.to_string()));
+        };
+        // Confirm the fresh registration is actually usable before
+        // adopting it.
+        if self
+            .probe_authorize_redirect(endpoint, &replacement, LOOPBACK_CALLBACK)
+            .await
+            == RedirectProbe::Accepted
+        {
+            return Ok((replacement, LOOPBACK_CALLBACK.to_string()));
+        }
+        Ok((resolved, callback.to_string()))
+    }
+
+    /// Register a fresh client to replace one the provider refuses to
+    /// authorize (see [`Self::authorize_target`]), then persist it over
+    /// the stored one. `None` means "keep the current client": the
+    /// provider offers no registration, the registration failed, or a
+    /// concurrent edit already replaced the client `expected_client_id`
+    /// names (the caller then behaves exactly as before this repair).
+    async fn register_replacement(
+        &self,
+        rec: &McpServerRecord,
+        metadata: &AuthorizationMetadata,
+        callback: &str,
+        expected_client_id: &str,
+    ) -> Result<Option<OAuth2Auth>, UpstreamError> {
+        let Some(backend) = self.client_configs.as_ref() else {
+            return Ok(None);
+        };
+        let lock = self.registration_lock(&rec.id).await;
+        let _guard = lock.lock().await;
+        let scopes = rec
+            .auth_config
+            .oauth2
+            .as_ref()
+            .map(|o| o.scopes.clone())
+            .unwrap_or_default();
+        let Ok(mut issued) = self.dcr_register(metadata, callback, scopes).await else {
+            return Ok(None);
+        };
+        // Carry operator pins into the fresh value so persistence cannot
+        // drop them (same rule as the DCR path in `resolve_client_config`).
+        if let Some(existing) = rec.auth_config.oauth2.as_ref() {
+            if issued.authorize_url.is_none() {
+                issued.authorize_url.clone_from(&existing.authorize_url);
+            }
+            if issued.token_url.is_none() {
+                issued.token_url.clone_from(&existing.token_url);
+            }
+        }
+        let Ok(replaced) = backend
+            .replace_oauth2(&rec.id, expected_client_id, &issued)
+            .await
+        else {
+            return Ok(None);
+        };
+        drop(_guard);
+        self.release_registration_lock(&rec.id).await;
+        tracing::info!(
+            server = %rec.id,
+            provider = %metadata.authorization_endpoint,
+            "oauth: replaced a client the provider refuses to authorize with a fresh registration"
+        );
+        Ok(Some(replaced))
+    }
+
+    /// One authorize probe (see [`Self::authorize_target`]). Rides the
+    /// guarded client, so the endpoint is subject to the same SSRF policy
+    /// as the URL it is compared with. Never creates a grant: the `state`
+    /// and PKCE challenge are discarded and no code is issued.
+    async fn probe_authorize_redirect(
+        &self,
+        authorization_endpoint: &str,
+        oauth: &OAuth2Auth,
+        redirect_uri: &str,
+    ) -> RedirectProbe {
+        let Ok(mut probe) = url::Url::parse(authorization_endpoint) else {
+            return RedirectProbe::Inconclusive;
+        };
+        let (challenge, _verifier) = PkceCodeChallenge::new_random_sha256();
+        let scope = oauth.scopes.join(" ");
+        {
+            let mut query = probe.query_pairs_mut();
+            query
+                .append_pair("response_type", "code")
+                .append_pair("client_id", &oauth.client_id)
+                .append_pair("redirect_uri", redirect_uri)
+                .append_pair("state", CsrfToken::new_random().secret())
+                .append_pair("code_challenge", challenge.as_str())
+                .append_pair("code_challenge_method", "S256");
+            if !scope.is_empty() {
+                query.append_pair("scope", &scope);
+            }
+        }
+        let Ok(resp) = self.http.get(probe).send().await else {
+            return RedirectProbe::Inconclusive;
+        };
+        let status = resp.status();
+        // Drain so the pooled connection is reusable; the body is never
+        // read for content (it can be a provider login page).
+        let _ = read_body_capped(resp, MAX_PROBE_RESPONSE_BYTES).await;
+        if status.is_success() || status.is_redirection() {
+            RedirectProbe::Accepted
+        } else if status == reqwest::StatusCode::BAD_REQUEST {
+            RedirectProbe::Rejected
+        } else {
+            RedirectProbe::Inconclusive
+        }
     }
 
     /// Complete the code flow identified by its returned `state`: verify

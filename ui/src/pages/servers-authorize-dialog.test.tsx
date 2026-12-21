@@ -340,3 +340,53 @@ describe("AuthorizeDialog", () => {
     expect(byTestId("servers-authorize-callback-url")).toBeNull();
   });
 });
+
+// Canva's shape: the server authorizes with a loopback redirect, so on a
+// hosted deployment the sign-in tab lands on a URL the browser cannot
+// open. The dialog must say that is expected, and only when the flow
+// really carries a loopback redirect.
+describe("AuthorizeDialog loopback redirect", () => {
+  const loopbackAuthorizeUrl =
+    "https://provider.example.com/authorize?client_id=fmcp-client" +
+    "&redirect_uri=http%3A%2F%2F127.0.0.1%2Fapi%2Foauth%2Fcallback&state=s1";
+
+  test("shows the paste-it-anyway hint for a loopback redirect", async () => {
+    const { AuthorizeDialog } = await import("./views/AuthorizeDialog.tsx");
+    await render(
+      mounted,
+      <QueryClientProvider client={qc()}>
+        <AuthorizeDialog
+          serverName="Canva"
+          authorizeUrl={loopbackAuthorizeUrl}
+          callbackUrl="https://pub.example.com/api/oauth/callback"
+          onClose={() => {}}
+          onComplete={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+    await settle(60);
+    const hint = byTestId("servers-authorize-loopback-hint");
+    expect(hint).not.toBeNull();
+    expect(hint?.textContent).toContain("127.0.0.1");
+    // The hint replaces nothing: paste still works.
+    expect(byTestId("servers-authorize-paste-url")).not.toBeNull();
+  });
+
+  test("stays hidden for a deployment callback", async () => {
+    const { AuthorizeDialog } = await import("./views/AuthorizeDialog.tsx");
+    await render(
+      mounted,
+      <QueryClientProvider client={qc()}>
+        <AuthorizeDialog
+          serverName="Linear"
+          authorizeUrl="https://provider.example.com/authorize?client_id=fmcp-client&redirect_uri=https%3A%2F%2Fpub.example.com%2Fapi%2Foauth%2Fcallback&state=s1"
+          callbackUrl="https://pub.example.com/api/oauth/callback"
+          onClose={() => {}}
+          onComplete={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+    await settle(60);
+    expect(byTestId("servers-authorize-loopback-hint")).toBeNull();
+  });
+});

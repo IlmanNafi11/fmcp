@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # One entry point: every check this repository trusts, in order, stopping
 # at the first failure. Same on a laptop and in CI; no arguments change
-# what it checks. The harness behind the smoke stage lives in .verify/.
+# what it checks. The harness behind the two smoke stages lives in .verify/.
 #
 #   bash scripts/verify.sh
 #
-# Stages: bar-guard -> typecheck -> lint -> test -> smoke.
+# Stages: bar-guard -> typecheck -> lint -> test -> smoke (feature map)
+#         -> smoke (OAuth redirect policy).
 # Environment knobs (bar): SKIP_SEMGREP=1 / SKIP_GITLEAKS=1 for a machine
 # without those scanners; they are reported, never silently skipped.
 set -euo pipefail
@@ -63,16 +64,24 @@ stage test
 mise exec -- cargo test --workspace
 (cd ui && npm test && npm run test:components)
 
-stage smoke
-# The harness drives the real binary through the real UI and API; see
+stage smoke-feature-map
+# Both smokes drive the real binary through the real UI and API; see
 # .verify/README.md for launch/doctor/drive/evidence/cleanup.
 # The UI is rebuilt unconditionally: embed-ui bakes ui/dist into the
 # binary, and a stale dist would drive old UI code against new tests.
 (cd ui && npm run build)
 mise exec -- cargo build -p fmcp --features embed-ui
-# The drives need the echo upstream fixture binary as well.
+# The feature-map drives need the echo upstream fixture binary as well.
 mise exec -- cargo build -p fmcp-mcp --features test-fixtures --bin fmcp-test-echo-mcp
+# Ephemeral port; drives servers, virtual keys, MCP inbound, CLI and the
+# STDIO bridge per .verify/features/.
 bash .verify/lib/smoke.sh
+
+stage smoke-oauth-redirect
+# Fixed ports 18790/18791 (refuses to double-drive); drives the OAuth
+# authorize flow against a Canva-shaped mock provider per
+# .verify/features/oauth-authorization.md.
+bash .verify/helpers/smoke.sh
 
 STAGE=""
 echo ""

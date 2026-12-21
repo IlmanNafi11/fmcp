@@ -18,6 +18,14 @@ narrowing the map.
 | MCP inbound endpoint | MCP protocol | `drive/api.sh` | [mcp-inbound.md](mcp-inbound.md) |
 | CLI and STDIO bridge | CLI + protocol | `drive/api.sh` | [cli-and-bridge.md](cli-and-bridge.md) |
 
+Driven by the redirect-policy smoke (`.verify/helpers/smoke.sh`, see
+[../README.md](../README.md)) rather than a drive here:
+
+- [admin-auth.md](admin-auth.md) — admin login/session
+- [server-catalog.md](server-catalog.md) — catalog-seeded server registration
+- [oauth-authorization.md](oauth-authorization.md) — OAuth2 code flow with redirect-policy fallback
+- [admin-ui.md](admin-ui.md) — the embedded React admin UI (SPA)
+
 Not yet mapped (candidates, each needs its own drive first): Virtual
 MCP editor (UI), Logs page, catalog onboarding from the UI, OAuth
 authorize/disconnect for `oauth2_code` against a real provider.

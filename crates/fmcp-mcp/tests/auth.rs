@@ -157,6 +157,22 @@ struct MockState {
     /// PRM `authorization_servers` list override (empty-string and
     /// junk candidates exercise the skip branches).
     prm_candidates: Option<Vec<String>>,
+    /// Model Canva's redirect policy: `/authorize` accepts only a
+    /// loopback `redirect_uri` that is registered for that client — a
+    /// non-loopback URI answers 400 `Invalid redirect URI.`, an
+    /// unregistered loopback URI answers 500. Registration always
+    /// echoes what it was asked for (as the real provider does), so the
+    /// mode reproduces "registered and still refused".
+    strict_loopback_redirects: bool,
+    /// `client_id` → registered `redirect_uris`, filled by `/register`
+    /// under `strict_loopback_redirects`.
+    registered_redirects: Arc<std::sync::Mutex<BTreeMap<String, Vec<String>>>>,
+    /// Clients registered before the flow under test (a stored client
+    /// from an earlier release).
+    seed_registered: Vec<(String, Vec<String>)>,
+    /// Force this status on `/authorize` regardless of the redirect
+    /// (403 = bot challenge: a probe that must stay inconclusive).
+    authorize_status: Option<u16>,
 }
 
 #[derive(Deserialize)]
@@ -274,16 +290,50 @@ async fn prm_doc(state: State<MockState>) -> axum::response::Response {
     .into_response()
 }
 
+/// Loopback `redirect_uri` forms RFC 8252 §7.3 treats as port-agnostic.
+fn is_loopback(uri: &str) -> bool {
+    url::Url::parse(uri)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .is_some_and(|h| h == "127.0.0.1" || h == "localhost" || h == "::1")
+}
+
 async fn authorize(
     State(st): State<MockState>,
     Query(q): Query<BTreeMap<String, String>>,
-) -> axum::response::Redirect {
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    if let Some(status) = st.authorize_status {
+        return axum::http::StatusCode::from_u16(status)
+            .unwrap_or(axum::http::StatusCode::FORBIDDEN)
+            .into_response();
+    }
     let redirect = q
         .get("redirect_uri")
         .cloned()
         .unwrap_or_else(|| format!("{}/cb", st.base.get().unwrap()));
+    if st.strict_loopback_redirects {
+        if !is_loopback(&redirect) {
+            return (axum::http::StatusCode::BAD_REQUEST, "Invalid redirect URI.").into_response();
+        }
+        let client_id = q.get("client_id").cloned().unwrap_or_default();
+        let registered = st
+            .registered_redirects
+            .lock()
+            .unwrap()
+            .get(&client_id)
+            .cloned()
+            .unwrap_or_default();
+        let known = registered
+            .iter()
+            .any(|u| u == &redirect || (is_loopback(u) && is_loopback(&redirect)));
+        if !known {
+            return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    }
     let state_param = q.get("state").cloned().unwrap_or_default();
     axum::response::Redirect::temporary(&format!("{redirect}?code=mock-code&state={state_param}"))
+        .into_response()
 }
 
 async fn register(
@@ -316,14 +366,30 @@ async fn register(
         )
             .into_response();
     }
+    let client_id = if let Some(v) = &st.register_client_id_value {
+        v.clone()
+    } else if st.register_long_client_id {
+        "y".repeat(5_000)
+    } else {
+        "fmcp-client".to_string()
+    };
+    if st.strict_loopback_redirects {
+        let requested: Vec<String> = body
+            .get("redirect_uris")
+            .and_then(|v| v.as_array())
+            .map(|list| {
+                list.iter()
+                    .filter_map(|u| u.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        st.registered_redirects
+            .lock()
+            .unwrap()
+            .insert(client_id.clone(), requested);
+    }
     Json(serde_json::json!({
-        "client_id": if let Some(v) = &st.register_client_id_value {
-            v.clone()
-        } else if st.register_long_client_id {
-            "y".repeat(5_000)
-        } else {
-            "fmcp-client".to_string()
-        },
+        "client_id": client_id,
         "client_secret": match &st.register_client_secret {
             Some(secret) => secret.clone(),
             None => opt_secret(),
@@ -660,6 +726,12 @@ fn record(url: &str, mode: AuthMode) -> McpServerRecord {
 async fn spawn_mock_oauth_dcr(st: MockState) -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let register_count = st.register_count.clone();
     let trap_count = st.trap_count.clone();
+    for (client_id, uris) in &st.seed_registered {
+        st.registered_redirects
+            .lock()
+            .unwrap()
+            .insert(client_id.clone(), uris.clone());
+    }
     let app = Router::new()
         .route("/.well-known/oauth-authorization-server", get(well_known))
         .route("/.well-known/oauth-protected-resource", get(prm_doc))
@@ -731,6 +803,22 @@ impl ClientConfigBackend for FakeClientConfigs {
             .unwrap()
             .insert(server_id.to_string(), stored.clone());
         Ok(stored)
+    }
+
+    async fn replace_oauth2(
+        &self,
+        server_id: &str,
+        expected_client_id: &str,
+        oauth: &OAuth2Auth,
+    ) -> Result<OAuth2Auth, fmcp_mcp::error::UpstreamError> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.get(server_id).map(|o| o.client_id.as_str()) != Some(expected_client_id) {
+            return Err(fmcp_mcp::error::UpstreamError::Config(
+                "fake: stored client changed".into(),
+            ));
+        }
+        inner.insert(server_id.to_string(), oauth.clone());
+        Ok(oauth.clone())
     }
 }
 
@@ -2883,4 +2971,264 @@ async fn cancel_pending_keeps_stored_credentials() {
     assert!(!flow.has_pending("srv-oauth").await);
     // Credentials survive a pure cancel.
     assert!(repo.load("srv-oauth").await.unwrap().is_some());
+}
+
+// ---- Redirect policy: providers that refuse the deployment callback ----
+//
+// Canva accepts any `redirect_uris` at RFC 7591 registration, echoes them
+// back, then refuses every non-loopback redirect at authorize with HTTP
+// 400 `Invalid redirect URI.` (probed 2026-12-20). The browser sees that
+// refusal, not FMCP, so `begin` has to pick a redirect the provider will
+// actually accept. The mock below reproduces the real policy exactly:
+// loopback-only, and only when the URI was registered for that client.
+
+/// Non-loopback deployment origin: the case that must pick a redirect.
+const PUBLIC_HTTPS_BASE: &str = "https://fmcp.example.com";
+
+fn flow_with_base(
+    repo: OAuthCredentialRepo,
+    clients: Arc<dyn ClientConfigBackend>,
+    base: &str,
+) -> OAuthFlow {
+    OAuthFlow::try_with_allowlist(
+        Arc::new(repo),
+        Some(clients),
+        PendingAuthRegistry::new(),
+        Some(base.into()),
+        Vec::new(),
+    )
+    .unwrap()
+}
+
+fn decode_redirect(url: &str) -> String {
+    percent_decode_str(&redirect_uri_of(url))
+}
+
+/// The deployed callback is accepted: the loopback fallback must stay out
+/// of the flow entirely.
+#[tokio::test]
+async fn begin_keeps_deployment_callback_when_provider_accepts_it() {
+    let st = MockState {
+        strict_loopback_redirects: true,
+        authorize_status: None,
+        ..MockState::default()
+    };
+    let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, repo, _flow) = setup(Some(PUBLIC_HTTPS_BASE.into())).await;
+    // A provider that accepts both: turn the loopback-only rule off for
+    // this client by pre-registering the deployment callback.
+    let configs = FakeClientConfigs::default();
+    configs.inner.lock().unwrap().insert(
+        "srv-oauth".to_string(),
+        OAuth2Auth {
+            client_id: "manual-public".into(),
+            client_secret: None,
+            scopes: vec![],
+            authorize_url: None,
+            token_url: None,
+        },
+    );
+    let flow = flow_with_base(repo, Arc::new(configs.clone()), "http://127.0.0.1:19090");
+    let pending = flow
+        .begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
+        .await
+        .unwrap();
+    assert_eq!(
+        decode_redirect(&pending.authorize_url),
+        "http://127.0.0.1:19090/api/oauth/callback",
+        "a loopback deployment callback must never be probed or replaced"
+    );
+}
+
+/// Canva's shape: registration succeeds and echoes the public URI, the
+/// authorize endpoint refuses it. The flow must authorize with the
+/// loopback callback the DCR call also registered.
+#[tokio::test]
+async fn begin_switches_to_loopback_when_provider_refuses_deployment_callback() {
+    let st = MockState {
+        strict_loopback_redirects: true,
+        ..MockState::default()
+    };
+    let (base, register_count, _trap) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, repo, _flow) = setup(Some(PUBLIC_HTTPS_BASE.into())).await;
+    let configs = FakeClientConfigs::default();
+    let flow = flow_with_base(repo, Arc::new(configs.clone()), PUBLIC_HTTPS_BASE);
+    let pending = flow
+        .begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
+        .await
+        .unwrap();
+    assert_eq!(
+        decode_redirect(&pending.authorize_url),
+        "http://127.0.0.1/api/oauth/callback",
+        "authorize must carry the loopback redirect the provider accepts"
+    );
+    assert_eq!(
+        register_count.load(Ordering::SeqCst),
+        1,
+        "the loopback form is registered with the deployment callback, so one registration suffices"
+    );
+}
+
+/// The regression this fixes: an install whose stored client was
+/// registered by an earlier release with the deployment callback alone
+/// (Canva: public → 400, loopback → 500). Authorization must repair it by
+/// registering again, not leave the admin with a dead sign-in page.
+#[tokio::test]
+async fn begin_repairs_a_stored_client_the_provider_refuses_to_authorize() {
+    let st = MockState {
+        strict_loopback_redirects: true,
+        seed_registered: vec![(
+            "legacy-client".to_string(),
+            vec![format!("{PUBLIC_HTTPS_BASE}/api/oauth/callback")],
+        )],
+        ..MockState::default()
+    };
+    let (base, register_count, _trap) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, repo, _flow) = setup(Some(PUBLIC_HTTPS_BASE.into())).await;
+    let configs = FakeClientConfigs::default();
+    configs.inner.lock().unwrap().insert(
+        "srv-oauth".to_string(),
+        OAuth2Auth {
+            client_id: "legacy-client".into(),
+            client_secret: None,
+            scopes: vec![],
+            authorize_url: None,
+            token_url: None,
+        },
+    );
+    let flow = flow_with_base(repo, Arc::new(configs.clone()), PUBLIC_HTTPS_BASE);
+    let pending = flow
+        .begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
+        .await
+        .unwrap();
+    assert_eq!(
+        decode_redirect(&pending.authorize_url),
+        "http://127.0.0.1/api/oauth/callback"
+    );
+    assert_eq!(
+        register_count.load(Ordering::SeqCst),
+        1,
+        "repair registers exactly one replacement client"
+    );
+    let stored = configs.stored("srv-oauth").expect("replacement persisted");
+    assert_ne!(
+        stored.client_id, "legacy-client",
+        "the unusable client must be replaced, not kept"
+    );
+    assert!(
+        pending.authorize_url.contains("client_id=fmcp-client"),
+        "the authorize URL must use the replacement client: {}",
+        pending.authorize_url
+    );
+}
+
+/// A confidential client came from a provider portal: registering a new
+/// one would silently drop the admin's secret, so a refused client is
+/// left alone (the admin sees the provider's own refusal, as before).
+#[tokio::test]
+async fn begin_never_replaces_a_confidential_client() {
+    let st = MockState {
+        strict_loopback_redirects: true,
+        seed_registered: vec![(
+            "portal-client".to_string(),
+            vec![format!("{PUBLIC_HTTPS_BASE}/api/oauth/callback")],
+        )],
+        ..MockState::default()
+    };
+    let (base, register_count, _trap) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, repo, _flow) = setup(Some(PUBLIC_HTTPS_BASE.into())).await;
+    let configs = FakeClientConfigs::default();
+    configs.inner.lock().unwrap().insert(
+        "srv-oauth".to_string(),
+        OAuth2Auth {
+            client_id: "portal-client".into(),
+            client_secret: Some("portal-secret".into()),
+            scopes: vec![],
+            authorize_url: None,
+            token_url: None,
+        },
+    );
+    let flow = flow_with_base(repo, Arc::new(configs.clone()), PUBLIC_HTTPS_BASE);
+    let pending = flow
+        .begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
+        .await
+        .unwrap();
+    assert_eq!(
+        register_count.load(Ordering::SeqCst),
+        0,
+        "a confidential client must never be replaced by a fresh registration"
+    );
+    assert_eq!(
+        decode_redirect(&pending.authorize_url),
+        format!("{PUBLIC_HTTPS_BASE}/api/oauth/callback"),
+        "the admin's own client keeps its redirect"
+    );
+    assert_eq!(
+        configs
+            .stored("srv-oauth")
+            .unwrap()
+            .client_secret
+            .as_deref(),
+        Some("portal-secret"),
+        "the stored secret must survive"
+    );
+}
+
+/// A bot challenge (403) in front of a perfectly good redirect says
+/// nothing about it: it must not be read as a refusal, or a healthy
+/// provider would get a client replaced on every authorize.
+#[tokio::test]
+async fn begin_treats_a_challenge_as_no_verdict() {
+    let st = MockState {
+        strict_loopback_redirects: true,
+        authorize_status: Some(403),
+        ..MockState::default()
+    };
+    let (base, register_count, _trap) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, repo, _flow) = setup(Some(PUBLIC_HTTPS_BASE.into())).await;
+    let configs = FakeClientConfigs::default();
+    let flow = flow_with_base(repo, Arc::new(configs.clone()), PUBLIC_HTTPS_BASE);
+    let pending = flow
+        .begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
+        .await
+        .unwrap();
+    assert_eq!(
+        decode_redirect(&pending.authorize_url),
+        format!("{PUBLIC_HTTPS_BASE}/api/oauth/callback"),
+        "an inconclusive probe must leave the deployment callback in place"
+    );
+    assert_eq!(
+        register_count.load(Ordering::SeqCst),
+        1,
+        "only the initial registration may run; a challenge is not a refusal"
+    );
+}
+
+/// The loopback redirect must not outlive the flow: the code exchange
+/// presents the exact `redirect_uri` that was authorized.
+#[tokio::test]
+async fn loopback_flow_completes_with_the_same_redirect() {
+    let st = MockState {
+        strict_loopback_redirects: true,
+        ..MockState::default()
+    };
+    let (base, _rc, _trap) = spawn_mock_oauth_dcr(st).await;
+    let (_dir, repo, _flow) = setup(Some(PUBLIC_HTTPS_BASE.into())).await;
+    let configs = FakeClientConfigs::default();
+    let flow = flow_with_base(repo, Arc::new(configs.clone()), PUBLIC_HTTPS_BASE);
+    let pending = flow
+        .begin_code_flow(&dcr_record(&base), "admin-1", "srv-oauth")
+        .await
+        .unwrap();
+    assert_eq!(
+        decode_redirect(&pending.authorize_url),
+        "http://127.0.0.1/api/oauth/callback",
+        "the flow must authorize with the loopback redirect"
+    );
+    let state = state_of(&pending.authorize_url);
+    let server_id = flow
+        .complete_code_flow_by_state("admin-1", "mock-code", &state)
+        .await
+        .expect("loopback flow completes through the paste path");
+    assert_eq!(server_id, "srv-oauth");
 }

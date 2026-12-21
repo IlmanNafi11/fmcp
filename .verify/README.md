@@ -2,11 +2,13 @@
 
 Scripted proof that FMCP works as a user experiences it: one real
 `fmcp serve` process, driven through its HTTP API, its MCP endpoint,
-its CLI and its embedded admin UI, with evidence captured on disk.
+its CLI, its embedded admin UI, and (against a Canva-shaped mock OAuth
+provider) its OAuth authorize flow, with evidence captured on disk.
 
 Entry point: `bash scripts/verify.sh` (bar-guard → typecheck → lint →
-test → smoke). The smoke stage runs `bash .verify/lib/smoke.sh`, which
-launches, doctors, drives and cleans up exactly as described here.
+test → smoke-feature-map → smoke-oauth-redirect). The last two stages
+run `bash .verify/lib/smoke.sh` and `bash .verify/helpers/smoke.sh`,
+which launch, doctor, drive and clean up exactly as described here.
 Nothing in `scripts/verify.sh` takes an argument that changes what it
 checks; the only knobs are `SKIP_SEMGREP=1` / `SKIP_GITLEAKS=1` for a
 machine without those scanners, and they are reported, never silent.
@@ -26,7 +28,23 @@ real one, not an example.
 The harness' browser drives are the UI; `api.sh` drives the REST API,
 the MCP endpoint, the bridge and the CLI.
 
+## Two harnesses
+
+- `lib/` + `drive/` (feature map): one instance on an **ephemeral
+  port** (parallel checkouts never collide), scratch under
+  `target/verify-scratch/`; drives servers, virtual keys, MCP inbound,
+  CLI and the STDIO bridge (see `features/`). The upstream is a real
+  MCP server — the in-repo echo fixture binary over real STDIO.
+- `helpers/` (redirect policy): fixed ports 18790/18791 (refuses to
+  double-drive), a **mock OAuth provider** shaped like Canva that
+  refuses every non-loopback redirect at authorize, and an instance
+  with the non-loopback `public_base_url` that makes the redirect
+  probe take the fallback path. Drives the OAuth code flow end to end
+  (see [features/oauth-authorization.md](features/oauth-authorization.md)).
+
 ## Launch
+
+Feature-map harness:
 
 ```bash
 mise exec -- cargo build -p fmcp                 # without UI
@@ -59,18 +77,54 @@ One instance is driven serially. Two instances could run side by side
 fixtures (the `echo` server, the `Disc` server) so the harness runs
 them in order on one instance.
 
+Redirect-policy harness:
+
+```bash
+.verify/helpers/launch.sh          # stdout: line 1 = BASE, line 2 = MOCK
+```
+
+- Builds `target/debug/fmcp` with `--features embed-ui` (no-op when warm),
+  starts a **mock OAuth provider** (`.verify/helpers/mock_oauth_provider.py`,
+  port 18791) and one `fmcp serve` instance (port 18790, overridable via
+  `FMCP_VERIFY_PORT` / `FMCP_VERIFY_MOCK_PORT`).
+- Instance config: temp data dir (fresh DB + migrations + catalog seed on
+  every launch — `seed_catalog` runs in boot), `public_base_url =
+  http://fmcp-verify.example.com` (non-loopback on purpose: it is what
+  makes the redirect probe take the fallback path), `cookie_secure = false`
+  (curl, the browser stand-in, refuses Secure cookies over plain HTTP).
+- **Ready** = `/health` answers AND the `fmcp admin create` in the launch
+  script succeeded; launch prints the base URLs only after both. The
+  startup banner `listening on <addr>` in `.verify/run/fmcp.log` is the
+  bind marker.
+- Refuses to start when a recorded instance is alive or a port is taken:
+  double-driving a shared instance corrupts sessions. If launch fails, it
+  tears down what it started before exiting.
+- Teardown: `.verify/helpers/cleanup.sh` (also runs on smoke exit, trap).
+
+Environment after launch: `.verify/run/env` (`BASE`, `MOCK`,
+`PUB_ORIGIN`, `DATA_DIR`), PIDs in `.verify/run/*.pid`, logs in
+`.verify/run/*.log`. `BASE` answers only with
+`-H 'Host: fmcp-verify.example.com'` (Host guard) and the instance only
+accepts loopback connections.
+
 ## Doctor
 
 ```bash
-bash .verify/lib/doctor.sh
+bash .verify/lib/doctor.sh         # feature-map instance
+.verify/helpers/doctor.sh          # redirect-policy instance (reads .verify/run/)
 ```
 
-Read-only. Checks the recorded pid is alive *and* is our fmcp
-(`/proc/<pid>/cmdline`), that `ss -ltnp` shows that pid owning the
-port, that `/health` is ok and that `/api/me` without a cookie is 401.
-Run it before the first drive and after any failed drive.
+Both are read-only and run before the first drive and after any failed
+drive. The feature-map doctor checks the recorded pid is alive *and* is
+our fmcp (`/proc/<pid>/cmdline`), that `ss -ltnp` shows that pid owning
+the port, that `/health` is ok and that `/api/me` without a cookie is
+401. The redirect-policy doctor additionally proves the port is owned
+by the guarded FMCP router: the Host guard rejects a foreign host (403)
+and accepts ours (401 unauthenticated on `/api/catalog`).
 
 ## Drive
+
+Feature map (drives and the features they prove):
 
 | Feature | Drive | Command |
 |---|---|---|
@@ -83,6 +137,26 @@ Run it before the first drive and after any failed drive.
 `ECHO_BIN` itself; `common.sh` discovers Chrome and puppeteer-core
 (see Helpers).
 
+The redirect-policy smoke (`.verify/helpers/smoke.sh`) rides the same
+admin API, authenticated with the session cookie from `POST /api/login`;
+its reference sequence:
+
+```bash
+# login (stores fmcp_session cookie)
+curl -H 'Host: fmcp-verify.example.com' -c jar.txt -d '{"email":"verify-admin@fmcp.test","password":"verify-pass-horse"}' "$BASE/api/login"
+# read catalog + servers (canva row seeded by boot)
+curl -H 'Host: ...' -b jar.txt "$BASE/api/catalog"
+# create the mock-pointed oauth2_code server the drive authorizes
+curl -H 'Host: ...' -b jar.txt -d '{"slug":"canva-mock","transport":"streamable_http","url":"'"$MOCK"'/mcp","auth_mode":"oauth2_code","enabled":true}' "$BASE/api/mcp-servers"
+# begin the OAuth flow; the provider refuses the public callback, so the
+# authorize_url MUST carry redirect_uri=http://127.0.0.1/api/oauth/callback
+curl -H 'Host: ...' -b jar.txt -X POST "$BASE/api/mcp-servers/$ID/oauth/authorize"
+# consent (browser stand-in): follow the returned authorize_url; the mock
+# 302s to the loopback callback with code+state
+# paste completion (the dialog's POST /api/oauth/complete)
+curl -H 'Host: ...' -b jar.txt -d '{"url":"http://127.0.0.1/api/oauth/callback?code=mock-code-1&state=<STATE>"}' "$BASE/api/oauth/complete"
+```
+
 Selectors are stable handles only: `data-testid` attributes from the UI
 source, accessible roles for Radix menus/dialogs, route paths, and MCP
 protocol methods. No coordinates, no tab order.
@@ -93,26 +167,36 @@ Every drive writes to `.verify/evidence/` (git-ignored, kept forever):
 
 - `servers/*.png`, `keys/*.png` — screenshots of the action and the
   resulting state (form filled, confirm dialog, post-action page).
-- `smoke-<UTC timestamp>/` per smoke run: `serve.out`, `serve.err`
-  (server log from the run) and `run.txt` (date, commit, exit status).
+- `smoke-<UTC timestamp>/` per feature-map smoke run: `serve.out`,
+  `serve.err` (server log from the run) and `run.txt` (date, commit,
+  exit status).
+- Redirect-policy smoke: `login.json`, `me.json`, `catalog.json`,
+  `servers.json`, `server-create.json`, `authorize.json`,
+  `consent.headers`, `consent.txt`, `complete.json`,
+  `servers-after.json`, `vk-create.json`, `vk-list.json`, `smoke.log`.
 
 Proofs are taken on the real user path, never through test-only
 endpoints: the UI drives click real controls; the API drive uses the
 same routes the SPA calls. Side effects invisible in a screenshot
 (the API key value cleared, grants enforced on the wire) are asserted
-over the API or the MCP endpoint in the same drive. No external system
-is mocked — the upstream is a real MCP server (the in-repo echo
-fixture binary) spoken to over real STDIO.
+over the API or the MCP endpoint in the same drive. The feature-map
+upstream is a real MCP server (the in-repo echo fixture binary) spoken
+to over real STDIO; the redirect-policy drive's provider is mocked, and
+its request log (`.verify/run/mock.log`) proves the token exchange
+carried the SAME loopback `redirect_uri` as authorize (RFC 6749) while
+the servers list proves the supervisor actually connected (tools
+discovered) after completion.
 
 After cleanup, evidence must still exist:
 `ls .verify/evidence/smoke-*/run.txt`.
 
 ## Cleanup
 
-`bash .verify/lib/cleanup.sh`, also run by `smoke.sh`'s trap on every
-exit path (success or failure). It stops only the pid it started
-(never by process name), removes the instance's data dir and scratch
-logs, and never touches `.verify/evidence/`.
+`bash .verify/lib/cleanup.sh` / `.verify/helpers/cleanup.sh` — each is
+also run by its smoke's trap on every exit path (success or failure).
+Both stop only the pids they started (never by process name), remove
+the instance's data dir and scratch logs, and never touch
+`.verify/evidence/` — proofs must outlive teardown.
 
 ## Helpers
 
@@ -120,8 +204,8 @@ logs, and never touches `.verify/evidence/`.
   locations; resolves Chrome for Testing from `~/.omp/puppeteer/chrome/`
   (override `VERIFY_CHROME`) and puppeteer-core from the global bun
   install (override `VERIFY_PUPPETEER`).
-- `lib/launch.sh` / `lib/doctor.sh` / `lib/cleanup.sh` — the instance
-  lifecycle above.
+- `lib/launch.sh` / `lib/doctor.sh` / `lib/cleanup.sh` — the
+  feature-map instance lifecycle above.
 - `lib/api.sh` — `login`, `api <METHOD> <path> [body]` (curl + cookie
   jar), `api_status`.
 - `lib/mcp_rpc.mjs` — one-shot MCP Streamable-HTTP client:
@@ -129,8 +213,17 @@ logs, and never touches `.verify/evidence/`.
 - `lib/browser.mjs` — puppeteer plumbing (launch, error collection,
   `clickTestId` that waits for the element to be the actual hit target,
   Radix `selectOption`, `login`).
-- `lib/smoke.sh` — the orchestrated run: launch → doctor → seed →
-  drives → evidence → cleanup.
+- `lib/smoke.sh` — the orchestrated feature-map run: launch → doctor →
+  seed → drives → evidence → cleanup.
+- `helpers/launch.sh` / `helpers/doctor.sh` / `helpers/cleanup.sh` —
+  the redirect-policy instance lifecycle above (fixed ports, mock
+  provider, Host-guarded origin).
+- `helpers/mock_oauth_provider.py` — Canva-shaped IdP: discovery, DCR,
+  authorize (loopback-only, 400 on public, 500 on unregistered
+  loopback), token, minimal MCP upstream (initialize/tools-list).
+- `helpers/smoke.sh` — the orchestrated redirect-policy run: login →
+  catalog → server → OAuth loopback flow → completion → connected →
+  virtual key.
 
 ## Mutation proof
 
@@ -162,18 +255,37 @@ smoke: FAILED (a drive exited 1; see the output above)
 After restoring the file, `bash scripts/verify.sh` exits 0
 ("verify: all stages passed", same day).
 
-The record expires when the harness changes: if
-`git log -1 --format=%cs -- scripts/verify.sh .verify/` is later than
-the date above, re-prove before trusting it.
+- Date: 2026-12-20
+- Feature broken: OAuth authorization redirect fallback (the
+  redirect-policy smoke's drive: `authorize carries loopback redirect`).
+- Breakage: reverted `authorize_target` in
+  `crates/fmcp-mcp/src/auth.rs` to always return the deployment callback
+  (pre-fix behavior).
+- Command: `bash scripts/verify.sh`
+- Failing output (first lines):
+
+```
+FAIL authorize redirect: https://mcp.canva.com/authorize?...
+SMOKE FAILED (see .verify/evidence/smoke.log)
+== verify: smoke (launch real binary, drive mapped features, capture evidence)
+```
+
+`scripts/verify.sh` exited non-zero naming the failing stage (smoke) and
+the assertion (authorize redirect). Restored, `verify.sh` exits zero.
+
+Record validity: re-run the proof after any commit that touches
+`scripts/verify.sh` or `.verify/` — check with
+`git log -1 --format=%cs -- scripts/verify.sh .verify/`.
 
 ## Known limits
 
-- The UI drives run against the embedded UI, so the smoke stage
-  rebuilds `ui/dist` unconditionally (a stale dist once let a broken UI
+- The UI drives run against the embedded UI, so the smoke stages
+  rebuild `ui/dist` unconditionally (a stale dist once let a broken UI
   pass the drive).
 - OAuth authorize against a real provider is not driven: it needs an
   external account and a browser round trip to the provider. The
   authorize URL construction is covered by the Rust route tests; the
-  harness drives the local half only (dialog opens, copy/paste paths).
+  harness drives the local half only (dialog opens, copy/paste paths),
+  plus the full flow against the Canva-shaped mock provider.
 - Docker image build/run is not part of the smoke (minutes + network);
   `scripts/docker-smoke.sh` and `crates/fmcp/tests/docker.rs` cover it.

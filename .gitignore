@@ -13,6 +13,7 @@ data/
 
 *.profraw
 
-# Verification harness evidence (screenshots, run logs): kept on disk,
-# never committed.
+# Verification harness scratch + captured evidence (screenshots, run logs,
+# throwaway instance tokens): kept on disk, never committed.
+.verify/run/
 .verify/evidence/

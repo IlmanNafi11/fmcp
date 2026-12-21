@@ -1,6 +1,6 @@
 # Constraints
 
-Last reviewed: 2026-12-09 by @user
+Last reviewed: 2026-12-20 by @user
 
 This file is the contract. Agents must read it before writing code. Do not weaken it to make a change pass. Floor-guard (`node scripts/floor-guard.mjs`) and the check scripts in package.json (`check:fast`, `check:task`, `check:full`) mirror the rules here.
 
@@ -37,9 +37,9 @@ Notes:
 
 | Metric | Today | Direction | Reason |
 |--------|-------|-----------|--------|
-| Project test coverage (when suite exists) | n/a (no Rust code yet) | must not fall; set from first measured value | No code yet, so no value to hold |
-| Forward tool-call p99 overhead | n/a (first measured paired value recorded in README) | not enforced (spec: < 5 ms p99) | Design Goal 8; unverifiable until a bench exists |
-| Bundle size (main) | n/a | not enforced (no web build yet) | UI arrives in plan 04 |
+| Project test coverage (when suite exists) | 93.0% lines (19,262/20,708, Rust workspace via `cargo llvm-cov --workspace --features fmcp-server/embed-ui --lcov`) | must not fall | Baseline measured 2026-12-20; changed-line gate holds new code at ≥ 80% |
+| Forward tool-call p99 overhead | n/a (manual `bench.yml` only; not run in this review) | not enforced (spec: < 5 ms p99) | Design Goal 8; bench is manual and runner-noise-sensitive |
+| Bundle size (main) | at most 860 KB `ui/dist`, main chunk at most 166.6 kB gzip | not enforced | UI from plan 04; baseline measured at this review via `cd ui && npm ci && npm run build`; no byte budget yet |
 
 ## Exceptions
 
@@ -76,4 +76,4 @@ Placement: check:fast = types/lint/secrets (seconds), check:task = fast + tests 
 
 ## Floor guard
 
-`scripts/floor-guard.mjs` (adapted from the skill reference) checks this file's diff for the five moves: weakened thresholds, skipped/deleted tests, new suppression comments, unfinished work, new exception rows.
+`scripts/floor-guard.mjs` (adapted from the skill reference) checks this file's diff for the five moves: weakened thresholds, skipped/deleted tests, new suppression comments, unfinished work, new exception rows. `scripts/verify.sh` runs it first, then `npm run check:task`.
