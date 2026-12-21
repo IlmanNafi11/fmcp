@@ -636,6 +636,77 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Upper bound on the supervisor ack after a disconnect respawn: the
+/// status is re-read right after, so a stuck reconnect must not hold
+/// the request. The ack only means "accepted", not "connected".
+const DISCONNECT_ACK_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// `POST /api/mcp-servers/{id}/disconnect` - drop the stored credential
+/// (OAuth token or API key value) and reconnect so the server parks in
+/// `needs_reauth`. The server, its grants and its other auth config stay.
+pub async fn disconnect(
+    State(state): State<AppState>,
+    _admin: AuthedAdmin,
+    Path(id): Path<String>,
+) -> Result<Json<ServerView>, ApiError> {
+    let existing = repo(&state)
+        .get(&id)
+        .await?
+        .ok_or_else(|| ApiError::from(FmcpError::NotFound(format!("mcp server {id}"))))?;
+    if existing.auth_mode == AuthMode::None {
+        return Err(validation(
+            "auth_mode",
+            "server has no credential to disconnect",
+        ));
+    }
+
+    // Stop the pending flow and the reconnect loop before touching the
+    // credential, so neither can write it back (the generation fence in
+    // OAuthFlow covers a save already in flight).
+    state.oauth_flow().cancel_pending(&id).await;
+    state.upstreams.quiesce(&id).await;
+
+    match existing.auth_mode {
+        AuthMode::OAuth2Code | AuthMode::OAuth2ClientCredentials => {
+            state
+                .oauth_flow()
+                .clear_credentials(&id)
+                .await
+                .map_err(FmcpError::from)?;
+        }
+        AuthMode::ApiKey => {
+            let mut cleared = existing.clone();
+            cleared.auth_config.api_key = None;
+            cleared.updated_at = now_rfc3339()?;
+            repo(&state)
+                .update_with_expected_auth(&cleared, &existing.auth_config)
+                .await?;
+        }
+        AuthMode::None => unreachable!("rejected above"),
+    }
+
+    // Re-register: a disabled record stays disabled; an enabled one
+    // reconnects without the credential and parks in needs_reauth.
+    apply_change(&state, &id, fmcp_mcp::manager::Change::Updated).await?;
+    if existing.enabled {
+        // Best effort: the status below is read regardless.
+        let _ = state
+            .upstreams
+            .ack_reconnect(&id, DISCONNECT_ACK_TIMEOUT)
+            .await;
+    }
+    let stored = repo(&state)
+        .get(&id)
+        .await?
+        .ok_or_else(|| FmcpError::Internal("record vanished after disconnect".into()))?;
+    let status = state.upstreams.status(&id).unwrap_or(if stored.enabled {
+        fmcp_mcp::types::ServerStatus::Connecting
+    } else {
+        fmcp_mcp::types::ServerStatus::Disabled
+    });
+    Ok(Json(server_view(&state, &stored, status)))
+}
+
 /// `POST /:id/test` — force a fresh connect + list, report tool count.
 pub async fn test_connection(
     State(state): State<AppState>,
