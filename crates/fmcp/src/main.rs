@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::serve::ListenerExt;
 use clap::Parser;
 use fmcp_core::config::Config;
 use fmcp_core::crypto::Crypto;
@@ -99,12 +100,22 @@ async fn serve(config_path: Option<&std::path::Path>) -> Result<(), FmcpError> {
     // whoever stops the process.
     let shutdown_ct = state.upstreams.root_token();
 
+    // TCP_NODELAY on every accepted connection: request-response JSON-RPC
+    // fits Nagle's coalescing window, so a Nagle-enabled listener stalls
+    // each response behind the peer's delayed ACK (~40 ms on loopback,
+    // worse across a real link). axum::serve on a raw TcpListener does
+    // not set it; only the convenience constructors do.
     let listener = tokio::net::TcpListener::bind(cfg.http_listen)
         .await
         .map_err(|e| FmcpError::Config(format!("cannot bind {}: {e}", cfg.http_listen)))?;
     let addr = listener
         .local_addr()
         .map_err(|e| FmcpError::Config(format!("cannot read bound address: {e}")))?;
+    let listener = listener.tap_io(|tcp| {
+        if let Err(e) = tcp.set_nodelay(true) {
+            tracing::warn!(error = %e, "failed to set TCP_NODELAY on accepted connection");
+        }
+    });
     // Startup banner is a contract: tests read the actual bound address here
     // (needed with `http_listen = "127.0.0.1:0"`).
     println!("listening on {addr}");

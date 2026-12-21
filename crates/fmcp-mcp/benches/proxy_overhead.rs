@@ -15,9 +15,12 @@
 //! Proxy overhead = mean(layer2) − mean(direct) within each pair;
 //! accepted when the overhead mean < 2 ms (margin under the < 5 ms p99
 //! spec target). Both paths share the rmcp client/server pair, so
-//! transport artifacts (e.g. the ~40 ms delayed-ACK stall seen on
-//! reused loopback connections) are common-mode and cancel in the
-//! subtraction. Results are recorded in the repo README.
+//! transport artifacts are common-mode and cancel in the subtraction.
+//! Since 2026-12-21 every listener (this bench's fixture and the
+//! production binary) sets TCP_NODELAY, removing the ~40 ms
+//! Nagle/delayed-ACK stall earlier recorded rows carried (their deltas
+//! and paired-pass shapes stay valid). Results are recorded in the
+//! repo README.
 //!
 //! Additionally the bench times PAIRED iterations (direct then layer-2
 //! back-to-back) and reports the p50/p95/p99 of the per-pair overhead

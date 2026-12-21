@@ -38,10 +38,11 @@
 //! exclude on svc-1; grants direct `All` on svc-0/svc-1, scoped
 //! `get_*` on svc-2, VMCP `All` + `Exclude admin_*`.
 //!
-//! Loopback honesty: raw e2e numbers carry the rmcp transport noise
-//! (~40 ms delayed-ACK stall on loopback); only paired/differential
-//! and ordering results are honest. No absolute "FMCP costs X ms"
-//! claim from these numbers.
+//! Loopback honesty: rows recorded before 2026-12-21 carry the rmcp
+//! transport noise of a Nagle-enabled listener (~40 ms delayed-ACK
+//! stall on loopback); since then every listener sets TCP_NODELAY and
+//! absolute numbers measure the forwarding path. Hit/miss ordering
+//! remains noise-dominated; no wall-clock ordering assertion is made.
 //!
 //! Criterion config: sample_size(20), warm_up_time(1 s),
 //! measurement_time(5 s) per group — HTTP loopback iterations are
@@ -55,6 +56,7 @@ use std::time::Duration;
 use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
+use axum::serve::ListenerExt;
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use fmcp_auth::virtual_key::VirtualKeyAuth;
 use fmcp_core::crypto::Crypto;
@@ -435,6 +437,11 @@ async fn spawn_inbound(fx: &BenchFixture, mode_b_scope: Option<ResolvedScope>) -
         .await
         .expect("bind");
     let addr = listener.local_addr().expect("addr");
+    // Match production main.rs: TCP_NODELAY on accepted connections, so
+    // the measured trip is the forwarding path, not a Nagle stall.
+    let listener = listener.tap_io(|tcp| {
+        let _ = tcp.set_nodelay(true);
+    });
     let ct = fx.ct.clone();
     tokio::spawn(async move {
         let _ = axum::serve(listener, router)
@@ -1007,9 +1014,10 @@ fn inbound_e2e(c: &mut Criterion) {
     // reachable programmatically without parsing
     // estimates238.json, so time 20 iterations per scenario here and
     // print one line. It is *informational*: the hit/miss difference
-    // is far below the ~40 ms loopback stall, so a wall-clock
-    // ordering assert is a coin flip (measured once at 45.124 ms hit
-    // vs 43.210 ms miss with the handshake excluded from both). The
+    // is far below run-to-run spread (pre-2026-12-21 it measured
+    // 45.124 ms hit vs 43.210 ms miss under the ~40 ms Nagle stall,
+    // with the handshake excluded from both), so a wall-clock
+    // ordering assert is a coin flip. The
     // asserted tripwire is structural instead — both paths must
     // expose the full 120-name medium view, which fails loudly if the
     // fresh-session path is silently degenerate (empty or partial

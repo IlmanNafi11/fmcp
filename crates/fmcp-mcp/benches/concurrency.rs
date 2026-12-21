@@ -21,8 +21,10 @@
 //! stderr WARNING and continues (the number is the finding), so a run
 //! whose handshakes all fail still warns instead of reporting a clean
 //! empty sample. Duration via `FMCP_BENCH_SECS`
-//! (default 10). Loopback honesty: raw numbers carry the ~40 ms
-//! delayed-ACK transport noise, as in `inbound_e2e.rs`.
+//! (default 10). Loopback honesty: rows recorded before 2026-12-21
+//! carry the ~40 ms delayed-ACK transport noise of a Nagle-enabled
+//! listener, as in `inbound_e2e.rs`; since then listeners set
+//! TCP_NODELAY and the numbers measure the forwarding path.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -31,6 +33,7 @@ use std::time::{Duration, Instant};
 use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
+use axum::serve::ListenerExt;
 use fmcp_auth::virtual_key::VirtualKeyAuth;
 use fmcp_core::crypto::Crypto;
 use fmcp_core::grants::{
@@ -377,6 +380,11 @@ async fn spawn_inbound_mode_a(fx: &BenchFixture) -> String {
         .await
         .expect("bind");
     let addr = listener.local_addr().expect("addr");
+    // Match production main.rs: TCP_NODELAY on accepted connections, so
+    // the measured trip is the forwarding path, not a Nagle stall.
+    let listener = listener.tap_io(|tcp| {
+        let _ = tcp.set_nodelay(true);
+    });
     let ct = fx.ct.clone();
     tokio::spawn(async move {
         let _ = axum::serve(listener, router)
