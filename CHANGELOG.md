@@ -9,6 +9,15 @@ Release channels and promotion (`dev` → `staging` → `main`) are described in
 tag (`vX.Y.Z`); unreleased work accumulates under **Unreleased**.
 
 ## [Unreleased]
+- **Inbound responses no longer stall behind TCP delayed ACK**: every
+  listener (the `fmcp` binary, test fixtures, benches) now sets
+  `TCP_NODELAY` on accepted connections — `axum::serve` on a raw
+  `TcpListener` never did, so each request-response round trip waited out
+  a Nagle + delayed-ACK stall (~40 ms on loopback). Tool calls through
+  the gateway drop from ~42–44 ms to ~0.5–0.9 ms on loopback and the
+  forwarding-overhead paired p99 measures 0.11–2.20 ms against the 5 ms
+  spec line. Benchmark rows recorded before 2026-12-21 carry that stall
+  (deltas and paired shapes remain valid); the ledger is `PERF.md`.
 - **Disconnect account for upstream credentials**: a new row action on the
   Servers page (and `POST /api/mcp-servers/{id}/disconnect`) removes the
   stored OAuth token (`oauth2_code`, `oauth2_client_credentials`) or the

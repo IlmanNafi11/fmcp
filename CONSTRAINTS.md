@@ -38,7 +38,7 @@ Notes:
 | Metric | Today | Direction | Reason |
 |--------|-------|-----------|--------|
 | Project test coverage (when suite exists) | 93.0% lines (19,262/20,708, Rust workspace via `cargo llvm-cov --workspace --features fmcp-server/embed-ui --lcov`) | must not fall | Baseline measured 2026-12-20; changed-line gate holds new code at ≥ 80% |
-| Forward tool-call p99 overhead | n/a (manual `bench.yml` only; not run in this review) | not enforced (spec: < 5 ms p99) | Design Goal 8; bench is manual and runner-noise-sensitive |
+| Forward tool-call p99 overhead | low-ms paired p99, measured (rounds and numbers in `PERF.md`; spec: < 5 ms p99) | must not fall | Design Goal 8; bench is manual and runner-noise-sensitive |
 | Bundle size (main) | at most 860 KB `ui/dist`, main chunk at most 166.6 kB gzip | not enforced | UI from plan 04; baseline measured at this review via `cd ui && npm ci && npm run build`; no byte budget yet |
 
 ## Exceptions
