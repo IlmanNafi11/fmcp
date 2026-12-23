@@ -398,32 +398,43 @@ pub async fn spawn_echo_sse(ct: CancellationToken) -> String {
 
 /// Path of the STDIO echo fixture binary. Cargo defines no compile-time
 /// `CARGO_BIN_EXE_*` for a bin gated by `required-features`, so the path is
-/// derived from the running test executable: its ancestor named after the
-/// profile (`target/debug`, `target/llvm-cov-target/debug`, ...) is the
-/// directory the fixture binary is built into. This keeps working when the
-/// target dir is not the default `target/` (cargo llvm-cov uses its own).
+/// built from the manifest directory: `<target>/debug/fmcp-test-echo-mcp`.
+/// `CARGO_MANIFEST_DIR` is fixed at compile time and points under the
+/// workspace root for both lib and integration tests.
+///
+/// Candidate directories cover both the default `target/` and the separate
+/// target dir `cargo llvm-cov` uses (`target/llvm-cov-target/`), so coverage
+/// runs find the binary it built; `CARGO_TARGET_DIR` wins when set.
 pub fn echo_stdio_bin() -> String {
     let profile = match std::env::var("PROFILE").as_deref() {
         Ok("release") => "release",
         _ => "debug",
     };
-    let exe = std::env::current_exe().expect("current test executable path");
-    let target = exe
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
-        .skip(1)
-        .find(|dir| dir.file_name().is_some_and(|name| name == profile))
-        .unwrap_or_else(|| {
-            panic!(
-                "no ancestor named {profile} in {} to locate the echo fixture binary",
-                exe.display()
-            )
-        });
-    let bin = target.join("fmcp-test-echo-mcp");
-    assert!(
-        bin.is_file(),
-        "echo fixture binary missing at {}; build it with \
-         `cargo build -p fmcp-mcp --features test-fixtures --bin fmcp-test-echo-mcp`",
-        bin.display()
+        .nth(2)
+        .expect("workspace root above crates/<crate>");
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(dir) = std::env::var("CARGO_TARGET_DIR") {
+        candidates.push(
+            std::path::PathBuf::from(dir)
+                .join(profile)
+                .join("fmcp-test-echo-mcp"),
+        );
+    }
+    candidates.push(root.join("target").join(profile).join("fmcp-test-echo-mcp"));
+    candidates.push(
+        root.join("target")
+            .join("llvm-cov-target")
+            .join(profile)
+            .join("fmcp-test-echo-mcp"),
     );
-    bin.to_string_lossy().into_owned()
+    if let Some(bin) = candidates.iter().find(|bin| bin.is_file()) {
+        return bin.to_string_lossy().into_owned();
+    }
+    panic!(
+        "echo fixture binary missing; looked in {:?}; build it with \
+         `cargo build -p fmcp-mcp --features test-fixtures --bin fmcp-test-echo-mcp`",
+        candidates
+    );
 }
