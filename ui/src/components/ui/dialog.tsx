@@ -24,7 +24,7 @@ const DialogOverlay = React.forwardRef<
   <DialogPrimitive.Overlay
     ref={ref}
     data-slot="dialog-overlay"
-    className={cn("fixed inset-0 z-50 bg-black/40", className)}
+    className={cn("fixed inset-0 z-50 bg-black/66", className)}
     {...props}
   />
 ));
@@ -40,17 +40,17 @@ const DialogContent = React.forwardRef<
       ref={ref}
       data-slot="dialog-content"
       className={cn(
-        "fixed left-1/2 top-1/2 z-50 grid w-full max-w-lg -translate-x-1/2 -translate-y-1/2 gap-4 rounded-lg border border-line bg-surface p-6 shadow-xl focus:outline-none",
+        "fixed left-1/2 top-1/2 z-50 grid w-full max-w-lg -translate-x-1/2 -translate-y-1/2 gap-4 rounded-2xl border border-white/10 bg-elevated p-6 text-ink shadow-[0_32px_80px_rgba(0,0,0,0.72)] focus:outline-none",
         className,
       )}
       {...props}
     >
       {children}
       <DialogPrimitive.Close
-        className="absolute right-4 top-4 rounded-sm opacity-70 transition-opacity hover:opacity-100 focus:outline-none focus:ring-2 focus:ring-ring"
+        className="absolute right-4 top-[18px] inline-flex size-7 items-center justify-center rounded-[7px] text-muted transition-colors hover:bg-glass-strong hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         aria-label="Close"
       >
-        <X className="h-4 w-4" />
+        <X className="size-4" aria-hidden="true" />
       </DialogPrimitive.Close>
     </DialogPrimitive.Content>
   </DialogPortal>
@@ -117,6 +117,12 @@ export interface DialogShellProps {
   children?: React.ReactNode;
   /** Width class for the panel; defaults match the widest legacy variant. */
   panelClassName?: string;
+  /**
+   * Header classes. A panel with `p-0` (a dialog that manages its own
+   * padding) must pass its own header padding here, or the title sits
+   * flush against the panel edge under the close control.
+   */
+  headerClassName?: string;
 }
 
 /**
@@ -137,7 +143,14 @@ export interface DialogShellProps {
  *   `trapFocusWithin` below, belt-and-braces over Radix's Tab trap
  *   (which happy-dom shows leaking backward out of the panel).
  */
-function DialogShell({ title, testId, onClose, children, panelClassName }: DialogShellProps) {
+function DialogShell({
+  title,
+  testId,
+  onClose,
+  children,
+  panelClassName,
+  headerClassName,
+}: DialogShellProps) {
   const panelRef = React.useRef<HTMLDivElement | null>(null);
   const openerRef = React.useRef<Element | null>(null);
   const restoredRef = React.useRef(false);
@@ -175,7 +188,7 @@ function DialogShell({ title, testId, onClose, children, panelClassName }: Dialo
         aria-modal="true"
         aria-describedby={undefined}
       >
-        <DialogHeader>
+        <DialogHeader className={headerClassName}>
           <DialogTitle data-testid={`${testId}-title`}>{title}</DialogTitle>
         </DialogHeader>
         {children}

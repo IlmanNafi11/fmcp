@@ -65,7 +65,7 @@ export function KeyCreatedDialog({
         <div className="flex items-start gap-2">
           <code
             data-testid="key-created-token"
-            className="min-w-0 flex-1 break-all rounded-md bg-black/5 px-3 py-2 font-mono text-sm"
+            className="min-w-0 flex-1 break-all rounded-md bg-glass px-3 py-2 font-mono text-sm"
           >
             {token}
           </code>

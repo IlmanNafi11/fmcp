@@ -242,7 +242,7 @@ function GroupBody({
     `min-h-10 rounded-md border px-3 py-1.5 text-sm ${
       group.activeMode === mode
         ? "border-accent bg-accent/10 font-medium text-accent"
-        : "border-line hover:bg-black/5"
+        : "border-line hover:bg-glass"
     }`;
 
   return (
