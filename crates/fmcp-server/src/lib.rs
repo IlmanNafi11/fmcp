@@ -64,6 +64,10 @@ pub fn router(state: AppState) -> Router {
             axum::routing::get(handlers::mcp_servers::tools),
         )
         .route(
+            "/api/mcp-servers/{id}/icon",
+            axum::routing::get(handlers::mcp_servers::icon),
+        )
+        .route(
             "/api/mcp-servers/{id}/oauth/authorize",
             axum::routing::post(handlers::mcp_servers::oauth_authorize),
         )

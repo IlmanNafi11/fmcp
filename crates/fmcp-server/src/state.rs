@@ -60,6 +60,11 @@ impl AppState {
         fmcp_store::McpServersRepo::new(self.store.pool().clone(), self.crypto.clone())
     }
 
+    /// Icon bytes/metadata handle (same pool; icons never ride the record).
+    pub fn server_icons_repo(&self) -> fmcp_store::ServerIconRepo {
+        fmcp_store::ServerIconRepo::new(self.store.pool().clone())
+    }
+
     /// Shared OAuth flow handle (in-flight code flows per upstream).
     pub fn oauth_flow(&self) -> &std::sync::Arc<fmcp_mcp::auth::OAuthFlow> {
         &self.oauth_flow

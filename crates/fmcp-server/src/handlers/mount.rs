@@ -21,11 +21,12 @@ use fmcp_core::grants::{
     GrantMode as CoreMode, GrantTarget as CoreTarget, ResolvedGrant, ResolvedVmcpRule,
 };
 use fmcp_mcp::inbound::{
-    InboundDeps, InboundHandler, ResolvedScope, SseInbound, SseInboundDeps,
+    InboundDeps, InboundHandler, ResolvedScope, SlugScopeTarget, SseInbound, SseInboundDeps,
     streamable_service_reaping,
 };
-use fmcp_store::VirtualRepo;
+use fmcp_store::slug_registry::TargetKind as StoreKind;
 use fmcp_store::r#virtual::{GrantTarget as StoreTarget, VmcpToolRule};
+use fmcp_store::{SlugRegistryRepo, VirtualRepo};
 
 use crate::api_error::ApiError;
 use crate::middleware::AuthedVirtualKey;
@@ -229,7 +230,12 @@ async fn streamable_owner_check(
     Ok(next.run(req).await)
 }
 
-/// Per-slug middleware: authenticate + grant check + resolve slug scope.
+/// Per-slug middleware: authenticate, resolve the slug through the
+/// registry (the single authority for `/mcp/{slug}`), require the key's
+/// grant for exactly that target, then narrow the scope to it.
+///
+/// An unknown slug and an ungranted one answer the same generic 403, so
+/// the endpoint never reveals which slugs exist.
 async fn slug_middleware(
     State(state): State<AppState>,
     Path(slug): Path<String>,
@@ -243,24 +249,51 @@ async fn slug_middleware(
     let mut parts = auth_parts(&req);
     let key = AuthedVirtualKey::from_request_parts(&mut parts, &state).await?;
     let authenticated = key.0;
-    let repo = vrepo(&state);
-    let Some(vmcp) = repo.get_vmcp_by_slug(&slug).await? else {
+    let registry = SlugRegistryRepo::new(state.store.pool().clone());
+    let Some(target) = registry.resolve_slug(&slug).await? else {
         return Err(forbidden());
     };
-    let granted = authenticated
-        .grants
-        .iter()
-        .any(|g| matches!(&g.target, StoreTarget::Vmcp(id) if *id == vmcp.id));
-    if !granted {
-        return Err(forbidden());
-    }
-    let rules = repo.tools_for_vmcp(&vmcp.id).await?;
+    let repo = vrepo(&state);
+    let (scope_target, rules) = match target.kind {
+        // A server slug needs the key's direct grant for that server and
+        // serves only its own tools.
+        StoreKind::Server => {
+            let granted = authenticated
+                .grants
+                .iter()
+                .any(|g| matches!(&g.target, StoreTarget::Server(id) if *id == target.id));
+            if !granted {
+                return Err(forbidden());
+            }
+            (SlugScopeTarget::Server(target.id), Vec::new())
+        }
+        // A VMCP slug needs the key's grant for that VMCP; the VMCP's own
+        // rules then narrow which member tools it composes.
+        StoreKind::Vmcp => {
+            let granted = authenticated
+                .grants
+                .iter()
+                .any(|g| matches!(&g.target, StoreTarget::Vmcp(id) if *id == target.id));
+            let Some(vmcp) = repo.get_vmcp(&target.id).await? else {
+                return Err(forbidden());
+            };
+            if !granted {
+                return Err(forbidden());
+            }
+            let rules = repo.tools_for_vmcp(&vmcp.id).await?;
+            (
+                SlugScopeTarget::Vmcp(vmcp.id.clone()),
+                core_rules(&vmcp.id, &vmcp.slug, rules),
+            )
+        }
+    };
     let key_id = authenticated.key_id.clone();
     req.extensions_mut()
         .insert(fmcp_mcp::inbound::sse::SessionOwnerKey(key_id.clone()));
     req.extensions_mut().insert(ResolvedScope::Slug {
+        target: scope_target,
         grants: core_grants(authenticated.grants.clone()),
-        rules: core_rules(&vmcp.id, &vmcp.slug, rules),
+        rules,
     });
     let resp = next.run(req).await;
     if let Some(sid) = resp

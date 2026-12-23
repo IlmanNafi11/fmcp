@@ -1,8 +1,9 @@
 //! `fmcp-server::boot`: startup maintenance shared by `serve` and tests.
 //!
-//! Boot is best-effort for seeding — a failed seed logs a warning and the
-//! server continues, so one bad env pair never takes down a healthy process.
-//! Expired-session cleanup is a plain maintenance pass.
+//! Boot is best-effort for first-admin seeding — a failed seed logs a warning
+//! and the server continues, so one bad env pair never takes down a healthy
+//! process. Expired-session cleanup is a plain maintenance pass. The catalog
+//! is never seeded: a fresh database has no servers.
 
 use tracing::warn;
 
@@ -11,8 +12,8 @@ use fmcp_core::error::FmcpError;
 
 /// Runtime boot sequence: re-seal legacy v1 secrets to v2 (hard error —
 /// serving unreadable secrets is never acceptable), delete expired
-/// sessions, prune the event log, seed the catalog and first admin, and
-/// finally start one supervisor per enabled upstream. The supervisor
+/// sessions, prune the event log, seed the first admin from env, and finally
+/// start one supervisor per enabled upstream. The supervisor
 /// spawn is deliberately last and best-effort: a store that fails to
 /// list enabled servers logs an error and the HTTP surface still comes
 /// up (the operator can still toggle servers from the UI), rather than
@@ -23,7 +24,6 @@ pub async fn run_boot(state: &AppState) -> Result<(), FmcpError> {
     state.store.delete_expired_sessions(&now).await?;
     state.store.delete_expired_reset_tokens(&now).await?;
     prune_events(state).await;
-    seed_catalog(state).await;
     seed_first_admin(state).await;
     start_supervisors(state).await;
     Ok(())
@@ -67,16 +67,6 @@ async fn migrate_legacy_secrets(state: &AppState) -> Result<(), FmcpError> {
 async fn prune_events(state: &AppState) {
     if let Err(err) = state.events.prune_to_cap().await {
         warn!(error = %err, "event log prune failed; continuing");
-    }
-}
-
-/// Best-effort built-in catalog seed: insert absent `CATALOG` entries as
-/// disabled records. Never fails boot; warns on error.
-async fn seed_catalog(state: &AppState) {
-    let seeder =
-        fmcp_store::catalog::CatalogSeeder::new(state.store.pool().clone(), state.crypto.clone());
-    if let Err(err) = seeder.seed_catalog().await {
-        warn!(error = %err, "built-in catalog seeding failed; continuing");
     }
 }
 
