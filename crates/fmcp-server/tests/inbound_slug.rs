@@ -126,11 +126,15 @@ async fn fixture() -> Fx {
         .await
         .unwrap();
     let vmcp = vrepo
-        .create_vmcp(&NewVmcp {
-            slug: "writing".into(),
-            name: "Writing".into(),
-            description: None,
-        })
+        .create_vmcp(
+            &NewVmcp {
+                slug: "writing".into(),
+                name: "Writing".into(),
+                description: None,
+                enabled: true,
+            },
+            None,
+        )
         .await
         .unwrap();
     vrepo
@@ -415,11 +419,15 @@ async fn deleting_the_target_stops_serving_its_slug() {
     // The word is reusable: a VMCP may now take it.
     let vrepo = VirtualRepo::new(fx.state.store.pool().clone());
     vrepo
-        .create_vmcp(&NewVmcp {
-            slug: "sse-echo".into(),
-            name: "Reused".into(),
-            description: None,
-        })
+        .create_vmcp(
+            &NewVmcp {
+                slug: "sse-echo".into(),
+                name: "Reused".into(),
+                description: None,
+                enabled: true,
+            },
+            None,
+        )
         .await
         .expect("released slug must be claimable");
 }

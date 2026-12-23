@@ -20,6 +20,7 @@ pub struct Vmcp {
     pub slug: String,
     pub name: String,
     pub description: Option<String>,
+    pub enabled: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -95,6 +96,7 @@ pub struct NewVmcp {
     pub slug: String,
     pub name: String,
     pub description: Option<String>,
+    pub enabled: bool,
 }
 
 /// Repo over the four virtual tables. Tokens are hashed, never sealed, so
@@ -197,41 +199,60 @@ impl VirtualRepo {
 
     // --- Virtual MCP ---
 
-    pub async fn create_vmcp(&self, input: &NewVmcp) -> Result<Vmcp, FmcpError> {
+    /// Create a virtual MCP. The row, its `endpoint_slugs` claim, the
+    /// optional rule set and `enabled` land in one `BEGIN IMMEDIATE`
+    /// transaction: a slug conflict or a failed rule write leaves no row
+    /// in any of the three tables.
+    pub async fn create_vmcp(
+        &self,
+        input: &NewVmcp,
+        rules: Option<&[VmcpToolRule]>,
+    ) -> Result<Vmcp, FmcpError> {
         let vmcp = Vmcp {
             id: uuid::Uuid::new_v4().to_string(),
             slug: input.slug.clone(),
             name: input.name.clone(),
             description: input.description.clone(),
+            enabled: input.enabled,
             created_at: now_rfc3339()?,
             updated_at: now_rfc3339()?,
         };
-        // Row and slug claim in one transaction: a slug owned by an MCP
-        // server or another virtual MCP conflicts and leaves no row.
+        // Row, slug claim and rules in one transaction: a slug owned by
+        // an MCP server or another virtual MCP conflicts and leaves no row.
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(FmcpError::Database)?;
         sqlx::query(
-            "INSERT INTO virtual_mcps (id, slug, name, description, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO virtual_mcps (id, slug, name, description, enabled, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&vmcp.id)
         .bind(&vmcp.slug)
         .bind(&vmcp.name)
         .bind(&vmcp.description)
+        .bind(i64::from(vmcp.enabled))
         .bind(&vmcp.created_at)
         .bind(&vmcp.updated_at)
         .execute(&mut *tx)
         .await
         .map_err(map_db_error)?;
         crate::slug_registry::claim(&mut tx, &vmcp.slug, TargetKind::Vmcp, &vmcp.id).await?;
+        if let Some(rules) = rules {
+            replace_vmcp_rules(&mut tx, &vmcp.id, rules).await?;
+        }
         tx.commit().await.map_err(FmcpError::Database)?;
         Ok(vmcp)
     }
 
-    pub async fn update_vmcp(&self, vmcp: &Vmcp) -> Result<(), FmcpError> {
+    /// Update a virtual MCP: row, slug rename and optional full rule
+    /// replacement share one `BEGIN IMMEDIATE` transaction.
+    pub async fn update_vmcp(
+        &self,
+        vmcp: &Vmcp,
+        rules: Option<&[VmcpToolRule]>,
+    ) -> Result<(), FmcpError> {
         let updated_at = now_rfc3339()?;
         let mut tx = self
             .pool
@@ -239,12 +260,13 @@ impl VirtualRepo {
             .await
             .map_err(FmcpError::Database)?;
         let res = sqlx::query(
-            "UPDATE virtual_mcps SET slug = ?, name = ?, description = ?, updated_at = ? \
+            "UPDATE virtual_mcps SET slug = ?, name = ?, description = ?, enabled = ?, updated_at = ? \
              WHERE id = ?",
         )
         .bind(&vmcp.slug)
         .bind(&vmcp.name)
         .bind(&vmcp.description)
+        .bind(i64::from(vmcp.enabled))
         .bind(&updated_at)
         .bind(&vmcp.id)
         .execute(&mut *tx)
@@ -254,13 +276,33 @@ impl VirtualRepo {
             return Err(FmcpError::NotFound("virtual mcp not found".into()));
         }
         crate::slug_registry::rename(&mut tx, &vmcp.slug, TargetKind::Vmcp, &vmcp.id).await?;
+        if let Some(rules) = rules {
+            replace_vmcp_rules(&mut tx, &vmcp.id, rules).await?;
+        }
         tx.commit().await.map_err(FmcpError::Database)?;
+        Ok(())
+    }
+
+    /// Flip only `enabled` on the VMCP row; slug registry, rules and key
+    /// grants are never touched.
+    pub async fn set_vmcp_enabled(&self, id: &str, enabled: bool) -> Result<(), FmcpError> {
+        let updated_at = now_rfc3339()?;
+        let res = sqlx::query("UPDATE virtual_mcps SET enabled = ?, updated_at = ? WHERE id = ?")
+            .bind(i64::from(enabled))
+            .bind(&updated_at)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_db_error)?;
+        if res.rows_affected() == 0 {
+            return Err(FmcpError::NotFound("virtual mcp not found".into()));
+        }
         Ok(())
     }
 
     pub async fn get_vmcp(&self, id: &str) -> Result<Option<Vmcp>, FmcpError> {
         sqlx::query_as(
-            "SELECT id, slug, name, description, created_at, updated_at \
+            "SELECT id, slug, name, description, enabled, created_at, updated_at \
              FROM virtual_mcps WHERE id = ?",
         )
         .bind(id)
@@ -271,7 +313,7 @@ impl VirtualRepo {
 
     pub async fn get_vmcp_by_slug(&self, slug: &str) -> Result<Option<Vmcp>, FmcpError> {
         sqlx::query_as(
-            "SELECT id, slug, name, description, created_at, updated_at \
+            "SELECT id, slug, name, description, enabled, created_at, updated_at \
              FROM virtual_mcps WHERE slug = ?",
         )
         .bind(slug)
@@ -282,12 +324,36 @@ impl VirtualRepo {
 
     pub async fn list_vmcps(&self) -> Result<Vec<Vmcp>, FmcpError> {
         sqlx::query_as(
-            "SELECT id, slug, name, description, created_at, updated_at \
+            "SELECT id, slug, name, description, enabled, created_at, updated_at \
              FROM virtual_mcps ORDER BY created_at",
         )
         .fetch_all(&self.pool)
         .await
         .map_err(FmcpError::Database)
+    }
+
+    /// All VMCP rules in one query, grouped by VMCP id in insertion
+    /// (rowid) order, so the list endpoint never issues an N+1.
+    pub async fn list_vmcp_rules(
+        &self,
+    ) -> Result<std::collections::HashMap<String, Vec<VmcpToolRule>>, FmcpError> {
+        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT vmcp_id, server_id, tool_pattern, mode FROM virtual_mcp_tools \
+             ORDER BY rowid",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(FmcpError::Database)?;
+        let mut out: std::collections::HashMap<String, Vec<VmcpToolRule>> =
+            std::collections::HashMap::new();
+        for (vmcp_id, server_id, tool_pattern, mode) in rows {
+            out.entry(vmcp_id).or_default().push(VmcpToolRule {
+                server_id,
+                tool_pattern,
+                mode: RuleMode::from_wire(&mode)?,
+            });
+        }
+        Ok(out)
     }
 
     /// Replace the rule set of a VMCP atomically; unknown vmcp → NotFound.
@@ -312,25 +378,7 @@ impl VirtualRepo {
         if exists.is_none() {
             return Err(FmcpError::NotFound("virtual mcp not found".into()));
         }
-        sqlx::query("DELETE FROM virtual_mcp_tools WHERE vmcp_id = ?")
-            .bind(vmcp_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(FmcpError::Database)?;
-        for rule in rules {
-            sqlx::query(
-                "INSERT INTO virtual_mcp_tools \
-                 (id, vmcp_id, server_id, tool_pattern, mode) VALUES (?, ?, ?, ?, ?)",
-            )
-            .bind(uuid::Uuid::new_v4().to_string())
-            .bind(vmcp_id)
-            .bind(&rule.server_id)
-            .bind(&rule.tool_pattern)
-            .bind(rule.mode_to_wire())
-            .execute(&mut *tx)
-            .await
-            .map_err(map_db_error)?;
-        }
+        replace_vmcp_rules(&mut tx, vmcp_id, rules).await?;
         tx.commit().await.map_err(FmcpError::Database)?;
         Ok(())
     }
@@ -342,7 +390,7 @@ impl VirtualRepo {
         }
         let rows: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT server_id, tool_pattern, mode FROM virtual_mcp_tools \
-             WHERE vmcp_id = ? ORDER BY server_id, tool_pattern, mode",
+             WHERE vmcp_id = ? ORDER BY rowid",
         )
         .bind(vmcp_id)
         .fetch_all(&self.pool)
@@ -377,6 +425,35 @@ impl VirtualRepo {
         tx.commit().await.map_err(FmcpError::Database)?;
         Ok(())
     }
+}
+
+/// Replace the rule rows of `vmcp_id` inside the caller's transaction:
+/// delete the old set, then insert in list order (rowid = attach order).
+async fn replace_vmcp_rules(
+    conn: &mut sqlx::SqliteConnection,
+    vmcp_id: &str,
+    rules: &[VmcpToolRule],
+) -> Result<(), FmcpError> {
+    sqlx::query("DELETE FROM virtual_mcp_tools WHERE vmcp_id = ?")
+        .bind(vmcp_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(FmcpError::Database)?;
+    for rule in rules {
+        sqlx::query(
+            "INSERT INTO virtual_mcp_tools \
+             (id, vmcp_id, server_id, tool_pattern, mode) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(vmcp_id)
+        .bind(&rule.server_id)
+        .bind(&rule.tool_pattern)
+        .bind(rule.mode_to_wire())
+        .execute(&mut *conn)
+        .await
+        .map_err(map_db_error)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -441,19 +518,27 @@ mod tests {
     async fn vmcp_crud_roundtrip() {
         let (_d, repo) = open_repo().await;
         let a = repo
-            .create_vmcp(&NewVmcp {
-                slug: "writing".into(),
-                name: "Writing stack".into(),
-                description: Some("docs + notes".into()),
-            })
+            .create_vmcp(
+                &NewVmcp {
+                    slug: "writing".into(),
+                    name: "Writing stack".into(),
+                    description: Some("docs + notes".into()),
+                    enabled: true,
+                },
+                None,
+            )
             .await
             .unwrap();
         let b = repo
-            .create_vmcp(&NewVmcp {
-                slug: "coding".into(),
-                name: "Coding stack".into(),
-                description: None,
-            })
+            .create_vmcp(
+                &NewVmcp {
+                    slug: "coding".into(),
+                    name: "Coding stack".into(),
+                    description: None,
+                    enabled: true,
+                },
+                None,
+            )
             .await
             .unwrap();
         assert_ne!(a.id, b.id);
@@ -469,19 +554,27 @@ mod tests {
     #[tokio::test]
     async fn vmcp_slug_duplicate_conflicts() {
         let (_d, repo) = open_repo().await;
-        repo.create_vmcp(&NewVmcp {
-            slug: "writing".into(),
-            name: "one".into(),
-            description: None,
-        })
+        repo.create_vmcp(
+            &NewVmcp {
+                slug: "writing".into(),
+                name: "one".into(),
+                description: None,
+                enabled: true,
+            },
+            None,
+        )
         .await
         .unwrap();
         let err = repo
-            .create_vmcp(&NewVmcp {
-                slug: "writing".into(),
-                name: "two".into(),
-                description: None,
-            })
+            .create_vmcp(
+                &NewVmcp {
+                    slug: "writing".into(),
+                    name: "two".into(),
+                    description: None,
+                    enabled: true,
+                },
+                None,
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, fmcp_core::error::FmcpError::Conflict(_)));
@@ -494,11 +587,15 @@ mod tests {
         insert_server(&servers, "srv-1", "echo").await;
         insert_server(&servers, "srv-2", "notion").await;
         let vmcp = repo
-            .create_vmcp(&NewVmcp {
-                slug: "writing".into(),
-                name: "Writing".into(),
-                description: None,
-            })
+            .create_vmcp(
+                &NewVmcp {
+                    slug: "writing".into(),
+                    name: "Writing".into(),
+                    description: None,
+                    enabled: true,
+                },
+                None,
+            )
             .await
             .unwrap();
 
@@ -546,11 +643,15 @@ mod tests {
         let servers = mcp_servers(&repo).await;
         insert_server(&servers, "srv-1", "echo").await;
         let vmcp = repo
-            .create_vmcp(&NewVmcp {
-                slug: "writing".into(),
-                name: "Writing".into(),
-                description: None,
-            })
+            .create_vmcp(
+                &NewVmcp {
+                    slug: "writing".into(),
+                    name: "Writing".into(),
+                    description: None,
+                    enabled: true,
+                },
+                None,
+            )
             .await
             .unwrap();
         repo.set_vmcp_tools(
@@ -566,6 +667,220 @@ mod tests {
 
         servers.delete("srv-1").await.unwrap();
         assert_eq!(vmcp_tool_rows(&repo, &vmcp.id).await, 0);
+    }
+
+    /// Migration 0014 upgrade path: a pre-0014 database migrated forward
+    /// reads `enabled = 1` for every existing row, and the CHECK rejects
+    /// any value outside 0/1.
+    #[tokio::test]
+    async fn migration_0014_defaults_existing_rows_to_enabled_and_rejects_other_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.db");
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=rwc", db.display()))
+            .await
+            .unwrap();
+        for sql in [
+            include_str!("../migrations/0001_init.sql"),
+            include_str!("../migrations/0002_session_indexes.sql"),
+            include_str!("../migrations/0003_mcp_servers.sql"),
+            include_str!("../migrations/0004_oauth_credentials.sql"),
+            include_str!("../migrations/0005_catalog.sql"),
+            include_str!("../migrations/0006_virtual_mcp.sql"),
+            include_str!("../migrations/0007_virtual_keys.sql"),
+            include_str!("../migrations/0008_event_log.sql"),
+            include_str!("../migrations/0009_virtual_key_display_id.sql"),
+            include_str!("../migrations/0010_virtual_key_display_id_backfill.sql"),
+            include_str!("../migrations/0011_grant_server_scope.sql"),
+            include_str!("../migrations/0012_password_reset_tokens.sql"),
+        ] {
+            sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO virtual_mcps (id, slug, name, description, created_at, updated_at) \
+             VALUES ('vmcp-1', 'design', 'Design', NULL, '2026-01-01T00:00:00Z', \
+             '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!("../migrations/0014_virtual_mcp_enabled.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let enabled: i64 =
+            sqlx::query_scalar("SELECT enabled FROM virtual_mcps WHERE id = 'vmcp-1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(enabled, 1, "existing rows read enabled = 1 after 0014");
+        let bad = sqlx::query("UPDATE virtual_mcps SET enabled = 2 WHERE id = 'vmcp-1'")
+            .execute(&pool)
+            .await;
+        assert!(bad.is_err(), "enabled CHECK must reject 2");
+
+        let (_d2, repo2) = open_repo().await;
+        let fresh = repo2
+            .create_vmcp(
+                &NewVmcp {
+                    slug: "fresh".into(),
+                    name: "Fresh".into(),
+                    description: None,
+                    enabled: true,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(fresh.enabled, "fresh creates default enabled");
+    }
+
+    /// Create writes row, slug claim and rules in one transaction: a
+    /// failed rule write (unknown server FK) leaves zero rows in all three
+    /// tables; success persists all of them, rules read back in insertion
+    /// order.
+    #[tokio::test]
+    async fn create_vmcp_is_atomic_with_rules_and_keeps_insertion_order() {
+        let (_d, repo) = open_repo().await;
+        let servers = mcp_servers(&repo).await;
+        insert_server(&servers, "srv-b", "b").await;
+        insert_server(&servers, "srv-a", "a").await;
+
+        let rules = [
+            VmcpToolRule {
+                server_id: "srv-b".into(),
+                tool_pattern: "zeta".into(),
+                mode: RuleMode::Include,
+            },
+            VmcpToolRule {
+                server_id: "srv-a".into(),
+                tool_pattern: "*".into(),
+                mode: RuleMode::Include,
+            },
+        ];
+        let vmcp = repo
+            .create_vmcp(
+                &NewVmcp {
+                    slug: "design".into(),
+                    name: "Design".into(),
+                    description: None,
+                    enabled: true,
+                },
+                Some(&rules),
+            )
+            .await
+            .unwrap();
+        assert_eq!(repo.tools_for_vmcp(&vmcp.id).await.unwrap(), rules);
+        let listed = repo.list_vmcp_rules().await.unwrap();
+        assert_eq!(listed.get(&vmcp.id), Some(&rules.to_vec()));
+        assert_eq!(vmcp_tool_rows(&repo, &vmcp.id).await, 2);
+
+        // A multi-rule create where the second rule's server is missing
+        // must roll back the row, the slug claim and the first rule.
+        let bad = [
+            rules[0].clone(),
+            VmcpToolRule {
+                server_id: "missing".into(),
+                tool_pattern: "*".into(),
+                mode: RuleMode::Include,
+            },
+        ];
+        let err = repo
+            .create_vmcp(
+                &NewVmcp {
+                    slug: "broken".into(),
+                    name: "Broken".into(),
+                    description: None,
+                    enabled: true,
+                },
+                Some(&bad),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FmcpError::Database(_)), "got {err:?}");
+        let vmcps: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM virtual_mcps")
+            .fetch_one(repo.pool())
+            .await
+            .unwrap();
+        assert_eq!(vmcps, 1, "failed create leaves no VMCP row");
+        let slug: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM endpoint_slugs WHERE slug = 'broken'")
+                .fetch_one(repo.pool())
+                .await
+                .unwrap();
+        assert_eq!(slug, 0, "failed create leaves no endpoint_slugs row");
+        let total_rules: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM virtual_mcp_tools")
+            .fetch_one(repo.pool())
+            .await
+            .unwrap();
+        assert_eq!(total_rules, 2, "failed create leaves no extra rule rows");
+    }
+
+    /// `set_vmcp_enabled` flips only the row; the slug claim, rules and
+    /// key grants survive, and a disabled VMCP still resolves by slug.
+    #[tokio::test]
+    async fn set_vmcp_enabled_flips_only_the_row() {
+        let (_d, repo) = open_repo().await;
+        let servers = mcp_servers(&repo).await;
+        insert_server(&servers, "srv-1", "echo").await;
+        let vmcp = repo
+            .create_vmcp(
+                &NewVmcp {
+                    slug: "design".into(),
+                    name: "Design".into(),
+                    description: None,
+                    enabled: true,
+                },
+                Some(&[VmcpToolRule {
+                    server_id: "srv-1".into(),
+                    tool_pattern: "*".into(),
+                    mode: RuleMode::Include,
+                }]),
+            )
+            .await
+            .unwrap();
+        let (key, _token) = repo
+            .create_key(&NewKey {
+                name: "k".into(),
+                expires_at: None,
+            })
+            .await
+            .unwrap();
+        repo.set_grants(
+            &key.id,
+            &[Grant {
+                target: GrantTarget::Vmcp(vmcp.id.clone()),
+                server_id: None,
+                tool_pattern: None,
+                mode: GrantMode::All,
+            }],
+        )
+        .await
+        .unwrap();
+
+        repo.set_vmcp_enabled(&vmcp.id, false).await.unwrap();
+        assert!(!repo.get_vmcp(&vmcp.id).await.unwrap().unwrap().enabled);
+        assert!(
+            !repo
+                .get_vmcp_by_slug("design")
+                .await
+                .unwrap()
+                .unwrap()
+                .enabled
+        );
+        let slug_owner: String = sqlx::query_scalar(
+            "SELECT target_id FROM endpoint_slugs WHERE slug = 'design' AND target_kind = 'vmcp'",
+        )
+        .fetch_one(repo.pool())
+        .await
+        .unwrap();
+        assert_eq!(slug_owner, vmcp.id);
+        assert_eq!(vmcp_tool_rows(&repo, &vmcp.id).await, 1);
+        assert_eq!(repo.grants_for_key(&key.id).await.unwrap().len(), 1);
+
+        repo.set_vmcp_enabled(&vmcp.id, true).await.unwrap();
+        assert!(repo.get_vmcp(&vmcp.id).await.unwrap().unwrap().enabled);
+        let missing = repo.set_vmcp_enabled("nope", false).await.unwrap_err();
+        assert!(matches!(missing, FmcpError::NotFound(_)), "got {missing:?}");
     }
 
     #[tokio::test]

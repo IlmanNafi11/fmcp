@@ -138,11 +138,15 @@ pub async fn create(
         .ok_or_else(|| validation("name", "required"))?
         .to_owned();
     let vmcp = repo(&state)
-        .create_vmcp(&NewVmcp {
-            slug,
-            name,
-            description: input.description.flatten(),
-        })
+        .create_vmcp(
+            &NewVmcp {
+                slug,
+                name,
+                description: input.description.flatten(),
+                enabled: true,
+            },
+            None,
+        )
         .await?;
     Ok((StatusCode::CREATED, Json(view(&state, &vmcp).await?)))
 }
@@ -176,7 +180,7 @@ pub async fn update(
     if let Some(description) = &input.description {
         vmcp.description = description.clone();
     }
-    vrepo.update_vmcp(&vmcp).await?;
+    vrepo.update_vmcp(&vmcp, None).await?;
     let stored = vrepo
         .get_vmcp(&id)
         .await?

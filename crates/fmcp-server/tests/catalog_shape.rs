@@ -237,11 +237,15 @@ async fn a_vmcp_slug_also_counts_as_configured() {
 
     let vrepo = fmcp_store::VirtualRepo::new(state.store.pool().clone());
     vrepo
-        .create_vmcp(&fmcp_store::r#virtual::NewVmcp {
-            slug: "exa".into(),
-            name: "Exa (mixed)".into(),
-            description: None,
-        })
+        .create_vmcp(
+            &fmcp_store::r#virtual::NewVmcp {
+                slug: "exa".into(),
+                name: "Exa (mixed)".into(),
+                description: None,
+                enabled: true,
+            },
+            None,
+        )
         .await
         .unwrap();
 

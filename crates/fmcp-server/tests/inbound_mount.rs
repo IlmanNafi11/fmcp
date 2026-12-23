@@ -98,11 +98,15 @@ async fn fixture() -> Fx {
         .unwrap();
 
     let vmcp = vrepo
-        .create_vmcp(&NewVmcp {
-            slug: "writing".into(),
-            name: "Writing".into(),
-            description: None,
-        })
+        .create_vmcp(
+            &NewVmcp {
+                slug: "writing".into(),
+                name: "Writing".into(),
+                description: None,
+                enabled: true,
+            },
+            None,
+        )
         .await
         .unwrap();
     vrepo
