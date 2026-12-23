@@ -43,3 +43,25 @@ Resolved 2026-12-23 by owner: Google sign-in uses direct Google OpenID Connect (
 | Name or role | What they can approve or refuse |
 |---|---|
 | @IlmanNafi11 (project owner) | Provider choice (direct Google OIDC and Resend, chosen 2026-12-23), scope, and any paid-tier exception |
+
+## Servers page, catalog and endpoint URL constraints (2026-12-23)
+
+| Constraint | Kind (technical, organizational, legal, budget) | Source | What it forbids |
+|---|---|---|---|
+| The Servers page must match the Straye/design-project specs `specs/servers.md` and `specs/servers-catalog.md`: 5-column desktop table (Name, Base URL, Transport, Status, Actions), 390px stacked card, empty state, row action menu, Create Server dialog with the Icon field in row 1, and the Catalogs dialog (1040px, cards, categories, search). | Organizational / technical | User issue + `design-project/docs/design/specs/servers.md`, `specs/servers-catalog.md`, `components.md` → Create Server Dialog | Inventing new tokens or layouts, changing the Straye design, or redesigning other console pages in this pass |
+| The Servers page starts empty. The built-in catalog is a picker shown in the Catalogs dialog, never pre-inserted into `mcp_servers` at boot. | Technical / product | User issue + owner answer 2026-12-23 | Seeding `mcp_servers` at boot, or showing built-in entries in the table until an admin adds one |
+| The catalog shape is extended in Rust `CATALOG` (category, blurb, auth detail, endpoint) and served by `/api/catalog`; each entry's auth mode follows the current implementation, not a 1:1 copy of the Straye mock data. | Technical | Owner answer 2026-12-23 | Moving catalog data into the UI bundle, or forcing an auth mode the gateway cannot execute today |
+| Server icon upload accepts SVG, PNG or ICO only (spec wins over the issue's webp/svg/png list), max 64 KB, square, optional; stored as a BLOB (bytes + mime + sha256) on the server record and served by one admin-session endpoint. | Technical / security | Owner answer 2026-12-23 (`icon_formats: spec`, `icon_store: blob`) + `specs/servers.md` → Create Server dialog → Icon | WebP, non-square or oversized icons; files on disk; data URLs in list responses; public unauthenticated icon URLs |
+| All public MCP endpoints follow `https://[public_base_url]/mcp` (union of every MCP server and virtual MCP granted to the virtual key) and `https://[public_base_url]/mcp/[slug]` (the one server or virtual MCP owning that slug). | Technical | User issue + owner answer 2026-12-23 | Per-transport public paths, or a `/mcp/{slug}` that only resolves virtual MCPs |
+| A slug is unique across MCP servers and virtual MCPs: the same `[slug]` cannot exist in both tables; creation and update reject a collision. | Technical | Owner answer 2026-12-23 | VMCP-wins shadowing, slug-prefixed paths (`/mcp/servers/...`) |
+| All three upstream transports (Streamable HTTP, SSE, STDIO) remain supported; the gateway's inbound transport selects streamable (`POST /mcp/[slug]`) or legacy SSE (`GET /mcp/[slug]/sse`, `POST /mcp/[slug]/messages`), independent of the upstream transport. | Technical | User issue + owner answer 2026-12-23 | Dropping SSE or STDIO support; tying the public URL shape to the upstream transport |
+| Legacy SSE endpoints stay mounted; slugs `sse` and `messages` are reserved so they cannot collide with the SSE routes. | Technical | Best practice per owner answer 2026-12-23 | Letting a server or VMCP take a reserved route segment |
+| Out of scope for this design: other pages (dashboard, virtual MCP, virtual keys, logs), edits to Straye/design-project, and implementation code. | Organizational | User issue "Out off Scope" | Implementing code or redesigning other pages in this pass |
+
+### Resolved questions (owner, 2026-12-23)
+
+- Icon formats/size: spec wins — SVG, PNG, ICO, ≤ 64 KB, square, optional.
+- Icon storage: BLOB in `mcp_servers`, served through an admin-session `GET` endpoint.
+- Catalog source: keep Rust `CATALOG` as source of truth, extend its shape; auth modes stay what FMCP actually supports (`AuthMode`), Straye auth rows are mock data.
+- Slug namespace: one namespace across MCP servers and virtual MCPs; duplicates forbidden.
+- Legacy SSE: keep for compatibility with best-practice handling; transports remain Streamable HTTP, SSE, STDIO; the public URL stays `/mcp` and `/mcp/[slug]`.
