@@ -11,6 +11,7 @@
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
+use crate::slug_registry::TargetKind;
 use fmcp_core::error::FmcpError;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
@@ -205,6 +206,13 @@ impl VirtualRepo {
             created_at: now_rfc3339()?,
             updated_at: now_rfc3339()?,
         };
+        // Row and slug claim in one transaction: a slug owned by an MCP
+        // server or another virtual MCP conflicts and leaves no row.
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(FmcpError::Database)?;
         sqlx::query(
             "INSERT INTO virtual_mcps (id, slug, name, description, created_at, updated_at) \
              VALUES (?, ?, ?, ?, ?, ?)",
@@ -215,14 +223,21 @@ impl VirtualRepo {
         .bind(&vmcp.description)
         .bind(&vmcp.created_at)
         .bind(&vmcp.updated_at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_db_error)?;
+        crate::slug_registry::claim(&mut tx, &vmcp.slug, TargetKind::Vmcp, &vmcp.id).await?;
+        tx.commit().await.map_err(FmcpError::Database)?;
         Ok(vmcp)
     }
 
     pub async fn update_vmcp(&self, vmcp: &Vmcp) -> Result<(), FmcpError> {
         let updated_at = now_rfc3339()?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(FmcpError::Database)?;
         let res = sqlx::query(
             "UPDATE virtual_mcps SET slug = ?, name = ?, description = ?, updated_at = ? \
              WHERE id = ?",
@@ -232,12 +247,14 @@ impl VirtualRepo {
         .bind(&vmcp.description)
         .bind(&updated_at)
         .bind(&vmcp.id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_db_error)?;
         if res.rows_affected() == 0 {
             return Err(FmcpError::NotFound("virtual mcp not found".into()));
         }
+        crate::slug_registry::rename(&mut tx, &vmcp.slug, TargetKind::Vmcp, &vmcp.id).await?;
+        tx.commit().await.map_err(FmcpError::Database)?;
         Ok(())
     }
 
@@ -343,14 +360,21 @@ impl VirtualRepo {
     }
 
     pub async fn delete_vmcp(&self, id: &str) -> Result<(), FmcpError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(FmcpError::Database)?;
         let res = sqlx::query("DELETE FROM virtual_mcps WHERE id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(map_db_error)?;
         if res.rows_affected() == 0 {
             return Err(FmcpError::NotFound("virtual mcp not found".into()));
         }
+        crate::slug_registry::release(&mut tx, TargetKind::Vmcp, id).await?;
+        tx.commit().await.map_err(FmcpError::Database)?;
         Ok(())
     }
 }
