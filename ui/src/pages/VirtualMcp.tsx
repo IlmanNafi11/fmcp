@@ -6,7 +6,7 @@ import {
   useDeleteVmcp,
   useToggleVmcp,
   useUpdateVmcp,
-  useVmcpPreview,
+  useVmcpView,
   useVmcps,
   type VmcpView,
 } from "../api/virtual";
@@ -24,10 +24,10 @@ import {
   VmcpCard,
   VmcpTable,
   VirtualMcpEmpty,
-  vmcpEndpoint,
   type ServerMark,
   type VmcpRowHandlers,
 } from "./views/virtual-mcp/VirtualMcpList";
+import { VirtualMcpViewDialog } from "./views/virtual-mcp/VirtualMcpViewDialog";
 import { useMe } from "../lib/session";
 import { resolveBaseUrl } from "../lib/connect";
 import { Alert } from "@/components/ui/alert";
@@ -72,7 +72,7 @@ export function VirtualMcp() {
   const toggleVmcp = useToggleVmcp();
 
   const [formMode, setFormMode] = useState<FormMode>({ kind: "closed" });
-  const [previewFor, setPreviewFor] = useState<VmcpView | null>(null);
+  const [viewFor, setViewFor] = useState<VmcpView | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<VmcpView | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [slugError, setSlugError] = useState<string | null>(null);
@@ -80,7 +80,7 @@ export function VirtualMcp() {
   const [announcement, setAnnouncement] = useState("");
   const [query, setQuery] = useState("");
 
-  const previewQuery = useVmcpPreview(previewFor?.id ?? null);
+  const viewQuery = useVmcpView(viewFor?.id ?? null);
 
   const origin = useMemo(
     () => resolveBaseUrl(me.data ?? { public_base_url: null }, "", window.location.origin),
@@ -168,7 +168,7 @@ export function VirtualMcp() {
       setSlugError(null);
       setFormMode({ kind: "edit", vmcp });
     },
-    onView: (vmcp) => setPreviewFor(vmcp),
+    onView: (vmcp) => setViewFor(vmcp),
     onToggleEnabled: (vmcp) => void onToggleEnabled(vmcp),
     onDelete: (vmcp) => setDeleteTarget(vmcp),
   };
@@ -334,47 +334,25 @@ export function VirtualMcp() {
         </DialogShell>
       )}
 
-      {previewFor && (
-        <DialogShell
-          title={`Preview — ${previewFor.name}`}
-          testId="vmcp-preview-modal"
-          onClose={() => setPreviewFor(null)}
-        >
-          {previewQuery.isPending ? (
-            <p className="text-sm text-muted" data-testid="vmcp-preview-loading">
-              Loading preview…
-            </p>
-          ) : previewQuery.isError ? (
-            <Alert variant="destructive" role="alert" data-testid="vmcp-preview-error">
-              Could not load preview:{" "}
-              {previewQuery.error instanceof Error ? previewQuery.error.message : "unknown error"}
-            </Alert>
-          ) : previewQuery.data.tools.length === 0 ? (
-            <p className="text-sm text-muted" data-testid="vmcp-preview-empty">
-              No tools visible through this virtual MCP. Check its rules and that the referenced
-              servers have cached tools.
-            </p>
-          ) : (
-            <>
-              <p className="truncate font-mono text-xs text-muted">
-                {vmcpEndpoint(previewFor, origin)}
-              </p>
-              <ul className="space-y-1 text-sm" data-testid="vmcp-preview-list">
-                {previewQuery.data.tools.map((tool) => (
-                  <li
-                    key={tool.exposed_name}
-                    className="flex items-center justify-between rounded-md bg-glass px-2 py-1"
-                  >
-                    <span className="font-mono text-xs">{tool.exposed_name}</span>
-                    <span className="text-xs text-muted">
-                      {tool.server_slug} · {tool.tool}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            </>
-          )}
-        </DialogShell>
+      {viewFor !== null && (
+        <VirtualMcpViewDialog
+          title={viewQuery.data?.vmcp.name ?? viewFor.name}
+          vmcp={viewQuery.data?.vmcp ?? null}
+          servers={viewQuery.data?.servers ?? []}
+          origin={origin}
+          isPending={viewQuery.isPending}
+          isError={viewQuery.isError}
+          error={viewQuery.error instanceof Error ? viewQuery.error.message : null}
+          onRetry={() => void viewQuery.refetch()}
+          onUpdate={() => {
+            const target = viewQuery.data?.vmcp ?? viewFor;
+            setViewFor(null);
+            setFormError(null);
+            setSlugError(null);
+            setFormMode({ kind: "edit", vmcp: target });
+          }}
+          onClose={() => setViewFor(null)}
+        />
       )}
 
       <AlertDialog

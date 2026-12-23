@@ -111,6 +111,8 @@ DialogDescription.displayName = "DialogDescription";
 
 export interface DialogShellProps {
   title: string;
+  /** Optional subtitle under the title (the dialog's own header slot). */
+  subtitle?: React.ReactNode;
   /** Legacy Modal testid: panel renders at `${testId}-panel`, title at `${testId}-title`. */
   testId: string;
   onClose: () => void;
@@ -145,6 +147,7 @@ export interface DialogShellProps {
  */
 function DialogShell({
   title,
+  subtitle,
   testId,
   onClose,
   children,
@@ -190,6 +193,7 @@ function DialogShell({
       >
         <DialogHeader className={headerClassName}>
           <DialogTitle data-testid={`${testId}-title`}>{title}</DialogTitle>
+          {subtitle !== undefined ? subtitle : null}
         </DialogHeader>
         {children}
       </DialogContent>
