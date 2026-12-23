@@ -1,150 +1,109 @@
-# OAuth credential lifecycle (disconnect + re-authorize) - Task List
+# Login redesign, Google sign-in, password reset - Task List
 
-Spec: `spec/SPEC-oauth-credential-lifecycle.md`. Plan: `tasks/plan.md`.
-Sebelumnya: `tasks/archive/2026-12-16-oauth-ux-and-catalog/` (21-22 acceptance item unchecked di sana;
-diarsipkan utuh, tidak ditimpa).
+Design: `docs/architecture/` (`contracts.md`, `data.md`, `building-blocks.md`, ADR-001, ADR-002).
+Plan: `tasks/plan.md`. Specs: `design-project/docs/design/specs/{login,reset-password,mobile}.md`.
 
-Aturan: `CONSTRAINTS.md` tidak dilemahkan (clippy `-D warnings`, fmt bersih, tanpa
-suppression/stub, coverage changed-lines ≥ 80%); rmcp hanya di crate `fmcp-mcp`
-(`sh scripts/check-arch.sh`); token/secret tidak pernah di-log atau dikembalikan ke client; satu
-commit atomik per unit; `npm run check:task` di akhir setiap unit.
+Rules: `CONSTRAINTS.md` not weakened; no suppression/stub comments; rmcp only in `fmcp-mcp`
+(`sh scripts/check-arch.sh`); secrets/tokens never logged.
 
-## Phase 1: Credential fence (risk-first)
+Status: **all units done; `bash scripts/verify.sh` exits 0** (2026-12-23). Browser evidence
+in `.verify/evidence/auth-ui/`.
 
-- [x] U0: Credential fence + pending cancellation in `OAuthFlow`
+## Phase 1: Data + service
 
-  **Does:** make a credential write impossible after a clear, and give the pending-flow registry
-  a removal path.
+- [x] U1: Config, migration 0012, reset-token store methods
 
-  **Done when:**
-  - `OAuthFlow::clear_credentials(server_id)` deletes the backend row under a per-server async
-    lock after bumping a per-server generation; `cancel_pending(server_id)` removes any pending
-    entry.
-  - A save from `refresh_inner` or `complete_code_flow_by_state` that captured the generation
-    before the clear and re-checks it inside the lock after it is dropped (no row resurrected).
-  - Test with a backend whose `save` blocks: clear completes, then the blocked save returns
-    without writing; a late callback with the old `state` fails and leaves the row empty.
+  **Done:** `Config` parses `google_client_id`, `google_client_secret`, `resend_api_key`,
+  `reset_from_email` from file and `FMCP_*` env; `0012_password_reset_tokens.sql` creates
+  the table and the partial unique index `WHERE used_at IS NULL`; `Store` exposes
+  `insert_reset_token`, `active_reset_token_for_admin`, `consume_reset_token`,
+  `delete_unused_reset_tokens`, `delete_expired_reset_tokens`, `update_admin_password`,
+  `delete_sessions_for_admin`.
 
-  **Proof:** `cargo test -p fmcp-mcp --test auth`
+  **Proof:** `cargo test -p fmcp-core config:: && cargo test -p fmcp-store reset_tokens`
 
-  **Touches:** `crates/fmcp-mcp/src/auth.rs`, `crates/fmcp-mcp/tests/auth.rs`
+  **Touches:** `crates/fmcp-core/src/config.rs`, `crates/fmcp-store/migrations/0012_password_reset_tokens.sql`, `crates/fmcp-store/src/reset_tokens.rs`, `crates/fmcp-store/src/lib.rs`
 
-  **Depends on:** none
+- [x] U2: Auth service: reset + Google identity
 
-  **Scope:** M (2 files)
+  **Done:** `complete_google_login(email_verified, email)` returns a session only for a
+  verified email matching an existing lowercased admin and never inserts;
+  `request_password_reset` enforces the 45 s cooldown and 30 min TTL, replaces the prior
+  unused token in one transaction, returns plaintext only for a known admin;
+  `confirm_password_reset` validates ≥12 chars + digit + symbol, refuses the old password,
+  consumes the token once, updates the hash and deletes all sessions in one transaction.
+  Transport-free: no axum/reqwest in `fmcp-auth`.
 
-- [x] U1: `Manager::quiesce` stops one upstream and awaits its exit
+  **Proof:** `cargo test -p fmcp-auth`
 
-  **Does:** remove a server's supervisor handle, cancel it, await its task (5 s bound, abort after),
-  and close layer-2 sessions - without re-spawning.
+  **Touches:** `crates/fmcp-auth/src/lib.rs`, `crates/fmcp-auth/src/reset.rs`
 
-  **Done when:**
-  - `quiesce(server_id)` returns after the supervisor task finished or was aborted; `status(id)`
-    reports no handle for it; a second call is a no-op.
-  - A supervisor parked in backoff exits promptly (cancellation), and a never-acking fixture
-    supervisor is aborted at the 5 s bound (test uses a shorter injected bound via a test seam).
+## Phase 2: HTTP surface
 
-  **Proof:** `cargo test -p fmcp-mcp manager`
+- [x] U3: Google sign-in routes
 
-  **Touches:** `crates/fmcp-mcp/src/manager.rs`
+  **Done:** `GET /api/auth/providers` reports `{"google":bool}`; `GET /api/auth/google/start`
+  302s to Google with PKCE + state and sets an encrypted HttpOnly state cookie;
+  `GET /api/auth/google/callback` exchanges the code and reads userinfo through the
+  injected `GoogleClient`, requires a verified email matching an admin, sets `fmcp_session`
+  and 302s to the sanitized `next`; every failure clears the state cookie and returns to
+  `/login?auth_error=google` without a session.
 
-  **Depends on:** U0 (same crate build, no shared symbol)
+  **Proof:** `cargo test -p fmcp-server --test auth_google_routes`
 
-  **Scope:** S (1 file)
+  **Touches:** `crates/fmcp-server/src/handlers/auth_google.rs`, `crates/fmcp-server/tests/auth_google_routes.rs`, `crates/fmcp-server/src/state.rs`, `crates/fmcp-server/src/lib.rs`
 
-### Checkpoint 1
+- [x] U4: Password-reset routes, Resend mailer, boot cleanup
 
-- [x] `cargo test -p fmcp-mcp` hijau; `sh scripts/check-arch.sh` nol pelanggaran
+  **Done:** `POST /api/password-reset/request` answers `202 {"status":"accepted"}`
+  identically for known admin, unknown address and mailer failure;
+  `POST /api/password-reset/confirm` returns `200 {"status":"password_updated"}` and clears
+  `fmcp_session`, or `400 reset_token_invalid` for missing/used/expired tokens; both share
+  the login throttle (`429 too_many_attempts`); Resend POST carries `{from,to,subject,text,html}`
+  with the link `<public_base_url>/workspace/reset-password/change?token=…`; boot prunes
+  expired tokens.
 
-## Phase 2: Admin surface
+  **Proof:** `cargo test -p fmcp-server --test password_reset_routes && cargo test -p fmcp-server --test boot`
 
-- [x] U2: `POST /api/mcp-servers/{id}/disconnect` endpoint
+  **Touches:** `crates/fmcp-server/src/handlers/password_reset.rs`, `crates/fmcp-server/tests/password_reset_routes.rs`, `crates/fmcp-server/src/state.rs`, `crates/fmcp-server/src/boot.rs`, `crates/fmcp-server/src/lib.rs`
 
-  **Does:** the admin action from the spec: cancel pending, quiesce, clear token (OAuth modes) or
-  CAS-clear the API key value, re-register via `apply_change(Updated)` (skipped when disabled),
-  return the fresh `ServerView`.
+## Phase 3: Screen
 
-  **Done when:**
-  - oauth2_code: 200, token row gone, status `needs_reauth` within 10 s (enabled server).
-  - oauth2_client_credentials: token row gone, `oauth_client_id` unchanged.
-  - api_key: 200, `has_api_key == false`, header names unchanged.
-  - disabled server: status stays `disabled`.
-  - unknown id 404; `auth_mode: none` 400 naming `auth_mode`; no cookie 401; second call 200.
+- [x] U5: Login page per Straye artboard + Google button
 
-  **Proof:** `cargo test -p fmcp-server --test mcp_servers_routes`
+  **Done:** backdrop GIF (with a first-frame poster under `prefers-reduced-motion`),
+  48px logo tile, 512px glass column with 124px top padding, Google button only when
+  providers say true, "or" divider, glass inputs, "Forgot your password?" link, inline
+  `auth_error=google` message. Measured at 1440×900: column 512px at x 464, logo y 124,
+  title y 196, inputs 48px / radius 16; Google row at y 254 with the divider 24px below
+  and the email group 24px below that. 390×844: full-width column, 24px gutters, radius 14.
+  Existing test ids (`login-email-input`, `login-password-input`, `login-submit-button`,
+  `login-password-toggle`) preserved for the browser harness.
 
-  **Touches:** `crates/fmcp-server/src/lib.rs`, `crates/fmcp-server/src/handlers/mcp_servers.rs`,
-  `crates/fmcp-server/tests/mcp_servers_routes.rs`, `crates/fmcp-server/tests/oauth_routes.rs`
+  **Proof:** `cd ui && npm run typecheck && npm run test:components`
 
-  **Depends on:** U1
+  **Touches:** `ui/src/pages/Login.tsx`, `ui/src/pages/login.test.tsx`, `ui/src/components/AuthChrome.tsx`, `ui/src/styles/auth.css`, `ui/src/styles.css`, `ui/src/assets/backdrop-login.gif`, `ui/src/assets/backdrop-login-poster.png`
 
-  **Scope:** M (4 files)
+- [x] U6: Reset-password three-step routes + public route guard
 
-- [x] U3: `prompt=select_account` on the authorize URL
+  **Done:** `/reset-password` (email), `/reset-password/sent` (address chip, 45 s disabled
+  resend with counting-down label, "Use a different email"), `/reset-password/change`
+  (two fields, independent `aria-pressed` eye toggles, mismatch on the re-type field,
+  policy helper line, expired token returns to the email step with a notice, success goes
+  to login). All three render unauthenticated; the API client never bounces them to login.
 
-  **Does:** add the prompt parameter in `begin_code_flow` without touching state, PKCE, scopes or
-  redirect_uri.
+  **Proof:** `cd ui && npm run typecheck && npm run typecheck:test && npm run test:components && npm test`
 
-  **Done when:** the authorize URL from `POST /:id/oauth/authorize` contains
-  `prompt=select_account` alongside the existing `code_challenge_method=S256`, `state`,
-  `redirect_uri`, and scopes (route test), and `begin_code_flow` unit test asserts it too.
+  **Touches:** `ui/src/pages/ResetPassword.tsx`, `ui/src/pages/reset-password.test.tsx`, `ui/src/App.tsx`, `ui/src/api/client.ts`, `ui/src/api/client.test.ts`, `ui/src/lib/password.ts`, `ui/src/lib/password.test.ts`, `ui/package.json`
 
-  **Proof:** `cargo test -p fmcp-server --test oauth_routes` and `cargo test -p fmcp-mcp --test auth`
+## Phase 4: Proof
 
-  **Touches:** `crates/fmcp-mcp/src/auth.rs`, `crates/fmcp-mcp/tests/auth.rs`,
-  `crates/fmcp-server/tests/oauth_routes.rs`
+- [x] U7: Browser proof, CHANGELOG, full gate
 
-  **Depends on:** none (dikerjakan setelah U2 agar rebase mudah di `auth.rs`)
+  **Done:** driven in bundled Chrome at 1440×900 and 390×844 against a real `fmcp serve`;
+  screenshots + measured geometry in `.verify/evidence/auth-ui/`; no page errors, no
+  horizontal overflow; seeded admin still logs in; reset request through the UI lands on
+  the sent step with the address chip. CHANGELOG `[Unreleased]` and
+  `.verify/features/admin-auth.md` describe the change in user terms.
 
-  **Scope:** S (3 files)
-
-### Checkpoint 2
-
-- [x] `cargo test -p fmcp-server --test mcp_servers_routes --test oauth_routes` hijau
-- [x] `npm run check:task` hijau
-
-## Phase 3: UI + proof
-
-- [x] U4: UI disconnect action + Authorize availability
-
-  **Does:** add `useDisconnectServer`, the "Disconnect account" row action with a destructive
-  confirm dialog for oauth2_code / oauth2_client_credentials / api_key, and show Authorize for
-  every `oauth2_code` server.
-
-  **Done when:**
-  - `server-disconnect` opens `server-disconnect-confirm`; confirming calls the endpoint,
-    invalidates `["mcp-servers"]`, closes the dialog; failure shows `servers-action-error`.
-  - Copy states the credential is removed locally and the provider session is not signed out.
-  - `server-authorize` is rendered for an `oauth2_code` server whose status is `connected`.
-  - `useDisconnectServer` unit test (fetch path + returned view) and a component test for the
-    dialog/action pass.
-
-  **Proof:** `cd ui && npm run typecheck && npm test && npm run test:components && npm run typecheck:test`
-
-  **Touches:** `ui/src/api/servers.ts`, `ui/src/api/servers.test.ts`,
-  `ui/src/pages/Servers.tsx`, `ui/src/components/server-command-status.test.tsx`
-
-  **Depends on:** U2, U3
-
-  **Scope:** M (4 files)
-
-- [x] U5: Changed-line coverage and full gate
-
-  **Does:** prove the finished change against the repo gates and the spec's coverage floor.
-
-  **Done when:** `cargo llvm-cov` intersect diff ≥ 80% for changed lines, and the full gate is
-  green with the output recorded.
-
-  **Proof:** `npm run check:full` and
-  `cargo llvm-cov --workspace --lcov --output-path target/coverage.lcov`
-
-  **Touches:** none (verification only; fix-forward only for defects found)
-
-  **Depends on:** U4
-
-  **Scope:** XS (0 files)
-
-### Checkpoint 3 (complete)
-
-- [x] U0-U5 semua checked; gate penuh dan coverage hijau
-- [x] Review dengan human sebelum merge
+  **Proof:** `bash scripts/verify.sh` (exit 0, all stages)

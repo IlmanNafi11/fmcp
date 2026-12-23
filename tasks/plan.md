@@ -1,68 +1,41 @@
-# Plan: OAuth/API-key credential lifecycle (disconnect + re-authorize)
+# Plan: login redesign, Google sign-in, password reset
 
-Spec: `spec/SPEC-oauth-credential-lifecycle.md` (approved 2026-12-21, open questions resolved).
-Idea: `docs/ideas/oauth-credential-lifecycle.md`.
-Tasks: `tasks/todo.md`.
+Design: `docs/architecture/` (ADRs 001 direct Google OIDC, 002 Resend; contracts, data, constraints, specs `design-project/docs/design/specs/login.md`, `reset-password.md`, `mobile.md`).
+Tasks: `tasks/todo.md`. Previous plan archived at `tasks/archive/2026-12-21-oauth-credential-lifecycle/`.
 
 ## Approach
 
-Satu jalur vertikal: aksi admin "Disconnect account" yang berakhir di status `needs_reauth`
-yang teramati, lalu authorize biasa mengambil alih. Urutannya risk-first: fence kredensial
-(generation + lock) dan quiesce supervisor dibangun lebih dulu, karena kalau race refresh tidak
-bisa ditutup, desain endpoint berubah sebelum ada UI yang dibuang.
+Bottom-up from the schema to the screen, each unit a vertical slice that ends in a green check:
 
 ```
-U0 fence+kredensial (fmcp-mcp)
- └─ U1 quiesce supervisor (fmcp-mcp)
-     └─ U2 endpoint disconnect (fmcp-server)  ──┐
-         └─ U3 prompt=select_account           │
-             └─ U4 UI disconnect + authorize ──┘
-                 └─ U5 coverage & gate
+U1 store (0012 + reset-token methods)
+ └─ U2 auth service (reset + google login)
+     ├─ U3 Google routes (PKCE/state cookie, mock IdP test)
+     └─ U4 reset routes + Resend mailer + boot cleanup
+         └─ U5 Login page (artboard + Google button)
+             └─ U6 Reset pages (3 routes + public route guard)
+                 └─ U7 browser proof, CHANGELOG, full gate
 ```
 
-- **U2** adalah slice pertama yang bisa dipakai seorang admin (curl/UI-less).
-- **U3** independen dari U0-U2 secara kode (hanya `auth.rs` + test), tapi masuk setelah U2 agar
-  authorize yang sudah ada tetap hijau sebelum parameter ditambah.
-- **U4** memakai kontrak U2 (route) dan U3 (selalu authorize untuk `oauth2_code`).
+Order notes:
+
+- **U1** is risk-first for the data model: the partial unique index, single-use consume and session revocation are the invariants every later unit depends on.
+- **U2** keeps `fmcp-auth` transport-free (`fmcp-auth` must not import axum/reqwest, `docs/architecture/building-blocks.md`): reset tokens, cooldown, policy and Google identity matching live there; the Google HTTP exchange and Resend POST live in `fmcp-server` and are injected as a trait.
+- **U3** and **U4** are independent after U2; built sequentially because both touch `fmcp-server/src/lib.rs` and `state.rs`.
+- **U5/U6** consume only the contract from `contracts.md`; the login screen replaces the shadcn Card with the Straye artboard (backdrop GIF, 512px column, glass controls, independent eye toggle) while preserving `login-email-input`, `login-password-input`, `login-submit-button`, `login-password-toggle` test ids the browser harness drives.
+- **U7** proves the visual surface in a real browser at 1440×900 and 390×844 against the specs, then runs the full gate.
 
 ## Risks
 
-| Risk | Level | Mitigation |
-|------|-------|------------|
-| Race post-clear: refresh atau callback menulis ulang token | High | U0 dulu: generation per-server dicek dan save di bawah lock yang sama; test backend save yang di-block (kriteria 4) dan callback basi (kriteria 5) |
-| Supervisor tidak berhenti dalam 5 s (download/runtime) | Med | `quiesce` abort setelah batas; test dengan supervisor yang di-park |
-| `park` hanya membangunkan supervisor pada `ReconnectNow`; clear tanpa re-register akan meninggalkan handle mati | Med | U1 menghapus handle sebelum clear; U2 selalu `apply_change(Updated)` sesudahnya |
-| `api_key` upstream membalas 5xx, bukan 401, setelah key dihapus | Low | Status hasil tidak dipin di test; yang dipin: key hilang dan aksi 200 |
-| Provider mengabaikan `prompt=select_account` | Low | Kriteria 6 menguji parameter terkirim, bukan perilaku provider; paste-URL tetap tersedia |
-| `auth_config` CAS bentrok dengan edit lain saat clear API key | Low | `update_with_expected_auth` sudah punya retry terbatas dan error konflik yang jelas |
-| Coverage < 80% pada route baru | Med | Test per auth mode + 404/400/401/idempoten di U2, komponen di U4 |
+| Risk | Mitigation |
+|---|---|
+| Google callback needs an outbound HTTPS call; tests must not hit Google | Endpoints are config-overridable only in tests via injected `GoogleClient` / `ResetMailer` traits on `AppState` (`AppStateBuilder`), production uses fixed Google URLs |
+| Account enumeration through reset request timing/text | Handler returns one `202 {"status":"accepted"}` body for known/unknown/mailer failure; test asserts byte-identical body and status |
+| Reset token replay / session reuse | Consume is conditional `UPDATE ... WHERE used_at IS NULL AND expires_at > ?`; password change and session deletion in one transaction; tests cover replay, expiry ±1 s, and `/api/me` 401 after reset |
+| Browser harness breaks on the redesigned login | Existing test ids kept; `.verify/lib/browser.mjs` unchanged |
+| Bundle size / CSP | No external assets: the backdrop GIF is imported from `ui/src/assets`, Google glyph is inline SVG; CSP `img-src 'self' data:` already permits it |
+| Secrets in logs | Client secret / Resend key / reset token are never logged; unit tests assert the redaction |
 
-## Open questions
+## Out of scope
 
-Tidak ada yang memblokir. Dua dari spec sudah diputuskan: server disabled tetap `disabled`
-(tanpa reconnect), batas tunggu supervisor 5 s lalu abort. Detail yang diputuskan builder dalam
-batas spec: bentuk persis method `Manager::quiesce` (nama dan return) dan apakah
-`clear_credentials` membalas `Result<(), UpstreamError>` atau `FmcpError` - keduanya mengikuti
-pola yang sudah ada di file masing-masing.
-
-## Parallelization
-
-- **Aman paralel:** U3 dapat dikerjakan bersamaan dengan U1/U2 (file berbeda); test UI U4 dapat
-  ditulis setelah kontrak U2 beku.
-- **Harus sekuensial:** U0 → U1 → U2 (rantai fence → quiesce → endpoint), lalu U4 setelah U2/U3.
-- **Perlu koordinasi:** U2 ↔ U4 berbagi kontrak `POST /api/mcp-servers/{id}/disconnect`;
-  U0 ↔ U3 berbagi `crates/fmcp-mcp/src/auth.rs` (fence vs authorize URL) - jangan dikerjakan
-  bersamaan di file yang sama tanpa rebase.
-
-## Unit index
-
-| Unit | Title | Size | Depends on |
-|------|-------|------|------------|
-| U0 | Credential fence + pending cancellation in `OAuthFlow` | M | - |
-| U1 | `Manager::quiesce` stops one upstream and awaits its exit | S | U0 |
-| U2 | `POST /api/mcp-servers/{id}/disconnect` endpoint | M | U1 |
-| U3 | `prompt=select_account` on the authorize URL | XS | - |
-| U4 | UI disconnect action + Authorize availability | M | U2, U3 |
-| U5 | Changed-line coverage and full gate | XS | U4 |
-
-Checkpoints: setelah U1, setelah U3, setelah U5.
+Dashboard, servers, virtual MCP, virtual keys and logs UI; changes to `design-project/`; Auth0; SMTP.

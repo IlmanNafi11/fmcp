@@ -9,6 +9,28 @@ Release channels and promotion (`dev` → `staging` → `main`) are described in
 tag (`vX.Y.Z`); unreleased work accumulates under **Unreleased**.
 
 ## [Unreleased]
+- **Log in with Google**: an existing admin can sign in from the login
+  screen with a Google account whose verified email matches their admin
+  record; no admin is created by signing in. Set `FMCP_GOOGLE_CLIENT_ID`
+  and `FMCP_GOOGLE_CLIENT_SECRET` (plus `FMCP_PUBLIC_BASE_URL`) to
+  enable it; without them the button stays hidden and the login form
+  works as before. Sign-in uses OpenID Connect with PKCE and a
+  state cookie; every failure returns to the login screen with one
+  generic message.
+- **Forgot-password reset by email**: “Forgot your password?” opens a
+  three-step flow (enter email, check inbox, choose a new password).
+  The link is single-use and expires after 30 minutes; the request
+  answers the same whether or not the address belongs to an admin, so
+  the flow cannot be used to find out who has an account. Mail is sent
+  through Resend (`FMCP_RESEND_API_KEY`, `FMCP_RESET_FROM_EMAIL`); with
+  no key configured the request is still accepted and the server logs a
+  warning instead of sending. A reset signs out every existing session.
+  New passwords need 12 or more characters with a number and a symbol,
+  and the previous password is refused.
+- **Login and reset screens follow the Straye design**: both use the
+  design's black canvas, animated light backdrop, 512px glass column
+  (390px on phones) and the glass control recipe; the backdrop holds
+  its first frame when the OS asks for reduced motion.
 - **Inbound responses no longer stall behind TCP delayed ACK**: every
   listener (the `fmcp` binary, test fixtures, benches) now sets
   `TCP_NODELAY` on accepted connections — `axum::serve` on a raw
