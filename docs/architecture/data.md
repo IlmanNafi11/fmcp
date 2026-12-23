@@ -125,3 +125,52 @@ Pre-existing data notes: a fresh database has zero `mcp_servers` rows after this
 ### Configuration secrets
 
 No new secret. `public_base_url` (existing) builds `ServerView.base_url` (`<public_base_url>/mcp/<slug>`, trailing slash trimmed); when it is unset the field is `null` and the UI falls back to the page origin via `resolveBaseUrl`. Icon bytes are not secrets but are admin-only data: never served on a public route, never logged, never in list JSON.
+
+## Virtual MCP lifecycle, view and rule order (2026-12-24)
+
+Owner for every entity below: `fmcp-store` (`VirtualRepo`); `fmcp-server` handlers validate inputs and call repo methods. No handler writes `virtual_mcps` or `virtual_mcp_tools` directly. `endpoint_slugs` stays the single slug authority (ADR-003).
+
+### `virtual_mcps` (existing, migration `0014_virtual_mcp_enabled.sql`)
+
+| Field | Type | Null | Rule |
+|---|---|---|---|
+| enabled | INTEGER NOT NULL DEFAULT 1 | no | CHECK `enabled IN (0, 1)`; `1` = served on the gateway, `0` = listed in console but unreachable. Existing rows backfill to `1` by the column default. Never cleared by delete of a grant or of a slug row. |
+
+All other columns (`id`, `slug`, `name`, `description`, `created_at`, `updated_at`) are unchanged. No new table is required for the view or for attached-server order.
+
+### `virtual_mcp_tools` (existing, read order clarified)
+
+| Field | Type | Null | Rule |
+|---|---|---|---|
+| insertion order | rowid (implicit) | no | Rule rows are inserted in the Create form's attached-server order; `tools_for_vmcp` orders by `rowid` (not `server_id`) so View and the list keep attach order. No position column is added. |
+
+A rule with `mode = 'include'` and `tool_pattern = '*'` means "every fetched tool of this server"; that is how the Create dialog's "nothing checked in a group" state is stored. No rule row means the server contributes no tools (the server is not attached).
+
+Invariants:
+
+| Invariant | Where enforced |
+|---|---|
+| Disabled VMCP keeps row, slug, rules and grants | `enabled` is a column on the row; no code path deletes `endpoint_slugs`, `virtual_mcp_tools` or `virtual_key_grants` on disable |
+| Disabled VMCP is unreachable on `/mcp/{slug}` and absent from `/mcp` union | `mount.rs` checks `vmcp.enabled` in `slug_middleware` (returns the generic 403) and skips disabled VMCPs in `union_rules` |
+| Create/update is atomic across row, slug, rules and `enabled` | `VirtualRepo::create_vmcp` / `update_vmcp` run row + `slug_registry::claim`/`rename` + `set_vmcp_tools` + enabled update in one `BEGIN IMMEDIATE` transaction; any failure rolls back all of it |
+| Exposed count matches the table and the View dialog | `GET /api/virtual-mcp[/{id}]` and `GET /api/virtual-mcp/{id}/view` both call `fmcp-core::grants::visible_tools` for exposed counts; the view lists raw names per server so `included + excluded = tools_total` per server and `sum(included) = tools_exposed` |
+| Empty default | `virtual_mcps` has zero rows after a fresh boot; no migration or boot path inserts one (the same rule as `mcp_servers`) |
+| Tool names unchanged | `visible_tools` keeps `__<vmcp-slug>__<tool>`; a duplicate raw tool name across attached servers resolves to one exposed name, first attached server wins (existing VMCP-wins dedupe) |
+
+### Consistency
+
+Strong within SQLite transactions. Consequence: a failed create leaves neither a `virtual_mcps` row, a `virtual_mcp_tools` row, an `endpoint_slugs` row nor a changed `enabled`; a toggle is one UPDATE and is visible to the next gateway request; a request racing disable sees either a working scope (before commit) or the generic 403 (after commit), never a half-written scope.
+
+### Migration (expand and contract)
+
+| Step | Ships alone | What it does | Verified by | Rollback |
+|---|---|---|---|---|
+| 1 expand | yes | `0014_virtual_mcp_enabled.sql` adds `enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1))` to `virtual_mcps`; existing rows read `1` with no backfill statement | `sqlite3 <db> ".schema virtual_mcps"` shows the column and CHECK; `SELECT COUNT(*) FROM virtual_mcps WHERE enabled = 0` = 0 on an existing DB fixture; a test that inserting `enabled = 2` fails | `ALTER TABLE virtual_mcps DROP COLUMN enabled` (verify SQLite supports DROP COLUMN on a copy before merging); old binary ignores the extra column |
+| 2 application write/read | yes | `VirtualRepo` reads/writes `enabled`; `VirtualMcpView` adds `enabled`, `base_url`, `server_count`, `tools_exposed`, `tools_total`; `POST`/`PUT` accept `enabled` and atomic `tools`; `GET /{id}/view` added; `mount.rs` filters disabled VMCPs; UI rewritten to `specs/virtual-mcp.md` | Store tests: create default enabled, toggle false→true, transactional create with tools, view counts sum; route tests: `/mcp/{disabled-slug}` = 403 generic, `/mcp` union omits disabled VMCP, `PUT {enabled:false}` then `/mcp` and re-enable; `cargo test -p fmcp-server --test virtual_keys_routes` and `ui` tests | Deploy previous binary; `enabled` column is unused and harmless, and old `/mcp/{slug}` serves every VMCP as before |
+| 3 cleanup | after step 2 stable | Remove any legacy `preview-tools` duplication if View covers the page's needs (keep `preview-tools` while the virtual-key grants editor calls it); drop temporary compatibility code | `grep -rn "preview-tools" ui/src/pages/VirtualMcp.tsx` returns nothing; grants editor tests still pass | re-add from git |
+
+Pre-existing data notes: an existing database may hold virtual MCPs created before this change; all read `enabled = 1` and stay reachable on `/mcp/{slug}` and in `/mcp`, unchanged. A pre-existing VMCP whose slug collided with a server (unregistered by `0013` backfill) stays unregistered and unserved until renamed, exactly as `data.md` → Servers notes say. No migration rewrites slugs or rules.
+
+### Configuration secrets
+
+No new secret. `base_url` is derived from existing `public_base_url` (trailing slash trimmed) or null. Rules, tool lists and `enabled` are admin-only data; `GET /api/virtual-mcp/{id}/view` sits inside the admin router with `AuthedAdmin` and never exposes upstream credentials or tool input schemas.

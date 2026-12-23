@@ -155,3 +155,57 @@ Example response: `200` with `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name"
 
 Example request: `POST /api/virtual-mcp` with `{"slug":"design","name":"Design","description":"Design tools"}`
 Example response (201): `{"id":"0a1b…","slug":"design","name":"Design","description":"Design tools","created_at":"2026-12-23T09:10:00Z","updated_at":"2026-12-23T09:10:00Z","tools":[]}`; reusing `canva` returns `409 {"error":{"code":"slug_taken","message":"`canva` is already used by another server."}}`.
+
+## Virtual MCP page, view and lifecycle operations (2026-12-24)
+
+Additive on the same admin router (`crates/fmcp-server/src/lib.rs`). Error shape unchanged (`ApiError`). Consumers: the FMCP SPA (`ui/`) and virtual-key MCP clients. Existing `preview-tools` stays for the virtual-key grants editor. `VmcpView` gains fields only; `enabled`, `base_url`, `server_count`, `tools_exposed`, `tools_total` are additive and old callers ignore them.
+
+### 12. `GET /api/virtual-mcp` and `GET /api/virtual-mcp/{id}`
+
+- **Intent:** list or read virtual MCPs for the Straye Virtual MCP screen with endpoint URL, enabled state, attached-server count and tool counts.
+- **Input:** admin session; optional `{id}` path for one row.
+- **Output:** `VmcpView` (existing `id`, `slug`, `name`, `description`, `created_at`, `updated_at`, `tools`) plus `enabled: boolean`, `base_url: string | null` (`<public_base_url>/mcp/<slug>` when `public_base_url` is configured, else null), `server_count: integer` (distinct `server_id` in rules; `0` when none), `tools_exposed: integer` (distinct exposed tool names admitted by the VMCP rules across attached servers with a cached snapshot; `0` when disabled), `tools_total: integer` (sum of the attached servers' cached snapshot tool counts; `0` when disabled or snapshot absent). `tools` keeps insertion order of the attached servers; `tools` entries are unchanged.
+- **Failures:** `401 invalid_credentials`; `404 not_found` for unknown id; `500 storage_error` (caller shows load error with retry).
+- **Idempotency:** safe GET. **Timeout/retry:** local, < 100 ms for 50 rows; SPA polls the list every 5 s while the page is open.
+- **Volume:** one list poll per open Virtual MCP page per 5 s; one get per row menu open.
+
+Example request: `GET /api/virtual-mcp`
+Example response: `[{"id":"0a1b…","slug":"design","name":"Design and docs","description":"Docs and design tools","created_at":"2026-12-23T09:10:00Z","updated_at":"2026-12-23T09:10:00Z","enabled":true,"base_url":"https://beta-fmcp.acitya.tech/mcp/design","server_count":2,"tools_exposed":41,"tools_total":55,"tools":[{"server_id":"6f0f…","tool_pattern":"*","mode":"include"},{"server_id":"7a1c…","tool_pattern":"*","mode":"include"}]}]`
+
+### 13. `POST /api/virtual-mcp` and `PUT /api/virtual-mcp/{id}` (with atomic rules and partial enable/disable)
+
+- **Intent:** create or edit a virtual MCP, claim/release its slug, save its attached-server rules and enable state in one transaction; or flip `enabled` alone.
+- **Input:** `VmcpInput` = `slug?`, `name?`, `description?`, `enabled?: boolean` (default `true` on create; absent keeps stored value on update), `tools?: [{ server_id, tool_pattern, mode: "include" | "exclude" }]` (present = replace the full rule set in the order listed; absent = keep existing rules; `[]` = remove all rules). `slug` passes `is_valid_slug`, is not in `{sse, messages}`, and is not owned by any virtual MCP or MCP server. `tools` entries must reference existing `mcp_servers` rows and have a valid `Pattern` (`*` is the "every fetched tool" include). A partial toggle sends exactly `{ "enabled": boolean }`.
+- **Output:** `201` on create / `200` on update with the `VmcpView` of §12. The row write, slug claim/rename, rule replacement and `enabled` update commit in one SQLite transaction; a failure rolls all of them back.
+- **Failures:** `400 validation_error` with field in message (`slug`, `name` missing or blank, `description` > 200 chars, `enabled`, `tools`, `server_id`, `tool_pattern`, `mode`; reserved slug `slug: reserved endpoint segment`); `409 slug_taken` `{"error":{"code":"slug_taken","message":"`<slug>` is already used by another server."}}` when owned by either target kind; `404 not_found` for unknown id on update; `500 storage_error`. Caller shows `slug_taken` under the Slug field and `validation_error` under the matching field, keeps the dialog open; a toggle failure restores the previous row state and announces it.
+- **Idempotency:** create is not idempotent (retry → `409 slug_taken`; caller treats matching row as created); update is idempotent for the same body; `{enabled: b}` is idempotent for the same `b`; a failed write leaves no partial state (slug, row, rules all unchanged).
+- **Timeout/retry:** < 100 ms local (one SQLite transaction); no automatic retry; the toggle re-reads the row on failure.
+- **Volume:** low; admin edits and row toggles (handful per hour).
+
+Example request (create): `POST /api/virtual-mcp` with `{"slug":"design","name":"Design and docs","description":"Docs and design tools","enabled":true,"tools":[{"server_id":"6f0f…","tool_pattern":"*","mode":"include"},{"server_id":"7a1c…","tool_pattern":"*","mode":"include"}]}`
+Example response (201): `{"id":"0a1b…","slug":"design","name":"Design and docs","description":"Docs and design tools","created_at":"2026-12-24T09:10:00Z","updated_at":"2026-12-24T09:10:00Z","enabled":true,"base_url":"https://beta-fmcp.acitya.tech/mcp/design","server_count":2,"tools_exposed":41,"tools_total":55,"tools":[…]}`.
+Example request (disable): `PUT /api/virtual-mcp/0a1b…` with `{"enabled":false}`
+Example response (200): `{"id":"0a1b…","slug":"design","name":"Design and docs","enabled":false,"tools_exposed":0,"tools_total":0,…}`. Reusing `canva` returns `409 {"error":{"code":"slug_taken","message":"`canva` is already used by another server."}}`.
+
+### 14. `GET /api/virtual-mcp/{id}/view` (read-only per-server breakdown)
+
+- **Intent:** feed the Straye View dialog: one card per attached server with the tools included and excluded by the VMCP rules, without re-running the matcher in the browser.
+- **Input:** admin session; `{id}` path.
+- **Output:** `{ vmcp: VmcpView, servers: [{ server_id, server_slug, server_name, status: "ready" | "unavailable", tools_total: integer, included: [raw tool names], excluded: [raw tool names] }] }`. One entry per distinct attached server in attach order. `included` and `excluded` are the upstream's raw tool names, sorted by name; `included.length + excluded.length = tools_total` for `ready` servers; `unavailable` servers carry `included: []`, `excluded: []`, `tools_total: 0` and keep `status: "unavailable"` so the card renders with a retry hint. The sum of `included` across `ready` servers equals §12 `tools_exposed`; every card's `tools_total` sums to §12 `tools_total`.
+- **Failures:** `401 invalid_credentials`; `404 not_found` for unknown virtual MCP (caller closes View and shows the list error); `500 storage_error`. A server with no cached snapshot is a `200` with `status: "unavailable"`, not a 500.
+- **Idempotency:** safe GET; never writes. **Timeout/retry:** local, < 100 ms for 12 attached servers; the View dialog retries only on explicit user action.
+- **Volume:** one GET per View open or per card "Retry".
+
+Example request: `GET /api/virtual-mcp/0a1b…/view`
+Example response: `{"vmcp":{"id":"0a1b…","slug":"design","name":"Design and docs","enabled":true,"base_url":"https://beta-fmcp.acitya.tech/mcp/design","server_count":2,"tools_exposed":41,"tools_total":55,"tools":[…]},"servers":[{"server_id":"6f0f…","server_slug":"canva","server_name":"Canva","status":"ready","tools_total":24,"included":["list_designs","…14 names"],"excluded":["delete_design","…10 names"]},{"server_id":"7a1c…","server_slug":"notion","server_name":"Notion","status":"ready","tools_total":31,"included":["search_pages","…27 names"],"excluded":["archive_page","…4 names"]}]}`
+
+### 15. `ANY /mcp` and `ANY /mcp/{slug}` — disabled virtual MCP amendment to §10
+
+- **Intent:** make a disabled virtual MCP unreachable on the public gateway while keeping its slug and grants.
+- **Input:** unchanged from §10. Additionally, `/mcp/{slug}` resolving to a `vmcp` target whose `virtual_mcps.enabled = false` is treated as unavailable; `/mcp` skips granted virtual MCPs with `enabled = false` when composing the union.
+- **Output:** `/mcp` lists only tools from granted enabled virtual MCPs and granted enabled servers; a disabled VMCP contributes zero tools but does not fail the union. `/mcp/{slug}` for a disabled VMCP returns the same generic body as unknown/ungranted.
+- **Failures:** `403 forbidden` `{"error":{"code":"forbidden","message":"Forbidden."}}` for a disabled VMCP on `/mcp/{slug}`, indistinguishable from unknown slug, ungranted key or disabled server; `401 invalid_api_key` unchanged; a disabled VMCP never returns `404`. Re-enabling restores `/mcp/{slug}` and union membership on the next request without re-granting.
+- **Idempotency / Timeout / Volume:** unchanged from §10; one `get_vmcp` row read already performed during resolution now also checks `enabled`.
+
+Example request: `POST /mcp/design` with `Authorization: Bearer fmk_live_…` and `{"jsonrpc":"2.0","id":1,"method":"tools/list"}` while `design` is disabled
+Example response: `403 {"error":{"code":"forbidden","message":"Forbidden."}}`. After `PUT /api/virtual-mcp/0a1b…` with `{"enabled":true}`, the same request returns `200` with the VMCP's composed tools in `result.tools`.
