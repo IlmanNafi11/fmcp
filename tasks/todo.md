@@ -7,11 +7,11 @@ Rules: `CONSTRAINTS.md` not weakened; no suppression/stub comments; rmcp only in
 (`sh scripts/check-arch.sh`); secrets never logged or returned; every legacy `server-*` / `servers-*`
 test id preserved.
 
-Status: **design done, implementation not started** (2026-12-23).
+Status: **all units done, full gate green** (2026-12-23; `bash scripts/verify.sh`).
 
 ## Phase 1: Slug namespace and routing (risk-first)
 
-- [ ] U1: Migration 0013 + `endpoint_slugs` registry
+- [x] U1: Migration 0013 + `endpoint_slugs` registry
 
   **Does:** adds nullable `icon_mime`, `icon_sha256`, `icon_bytes`, `icon_size` (+ CHECKs) to
   `mcp_servers`; creates `endpoint_slugs (slug PK, target_kind, target_id, created_at)` with
@@ -28,7 +28,7 @@ Status: **design done, implementation not started** (2026-12-23).
 
   **Touches:** `crates/fmcp-store/migrations/0013_server_icons_and_slug_registry.sql`, `crates/fmcp-store/src/{slug_registry,mcp_servers,virtual,lib}.rs`
 
-- [ ] U2: `/mcp/[slug]` serves a server or a virtual MCP
+- [x] U2: `/mcp/[slug]` serves a server or a virtual MCP
 
   **Does:** `ResolvedScope::Slug` carries the target kind; `mount.rs::slug_middleware` resolves the
   slug through `endpoint_slugs`, requires a direct `GrantTarget::Server(id)` grant for a server and a
@@ -47,7 +47,7 @@ Status: **design done, implementation not started** (2026-12-23).
 
 ## Phase 2: Icons and catalog
 
-- [ ] U3: Icon upload, validation and serving
+- [x] U3: Icon upload, validation and serving
 
   **Does:** `ServerInput.icon: { mime, data_base64 } | null` on create/update (absent = keep, `null` =
   clear); handler validates SVG/PNG/ICO magic, square dimensions, ≤ 65536 bytes and SVG safety;
@@ -64,7 +64,7 @@ Status: **design done, implementation not started** (2026-12-23).
 
   **Depends on:** U1
 
-- [ ] U4: Extended catalog, no boot seeding
+- [x] U4: Extended catalog, no boot seeding
 
   **Does:** `CatalogEntry` gains `category`, `auth_detail`, `endpoint_label`; `CatalogView` serves them
   and derives `configured` from `endpoint_slugs`; `boot::seed_catalog` removed; every entry's
@@ -82,7 +82,7 @@ Status: **design done, implementation not started** (2026-12-23).
 
 ## Phase 3: Screens
 
-- [ ] U5: Servers page per Straye
+- [x] U5: Servers page per Straye
 
   **Does:** 64px top bar (title + `N of N` count, 240×36 search, Catalogs, Add server), 12px panel with
   52px header + sort, 5-column table (`NAME`, `BASE URL` gateway URL + copy, `TRANSPORT` chip,
@@ -99,7 +99,7 @@ Status: **design done, implementation not started** (2026-12-23).
 
   **Depends on:** U2, U3, U4
 
-- [ ] U6: Catalogs dialog + Create Server dialog with Icon
+- [x] U6: Catalogs dialog + Create Server dialog with Icon
 
   **Does:** 1040px catalog dialog (search over name/category/transport/auth, desktop category pills
   with counts, 4-col card grid, mobile full-height single column, `Add` prefills and opens Create
@@ -121,7 +121,7 @@ Status: **design done, implementation not started** (2026-12-23).
 
 ## Phase 4: Proof
 
-- [ ] U7: Browser proof, CHANGELOG, full gate
+- [x] U7: Browser proof, CHANGELOG, full gate
 
   **Done when:** driven in bundled Chrome at 1440×900 and 390×844 against a real `fmcp serve`;
   screenshots and measured geometry in `.verify/evidence/servers/`; empty → catalog → create with icon

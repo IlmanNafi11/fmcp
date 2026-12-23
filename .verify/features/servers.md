@@ -37,7 +37,10 @@ seeded by `smoke.sh`:
    `GET /api/mcp-servers` shows `has_api_key:false` and `X-Tenant`
    still stored.
 
-REST side effects are also asserted by `drive/api.sh`.
+REST side effects are also asserted by `drive/api.sh`, and the page's
+geometry, the Catalogs/Create dialogs and the 390px layout by
+`bun .verify/drive/servers-geometry.mjs` (evidence
+`.verify/evidence/servers/1*.png`).
 
 ## Gotchas
 
@@ -47,8 +50,16 @@ REST side effects are also asserted by `drive/api.sh`.
   `clickTestId` waits until the element is the hit target for ~300 ms.
   After Escape, wait for both the menu and the dialog to unmount.
 - A leftover `ui-echo` from a failed run is deleted at drive start.
-- Catalog entries are seeded disabled; onboarding one requires real
-  provider credentials, so the harness only drives the manual form and
-  the catalog list itself.
+- A fresh install registers **no servers**: the catalog is a picker, and
+  boot seeding was removed. The smoke fixture adds its own rows over the
+  API.
+- Onboarding a catalog entry needs real provider credentials, so the
+  harness drives the picker (list, search, prefill, no write) and the
+  manual form, not a live provider.
+- Transport is the segmented radiogroup, not a Select menu:
+  `clickTestId("server-form-transport-stdio")`, never `selectOption`.
+- Measure geometry only after `getAnimations().finished`: Radix enters
+  with a zoom-in, and a mid-animation read of the 212px row menu returns
+  199px.
 - Authorize needs a provider round trip: not driven here (see
   `.verify/README.md` Known limits).

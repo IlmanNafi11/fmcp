@@ -9,6 +9,31 @@ Release channels and promotion (`dev` → `staging` → `main`) are described in
 tag (`vX.Y.Z`); unreleased work accumulates under **Unreleased**.
 
 ## [Unreleased]
+- **Servers page rebuilt to the Straye design**: 64px top bar with title,
+  `N of N` count, 240×36 search, Catalogs and Add server; a 52px panel
+  header; a five-column table (Name, Base URL, Transport, Status,
+  Actions) with 64px rows, and stacked cards at phone width. Every row's
+  Base URL is the gateway endpoint `https://<public_base_url>/mcp/<slug>`
+  with a copy button — the upstream platform URL is never shown.
+- **Catalogs dialog**: a 1040px picker over eight known platforms, with
+  search across name, category, transport and auth, category pills with
+  live counts, and 4-column cards. Picking one opens Create server
+  prefilled and writes nothing until submit. A fresh install now boots
+  with zero servers: the catalog is a picker, not a seeded default.
+  `GET /api/catalog` gains `category`, `auth_detail` and `endpoint` per
+  entry.
+- **Server icons**: an optional SVG, PNG or ICO up to 64 KB, square,
+  uploaded from the Create/Edit dialog and stored in SQLite. Bytes are
+  served from `GET /api/mcp-servers/{id}/icon` with an ETag and a
+  `sandbox` CSP; list responses carry only a cache-busted `icon_url`.
+  Without an icon a row falls back to the platform's mark, then to a
+  monogram.
+- **One slug namespace; `/mcp/<slug>` routing**: a slug now means one
+  target. `endpoint_slugs` backs a registry over servers and virtual
+  MCPs, so a duplicate across the two is a `409` instead of two records
+  answering the same path; `sse` and `messages` are refused. `/mcp/<slug>`
+  resolves through the registry and serves only that target's tools, and
+  a key without a grant for it gets the same `403` as an unknown slug.
 - **Log in with Google**: an existing admin can sign in from the login
   screen with a Google account whose verified email matches their admin
   record; no admin is created by signing in. Set `FMCP_GOOGLE_CLIENT_ID`

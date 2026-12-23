@@ -10,7 +10,7 @@
 import { mkdirSync } from "node:fs";
 import {
   launch, newPage, login, shot, assertNoPageErrors, clickTestId, fillTestId,
-  selectOption, waitTestId,
+  waitTestId,
 } from "../lib/browser.mjs";
 
 const base = process.env.BASE;
@@ -52,7 +52,8 @@ try {
   await waitTestId(page, "server-form-modal-panel");
   await fillTestId(page, "server-form-slug", "ui-echo");
   await fillTestId(page, "server-form-name", "UI Echo");
-  await selectOption(page, "server-form-transport", "STDIO");
+  // Transport is the spec's segmented radiogroup, not a Select menu.
+  await clickTestId(page, "server-form-transport-stdio");
   await fillTestId(page, "server-form-command", echoBin);
   await shot(page, `${outDir}01-add-server-form.png`);
   await clickTestId(page, "server-form-submit");
