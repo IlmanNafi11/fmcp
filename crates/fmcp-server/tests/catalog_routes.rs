@@ -1,8 +1,9 @@
 //! Integration tests for the built-in MCP catalog (T13).
 //!
 //! The router is driven through `tower::ServiceExt::oneshot` — no socket is
-//! bound. The catalog list reads the registry DB; the echo upstream exists to
-//! prove `configured` tracks a *reachable* record, not just a present one.
+//! bound. The catalog is static: adding a server is the only way a slug
+//! becomes `configured`, so these tests create rows instead of relying on a
+//! boot seed.
 
 use std::sync::Arc;
 
@@ -125,8 +126,10 @@ async fn catalog_entry(router: &axum::Router, cookie: &str, slug: &str) -> Value
         .clone()
 }
 
+/// A fresh database serves the catalog with nothing configured: boot no
+/// longer seeds `mcp_servers`.
 #[tokio::test]
-async fn boot_seeds_eight_disabled_entries() {
+async fn fresh_database_has_eight_unconfigured_entries() {
     let (_dir, router) = test_state().await;
     let cookie = login(&router).await;
     let (status, body) = req_json(&router, &cookie, "GET", "/api/catalog", None).await;
@@ -144,7 +147,10 @@ async fn boot_seeds_eight_disabled_entries() {
             e["name"].as_str().is_some_and(|n| !n.is_empty()),
             "{slug} carries a display name"
         );
-        assert!(e["configured"].as_bool().unwrap(), "{slug} seeded at boot");
+        assert!(
+            !e["configured"].as_bool().unwrap(),
+            "{slug} must not be configured on a fresh database"
+        );
     }
 }
 
@@ -169,15 +175,16 @@ async fn configured_reflects_the_registry_row() {
     let (_dir, router) = test_state().await;
     let cookie = login(&router).await;
 
-    // Enable + wire the github catalog entry (to a local echo upstream, since
-    // the real one needs a PAT).
+    // Add the github entry from the catalog (a local echo upstream stands in
+    // for the real one, which needs a PAT).
     let url = fmcp_mcp::fixture::spawn_echo_http(CancellationToken::new(), None).await;
-    let (status, _) = req_json(
+    let (status, created) = req_json(
         &router,
         &cookie,
-        "PUT",
-        "/api/mcp-servers/by-slug/github",
+        "POST",
+        "/api/mcp-servers",
         Some(json!({
+            "slug": "github",
             "name": "GitHub (local)",
             "transport": "streamable_http",
             "url": url,
@@ -187,14 +194,30 @@ async fn configured_reflects_the_registry_row() {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "catalog PUT must update");
+    assert_eq!(status, StatusCode::CREATED, "catalog add: {created}");
 
     let e = catalog_entry(&router, &cookie, "github").await;
     assert!(
         e["configured"].as_bool().unwrap(),
         "github is now configured"
     );
-    // Renaming never duplicates: exactly one row with slug github remains.
+    // A second add of the same slug is a conflict, never a duplicate row.
+    let (st, _) = req_json(
+        &router,
+        &cookie,
+        "POST",
+        "/api/mcp-servers",
+        Some(json!({
+            "slug": "github",
+            "name": "GitHub again",
+            "transport": "streamable_http",
+            "url": "http://127.0.0.1:1/mcp",
+            "auth_mode": "none",
+            "enabled": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "duplicate slug must 409");
     let (st, list) = req_json(&router, &cookie, "GET", "/api/mcp-servers", None).await;
     assert_eq!(st, StatusCode::OK);
     let githubs: Vec<&Value> = list
@@ -215,16 +238,20 @@ async fn configured_reflects_a_disabled_row() {
     let (status, body) = req_json(
         &router,
         &cookie,
-        "PUT",
-        "/api/mcp-servers/by-slug/exa",
+        "POST",
+        "/api/mcp-servers",
         Some(json!({
+            "slug": "exa",
             "name": "Exa (off)",
+            "transport": "streamable_http",
+            "url": "http://127.0.0.1:1/mcp",
+            "auth_mode": "api_key",
             "auth": { "api_key": { "location": "query", "name": "exaApiKey", "value": "exa-key-t13" } },
             "enabled": false
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "put body: {body}");
+    assert_eq!(status, StatusCode::CREATED, "create body: {body}");
     let e = catalog_entry(&router, &cookie, "exa").await;
     assert!(e["configured"].as_bool().unwrap());
 }

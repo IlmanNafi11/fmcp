@@ -64,3 +64,64 @@ Rollback rehearsal requirement: before the migration merges, run the migration a
 | `google_client_id`, `google_client_secret` | `fmcp.toml` / `FMCP_*` | Client secret is a credential; never logged; absent client id/secret disables Google sign-in and hides the button via provider discovery |
 | `resend_api_key`, `reset_from_email` | `fmcp.toml` / `FMCP_*` | API key is a credential; never logged; missing config means reset requests still answer accepted generically and log a warning, no email is sent |
 | `public_base_url` (existing) | `fmcp.toml` / `FMCP_PUBLIC_BASE_URL` | Required to build Google callback URL and reset link; missing means Google sign-in disabled and reset email is not sent (request still generic) |
+
+## Servers, icons, catalog and endpoint slug registry (2026-12-23)
+
+Owner for every entity below: `fmcp-store` (SQL + transactions); `fmcp-server` handlers validate inputs and call repo methods; no handler writes the tables directly. Existing tables keep their single writer.
+
+### `mcp_servers` (existing, migration `0013_server_icons_and_slug_registry.sql`)
+
+| Field | Type | Null | Rule |
+|---|---|---|---|
+| icon_mime | TEXT | yes | `image/svg+xml`, `image/png` or `image/x-icon` when `icon_bytes` is present; NULL when no icon |
+| icon_sha256 | TEXT | yes | lowercase hex SHA-256 of `icon_bytes`; used for `icon_url?v=…` and `ETag`; NULL iff no icon |
+| icon_bytes | BLOB | yes | raw file bytes, ≤ 65536; excluded from `COLUMNS` so `list`/`get_by_slug` never read icon payloads; NULL when no icon |
+| icon_size | INTEGER | yes | byte length (redundant guard for the 64 KB limit); CHECK `icon_size <= 65536` |
+
+The three icon columns are set together or all NULL (CHECK constraint `(icon_bytes IS NULL) = (icon_mime IS NULL) AND (icon_bytes IS NULL) = (icon_sha256 IS NULL)`). Validation (magic bytes, square, SVG safety) runs in the handler before insert/update; the DB enforces size and all-or-none only. Deleting the server row deletes its icon with it (same row).
+
+### `endpoint_slugs` (new, migration `0013`)
+
+| Field | Type | Null | Rule |
+|---|---|---|---|
+| slug | TEXT PK | no | `[a-z0-9-]{1,40}`; CHECK `slug NOT IN ('sse','messages')` |
+| target_kind | TEXT NOT NULL | no | CHECK `target_kind IN ('server','vmcp')` |
+| target_id | TEXT NOT NULL | no | id of the owning `mcp_servers` or `virtual_mcps` row; UNIQUE `(target_kind, target_id)` |
+| created_at | TEXT NOT NULL | no | UTC RFC 3339 |
+
+No foreign key on `target_id` because the target is polymorphic (same pattern as `virtual_key_grants`); the repo deletes the registry row in the same transaction as the target delete/rename. `mcp_servers.slug` and `virtual_mcps.slug` remain as the display value (denormalized copy); the registry is the lookup authority for `/mcp/{slug}` and for conflict checks.
+
+### Catalog (`CATALOG`, Rust static, unchanged storage)
+
+`CatalogEntry` gains `category: &'static str` (`code|docs|design|issues|search`), `auth_detail: &'static str`, and `endpoint_label: &'static str` (URL, or `command args` for STDIO); `description` doubles as the card blurb. `auth_mode` stays the implemented `AuthMode` (`none|api_key|oauth2_client_credentials|oauth2_code`) — the Straye table's `OAuth`/`API key` wording maps to `auth_detail`, and entries whose mock auth (e.g. GitHub PAT, Exa `x-api-key`, Trello OAuth 2.0) FMCP cannot execute with the current `AuthMode` values keep the closest implemented mode and say so in `auth_detail`. No catalog rows are inserted into `mcp_servers`.
+
+Invariants:
+
+| Invariant | Where enforced |
+|---|---|
+| A slug is owned by at most one server or virtual MCP | `endpoint_slugs.slug` PRIMARY KEY; SQLite unique constraint on `mcp_servers.slug` and `virtual_mcps.slug` remain as a second guard |
+| A target owns at most one slug | `UNIQUE (target_kind, target_id)` in `endpoint_slugs` |
+| Creating/renaming a target claims its slug atomically | `McpServersRepo::insert`/`update*` and `VirtualRepo::create_vmcp`/`update_vmcp` run the row write and `endpoint_slugs` claim in one SQLite transaction; failure rolls back both |
+| Reserved slugs are never assignable | Handler validation (`400 validation_error`) + CHECK constraint in `endpoint_slugs` |
+| Icon is the whitelisted format, square, ≤ 64 KB | Handler validation on create/update; `POST`/`PUT` reject before DB write |
+| Icon bytes never appear in list/get JSON | `McpServerSummary` carries `icon_url: Option<String>` only; `COLUMNS` excludes `icon_bytes` |
+| Icon is served only to an authenticated admin | `GET /api/mcp-servers/{id}/icon` sits inside the admin router with `AuthedAdmin`; SVG responses carry `Content-Security-Policy: default-src 'none'; sandbox` and `X-Content-Type-Options: nosniff` |
+| Servers page is empty on a fresh database | Boot no longer calls `seed_catalog`; no migration inserts rows into `mcp_servers` |
+
+### Consistency
+
+Strong within SQLite transactions. Consequence: a create that loses a slug race gets `409 slug_taken` and leaves no row and no registry entry; an update that renames a slug releases the old slug and claims the new one in the same transaction; deleting a server or virtual MCP releases its slug so the word becomes reusable. `/mcp/{slug}` resolution reads `endpoint_slugs` then the target row; a request racing a rename sees the old slug 403 or the new slug 200, never a third target.
+
+### Migration (expand and contract)
+
+| Step | Ships alone | What it does | Verified by | Rollback |
+|---|---|---|---|---|
+| 1 expand | yes | `0013` adds `icon_mime`, `icon_sha256`, `icon_bytes`, `icon_size` (nullable) to `mcp_servers`; creates `endpoint_slugs`; backfills `server` rows (every `mcp_servers.slug`) then `vmcp` rows (`virtual_mcps.slug` only where the slug is not already registered — a pre-existing cross-table collision leaves that VMCP unregistered and surfaces as a list query the operator must rename before relying on `/mcp/{slug}`). Reserved slugs (`sse`, `messages`) are skipped by the backfill (see the pre-existing data note). | `sqlite3 <db> ".schema endpoint_slugs"`; backfill counts equal `SELECT COUNT(*) FROM mcp_servers` + non-colliding VMCPs; a test that inserting a duplicate slug fails | `DROP TABLE endpoint_slugs; ALTER TABLE mcp_servers DROP COLUMN icon_size, DROP COLUMN icon_bytes, DROP COLUMN icon_sha256, DROP COLUMN icon_mime` (`DROP COLUMN` supported by the bundled SQLite; verify on a DB copy) |
+| 2 application write/read | yes | Repos claim/release slugs in the same transaction; `mount.rs` resolves through the registry; UI uses `base_url`/`icon_url`; boot stops seeding | Handler/route tests: create server then GET `/mcp/{slug}` lists it; VMCP with same slug returns 409; icon upload→GET→ETag; `cargo test -p fmcp-server --test server_slugs` | deploy previous binary; registry is unused and harmless; `mcp_servers.slug`/`virtual_mcps.slug` remain the source for the old resolver |
+| 3 cleanup | after step 2 stable | Remove the legacy `virtual_mcps.slug`-only resolver path and the `seed_catalog` boot call entirely; drop the temporary collision listing | grep for `get_vmcp_by_slug` in `mount.rs` returns nothing; fresh-DB boot test shows 0 rows in `mcp_servers` | re-add the old branch from git |
+
+Pre-existing data notes: a fresh database has zero `mcp_servers` rows after this change. An existing database may hold rows that the old boot seeder inserted (disabled, catalog slugs, no credentials); those are ordinary rows and are removed by the operator through Delete server, or left as-is — the design does not guess which rows an admin edited. A pre-existing slug present in both `mcp_servers` and `virtual_mcps` cannot be resolved by one table; the backfill lists it (`SELECT slug FROM virtual_mcps WHERE slug IN (SELECT slug FROM mcp_servers)`) and `/mcp/{slug}` returns `403` for the unregistered VMCP until an admin renames one of them. Reserved-slug rows (`sse`, `messages`) already present in either table are left out of the registry and cannot be served by slug.
+
+### Configuration secrets
+
+No new secret. `public_base_url` (existing) builds `ServerView.base_url` (`<public_base_url>/mcp/<slug>`, trailing slash trimmed); when it is unset the field is `null` and the UI falls back to the page origin via `resolveBaseUrl`. Icon bytes are not secrets but are admin-only data: never served on a public route, never logged, never in list JSON.

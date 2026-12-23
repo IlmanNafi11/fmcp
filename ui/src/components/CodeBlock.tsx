@@ -33,7 +33,7 @@ export function CodeBlock({ code, language, className, testId }: CodeBlockProps)
   return (
     <div
       data-slot="code-block"
-      className={cn("overflow-hidden rounded-md border border-line bg-black/5", className)}
+      className={cn("overflow-hidden rounded-md border border-line bg-glass", className)}
     >
       <div className="flex items-center justify-between border-b border-line px-3 py-1.5">
         <span className="text-xs font-medium text-muted">{language ?? "config"}</span>

@@ -20,14 +20,16 @@ use uuid::Uuid;
 
 use fmcp_core::error::FmcpError;
 use fmcp_mcp::types::{AuthConfig, AuthMode, McpServerRecord, Transport, is_valid_slug};
-use fmcp_store::{McpServerSummary, McpServersRepo};
+use fmcp_store::{IconChange, IconMeta, McpServerSummary, McpServersRepo};
 
 use crate::api_error::ApiError;
 use crate::middleware::AuthedAdmin;
 use crate::state::AppState;
 
+pub mod icon;
 pub mod oauth;
 
+pub use icon::IconInput;
 pub use oauth::{oauth_authorize, oauth_callback, oauth_complete};
 
 /// RFC3339 timestamp for `created_at`/`updated_at` (core batch:
@@ -116,6 +118,20 @@ pub struct ServerInput {
     pub clear_oauth2: Option<bool>,
     #[serde(default)]
     pub enabled: Option<bool>,
+    /// Optional icon: absent = keep (update) / none (create), `null` =
+    /// clear, object = validate and replace.
+    #[serde(default, deserialize_with = "double_option")]
+    pub icon: Option<Option<IconInput>>,
+}
+
+/// Distinguish an absent JSON field (`None`) from an explicit `null`
+/// (`Some(None)`) for tri-state input semantics.
+fn double_option<'de, D, T>(de: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(de).map(Some)
 }
 
 /// `McpServerSummary` + runtime supervisor status (plan 02 Task 6).
@@ -130,6 +146,13 @@ pub struct ServerView {
     pub command_status: Option<fmcp_mcp::connect::runtime::CommandAvailability>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command_detail: Option<String>,
+    /// Gateway endpoint for this server (`<public_base_url>/mcp/<slug>`);
+    /// `null` when the deployment has no `public_base_url`, and the UI
+    /// falls back to the page origin. Never the upstream URL.
+    pub base_url: Option<String>,
+    /// Authenticated icon URL carrying a sha256 cache-buster; `null` when
+    /// the server has no icon.
+    pub icon_url: Option<String>,
 }
 
 /// Probe a record's STDIO command (non-fetching). `None` fields for
@@ -158,13 +181,38 @@ fn command_probe(
     }
 }
 
+/// SPA mount point for the console (mirrors `embed.rs` and the UI's
+/// `APP_BASENAME`); icon URLs are absolute so both agree.
+const APP_BASENAME: &str = "/workspace";
+
+/// Gateway endpoint shown as the row's Base URL, or `None` when the
+/// deployment has no `public_base_url` (the UI then uses the page origin).
+fn gateway_base_url(state: &AppState, slug: &str) -> Option<String> {
+    let base = state
+        .cfg
+        .public_base_url
+        .as_deref()?
+        .trim()
+        .trim_end_matches('/');
+    (!base.is_empty()).then(|| format!("{base}/mcp/{slug}"))
+}
+
+fn icon_url(id: &str, icon: Option<&IconMeta>) -> Option<String> {
+    let icon = icon?;
+    Some(format!(
+        "{APP_BASENAME}/api/mcp-servers/{id}/icon?v={}",
+        &icon.sha256[..icon.sha256.len().min(12)]
+    ))
+}
+
 fn server_view(
     state: &AppState,
     rec: &McpServerRecord,
     status: fmcp_mcp::types::ServerStatus,
+    icon: Option<&IconMeta>,
 ) -> ServerView {
     let dirs = fmcp_mcp::connect::runtime::RuntimeService::host_path_dirs();
-    server_view_with_dirs(state, rec, status, &dirs)
+    server_view_with_dirs(state, rec, status, &dirs, icon)
 }
 
 fn server_view_with_dirs(
@@ -172,6 +220,7 @@ fn server_view_with_dirs(
     rec: &McpServerRecord,
     status: fmcp_mcp::types::ServerStatus,
     path_dirs: &[std::path::PathBuf],
+    icon: Option<&IconMeta>,
 ) -> ServerView {
     let summary = McpServersRepo::redacted(rec);
     let (command_status, command_detail) = command_probe(
@@ -181,6 +230,8 @@ fn server_view_with_dirs(
         path_dirs,
     );
     ServerView {
+        base_url: gateway_base_url(state, &rec.slug),
+        icon_url: icon_url(&rec.id, icon),
         summary,
         status,
         command_status,
@@ -362,8 +413,10 @@ pub async fn list(
 ) -> Result<Json<Vec<ServerView>>, ApiError> {
     let records = repo(&state).list().await?;
     // One PATH snapshot for the whole list: probing each record must
-    // not re-split the process PATH per row.
+    // not re-split the process PATH per row. Icons load in one metadata
+    // query that never reads the BLOBs.
     let dirs = fmcp_mcp::connect::runtime::RuntimeService::host_path_dirs();
+    let icons = state.server_icons_repo().meta_all().await?;
     let views: Vec<ServerView> = records
         .iter()
         .map(|rec| {
@@ -376,6 +429,7 @@ pub async fn list(
                     fmcp_mcp::types::ServerStatus::Disabled
                 }),
                 &dirs,
+                icons.get(&rec.id),
             )
         })
         .collect();
@@ -396,7 +450,8 @@ pub async fn get(
     } else {
         fmcp_mcp::types::ServerStatus::Disabled
     });
-    Ok(Json(server_view(&state, &rec, status)))
+    let icons = state.server_icons_repo().meta_all().await?;
+    Ok(Json(server_view(&state, &rec, status, icons.get(&id))))
 }
 
 pub async fn create(
@@ -434,6 +489,13 @@ pub async fn create(
     let auth = input.auth.clone().unwrap_or_default();
     validate_wiring(&input, transport, &state.cfg.upstream_allow_cidrs)?;
     validate_auth(&state, auth_mode, &auth)?;
+    // On create, absent and explicit null both mean "no icon".
+    let icon = input
+        .icon
+        .as_ref()
+        .and_then(|i| i.as_ref())
+        .map(icon::parse)
+        .transpose()?;
 
     let now = now_rfc3339()?;
     let rec = McpServerRecord {
@@ -453,12 +515,17 @@ pub async fn create(
         verified_at: None,
     };
     let id = rec.id.clone();
-    repo(&state).insert(&rec).await?;
+    let icon_change = match &icon {
+        Some(icon) => IconChange::Set(icon),
+        None => IconChange::Keep,
+    };
+    repo(&state).insert_with_icon(&rec, icon_change).await?;
     apply_change(&state, &id, fmcp_mcp::manager::Change::Added).await?;
     let stored = repo(&state)
         .get(&id)
         .await?
         .ok_or_else(|| FmcpError::Internal("record vanished after insert".into()))?;
+    let meta = icon_meta(&state, &id).await?;
     Ok((
         StatusCode::CREATED,
         Json(server_view(
@@ -468,9 +535,15 @@ pub async fn create(
                 .upstreams
                 .status(&id)
                 .unwrap_or(fmcp_mcp::types::ServerStatus::Connecting),
+            meta.as_ref(),
         )),
     )
         .into_response())
+}
+
+/// Icon metadata for one server (never its bytes).
+async fn icon_meta(state: &AppState, id: &str) -> Result<Option<IconMeta>, ApiError> {
+    Ok(state.server_icons_repo().meta_all().await?.remove(id))
 }
 
 pub async fn update(
@@ -521,6 +594,13 @@ pub async fn update(
     let args = input.args.clone().unwrap_or_else(|| existing.args.clone());
     let env = input.env.clone().unwrap_or_else(|| existing.env.clone());
     let enabled = input.enabled.unwrap_or(existing.enabled);
+    // Icon tri-state: absent keeps the stored icon, `null` clears it, an
+    // object validates and replaces it. Validated before any write.
+    let icon_change = match &input.icon {
+        None => IconChange::Keep,
+        Some(None) => IconChange::Clear,
+        Some(Some(input_icon)) => IconChange::Set(&icon::parse(input_icon)?),
+    };
 
     let wiring_input = ServerInput {
         slug: Some(slug.clone()),
@@ -534,6 +614,7 @@ pub async fn update(
         auth: Some(auth.clone()),
         clear_oauth2: None,
         enabled: Some(enabled),
+        icon: None,
     };
     validate_wiring(&wiring_input, transport, &state.cfg.upstream_allow_cidrs)?;
     validate_auth(&state, auth_mode, &auth)?;
@@ -556,13 +637,14 @@ pub async fn update(
         verified_at: existing.verified_at,
     };
     repo(&state)
-        .update_with_expected_auth(&rec, &existing.auth_config)
+        .update_with_expected_auth_and_icon(&rec, &existing.auth_config, icon_change)
         .await?;
     apply_change(&state, &id, fmcp_mcp::manager::Change::Updated).await?;
     let stored = repo(&state)
         .get(&id)
         .await?
         .ok_or_else(|| FmcpError::Internal("record vanished after update".into()))?;
+    let meta = icon_meta(&state, &id).await?;
     Ok(Json(server_view(
         &state,
         &stored,
@@ -571,6 +653,7 @@ pub async fn update(
         } else {
             fmcp_mcp::types::ServerStatus::Disabled
         }),
+        meta.as_ref(),
     )))
 }
 
@@ -704,7 +787,8 @@ pub async fn disconnect(
     } else {
         fmcp_mcp::types::ServerStatus::Disabled
     });
-    Ok(Json(server_view(&state, &stored, status)))
+    let meta = icon_meta(&state, &id).await?;
+    Ok(Json(server_view(&state, &stored, status, meta.as_ref())))
 }
 
 /// `POST /:id/test` — force a fresh connect + list, report tool count.
@@ -777,6 +861,60 @@ pub async fn tools(
     }
 }
 
+/// `GET /:id/icon` — the stored icon bytes, authenticated only.
+///
+/// Headers are the security contract (ADR-004): `ETag` from the stored
+/// sha256, immutable private caching, `nosniff`, and a sandbox CSP so an
+/// SVG can never run script or fetch anything in the console origin.
+pub async fn icon(
+    State(state): State<AppState>,
+    _admin: AuthedAdmin,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, ApiError> {
+    let stored =
+        state.server_icons_repo().get(&id).await?.ok_or_else(|| {
+            ApiError::from(FmcpError::NotFound(format!("icon for mcp server {id}")))
+        })?;
+    let etag = axum::http::HeaderValue::from_str(&format!("\"{}\"", stored.sha256))
+        .map_err(|_| FmcpError::Internal("icon etag not header-safe".into()))?;
+    let etag_text = etag.to_str().unwrap_or_default().to_owned();
+    let not_modified = headers
+        .get(axum::http::header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').map(str::trim).any(|c| c == etag_text));
+    let content_type = axum::http::HeaderValue::from_str(&stored.mime)
+        .map_err(|_| FmcpError::Internal("icon mime not header-safe".into()))?;
+
+    let mut response = if not_modified {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        (
+            [
+                (axum::http::header::CONTENT_TYPE, content_type),
+                (axum::http::header::ETAG, etag.clone()),
+            ],
+            stored.bytes,
+        )
+            .into_response()
+    };
+    let out = response.headers_mut();
+    out.insert(axum::http::header::ETAG, etag);
+    out.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("private, max-age=31536000, immutable"),
+    );
+    out.insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    out.insert(
+        axum::http::header::CONTENT_SECURITY_POLICY,
+        axum::http::HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    Ok(response)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -798,6 +936,7 @@ mod tests {
             auth: None,
             clear_oauth2: None,
             enabled: Some(false),
+            icon: None,
         }
     }
 

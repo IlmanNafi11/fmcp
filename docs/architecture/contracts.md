@@ -72,3 +72,86 @@ Example response: `{"status":"password_updated"}`
 ## Breaking change rule and check
 
 Producers never remove/rename a response field or change a code's meaning; adding a new code is a documented additive change. The SPA `api()` client already ignores unknown response fields and branches on `error.code` (`ui/src/api/client.ts`). A contract check in the implementation PR should run the handler tests for these operations plus `ui` type checks; no schema-diff tool exists in the repo, so the executable contract is the Rust handler tests listed in `plan.md`. One real past change classified: adding `public_base_url` to `GET /api/me` was additive (old UI ignored it) — not breaking.
+
+## Servers page, catalog, icons and inbound endpoint operations (2026-12-23)
+
+New operations are additive on the existing admin router (`crates/fmcp-server/src/lib.rs`) and the existing inbound mount (`crates/fmcp-server/src/handlers/mount.rs`). Error shape stays `{"error":{"code","message"}}` (`ApiError`). Consumers: the FMCP SPA (servers/admin pages), virtual-key MCP clients (Claude Code, Cursor, VS Code, Codex, or any MCP client). No third-party API consumer exists. Consumers ignore unknown fields; producers never reuse a field name with a new meaning.
+
+### 6. `GET /api/catalog`
+
+- **Intent:** render the Catalogs dialog and prefill Create server from one static, authoritative catalog served by the backend.
+- **Input:** none (admin session). Optional query `category` filters server-side; the UI may filter client-side instead.
+- **Output:** `200` JSON array; each entry is `{ slug, name, description, blurb, category, transport, url, command, args, auth_mode, auth_detail, endpoint, doc_url, verified_at, configured }`. `category` ∈ `code | docs | design | issues | search`; `auth_detail` is the display string describing the implemented auth mode (e.g. `OAuth 2.1 · per user`, `API key · header CONTEXT7_API_KEY`, `None`), never a value; `endpoint` is the display line (URL, or `command args` for STDIO); `configured` is true when the slug is currently owned in `endpoint_slugs` (server or VMCP). No secrets.
+- **Failures:** `500 config_error` if the static catalog failed to initialize (should not happen); caller shows the dialog error with retry. `401 invalid_credentials` when the session is missing.
+- **Idempotency:** safe GET. **Timeout/retry:** local SQLite lookup per entry, < 50 ms; the SPA caches for the page lifetime and refetches after create/delete.
+- **Volume:** one call per Catalogs open; 8 entries today.
+
+Example request: `GET /api/catalog`
+Example response: `[{"slug":"canva","name":"Canva","description":"Design tools: create, edit, and export Canva designs.","blurb":"Design tools: create, edit, and export Canva designs.","category":"design","transport":"streamable_http","url":"https://mcp.canva.com/mcp","command":null,"args":[],"auth_mode":"oauth2_code","auth_detail":"OAuth 2.1 · per user","endpoint":"https://mcp.canva.com/mcp","doc_url":"https://www.canva.dev/docs/apps/mcp","verified_at":"2026-12-09T00:00:00Z","configured":false}]`
+
+### 7. `GET /api/mcp-servers` and `GET /api/mcp-servers/{id}`
+
+- **Intent:** list or read servers for the Straye Servers screen with gateway Base URL, icon reference and live status.
+- **Input:** admin session; `{id}` path for one row.
+- **Output:** unchanged `ServerView` fields plus `base_url: string | null` (gateway endpoint `<public_base_url>/mcp/<slug>` when `public_base_url` is configured, else null) and `icon_url: string | null` (`<APP_BASENAME>/api/mcp-servers/<id>/icon?v=<sha256-12>` when an icon exists, else null). `auth` remains a secret-free summary. The list never carries icon bytes.
+- **Failures:** `401 invalid_credentials`; `404 not_found` for unknown id; `500 storage_error` on DB failure (caller shows load error with retry).
+- **Idempotency:** safe GET. **Timeout/retry:** local, < 50 ms for the 5-row list; SPA polls every 5 s.
+- **Volume:** one list poll per open Servers page per 5 s; one get per edit open.
+
+Example request: `GET /api/mcp-servers`
+Example response: `[{"id":"6f0f6f2e-…","slug":"canva","name":"Canva","transport":"streamable_http","url":"https://mcp.canva.com/mcp","command":null,"args":[],"env_keys":[],"auth_mode":"oauth2_code","auth":{"auth_mode":"oauth2_code","has_api_key":false,"api_key_location":null,"api_key_header":null,"has_oauth_client_secret":false,"oauth_client_id":null,"header_names":[]},"enabled":true,"created_at":"2026-12-23T09:00:00Z","updated_at":"2026-12-23T09:00:00Z","verified_at":null,"status":{"status":"connected","tools":24,"since":"2026-12-23T09:00:10Z"},"base_url":"https://beta-fmcp.acitya.tech/mcp/canva","icon_url":null}]`
+
+### 8. `POST /api/mcp-servers` and `PUT /api/mcp-servers/{id}` (also `PUT /api/mcp-servers/by-slug/{slug}`)
+
+- **Intent:** create or edit an MCP server, including its optional icon, and atomically claim its public endpoint slug.
+- **Input:** existing `ServerInput` fields plus `icon?: { mime: "image/svg+xml" | "image/png" | "image/x-icon", data_base64: string } | null`. On create: absent or null = no icon; on update: absent = keep stored icon, `null` = clear icon, object = replace. `slug` `[a-z0-9-]`, 1–40, no leading/trailing dash, no double hyphen, not in reserved set `{sse, messages}`, and not owned by any MCP server or virtual MCP. `icon` decoded bytes ≤ 65536, magic bytes match `mime`, and dimensions square (SVG: square `width`/`height` or square `viewBox`, no `<!DOCTYPE`, no `<script>`, no `on*` attribute, no `foreignObject`, no external `href`/`xlink:href`).
+- **Output:** `201` on create / `200` on update with the `ServerView` of §7 including `base_url` and `icon_url`. `PUT by-slug` resolves the current server by its current slug and applies the same body semantics.
+- **Failures:** `400 validation_error` with field in the message (`slug`, `name`, `url`, `command`, `auth`, `icon`) for bad syntax, reserved slug (`slug: reserved endpoint segment`), oversized/non-square/non-whitelisted icon (`icon: must be a square SVG, PNG or ICO up to 64 KB`); `409 slug_taken` `{"error":{"code":"slug_taken","message":"`<slug>` is already used by another server."}}` when the slug is owned by an MCP server or a virtual MCP; `404 not_found` for unknown id/slug on update; `500 saved_not_applied` when the DB write succeeded but supervisor notify failed (caller asks retry/restart); `500 storage_error`. Caller shows the message under the slug or icon field, keeps the dialog open.
+- **Idempotency:** create is not idempotent (a retry after a lost response returns `409 slug_taken`; caller treats it as already created if the row matches). Update is idempotent for the same body; the slug claim and record write are in one SQLite transaction so a failed write claims nothing.
+- **Timeout/retry:** < 100 ms local (SQLite transaction); no automatic retry; caller lets the admin re-submit.
+- **Volume:** low; admin edits, a handful per hour.
+
+Example request: `POST /api/mcp-servers`
+```json
+{"slug":"canva","name":"Canva","transport":"streamable_http","url":"https://mcp.canva.com/mcp","auth_mode":"oauth2_code","auth":{"oauth2":{"client_id":"","client_secret":null,"scopes":[],"authorize_url":null,"token_url":null}},"enabled":true,"icon":{"mime":"image/png","data_base64":"iVBORw0KGgo…"}}
+```
+Example response (201): `{"id":"6f0f6f2e-…","slug":"canva","name":"Canva","transport":"streamable_http","url":"https://mcp.canva.com/mcp","enabled":true,"status":{"status":"connecting"},"base_url":"https://beta-fmcp.acitya.tech/mcp/canva","icon_url":"/workspace/api/mcp-servers/6f0f6f2e-…/icon?v=9f2c1a7b3e40"}`
+
+### 9. `GET /api/mcp-servers/{id}/icon`
+
+- **Intent:** serve the uploaded icon bytes to the authenticated console only.
+- **Input:** admin session; `{id}` path; optional `v` cache-buster ignored server-side.
+- **Output:** `200` with the stored bytes, `Content-Type` equal to the stored mime, `ETag: "<sha256>"`, `Cache-Control: private, max-age=31536000, immutable`, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy: default-src 'none'; sandbox` so an SVG cannot run script in the console origin. `304` with matching `If-None-Match`.
+- **Failures:** `401 invalid_credentials`; `404 not_found` when the server does not exist or has no icon (caller falls back to platform mark/monogram); `500 storage_error`.
+- **Idempotency:** safe GET, immutable per sha. **Timeout/retry:** local, < 10 ms for ≤ 64 KB; browser caches by ETag.
+- **Volume:** one fetch per visible server row with an icon after a cache miss; ≤ 64 KB each.
+
+Example request: `GET /api/mcp-servers/6f0f6f2e-…/icon`
+Example response: `200`, `Content-Type: image/png`, body = PNG bytes.
+
+### 10. `ANY /mcp` and `ANY /mcp/{slug}` (public inbound gateway)
+
+- **Intent:** expose every granted MCP server and virtual MCP through one union endpoint (`/mcp`), or exactly one by its slug (`/mcp/{slug}`), with the same virtual-key authentication for all upstream transports.
+- **Input:** `Authorization: Bearer fmk_…` virtual key; MCP JSON-RPC over Streamable HTTP (`POST /mcp`, `POST /mcp/{slug}`) or legacy SSE (`GET /mcp/sse`, `POST /mcp/messages`, `GET /mcp/{slug}/sse`, `POST /mcp/{slug}/messages`); optional `Mcp-Session-Id` header on follow-up requests.
+- **Routing:** host must pass the DNS-rebinding allowlist; key must authenticate; `/mcp` resolves the union of every direct server grant and every granted virtual MCP's rules; `/mcp/{slug}` resolves `slug` through `endpoint_slugs`, then requires a direct `GrantTarget::Server(id)` grant for a server target or a `GrantTarget::Vmcp(id)` grant for a virtual MCP target; a slug in the reserved set cannot exist; target kind selects tool filtering (server: only that server's direct tools; VMCP: only that VMCP's composed tools). Upstream `transport` (`streamable_http`, `sse`, `stdio`) is irrelevant to the public URL: any upstream server is reachable at `/mcp/{slug}` over Streamable HTTP or legacy SSE.
+- **Output:** MCP protocol response from the matched tools; a request to `/mcp/{slug}` sees only tools that belong to that target; `tools/list` on `/mcp` returns the union.
+- **Failures:** `403 forbidden` (generic) when the host is not allowed, the slug is unknown/ungranted, or the key lacks the target grant — the response never distinguishes "missing" from "ungranted"; `401 invalid_api_key` when the key is missing/invalid/revoked/expired; `403 forbidden` when a session id belongs to another key. Caller fixes the URL or key; no retry on 401/403.
+- **Idempotency:** `initialize` and `tools/list` are safe; `tools/call` follows the advertised tool's semantics and may not be idempotent. Session id is bound to the key that created it.
+- **Timeout/retry:** auth + slug resolution local, < 10 ms; upstream call bounded by the existing per-call policy; client retry only for transport errors.
+- **Volume:** every MCP client request; at most one registry lookup per request.
+
+Example request: `POST /mcp/canva` with `Authorization: Bearer fmk_live_…` and `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+Example response: `200` with `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"__canva__list_designs",…}]}}`; the same request with a key lacking the Canva grant returns `403 {"error":{"code":"forbidden","message":"Forbidden."}}`.
+
+### 11. `POST /api/virtual-mcp` and `PUT /api/virtual-mcp/{id}`
+
+- **Intent:** create or edit a virtual MCP while honouring the shared slug namespace and reserved words.
+- **Input:** existing `VmcpInput` (`slug`, `name`, `description`); `slug` must pass `is_valid_slug`, not be in `{sse, messages}`, and not be owned by any virtual MCP or MCP server.
+- **Output:** `201`/`200` with the existing `VmcpView`; the slug claim is written in the same SQLite transaction as the row.
+- **Failures:** `400 validation_error` for malformed or reserved slug; `409 slug_taken` when an MCP server or another virtual MCP owns the slug; `404 not_found` for unknown id; `500 storage_error`. Caller shows the message under the slug field.
+- **Idempotency:** create is not idempotent (retry → `409 slug_taken`); update is idempotent for the same body; failed writes claim nothing.
+- **Timeout/retry:** < 50 ms local; no automatic retry.
+- **Volume:** low; admin edits.
+
+Example request: `POST /api/virtual-mcp` with `{"slug":"design","name":"Design","description":"Design tools"}`
+Example response (201): `{"id":"0a1b…","slug":"design","name":"Design","description":"Design tools","created_at":"2026-12-23T09:10:00Z","updated_at":"2026-12-23T09:10:00Z","tools":[]}`; reusing `canva` returns `409 {"error":{"code":"slug_taken","message":"`canva` is already used by another server."}}`.

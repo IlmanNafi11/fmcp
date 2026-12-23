@@ -47,15 +47,19 @@ grep -q verify-admin@fmcp.test "$EVIDENCE/me.json" \
 # --- Feature: server catalog + registration -------------------------------
 req "$BASE/api/catalog" -o "$EVIDENCE/catalog.json"
 grep -q '"canva"' "$EVIDENCE/catalog.json" \
-  && pass "catalog seeds canva" || fail "catalog seeds canva" "no canva entry"
+  && pass "catalog offers canva" || fail "catalog offers canva" "no canva entry"
+# No boot seeding (docs/architecture plan U4, ADR: the catalog is a picker,
+# not a default): a fresh data dir registers zero servers, and `canva`
+# exists only as a catalog entry until an operator adds it.
 req "$BASE/api/mcp-servers" -o "$EVIDENCE/servers.json"
-grep -q '"slug":"canva"' "$EVIDENCE/servers.json" \
-  && pass "canva seeded into servers" || fail "canva seeded" "$(head -c 200 "$EVIDENCE/servers.json")"
+if grep -q '"slug":"canva"' "$EVIDENCE/servers.json"; then
+  fail "no boot seeding" "canva appeared in a fresh install: $(head -c 200 "$EVIDENCE/servers.json")"
+fi
+pass "fresh install has no servers"
 
-# The seeded canva row points at the real mcp.canva.com; the harness must
-# not touch the real network. Same user path, mock boundary: create a
-# server record of the same shape pointing at the mock provider (like
-# adding the provider from the catalog and editing its URL), then enable it.
+# The catalog entry points at the real mcp.canva.com; the harness must not
+# touch the real network. Same user path, mock boundary: add the entry from
+# the catalog and point it at the mock provider, then enable it.
 CREATE_BODY=$(printf '{"slug":"canva-mock","name":"Canva (mock)","transport":"streamable_http","url":"%s/mcp","args":[],"auth_mode":"oauth2_code","enabled":true}' "$MOCK")
 CODE=$(req -o "$EVIDENCE/server-create.json" -w '%{http_code}' -X POST \
   "$BASE/api/mcp-servers" -H 'Content-Type: application/json' -d "$CREATE_BODY")

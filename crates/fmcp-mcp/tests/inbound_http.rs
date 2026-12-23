@@ -20,7 +20,7 @@ use fmcp_mcp::auth::{InMemoryBackend, OAuthFlow, PendingAuthRegistry};
 use fmcp_mcp::fixture::spawn_echo_http;
 use fmcp_mcp::fixture::test_support;
 use fmcp_mcp::inbound::{
-    InboundDeps, InboundHandler, ResolvedScope, SseInbound, SseInboundDeps,
+    InboundDeps, InboundHandler, ResolvedScope, SlugScopeTarget, SseInbound, SseInboundDeps,
     streamable_service_reaping,
 };
 use fmcp_mcp::manager::{ServerRepo, UpstreamManager};
@@ -243,6 +243,7 @@ async fn scope_for(fx: &Fixture, slug: Option<&str>) -> ResolvedScope {
             let rules = fx.vrepo.tools_for_vmcp(&vmcp.id).await.unwrap();
             let stamped = core_rules(&vmcp.id, &vmcp.slug, rules);
             ResolvedScope::Slug {
+                target: SlugScopeTarget::Vmcp(vmcp.id.clone()),
                 grants: core_grants(key.grants),
                 rules: stamped,
             }

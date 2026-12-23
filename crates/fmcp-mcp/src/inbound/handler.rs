@@ -23,7 +23,7 @@ use tokio::sync::Mutex;
 
 use super::errormap::client_rpc_error;
 use super::relay::client_relay_delegate;
-use super::{InboundDeps, ResolvedScope};
+use super::{InboundDeps, ResolvedScope, SlugScopeTarget};
 use crate::connect::{RelayClient, RelaySink, UpstreamConnection};
 use crate::error::UpstreamError;
 use crate::manager::ServerRepo;
@@ -376,7 +376,8 @@ where
         };
         let grants: &[ResolvedGrant] = scope.grants();
         let rules: &[ResolvedVmcpRule] = scope.rules();
-        let is_slug = scope.is_slug();
+        let slug_target = scope.slug_target();
+        let is_slug = slug_target.is_some();
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
         // Structured fingerprint: hash every input that shapes the view.
@@ -406,6 +407,17 @@ where
             (r.mode as u8).hash(&mut hasher);
         }
         is_slug.hash(&mut hasher);
+        match slug_target {
+            None => {}
+            Some(SlugScopeTarget::Server(id)) => {
+                2u8.hash(&mut hasher);
+                id.hash(&mut hasher);
+            }
+            Some(SlugScopeTarget::Vmcp(id)) => {
+                3u8.hash(&mut hasher);
+                id.hash(&mut hasher);
+            }
+        }
         let mut ids: Vec<String> = Vec::new();
         for rule in rules {
             if !ids.contains(&rule.server_id) {
@@ -499,12 +511,19 @@ where
             });
         }
         let all = visible_tools(grants, rules, &upstreams);
-        let filtered = if is_slug {
-            all.into_iter()
-                .filter(|t| matches!(t.source, ToolSource::Vmcp(_, _, _)))
-                .collect()
-        } else {
-            all
+        // A slug endpoint serves exactly one target: a server slug keeps
+        // only that server's direct tools, a VMCP slug only that VMCP's
+        // composed tools. `/mcp` (union) serves everything.
+        let filtered = match slug_target {
+            None => all,
+            Some(SlugScopeTarget::Server(server_id)) => all
+                .into_iter()
+                .filter(|t| matches!(&t.source, ToolSource::Server(id, _) if id == server_id))
+                .collect(),
+            Some(SlugScopeTarget::Vmcp(vmcp_id)) => all
+                .into_iter()
+                .filter(|t| matches!(&t.source, ToolSource::Vmcp(id, _, _) if id == vmcp_id))
+                .collect(),
         };
         let shared = Arc::new(filtered);
         // Cache ONLY when nothing changed while the view was being

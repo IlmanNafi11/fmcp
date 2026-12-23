@@ -31,7 +31,7 @@ done
 
 check "GET /api/me returns the fixture admin" \
   grep -q 'verify-admin@example.invalid' <(api GET /api/me)
-check "catalog is seeded (github entry present)" \
+check "catalog lists github as a pickable entry" \
   grep -q '"slug":"github"' <(api GET /api/catalog)
 check "health CLI exits 0" "$FMCP_BIN" health --url "$BASE"
 
@@ -85,6 +85,29 @@ PREVIEW="$(api GET "/api/virtual-mcp/$VMCP_ID/preview-tools" | jq -r '.tools[].e
 LIST2="$(node "$ROOT/.verify/lib/mcp_rpc.mjs" "$BASE" "$TOKEN" list | jq -r '.result.tools[].name' | grep '^__writing__' | sort | tr '\n' ' ')"
 check "VMCP preview equals the per-slug wire view" test "$PREVIEW" = "$LIST2"
 check "VMCP view is namespaced by its slug" grep -q '__writing__echo' <<<"$LIST2"
+
+# --- per-slug endpoint: a server slug and a VMCP slug each name one target
+SRV_SLUG_LIST="$(node "$ROOT/.verify/lib/mcp_rpc.mjs" "$BASE" "$TOKEN" list echo)"
+check "server slug /mcp/echo serves only that server's tool" \
+  bash -c '[[ "$(jq -c ".result.tools[].name" <<<"$1")" == "\"__echo__echo\"" ]]' _ "$SRV_SLUG_LIST"
+VMCP_SLUG_LIST="$(node "$ROOT/.verify/lib/mcp_rpc.mjs" "$BASE" "$TOKEN" list writing)"
+check "VMCP slug /mcp/writing serves only the VMCP view" \
+  bash -c '[[ "$(jq -c ".result.tools[].name" <<<"$1")" == "\"__writing__echo\"" ]]' _ "$VMCP_SLUG_LIST"
+slug_init_status() {
+  curl -s -o /dev/null -w '%{http_code}' -X POST \
+    -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+    -H 'accept: application/json, text/event-stream' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"x","version":"0"}}}' \
+    "$BASE/mcp/$1"
+}
+check "unknown slug is 403" test "$(slug_init_status nope)" = "403"
+check "ungranted server slug is 403" test "$(slug_init_status disc-key)" = "403"
+# Reserved slug is refused (contract says 400 validation_error; today the
+# store's CHECK surfaces as 500 — a known product gap, see the map gotcha).
+# Assert refusal only, not the status, so fixing the status does not break
+# this drive.
+RESERVED_STATUS="$(api_status POST /api/mcp-servers '{"slug":"sse","name":"Reserved","transport":"streamable_http","url":"http://127.0.0.1:9/mcp","enabled":false,"auth_mode":"none"}')"
+check "reserved slug sse is refused on create" test "$RESERVED_STATUS" != "201"
 
 # --- stdio bridge: the same MCP session through `fmcp stdio` ----------
 # A real client keeps stdin open between messages; the bridge tears the

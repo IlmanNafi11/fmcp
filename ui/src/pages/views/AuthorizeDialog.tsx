@@ -180,7 +180,7 @@ export function AuthorizeDialog({
           <div className="flex items-center gap-2">
             <code
               data-testid="servers-authorize-callback-url"
-              className="break-all rounded-md bg-black/5 px-2 py-1.5 font-mono text-xs"
+              className="break-all rounded-md bg-glass px-2 py-1.5 font-mono text-xs"
             >
               {callbackUrl}
             </code>

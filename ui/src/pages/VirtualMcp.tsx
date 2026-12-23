@@ -284,7 +284,7 @@ export function VirtualMcp() {
               {previewQuery.data.tools.map((tool) => (
                 <li
                   key={tool.exposed_name}
-                  className="flex items-center justify-between rounded-md bg-black/5 px-2 py-1"
+                  className="flex items-center justify-between rounded-md bg-glass px-2 py-1"
                 >
                   <span className="font-mono text-xs">{tool.exposed_name}</span>
                   <span className="text-xs text-muted">

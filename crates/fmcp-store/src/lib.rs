@@ -16,12 +16,16 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 pub mod mcp_servers;
 pub mod oauth_credentials;
 pub mod reset_tokens;
+pub mod server_icons;
+pub mod slug_registry;
 pub mod r#virtual;
 pub mod virtual_keys;
 pub use events::EventsRepo;
 pub use mcp_servers::{AuthSummary, McpServerSummary, McpServersRepo};
 pub use oauth_credentials::{OAuthCredentialRepo, StoredCredentials};
 pub use reset_tokens::{NewResetToken, RESEND_COOLDOWN, RESET_TOKEN_TTL, ResetToken};
+pub use server_icons::{IconChange, IconMeta, MAX_ICON_BYTES, ServerIcon, ServerIconRepo};
+pub use slug_registry::{SlugRegistryRepo, SlugTarget, TargetKind, is_reserved_slug};
 pub use r#virtual::VirtualRepo;
 
 /// Row of `admin_users`. `password_hash` is a credential: the manual `Debug`

@@ -2,7 +2,7 @@ import * as React from "react";
 
 import { cn } from "@/lib/utils";
 
-/** Label matching the legacy `labelClass` (`block text-sm font-medium`). */
+/** Field label on the console surface: 13px, 500, `#D4D4D4`. */
 const Label = React.forwardRef<
   HTMLLabelElement,
   React.ComponentProps<"label">
@@ -10,7 +10,7 @@ const Label = React.forwardRef<
   <label
     ref={ref}
     data-slot="label"
-    className={cn("block text-sm font-medium", className)}
+    className={cn("block text-[13px]/[18px] font-medium text-label", className)}
     {...props}
   />
 ));

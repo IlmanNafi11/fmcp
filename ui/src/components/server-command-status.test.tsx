@@ -250,13 +250,11 @@ describe("Servers parked-row reason", () => {
     expect(details[0]?.textContent).not.toContain("upstream_config_error");
   });
 
-  // Ship#3 B4: catalog verified honesty at the RENDER level (the
-  // ship#2 fix was only pinned at prop level). A null `verified_at`
-  // (e.g. Trello) must render the explicit "Not yet verified" branch
-  // — never a blank "Verified " — and a stamped entry must render
-  // its timestamp. Mutation-verified: reverting the conditional in
-  // Servers.tsx turns this red.
-  test("catalog verified_at null renders Not yet verified; stamped renders timestamp", async () => {
+  // The Catalogs dialog is the spec's picker: cards carry identity,
+  // category, transport, auth detail and endpoint, and never a
+  // verification date (servers-catalog.md → Gaps: no "last updated" on a
+  // card; the stamp rides on the API for other surfaces).
+  test("catalog card renders category, auth detail and endpoint, no verification date", async () => {
     const { Servers } = await import("../pages/Servers.tsx");
     const entries = [
       {
@@ -268,6 +266,9 @@ describe("Servers parked-row reason", () => {
         command: null,
         args: [],
         auth_mode: "oauth2_code",
+        category: "issues",
+        auth_detail: "OAuth 2.0 · one workspace",
+        endpoint: "https://mcp.trello.example/mcp",
         doc_url: "https://example.com/trello",
         verified_at: null,
         configured: false,
@@ -281,6 +282,9 @@ describe("Servers parked-row reason", () => {
         command: null,
         args: [],
         auth_mode: "oauth2_code",
+        category: "issues",
+        auth_detail: "OAuth 2.1 · DCR, per user",
+        endpoint: "https://mcp.linear.example/mcp",
         doc_url: "https://example.com/linear",
         verified_at: "2026-12-09T00:00:00Z",
         configured: false,
@@ -326,10 +330,11 @@ describe("Servers parked-row reason", () => {
     });
     await settle(80);
     const body = document.body.textContent ?? "";
-    expect(body).toContain("Not yet verified");
-    expect(body).toContain("Verified 2026-12-09T00:00:00Z");
-    expect(body).not.toContain("Verified \n");
-    expect(body).not.toMatch(/Verified\s*(\n|·)/);
+    expect(body).toContain("Issues");
+    expect(body).toContain("OAuth 2.0 · one workspace");
+    expect(body).toContain("OAuth 2.1 · DCR, per user");
+    expect(body).toContain("https://mcp.trello.example/mcp");
+    expect(body).not.toContain("Verified");
   });
 });
 
@@ -533,14 +538,13 @@ describe("ServerForm probe freshness", () => {
       </QueryClientProvider>,
     );
     expect(await waitFor(() => byTestId("server-form-command-status") !== null)).toBe(true);
-    // Radix Select in happy-dom: click trigger, then the option.
-    byTestId("server-form-transport")!.click();
-    await settle(80);
-    const option = Array.from(document.querySelectorAll('[role="option"]')).find(
-      (el) => el.textContent?.includes("Streamable HTTP"),
-    ) as HTMLElement | undefined;
-    expect(option).toBeDefined();
-    option!.click();
+    // Transport is the spec's segmented radiogroup: the HTTP segment is
+    // its own button, no menu to open.
+    const option = byTestId("server-form-transport-streamable_http") as HTMLElement;
+    expect(option).not.toBeNull();
+    await act(async () => {
+      option.click();
+    });
     await settle(80);
     expect(byTestId("server-form-command-status")).toBeNull();
   });
@@ -598,7 +602,14 @@ describe("ServerForm OAuth section", () => {
       <MemoryRouter>
         <QueryClientProvider client={qc()}>
           <ServerForm
-            initial={blankForm({ transport: "streamable_http", url: "https://example.com/mcp", authMode: "oauth2_code" })}
+            initial={blankForm({
+              name: "Example",
+              slug: "example",
+              transport: "streamable_http",
+              url: "https://example.com/mcp",
+              authMode: "oauth2_code",
+              oauthClientId: "client-123",
+            })}
             existing={{ hasApiKey: false, hasOauthSecret: true, hasOauthClientId: true, envKeys: [], headerNames: [] }}
             submitLabel="Save changes"
             pending={false}

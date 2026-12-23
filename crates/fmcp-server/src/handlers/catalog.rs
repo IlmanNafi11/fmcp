@@ -1,14 +1,14 @@
 //! REST handlers for the built-in catalog (`/api/catalog`).
 //!
-//! The catalog view joins the static [`fmcp_store::catalog::CATALOG`] entries
-//! with registry presence: `configured: true` when a record with that slug
-//! exists (enabled or disabled — a disabled row is still admin-configured).
+//! The catalog view serves the static [`fmcp_store::catalog::CATALOG`]
+//! entries plus `configured`, read from the slug registry: true when an MCP
+//! server or virtual MCP currently owns that slug. Nothing here writes.
 
 use axum::Json;
 use axum::extract::State;
 use serde::Serialize;
 
-use fmcp_store::catalog::CatalogSeeder;
+use fmcp_store::catalog::{CatalogReader, endpoint_label};
 
 use crate::api_error::ApiError;
 use crate::middleware::AuthedAdmin;
@@ -25,12 +25,18 @@ pub struct CatalogView {
     pub command: Option<String>,
     pub args: Vec<String>,
     pub auth_mode: fmcp_mcp::types::AuthMode,
+    /// Card group (`code | docs | design | issues | search`).
+    pub category: &'static str,
+    /// Display string for the implemented auth mode, never a value.
+    pub auth_detail: &'static str,
+    /// Card endpoint line: URL, or `command args` for STDIO entries.
+    pub endpoint: String,
     pub doc_url: String,
     /// `null` when the entry was never probe-verified (ship#2 B4:
     /// Trello's discovery was 503, so no stamp is claimed — the UI
     /// must not render a bare "Verified " for it).
     pub verified_at: Option<String>,
-    /// A registry record with this slug exists (enabled or disabled).
+    /// An MCP server or virtual MCP currently owns this slug.
     pub configured: bool,
 }
 
@@ -39,10 +45,10 @@ pub async fn list(
     State(state): State<AppState>,
     _admin: AuthedAdmin,
 ) -> Result<Json<Vec<CatalogView>>, ApiError> {
-    let seeder = CatalogSeeder::new(state.store.pool().clone(), state.crypto.clone());
+    let reader = CatalogReader::new(state.store.pool().clone());
     let mut views = Vec::with_capacity(fmcp_store::catalog::CATALOG.len());
     for entry in fmcp_store::catalog::CATALOG {
-        let configured = seeder.slug_configured(entry.slug).await?;
+        let configured = reader.slug_configured(entry.slug).await?;
         views.push(CatalogView {
             slug: entry.slug.to_owned(),
             name: entry.name.to_owned(),
@@ -52,6 +58,9 @@ pub async fn list(
             command: entry.command.map(str::to_owned),
             args: entry.args.iter().map(|s| (*s).to_owned()).collect(),
             auth_mode: entry.auth_mode,
+            category: entry.category,
+            auth_detail: entry.auth_detail,
+            endpoint: endpoint_label(entry),
             doc_url: entry.doc_url.to_owned(),
             verified_at: entry.verified_at_opt(),
             configured,

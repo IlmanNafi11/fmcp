@@ -63,10 +63,11 @@ documented dev fallback) and records pid, address and base URL under
 `target/verify-scratch/`.
 
 **Ready** means: the startup banner `listening on <addr>` appeared on
-stdout *and* `GET /health` answers `{"status":"ok"}`. Migrations, catalog
-seeding and the first admin all happen inside `serve` before it binds,
-so a bound port is already a usable instance; the health probe confirms
-it answers.
+stdout *and* `GET /health` answers `{"status":"ok"}`. Migrations and the
+first admin happen inside `serve` before it binds, so a bound port is
+already a usable instance; the health probe confirms it answers. No
+servers are seeded (a fresh install registers zero; the catalog is a
+picker, `GET /api/catalog` returns its static list).
 
 Teardown: `bash .verify/lib/cleanup.sh` (SIGTERM to the recorded pid,
 bounded wait, SIGKILL only that pid; removes the data dir; keeps
@@ -87,8 +88,9 @@ Redirect-policy harness:
   starts a **mock OAuth provider** (`.verify/helpers/mock_oauth_provider.py`,
   port 18791) and one `fmcp serve` instance (port 18790, overridable via
   `FMCP_VERIFY_PORT` / `FMCP_VERIFY_MOCK_PORT`).
-- Instance config: temp data dir (fresh DB + migrations + catalog seed on
-  every launch — `seed_catalog` runs in boot), `public_base_url =
+- Instance config: temp data dir (fresh DB + migrations on every launch;
+  no servers are seeded — `GET /api/catalog` is the static picker list),
+  `public_base_url =
   http://fmcp-verify.example.com` (non-loopback on purpose: it is what
   makes the redirect probe take the fallback path), `cookie_secure = false`
   (curl, the browser stand-in, refuses Secure cookies over plain HTTP).
@@ -129,6 +131,7 @@ Feature map (drives and the features they prove):
 | Feature | Drive | Command |
 |---|---|---|
 | [servers](features/servers.md) | `.verify/drive/servers.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… ECHO_BIN=… bun .verify/drive/servers.mjs` |
+| [servers geometry](features/servers.md) | `.verify/drive/servers-geometry.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… bun .verify/drive/servers-geometry.mjs` |
 | [virtual-keys](features/virtual-keys.md) | `.verify/drive/keys-and-mcp.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… bun .verify/drive/keys-and-mcp.mjs` |
 | [mcp-inbound](features/mcp-inbound.md) | `.verify/drive/api.sh` | `bash .verify/drive/api.sh` |
 | [cli-and-bridge](features/cli-and-bridge.md) | `.verify/drive/api.sh` | `bash .verify/drive/api.sh` |
@@ -145,7 +148,7 @@ its reference sequence:
 ```bash
 # login (stores fmcp_session cookie)
 curl -H 'Host: fmcp-verify.example.com' -c jar.txt -d '{"email":"verify-admin@fmcp.test","password":"verify-pass-horse"}' "$BASE/api/login"
-# read catalog + servers (canva row seeded by boot)
+# read catalog + servers (fresh install: catalog has canva, servers is empty)
 curl -H 'Host: ...' -b jar.txt "$BASE/api/catalog"
 # create the mock-pointed oauth2_code server the drive authorizes
 curl -H 'Host: ...' -b jar.txt -d '{"slug":"canva-mock","transport":"streamable_http","url":"'"$MOCK"'/mcp","auth_mode":"oauth2_code","enabled":true}' "$BASE/api/mcp-servers"
@@ -231,6 +234,27 @@ the instance's data dir and scratch logs, and never touch
 A harness that never fails is a rubber stamp. Record:
 
 - Date: 2026-12-23 (local date of the run; `%cs` compares against it)
+- Feature: Servers page geometry, Catalogs/Create dialogs, 390px cards
+  (`drive/servers-geometry.mjs`).
+- Command: `bash scripts/verify.sh`
+- Mutation: `w-[240px]` -> `w-[300px]` on the `servers-search` input in
+  `ui/src/pages/Servers.tsx` (the documented 240x36 search box).
+- Result: exit 1, first failing stage and lines:
+
+```
+=== verify stage: smoke-feature-map ===
+geometry: top bar 64px, count "3 of 3"
+servers-geometry: DRIVE FAILED: search: w 300 != 240 (box {"x":873,"y":78,"w":300,"h":36})
+doctor: ok (pid …, http://127.0.0.1:…)
+smoke: evidence in .verify/evidence/smoke-20261223T152205Z
+smoke: FAILED (drive 'servers-geometry' exited 1; see the output above)
+cleanup: instance stopped; evidence kept in .verify/evidence
+verify: FAILED in stage 'smoke-feature-map' (exit 1)
+```
+
+After restoring the file, `bash scripts/verify.sh` exits 0
+("verify: all stages passed", same day).
+
 - Feature: admin auth — the reset pages must be reachable without a
   session (`drive/auth.mjs` step 0).
 - Command: `bash scripts/verify.sh`

@@ -1,16 +1,23 @@
 #!/usr/bin/env node
 // Minimal MCP Streamable-HTTP client for the harness: one request per
 // process. Usage:
-//   node .verify/lib/mcp_rpc.mjs <base> <token> list
-//   node .verify/lib/mcp_rpc.mjs <base> <token> call <name> '<json args>'
+//   node .verify/lib/mcp_rpc.mjs <base> <token> list [slug]
+//   node .verify/lib/mcp_rpc.mjs <base> <token> call <name> '<json args>' [slug]
+// `slug` targets `/mcp/<slug>` (a server or virtual MCP); omitted, `/mcp`.
 // Prints the JSON-RPC result payloads (one JSON per line) and exits
 // non-zero on a non-200 status or a JSON-RPC error.
-const [base, token, action, name, argsJson] = process.argv.slice(2);
+const [base, token, action, ...rest] = process.argv.slice(2);
 if (!base || !token || !action) {
-  console.error("usage: mcp_rpc.mjs <base> <token> list|call <name> [argsJson]");
+  console.error("usage: mcp_rpc.mjs <base> <token> list|call <name> [argsJson] [slug]");
   process.exit(2);
 }
-const url = `${base}/mcp`;
+let name, argsJson, slug;
+if (action === "list") {
+  [slug] = rest;
+} else {
+  [name, argsJson, slug] = rest;
+}
+const url = slug ? `${base}/mcp/${encodeURIComponent(slug)}` : `${base}/mcp`;
 const accept = "application/json, text/event-stream";
 const headers = {
   "content-type": "application/json",

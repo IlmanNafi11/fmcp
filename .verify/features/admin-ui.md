@@ -14,8 +14,16 @@
   `/workspace/servers` etc.
 
 ## Driving it with the harness
-- API-level drives (the smoke) cover the same endpoints the SPA calls;
-  the UI contract itself is driven by the component suite:
+- Real browser drives on a live instance (`smoke.sh`): `drive/auth.mjs`
+  (login, reset pages, guarded routes), `drive/servers.mjs` (Servers
+  page, dialogs, disconnect), `drive/servers-geometry.mjs` (layout
+  measurements, Catalogs/Create dialogs, 390px cards),
+  `drive/keys-and-mcp.mjs` (Virtual Keys page + grants).
+- Workspace drives navigate through the side nav (`layout-nav-*`), not
+  direct URLs, so a broken guard or link shows up as a failure; auth
+  pages are reached directly (`login-*` ids, reset routes).
+- The component suite stays the contract check for states a drive does
+  not reach:
 
 ```bash
 cd ui && npm run test:components
