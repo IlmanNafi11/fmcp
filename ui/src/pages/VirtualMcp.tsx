@@ -2,10 +2,8 @@ import { useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Plus, Search } from "lucide-react";
 import {
-  toVmcpInput,
   useCreateVmcp,
   useDeleteVmcp,
-  useSetVmcpTools,
   useToggleVmcp,
   useUpdateVmcp,
   useVmcpPreview,
@@ -13,7 +11,14 @@ import {
   type VmcpView,
 } from "../api/virtual";
 import { useServers } from "../api/servers";
-import { blankVmcpForm, formFromVmcp, VmcpForm } from "./views/VmcpForm";
+import { ApiClientError } from "../api/client";
+import {
+  blankVmcpDialog,
+  dialogFromVmcp,
+  dialogToVmcpPayload,
+  VirtualMcpFormDialog,
+  type VmcpFormValues,
+} from "./views/virtual-mcp/VirtualMcpFormDialog";
 import {
   PanelHeader,
   VmcpCard,
@@ -64,13 +69,13 @@ export function VirtualMcp() {
   const createVmcp = useCreateVmcp();
   const deleteVmcp = useDeleteVmcp();
   const updateVmcp = useUpdateVmcp();
-  const setTools = useSetVmcpTools();
   const toggleVmcp = useToggleVmcp();
 
   const [formMode, setFormMode] = useState<FormMode>({ kind: "closed" });
   const [previewFor, setPreviewFor] = useState<VmcpView | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<VmcpView | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const [slugError, setSlugError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [announcement, setAnnouncement] = useState("");
   const [query, setQuery] = useState("");
@@ -107,30 +112,29 @@ export function VirtualMcp() {
     );
   }, [vmcps, query]);
 
-  async function onSubmit(form: {
-    slug: string;
-    name: string;
-    description: string;
-    rules: { server_id: string; tool_pattern: string; mode: "include" | "exclude" }[];
-  }) {
+  async function onSubmit(values: VmcpFormValues, knownTools: Record<string, string[]>) {
     setFormError(null);
+    setSlugError(null);
+    const payload = dialogToVmcpPayload(values, knownTools);
     try {
-      const input = toVmcpInput(form, formMode.kind === "edit" ? "edit" : "create");
-      let vmcpId: string;
       if (formMode.kind === "create") {
-        const created = await createVmcp.mutateAsync(input);
-        vmcpId = created.id;
+        await createVmcp.mutateAsync(payload);
       } else if (formMode.kind === "edit") {
-        await updateVmcp.mutateAsync({ id: formMode.vmcp.id, input });
-        vmcpId = formMode.vmcp.id;
+        await updateVmcp.mutateAsync({ id: formMode.vmcp.id, input: payload });
       } else {
         return;
       }
-      await setTools.mutateAsync({ id: vmcpId, input: { tools: form.rules } });
       setFormMode({ kind: "closed" });
       void queryClient.invalidateQueries({ queryKey: ["virtual-mcp"] });
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : "Save failed.");
+      if (
+        err instanceof ApiClientError &&
+        (err.code === "slug_taken" || err.status === 409 || err.code === "conflict")
+      ) {
+        setSlugError(`\`${values.slug.trim()}\` is already used by another server.`);
+      } else {
+        setFormError(err instanceof Error ? err.message : "Save failed.");
+      }
     }
   }
 
@@ -161,6 +165,7 @@ export function VirtualMcp() {
   const handlers: VmcpRowHandlers = {
     onUpdate: (vmcp) => {
       setFormError(null);
+      setSlugError(null);
       setFormMode({ kind: "edit", vmcp });
     },
     onView: (vmcp) => setPreviewFor(vmcp),
@@ -203,6 +208,7 @@ export function VirtualMcp() {
             data-testid="vmcps-add"
             onClick={() => {
               setFormError(null);
+              setSlugError(null);
               setFormMode({ kind: "create" });
             }}
             className="console-glass inline-flex h-11 items-center gap-1.5 rounded-[10px] px-3 text-[13px] font-medium text-ink transition-colors hover:[background-image:linear-gradient(180deg,rgb(255_255_255/0.16)_0%,rgb(255_255_255/0.07)_100%)] sm:h-9 sm:rounded-lg"
@@ -252,6 +258,7 @@ export function VirtualMcp() {
             <VirtualMcpEmpty
               onCreate={() => {
                 setFormError(null);
+                setSlugError(null);
                 setFormMode({ kind: "create" });
               }}
             />
@@ -299,34 +306,31 @@ export function VirtualMcp() {
 
       {formMode.kind !== "closed" && (
         <DialogShell
-          title={formMode.kind === "create" ? "Add virtual MCP" : `Edit ${formMode.vmcp.name}`}
+          title={formMode.kind === "create" ? "Create virtual MCP" : `Update ${formMode.vmcp.name}`}
           testId="vmcp-form-modal"
           onClose={() => setFormMode({ kind: "closed" })}
-          panelClassName="max-w-3xl"
+          panelClassName="flex max-h-[calc(100dvh-32px)] w-full max-w-[600px] flex-col gap-0 overflow-hidden rounded-2xl border-white/10 bg-elevated p-0"
+          headerClassName="shrink-0 px-6 pt-[22px] pb-3.5"
         >
-          {formError && (
-            <Alert variant="destructive" role="alert" data-testid="vmcp-form-error" className="mb-3">
-              {formError}
-            </Alert>
-          )}
-          {formMode.kind === "create" ? (
-            <VmcpForm
-              initial={blankVmcpForm()}
-              servers={serverOptions}
-              submitLabel="Create virtual MCP"
-              pending={createVmcp.isPending}
-              onSubmit={(form) => void onSubmit(form)}
-            />
-          ) : (
-            <VmcpForm
-              key={formMode.vmcp.id}
-              initial={formFromVmcp(formMode.vmcp)}
-              servers={serverOptions}
-              submitLabel="Save changes"
-              pending={updateVmcp.isPending || setTools.isPending}
-              onSubmit={(form) => void onSubmit(form)}
-            />
-          )}
+          <p className="-mt-1 px-6 pb-3 text-[13px]/[18px] text-muted">
+            {formMode.kind === "create"
+              ? "Compose upstream servers under one endpoint and pick which tools it exposes."
+              : "Saves the endpoint, its attached servers and its tool rules together."}
+          </p>
+          <VirtualMcpFormDialog
+            key={formMode.kind === "edit" ? formMode.vmcp.id : "create"}
+            mode={formMode.kind === "create" ? "create" : "edit"}
+            initial={
+              formMode.kind === "create" ? blankVmcpDialog() : dialogFromVmcp(formMode.vmcp)
+            }
+            servers={serverOptions}
+            endpointBase={origin}
+            pending={createVmcp.isPending || updateVmcp.isPending}
+            error={formError}
+            slugError={slugError}
+            onSubmit={(values, knownTools) => void onSubmit(values, knownTools)}
+            onClose={() => setFormMode({ kind: "closed" })}
+          />
         </DialogShell>
       )}
 
