@@ -398,21 +398,26 @@ pub async fn spawn_echo_sse(ct: CancellationToken) -> String {
 
 /// Path of the STDIO echo fixture binary. Cargo defines no compile-time
 /// `CARGO_BIN_EXE_*` for a bin gated by `required-features`, so the path is
-/// built from the manifest directory: `<target>/debug/fmcp-test-echo-mcp`.
-/// `CARGO_MANIFEST_DIR` is fixed at compile time and points under the
-/// workspace `target/` directory for both lib and integration tests, so the
-/// lookup never depends on the running process's own path.
+/// derived from the running test executable: its ancestor named after the
+/// profile (`target/debug`, `target/llvm-cov-target/debug`, ...) is the
+/// directory the fixture binary is built into. This keeps working when the
+/// target dir is not the default `target/` (cargo llvm-cov uses its own).
 pub fn echo_stdio_bin() -> String {
     let profile = match std::env::var("PROFILE").as_deref() {
         Ok("release") => "release",
         _ => "debug",
     };
-    let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    let exe = std::env::current_exe().expect("current test executable path");
+    let target = exe
         .ancestors()
-        .nth(2)
-        .expect("workspace root above crates/<crate>")
-        .join("target")
-        .join(profile);
+        .skip(1)
+        .find(|dir| dir.file_name().is_some_and(|name| name == profile))
+        .unwrap_or_else(|| {
+            panic!(
+                "no ancestor named {profile} in {} to locate the echo fixture binary",
+                exe.display()
+            )
+        });
     let bin = target.join("fmcp-test-echo-mcp");
     assert!(
         bin.is_file(),
