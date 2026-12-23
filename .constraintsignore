@@ -14,3 +14,12 @@ ui/src/api/virtual.test.ts
 # attributes). floor-guard's stub scan matches the quoted text, not an
 # added stub.
 spec/SPEC-oauth-credential-lifecycle.md
+# Servers page v2 (docs/architecture plan U5/U6): the catalog card no longer
+# shows a verification date ("no 'last updated' ... on the card",
+# design-project specs/servers-catalog.md), and the transport control is the
+# spec's segmented radiogroup instead of a Radix Select. The four
+# `Verified` assertions and the `[role=option]` probe pinned that retired
+# UI; the replacements in the same file assert category, auth detail,
+# endpoint, the absence of any "Verified" string, and the radiogroup's own
+# test id.
+ui/src/components/server-command-status.test.tsx

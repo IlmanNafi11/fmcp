@@ -73,6 +73,14 @@ export interface ServerView {
   /** STDIO-only probe fields; absent for HTTP/SSE records. */
   command_status?: CommandAvailability;
   command_detail?: string;
+  /**
+   * Gateway endpoint (`<public_base_url>/mcp/<slug>`); `null` when the
+   * deployment sets no `public_base_url` (the page then composes it from
+   * the origin). Never the upstream URL.
+   */
+  base_url: string | null;
+  /** Authenticated, cache-busted icon URL; `null` when the server has none. */
+  icon_url: string | null;
 }
 
 /** `GET /api/catalog` element. */
@@ -85,9 +93,30 @@ export interface CatalogEntry {
   command: string | null;
   args: string[];
   auth_mode: AuthMode;
+  /** Card group: `code | docs | design | issues | search`. */
+  category: string;
+  /** Display string for the implemented auth mode, naming the vendor constraint. */
+  auth_detail: string;
+  /** Card endpoint line: the URL, or `command args` for STDIO entries. */
+  endpoint: string;
   doc_url: string;
   verified_at: string | null;
   configured: boolean;
+}
+
+/** `POST /api/mcp-servers` icon input: validated base64 bytes (ADR-004). */
+export interface IconInput {
+  mime: string;
+  data_base64: string;
+}
+
+/**
+ * A picked icon held by the form: the wire fields plus nothing else —
+ * the preview is the same base64 string, so no object URL leaks.
+ */
+export interface IconDraft extends IconInput {
+  /** Original file name, for the picker's title/aria text. */
+  name: string;
 }
 
 /** `POST /api/mcp-servers/:id/test` response. */
@@ -140,6 +169,8 @@ export interface ServerInput {
   /** Update-only explicit clear of the stored OAuth client; omitted otherwise. */
   clear_oauth2?: boolean;
   enabled: boolean;
+  /** Absent keeps the stored icon (update) / means none (create); `null` clears. */
+  icon?: IconInput | null;
 }
 
 /**
@@ -184,6 +215,10 @@ export interface FormState {
   oauthTokenUrl: string;
   headers: KvRow[];
   enabled: boolean;
+  /** Icon picked in this form session (never the stored one). */
+  icon: IconDraft | null;
+  /** Edit-only: the admin removed the stored icon (sends `icon: null`). */
+  iconRemoved: boolean;
 }
 
 /**
@@ -303,6 +338,8 @@ export function catalogPrefill(entry: CatalogEntry): FormState {
     oauthTokenUrl: "",
     headers: [],
     enabled: true,
+    icon: null,
+    iconRemoved: false,
   };
 }
 
@@ -361,6 +398,14 @@ export function toServerInput(
 
   const headers = rowsToRecord(form.headers);
   const blank = (s: string) => s.trim().length === 0;
+
+  // Icon tri-state: a picked icon replaces, an explicit removal clears
+  // (edit only; a create has nothing stored to clear), absent keeps.
+  if (form.icon !== null) {
+    input.icon = { mime: form.icon.mime, data_base64: form.icon.data_base64 };
+  } else if (ctx.mode === "edit" && form.iconRemoved) {
+    input.icon = null;
+  }
 
   if (form.authMode === "none") {
     // No secret-bearing block; on edit there is nothing to replace.
