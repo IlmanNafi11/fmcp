@@ -16,7 +16,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import type { VmcpServerOption } from "./VmcpForm";
+import type { VmcpServerOption } from "../../api/virtual";
 
 /**
  * Per-key grants editor (plan 04 Task 3, picker Task 11).

@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 import type {
   VmcpGroup,
   VmcpRuleMode,
+  VmcpServerOption,
   VmcpToolInput,
   VmcpView,
 } from "../../api/virtual";
@@ -58,14 +59,7 @@ function Field({
   );
 }
 
-/** Minimal server shape the rules editor needs (id + display label). */
-export interface VmcpServerOption {
-  id: string;
-  slug: string;
-  name: string;
-  /** VMCP options only: member server ids from the VMCP's rules. */
-  memberServerIds?: string[];
-}
+export type { VmcpServerOption };
 
 interface VmcpGroupState extends VmcpGroup {
   /** Which pattern list the picker currently edits; both sides persist. */

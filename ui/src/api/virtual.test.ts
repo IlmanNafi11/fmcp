@@ -6,10 +6,30 @@ import {
   groupsToVmcpInputs,
   isExactToolName,
   keyStatusLabel,
+  patchVmcpRow,
   rulesToGroups,
   toVmcpInput,
   type StoredGrant,
+  type VmcpView,
 } from "./virtual.ts";
+
+function vmcpView(overrides: Partial<VmcpView> = {}): VmcpView {
+  return {
+    id: "vm-1",
+    slug: "design",
+    name: "Design and docs",
+    description: "Docs and design tools",
+    created_at: "2026-12-23T09:10:00Z",
+    updated_at: "2026-12-23T09:10:00Z",
+    enabled: true,
+    base_url: "https://beta-fmcp.example/mcp/design",
+    server_count: 2,
+    tools_exposed: 41,
+    tools_total: 55,
+    tools: [],
+    ...overrides,
+  };
+}
 
 /** Stored-grant factory (D1 readback shape): scoped VMCP include by default. */
 function storedGrant(overrides: Partial<StoredGrant> = {}): StoredGrant {
@@ -350,6 +370,22 @@ describe("VMCP rule groups round-trip", () => {
       groupsToVmcpInputs([{ serverId: "srv-1", include: ["  echo_*  "], exclude: [] }]),
       [{ server_id: "srv-1", tool_pattern: "echo_*", mode: "include" }],
     );
+  });
+});
+
+describe("patchVmcpRow", () => {
+  test("replaces only the matching row with the returned view", () => {
+    const other = vmcpView({ id: "vm-2", slug: "writing", name: "Writing stack" });
+    const before = vmcpView();
+    const updated = vmcpView({
+      enabled: false,
+      tools_exposed: 0,
+      tools_total: 0,
+      updated_at: "2026-12-24T09:10:00Z",
+    });
+    const next = patchVmcpRow([before, other], updated);
+    assert.deepEqual(next, [updated, other]);
+    assert.equal(next[1], other);
   });
 });
 
