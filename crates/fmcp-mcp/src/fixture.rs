@@ -370,3 +370,55 @@ pub async fn spawn_relay_http(ct: CancellationToken, prefix: &'static str) -> St
     });
     format!("http://{addr}/mcp")
 }
+
+/// Bind an in-process legacy-SSE echo upstream on an ephemeral port; the
+/// stored record's `url` is the returned `/sse` endpoint. Same tool set and
+/// shutdown contract as [`spawn_echo_http`].
+pub async fn spawn_echo_sse(ct: CancellationToken) -> String {
+    use rmcp::transport::sse_server::{SseServer, SseServerConfig};
+    let (sse, router) = SseServer::new(SseServerConfig {
+        bind: "127.0.0.1:0".parse().expect("static loopback bind"),
+        sse_path: "/sse".into(),
+        post_path: "/message".into(),
+        ct: ct.clone(),
+        sse_keep_alive: Some(Duration::from_secs(15)),
+    });
+    let listener = tokio::net::TcpListener::bind(sse.config.bind)
+        .await
+        .expect("bind sse fixture");
+    let addr = listener.local_addr().expect("sse fixture addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move { ct.cancelled_owned().await })
+            .await;
+    });
+    let _service = sse.with_service(Echo::new);
+    format!("http://{addr}/sse")
+}
+
+/// Path of the STDIO echo fixture binary. Cargo defines no compile-time
+/// `CARGO_BIN_EXE_*` for a bin gated by `required-features`, so the path is
+/// built from the manifest directory: `<target>/debug/fmcp-test-echo-mcp`.
+/// `CARGO_MANIFEST_DIR` is fixed at compile time and points under the
+/// workspace `target/` directory for both lib and integration tests, so the
+/// lookup never depends on the running process's own path.
+pub fn echo_stdio_bin() -> String {
+    let profile = match std::env::var("PROFILE").as_deref() {
+        Ok("release") => "release",
+        _ => "debug",
+    };
+    let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("workspace root above crates/<crate>")
+        .join("target")
+        .join(profile);
+    let bin = target.join("fmcp-test-echo-mcp");
+    assert!(
+        bin.is_file(),
+        "echo fixture binary missing at {}; build it with \
+         `cargo build -p fmcp-mcp --features test-fixtures --bin fmcp-test-echo-mcp`",
+        bin.display()
+    );
+    bin.to_string_lossy().into_owned()
+}
