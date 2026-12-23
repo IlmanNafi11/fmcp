@@ -475,6 +475,32 @@ async fn slug_conflicts_return_slug_taken_and_reserved_slug_is_validation() {
 
     // The server row still owns its slug.
     let _ = server;
+
+    // A disabled VMCP keeps its slug: creating a server on it conflicts.
+    let (status, _) = fx
+        .req(
+            "PUT",
+            &format!("/api/virtual-mcp/{first_id}"),
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = fx
+        .req(
+            "POST",
+            "/api/mcp-servers",
+            Some(json!({
+                "slug": "design",
+                "name": "Design server",
+                "transport": "streamable_http",
+                "url": "http://127.0.0.1:1/unused",
+                "enabled": false,
+                "auth_mode": "none",
+                "auth": {}
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "body: {body}");
 }
 
 #[tokio::test]

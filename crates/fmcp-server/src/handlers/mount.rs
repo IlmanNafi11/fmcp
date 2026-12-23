@@ -88,7 +88,9 @@ async fn union_rules(
                 continue;
             }
             seen.push(vmcp_id.clone());
-            if let Some(vmcp) = repo.get_vmcp(vmcp_id).await? {
+            if let Some(vmcp) = repo.get_vmcp(vmcp_id).await?
+                && vmcp.enabled
+            {
                 let rules = repo.tools_for_vmcp(vmcp_id).await?;
                 out.extend(core_rules(&vmcp.id, &vmcp.slug, rules));
             }
@@ -267,8 +269,10 @@ async fn slug_middleware(
             }
             (SlugScopeTarget::Server(target.id), Vec::new())
         }
-        // A VMCP slug needs the key's grant for that VMCP; the VMCP's own
-        // rules then narrow which member tools it composes.
+        // A VMCP slug needs the key's grant for that VMCP and an enabled
+        // VMCP; a disabled VMCP answers the same generic 403 as an unknown
+        // slug (ADR-006). The VMCP's own rules then narrow which member
+        // tools it composes.
         StoreKind::Vmcp => {
             let granted = authenticated
                 .grants
@@ -277,7 +281,7 @@ async fn slug_middleware(
             let Some(vmcp) = repo.get_vmcp(&target.id).await? else {
                 return Err(forbidden());
             };
-            if !granted {
+            if !granted || !vmcp.enabled {
                 return Err(forbidden());
             }
             let rules = repo.tools_for_vmcp(&vmcp.id).await?;
