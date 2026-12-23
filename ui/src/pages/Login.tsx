@@ -1,22 +1,20 @@
-import type { FormEvent } from "react";
-import { useState } from "react";
-import { useNavigate, useSearchParams } from "react-router";
-import { useQueryClient } from "@tanstack/react-query";
-import { Eye, EyeOff } from "lucide-react";
+import { useState, type SubmitEvent } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link, useNavigate, useSearchParams } from "react-router";
 import { api, ApiClientError } from "../api/client";
 import { ME_QUERY_KEY, type Me } from "../lib/session";
 import { togglePasswordType, type PasswordInputType } from "../lib/password";
 import { safeNextTarget } from "../lib/share";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import logoUrl from "@/assets/logo.webp";
+import { AuthLogo, AuthScreen, EyeGlyph, GoogleGlyph } from "@/components/AuthChrome";
+
+interface AuthProviders {
+  google: boolean;
+}
 
 /**
- * Admin login. Posts to `POST /api/login`; on success the session
- * cookie is set and we land on `?next=` (or `/`) — `/api/me` is then
- * refetched so the layout renders with the new session.
+ * Admin login screen matching the Straye artboard (`specs/login.md`):
+ * centered 512px glass column over the animated backdrop, optional Google
+ * button above an "or" divider, then email + password and the primary action.
  */
 export function Login() {
   const [email, setEmail] = useState("");
@@ -28,8 +26,17 @@ export function Login() {
   const queryClient = useQueryClient();
   const [searchParams] = useSearchParams();
   const next = safeNextTarget(searchParams.get("next"));
+  const authError = searchParams.get("auth_error");
 
-  async function onSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
+  const providers = useQuery<AuthProviders>({
+    queryKey: ["auth-providers"],
+    queryFn: () => api<AuthProviders>("/api/auth/providers"),
+    retry: false,
+    staleTime: 60_000,
+  });
+  const googleEnabled = providers.data?.google === true;
+
+  async function onSubmit(event: SubmitEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     setError(null);
     setSubmitting(true);
@@ -39,9 +46,6 @@ export function Login() {
         body: JSON.stringify({ email, password }),
       });
       await queryClient.invalidateQueries({ queryKey: ME_QUERY_KEY });
-      // `next` is URL-bar input: `safeNextTarget` keeps only
-      // same-app paths, strips the router basename, and normalizes
-      // /login targets home (see lib/share.ts).
       navigate(next, { replace: true });
     } catch (err) {
       if (err instanceof ApiClientError) {
@@ -55,66 +59,110 @@ export function Login() {
   }
 
   const passwordVisible = passwordType === "text";
+  const googleHref = `/api/auth/google/start?next=${encodeURIComponent(next)}`;
+  const inlineError =
+    authError === "google" ? "Could not sign in with Google. Try again." : error;
 
   return (
-    <main className="flex min-h-screen items-center justify-center px-4 py-8">
-      <Card className="w-full max-w-sm">
-        <CardContent className="p-6">
-          <img src={logoUrl} alt="" className="h-12 w-12 rounded-lg object-cover" />
-          <h1 className="mt-4 text-xl font-semibold">Sign in to fmcp</h1>
-          <p className="mt-1 text-sm text-muted">Admin console for your MCP gateway.</p>
+    <AuthScreen>
+      <AuthLogo />
+      <h1 className="auth-title">Log in to Design Portal</h1>
 
-          <form onSubmit={onSubmit} data-testid="login-form" className="mt-5">
-            <Label htmlFor="login-email">Email</Label>
-            <Input
-              id="login-email"
-              data-testid="login-email-input"
-              type="email"
-              autoComplete="username"
-              required
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              className="mt-1"
-            />
+      <div className="auth-stack">
+        {googleEnabled ? (
+          <>
+            <a
+              className="auth-button auth-button-google"
+              data-testid="login-google-button"
+              href={googleHref}
+            >
+              <GoogleGlyph />
+              Log in with Google
+            </a>
+            <div className="auth-divider" role="separator" aria-label="or">
+              <span>or</span>
+            </div>
+          </>
+        ) : null}
 
-            <Label htmlFor="login-password" className="mt-4">
-              Password
-            </Label>
-            <div className="relative mt-1">
-              <Input
+        <form className="auth-form" onSubmit={onSubmit} data-testid="login-form">
+          <div className="auth-field">
+            <label className="auth-label" htmlFor="login-email">
+              Email
+            </label>
+            <div className="auth-input-wrap">
+              <input
+                id="login-email"
+                data-testid="login-email-input"
+                className="auth-glass"
+                type="email"
+                inputMode="email"
+                autoComplete="email"
+                placeholder="alan.turing@example.com"
+                required
+                aria-describedby={inlineError ? "login-error" : undefined}
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="auth-field">
+            <div className="auth-label-row">
+              <label className="auth-label" htmlFor="login-password">
+                Password
+              </label>
+              <Link className="auth-link" to="/reset-password">
+                Forgot your password?
+              </Link>
+            </div>
+            <div className="auth-input-wrap has-toggle">
+              <input
                 id="login-password"
                 data-testid="login-password-input"
+                className="auth-glass"
                 type={passwordType}
                 autoComplete="current-password"
+                placeholder="Password"
                 required
+                aria-describedby={inlineError ? "login-error" : undefined}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                className="pr-11"
               />
               <button
                 type="button"
+                className="auth-toggle"
                 data-testid="login-password-toggle"
                 aria-pressed={passwordVisible}
                 aria-label={passwordVisible ? "Hide password" : "Show password"}
                 onClick={() => setPasswordType((t) => togglePasswordType(t))}
-                className="absolute right-1 top-1/2 flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-md text-muted hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
               >
-                {passwordVisible ? <EyeOff className="h-5 w-5" /> : <Eye className="h-5 w-5" />}
+                <EyeGlyph visible={passwordVisible} />
               </button>
             </div>
+          </div>
 
-            {error ? (
-              <p role="alert" data-testid="login-error" className="mt-4 text-sm text-red-600">
-                {error}
-              </p>
-            ) : null}
+          {inlineError ? (
+            <p
+              role="alert"
+              id="login-error"
+              data-testid="login-error"
+              className="auth-form-error"
+            >
+              {inlineError}
+            </p>
+          ) : null}
 
-            <Button type="submit" data-testid="login-submit-button" disabled={submitting} className="mt-6 w-full">
-              {submitting ? "Signing in…" : "Sign in"}
-            </Button>
-          </form>
-        </CardContent>
-      </Card>
-    </main>
+          <button
+            type="submit"
+            className="auth-button auth-button-primary"
+            data-testid="login-submit-button"
+            disabled={submitting}
+          >
+            {submitting ? "Logging in…" : "Log In"}
+          </button>
+        </form>
+      </div>
+    </AuthScreen>
   );
 }

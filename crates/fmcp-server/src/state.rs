@@ -42,6 +42,11 @@ pub struct AppState {
     /// read model behind `GET /api/events` (one shared instance so the
     /// append-prune cadence is process-wide).
     pub events: Arc<fmcp_store::EventsRepo>,
+    /// Google OIDC transport (`None` when Google sign-in is unconfigured;
+    /// tests inject a mock identity provider through `AppStateBuilder`).
+    pub google_client: Option<Arc<dyn crate::handlers::auth_google::GoogleClient>>,
+    /// Password-reset email sender (Resend in production; tests inject a fake).
+    pub reset_mailer: Arc<dyn crate::handlers::password_reset::ResetMailer>,
     /// Per-admin throttle on failed OAuth callback/paste completions
     /// (ship#3 L3): bounds state-guessing against the global callback
     /// without affecting the initiating admin's legitimate retry
@@ -74,6 +79,10 @@ pub struct AppStateBuilder {
     oauth_flow: Option<Arc<fmcp_mcp::auth::OAuthFlow>>,
     virtual_keys: Option<Arc<fmcp_auth::virtual_key::VirtualKeyAuth>>,
     events: Option<Arc<fmcp_store::EventsRepo>>,
+    /// Optional injected Google client (tests); defaults from Config.
+    google_client: Option<Arc<dyn crate::handlers::auth_google::GoogleClient>>,
+    /// Optional injected reset mailer (tests); defaults from Config.
+    reset_mailer: Option<Arc<dyn crate::handlers::password_reset::ResetMailer>>,
     /// Optional custom runtime service (tests with counting fetchers).
     /// When absent, `build` always installs the Config-derived service,
     /// including into a caller-injected manager.
@@ -140,6 +149,24 @@ impl AppStateBuilder {
 
     pub fn runtime(mut self, rt: fmcp_mcp::connect::runtime::RuntimeService) -> Self {
         self.runtime = Some(rt);
+        self
+    }
+
+    /// Inject a Google client (tests use a mock identity provider).
+    pub fn google_client(
+        mut self,
+        client: Arc<dyn crate::handlers::auth_google::GoogleClient>,
+    ) -> Self {
+        self.google_client = Some(client);
+        self
+    }
+
+    /// Inject a reset mailer (tests use a capturing fake).
+    pub fn reset_mailer(
+        mut self,
+        mailer: Arc<dyn crate::handlers::password_reset::ResetMailer>,
+    ) -> Self {
+        self.reset_mailer = Some(mailer);
         self
     }
 
@@ -245,12 +272,37 @@ impl AppStateBuilder {
                 )
             }
         };
+        let reset_mailer = self.reset_mailer.unwrap_or_else(|| {
+            let built = cfg
+                .resend_api_key
+                .as_ref()
+                .map(|key| key.expose().to_owned())
+                .zip(cfg.reset_from_email.clone())
+                .and_then(|(key, from)| {
+                    crate::handlers::password_reset::ResendMailer::new(key, from)
+                });
+            match built {
+                Some(mailer) => {
+                    Arc::new(mailer) as Arc<dyn crate::handlers::password_reset::ResetMailer>
+                }
+                None => Arc::new(crate::handlers::password_reset::UnconfiguredMailer)
+                    as Arc<dyn crate::handlers::password_reset::ResetMailer>,
+            }
+        });
+        let google_client = self.google_client.or_else(|| {
+            let client_id = cfg.google_client_id.clone()?;
+            let secret = cfg.google_client_secret.as_ref()?.expose().to_owned();
+            crate::handlers::auth_google::HttpGoogleClient::new(client_id, secret)
+                .map(|c| Arc::new(c) as Arc<dyn crate::handlers::auth_google::GoogleClient>)
+        });
         Ok(AppState {
             store,
             auth,
             crypto,
             cfg,
             throttle,
+            google_client,
+            reset_mailer,
             upstreams,
             oauth_flow: oauth,
             session_ttl,

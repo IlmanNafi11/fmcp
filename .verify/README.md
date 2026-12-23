@@ -132,6 +132,7 @@ Feature map (drives and the features they prove):
 | [virtual-keys](features/virtual-keys.md) | `.verify/drive/keys-and-mcp.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… bun .verify/drive/keys-and-mcp.mjs` |
 | [mcp-inbound](features/mcp-inbound.md) | `.verify/drive/api.sh` | `bash .verify/drive/api.sh` |
 | [cli-and-bridge](features/cli-and-bridge.md) | `.verify/drive/api.sh` | `bash .verify/drive/api.sh` |
+| [admin-auth](features/admin-auth.md) | `.verify/drive/auth.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… bun .verify/drive/auth.mjs` (Google path: add `EXPECT_GOOGLE=1` and launch with the three Google keys) |
 
 `smoke.sh` exports `VERIFY_CHROME`, `VERIFY_PUPPETEER`, `BASE` and
 `ECHO_BIN` itself; `common.sh` discovers Chrome and puppeteer-core
@@ -228,6 +229,33 @@ the instance's data dir and scratch logs, and never touch
 ## Mutation proof
 
 A harness that never fails is a rubber stamp. Record:
+
+- Date: 2026-12-23 (local date of the run; `%cs` compares against it)
+- Feature: admin auth — the reset pages must be reachable without a
+  session (`drive/auth.mjs` step 0).
+- Command: `bash scripts/verify.sh`
+- Mutation: removed the reset-page exemption from
+  `loginBounceUrl` in `ui/src/api/client.ts` (the pre-fix behavior that
+  bounced unauthenticated reset visitors to login).
+- Result: exit 1, first failing stage and lines:
+
+```
+=== verify stage: test ===
+✖ never bounces from an unauthenticated reset-password page
+...
+verify: FAILED in stage 'test' (exit 1)
+```
+
+The smoke stage fails the same mutation independently (rebuilt UI +
+binary, `bash .verify/lib/smoke.sh`):
+
+```
+auth: DRIVE FAILED: unauthenticated reset page bounced to /workspace/login (must stay on /workspace/reset-password)
+smoke: FAILED (drive 'auth' exited 1; see the output above)
+```
+
+After restoring the file, `bash scripts/verify.sh` exits 0
+("verify: all stages passed", same day).
 
 - Date: 2026-12-21 (local date of the run; `%cs` compares against it)
 - Feature: servers (Disconnect account confirm dialog)

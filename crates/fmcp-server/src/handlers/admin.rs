@@ -55,7 +55,7 @@ fn normalized_public_base_url(state: &AppState) -> Option<String> {
 /// `Cache-Control: no-store` for responses carrying credentials
 /// (login session, one-time virtual-key token): shared proxies and
 /// log layers must never retain them.
-fn no_store_headers() -> HeaderMap {
+pub(crate) fn no_store_headers() -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(
         axum::http::header::CACHE_CONTROL,
@@ -64,7 +64,7 @@ fn no_store_headers() -> HeaderMap {
     headers
 }
 
-fn session_cookie_headers(state: &AppState, session_id: &str) -> HeaderMap {
+pub(crate) fn session_cookie_headers(state: &AppState, session_id: &str) -> HeaderMap {
     let secure = if state.cfg.cookie_secure {
         "; Secure"
     } else {
@@ -86,7 +86,7 @@ fn session_cookie_headers(state: &AppState, session_id: &str) -> HeaderMap {
 /// Cleared cookie with `Max-Age=0` so browsers drop it immediately.
 /// Carries the same conditional `Secure` as the login cookie so the
 /// browser matches and clears it.
-fn clear_session_cookie_headers(state: &AppState) -> HeaderMap {
+pub(crate) fn clear_session_cookie_headers(state: &AppState) -> HeaderMap {
     let secure = if state.cfg.cookie_secure {
         "; Secure"
     } else {

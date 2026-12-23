@@ -18,6 +18,26 @@ pub fn router(state: AppState) -> Router {
         .route("/health", axum::routing::get(handlers::health::health))
         .route("/api/login", axum::routing::post(handlers::admin::login))
         .route(
+            "/api/auth/providers",
+            axum::routing::get(handlers::auth_google::providers),
+        )
+        .route(
+            "/api/auth/google/start",
+            axum::routing::get(handlers::auth_google::start),
+        )
+        .route(
+            "/api/auth/google/callback",
+            axum::routing::get(handlers::auth_google::callback),
+        )
+        .route(
+            "/api/password-reset/request",
+            axum::routing::post(handlers::password_reset::request),
+        )
+        .route(
+            "/api/password-reset/confirm",
+            axum::routing::post(handlers::password_reset::confirm),
+        )
+        .route(
             "/api/mcp-servers",
             axum::routing::get(handlers::mcp_servers::list).post(handlers::mcp_servers::create),
         )

@@ -15,11 +15,13 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 
 pub mod mcp_servers;
 pub mod oauth_credentials;
+pub mod reset_tokens;
 pub mod r#virtual;
 pub mod virtual_keys;
 pub use events::EventsRepo;
 pub use mcp_servers::{AuthSummary, McpServerSummary, McpServersRepo};
 pub use oauth_credentials::{OAuthCredentialRepo, StoredCredentials};
+pub use reset_tokens::{NewResetToken, RESEND_COOLDOWN, RESET_TOKEN_TTL, ResetToken};
 pub use r#virtual::VirtualRepo;
 
 /// Row of `admin_users`. `password_hash` is a credential: the manual `Debug`
@@ -59,7 +61,7 @@ pub struct Store {
     pool: sqlx::SqlitePool,
 }
 
-fn map_db_error(e: sqlx::Error) -> FmcpError {
+pub(crate) fn map_db_error(e: sqlx::Error) -> FmcpError {
     if let sqlx::Error::Database(db) = &e
         && db.is_unique_violation()
     {

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Harness smoke: launch a fresh real instance, doctor it, seed the fixture,
-# drive the mapped features, copy the run logs into the evidence
-# directory, then clean up. Evidence survives; the instance does not.
+# Harness smoke: launch a fresh real instance, doctor it, drive the mapped
+# features, copy the run logs into the evidence directory, then clean up.
+# Evidence survives; the instance does not.
 #
 # Invocation: bash .verify/lib/smoke.sh
 set -euo pipefail
@@ -14,9 +14,47 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Keep the run logs as evidence: they name the port, the pid and any
+# server-side errors from the drive, which the screenshots cannot show.
+# Runs on the failure path too, so an early failure still leaves its log.
+keep_evidence() {
+  RUN_EVIDENCE="$EVIDENCE_DIR/smoke-$(date -u +%Y%m%dT%H%M%SZ)"
+  mkdir -p "$RUN_EVIDENCE"
+  cp "$LOG_DIR"/serve.* "$RUN_EVIDENCE"/ 2>/dev/null || true
+  {
+    echo "date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "commit: $(git -C "$ROOT" rev-parse --short HEAD)"
+    echo "status: $1"
+  } > "$RUN_EVIDENCE/run.txt"
+  echo "smoke: evidence in ${RUN_EVIDENCE#"$ROOT"/}"
+}
+
+# Every drive: doctor after a failure, then stop with its exit status.
+# `set -e` is off for drives (their status is inspected), so the explicit
+# exit is what makes a broken feature fail the stage.
+drive() {
+  local name="$1"
+  shift
+  local status=0
+  "$@" || status=$?
+  if [[ $status -ne 0 ]]; then
+    bash "$HERE/doctor.sh" || true
+    keep_evidence "$status"
+    echo "smoke: FAILED (drive '$name' exited $status; see the output above)" >&2
+    exit "$status"
+  fi
+}
+
 cleanup # a previous run's instance must not linger
 bash "$HERE/launch.sh"
 bash "$HERE/doctor.sh"
+
+# Auth screens first, on the bare install: they need no seeded upstream,
+# and the login screen is the entry point every later drive goes through.
+drive auth \
+  env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
+  BASE="$(cat "$SCRATCH/base")" \
+  bun "$ROOT/.verify/drive/auth.mjs"
 
 # Seed what the drives need beyond an empty install: an echo upstream
 # and an api_key server (both through the real admin API).
@@ -27,37 +65,15 @@ api POST /api/mcp-servers \
 api POST /api/mcp-servers \
   '{"slug":"disc-key","name":"Disc","transport":"streamable_http","url":"http://127.0.0.1:9/mcp","enabled":false,"auth_mode":"api_key","auth":{"api_key":{"location":"header","name":"X-Custom-Key","value":"sk-live"},"headers":{"X-Tenant":"t1"}}}' > /dev/null
 
-STATUS=0
-bash "$ROOT/.verify/drive/api.sh" || STATUS=$?
-if [[ $STATUS -eq 0 ]]; then
-  VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
+drive api bash "$ROOT/.verify/drive/api.sh"
+drive servers \
+  env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
   BASE="$(cat "$SCRATCH/base")" ECHO_BIN="$ROOT/target/debug/fmcp-test-echo-mcp" \
-    bun "$ROOT/.verify/drive/servers.mjs" || STATUS=$?
-else
-  bash "$HERE/doctor.sh" || true
-fi
-if [[ $STATUS -eq 0 ]]; then
-  VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
+  bun "$ROOT/.verify/drive/servers.mjs"
+drive virtual-keys \
+  env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
   BASE="$(cat "$SCRATCH/base")" \
-    bun "$ROOT/.verify/drive/keys-and-mcp.mjs" || STATUS=$?
-else
-  bash "$HERE/doctor.sh" || true
-fi
+  bun "$ROOT/.verify/drive/keys-and-mcp.mjs"
 
-# Keep the run logs as evidence: they name the port, the pid and any
-# server-side errors from the drive, which the screenshots cannot show.
-RUN_EVIDENCE="$EVIDENCE_DIR/smoke-$(date -u +%Y%m%dT%H%M%SZ)"
-mkdir -p "$RUN_EVIDENCE"
-cp "$LOG_DIR"/serve.* "$RUN_EVIDENCE"/ 2>/dev/null || true
-{
-  echo "date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  echo "commit: $(git -C "$ROOT" rev-parse --short HEAD)"
-  echo "status: $STATUS"
-} > "$RUN_EVIDENCE/run.txt"
-echo "smoke: evidence in ${RUN_EVIDENCE#"$ROOT"/}"
-
-if [[ $STATUS -ne 0 ]]; then
-  echo "smoke: FAILED (a drive exited $STATUS; see the output above)" >&2
-  exit "$STATUS"
-fi
+keep_evidence 0
 echo "smoke: ok"

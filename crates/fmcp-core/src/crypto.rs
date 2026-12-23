@@ -291,6 +291,13 @@ pub fn generate_virtual_key() -> String {
     format!("fmk_{}", B64_URL.encode(bytes))
 }
 
+/// Generate an opaque one-time token: 32 random bytes as unpadded base64url
+/// (43 chars). Used for password reset links; callers persist only its hash.
+pub fn generate_opaque_token() -> String {
+    let bytes: [u8; 32] = rand::random();
+    B64_URL.encode(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

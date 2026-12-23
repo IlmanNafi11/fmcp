@@ -21,6 +21,7 @@ pub async fn run_boot(state: &AppState) -> Result<(), FmcpError> {
     migrate_legacy_secrets(state).await?;
     let now = fmcp_core::datetime::now_rfc3339();
     state.store.delete_expired_sessions(&now).await?;
+    state.store.delete_expired_reset_tokens(&now).await?;
     prune_events(state).await;
     seed_catalog(state).await;
     seed_first_admin(state).await;
