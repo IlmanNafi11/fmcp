@@ -9,7 +9,7 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "node --test src/api/*.test.ts src/components/*.test.ts src/lib/*.test.ts",
-    "test:components": "bun test src/components/ToolPicker.test.tsx src/components/interactions.test.tsx src/components/primitives-smoke.test.tsx src/components/ui/dialog.test.tsx src/components/server-command-status.test.tsx src/pages/servers-authorize-dialog.test.tsx src/pages/login.test.tsx src/pages/reset-password.test.tsx src/pages/servers-page.test.tsx src/pages/servers-dialogs.test.tsx",
+    "test:components": "bun test src/components/ToolPicker.test.tsx src/components/interactions.test.tsx src/components/primitives-smoke.test.tsx src/components/ui/dialog.test.tsx src/components/server-command-status.test.tsx src/pages/servers-authorize-dialog.test.tsx src/pages/login.test.tsx src/pages/reset-password.test.tsx src/pages/servers-page.test.tsx src/pages/servers-dialogs.test.tsx src/pages/virtual-mcp-page.test.tsx",
     "typecheck:test": "tsc --noEmit -p tsconfig.test.json"
   },
   "dependencies": {
