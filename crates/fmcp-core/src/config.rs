@@ -31,6 +31,32 @@ impl std::fmt::Display for SecretKeyValue {
     }
 }
 
+/// A credential string whose `Debug` never prints its value.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// The credential value; callers must never log or echo it.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretString(<redacted>)")
+    }
+}
+
+/// Trim and treat an empty string as unset.
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
 /// Optional fields as they appear in `fmcp.toml` (all absent by default).
 #[derive(Debug, Default, serde::Deserialize)]
 struct ConfigFile {
@@ -44,6 +70,10 @@ struct ConfigFile {
     stdio_runtimes_enabled: Option<bool>,
     stdio_runtime_dir: Option<PathBuf>,
     stdio_fetch_timeout_secs: Option<u64>,
+    google_client_id: Option<String>,
+    google_client_secret: Option<String>,
+    resend_api_key: Option<String>,
+    reset_from_email: Option<String>,
 }
 
 /// `secret_key` in the file: either a path string or `{ file = "..." }`.
@@ -94,9 +124,25 @@ pub struct Config {
     pub stdio_runtime_dir: Option<PathBuf>,
     /// Cap on a single runtime download, in seconds. Rejects `0`.
     pub stdio_fetch_timeout_secs: u64,
+    /// Google OAuth client id; absent disables Google sign-in.
+    pub google_client_id: Option<String>,
+    /// Google OAuth client secret; never logged.
+    pub google_client_secret: Option<SecretString>,
+    /// Resend API key; absent disables reset-email delivery.
+    pub resend_api_key: Option<SecretString>,
+    /// Sender address for reset emails.
+    pub reset_from_email: Option<String>,
 }
 
 impl Config {
+    /// True when every input needed to build a Google authorize URL and
+    /// exchange the code is configured (client id, secret, public base URL).
+    pub fn google_signin_enabled(&self) -> bool {
+        self.google_client_id.is_some()
+            && self.google_client_secret.is_some()
+            && non_empty(self.public_base_url.clone()).is_some()
+    }
+
     /// Load configuration: `explicit_path` (or `./fmcp.toml` when it exists) first,
     /// then `FMCP_*` env overrides. See `from_parts` for the override order.
     pub fn load(explicit_path: Option<&Path>) -> Result<Config, FmcpError> {
@@ -131,6 +177,10 @@ impl Config {
             stdio_runtimes_enabled: true,
             stdio_runtime_dir: None,
             stdio_fetch_timeout_secs: 300,
+            google_client_id: None,
+            google_client_secret: None,
+            resend_api_key: None,
+            reset_from_email: None,
         };
 
         let path = explicit_path.map_or_else(|| Path::new("fmcp.toml"), Path::new);
@@ -170,6 +220,10 @@ impl Config {
             if let Some(secs) = file.stdio_fetch_timeout_secs {
                 cfg.stdio_fetch_timeout_secs = parse_positive_secs(secs)?;
             }
+            cfg.google_client_id = non_empty(file.google_client_id);
+            cfg.google_client_secret = non_empty(file.google_client_secret).map(SecretString::new);
+            cfg.resend_api_key = non_empty(file.resend_api_key).map(SecretString::new);
+            cfg.reset_from_email = non_empty(file.reset_from_email);
             if let Some(sk) = file.secret_key {
                 let file_path = match sk {
                     SecretKeyValueFile::File(p) => p,
@@ -209,6 +263,19 @@ impl Config {
                 }
                 "FMCP_STDIO_FETCH_TIMEOUT_SECS" => {
                     cfg.stdio_fetch_timeout_secs = parse_secs_str(value)?;
+                }
+                "FMCP_GOOGLE_CLIENT_ID" => {
+                    cfg.google_client_id = non_empty(Some(value.to_string()))
+                }
+                "FMCP_GOOGLE_CLIENT_SECRET" => {
+                    cfg.google_client_secret =
+                        non_empty(Some(value.to_string())).map(SecretString::new)
+                }
+                "FMCP_RESEND_API_KEY" => {
+                    cfg.resend_api_key = non_empty(Some(value.to_string())).map(SecretString::new)
+                }
+                "FMCP_RESET_FROM_EMAIL" => {
+                    cfg.reset_from_email = non_empty(Some(value.to_string()))
                 }
                 _ => {}
             }
@@ -466,6 +533,63 @@ mod tests {
             "file timeout over the ceiling rejected like env"
         );
     }
+    #[test]
+    fn auth_keys_parse_from_env_and_file_and_secrets_redact() {
+        let env = [
+            ("FMCP_GOOGLE_CLIENT_ID", "cid"),
+            ("FMCP_GOOGLE_CLIENT_SECRET", "gsecret-xyz"),
+            ("FMCP_PUBLIC_BASE_URL", "https://fmcp.example.com"),
+            ("FMCP_RESEND_API_KEY", "re_secret-key-123"),
+            ("FMCP_RESET_FROM_EMAIL", " no-reply@fmcp.example.com "),
+        ];
+        let cfg = Config::from_parts(None, &env).unwrap();
+        assert!(cfg.google_signin_enabled());
+        assert_eq!(cfg.google_client_id.as_deref(), Some("cid"));
+        assert_eq!(
+            cfg.google_client_secret.as_ref().unwrap().expose(),
+            "gsecret-xyz"
+        );
+        assert_eq!(
+            cfg.resend_api_key.as_ref().unwrap().expose(),
+            "re_secret-key-123"
+        );
+        assert_eq!(
+            cfg.reset_from_email.as_deref(),
+            Some("no-reply@fmcp.example.com")
+        );
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("gsecret-xyz"), "client secret leaked: {dbg}");
+        assert!(
+            !dbg.contains("re_secret-key-123"),
+            "resend key leaked: {dbg}"
+        );
+
+        // Missing any Google input disables sign-in; blank values count as unset.
+        let partial = Config::from_parts(
+            None,
+            &[
+                ("FMCP_GOOGLE_CLIENT_ID", "cid"),
+                ("FMCP_GOOGLE_CLIENT_SECRET", "  "),
+                ("FMCP_PUBLIC_BASE_URL", "https://fmcp.example.com"),
+            ],
+        )
+        .unwrap();
+        assert!(partial.google_client_secret.is_none());
+        assert!(!partial.google_signin_enabled());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fmcp.toml");
+        std::fs::write(
+            &path,
+            "google_client_id = \"cid\"\ngoogle_client_secret = \"sec\"\npublic_base_url = \"https://x.example\"\nresend_api_key = \"re_k\"\nreset_from_email = \"a@x.example\"\n",
+        )
+        .unwrap();
+        let file_cfg = Config::from_parts(Some(&path), &[]).unwrap();
+        assert!(file_cfg.google_signin_enabled());
+        assert_eq!(file_cfg.resend_api_key.as_ref().unwrap().expose(), "re_k");
+        assert_eq!(file_cfg.reset_from_email.as_deref(), Some("a@x.example"));
+    }
+
     #[test]
     fn cookie_secure_defaults_from_public_base_url() {
         let https =

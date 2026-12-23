@@ -1,6 +1,7 @@
 //! `fmcp-auth`: admin login, sessions, and the in-memory login throttle.
 
 pub mod password;
+pub mod reset;
 pub mod session;
 pub mod throttle;
 pub mod virtual_key;
@@ -69,6 +70,208 @@ impl AuthService {
 
     pub async fn logout(&self, session_id: &str) -> Result<(), FmcpError> {
         session::delete(&self.store, session_id).await
+    }
+}
+
+#[cfg(test)]
+mod reset_tests {
+    use super::reset::*;
+    use super::*;
+
+    const PASSWORD: &str = "Correct-Horse-42!";
+
+    async fn setup() -> (tempfile::TempDir, AuthService) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("fmcp.sqlite")).await.unwrap();
+        let auth = AuthService::new(store, Duration::from_secs(3600));
+        auth.create_admin("Admin@Example.com", PASSWORD)
+            .await
+            .unwrap();
+        (dir, auth)
+    }
+
+    #[test]
+    fn policy_requires_length_digit_and_symbol() {
+        assert_eq!(
+            validate_password_policy("short1!"),
+            Err(PolicyViolation::TooShort)
+        );
+        assert_eq!(
+            validate_password_policy("abcdefghijkl!"),
+            Err(PolicyViolation::MissingNumber)
+        );
+        assert_eq!(
+            validate_password_policy("abcdefghijk12"),
+            Err(PolicyViolation::MissingSymbol)
+        );
+        assert!(validate_password_policy(PASSWORD).is_ok());
+        assert_eq!(generate_reset_token().len(), 43);
+    }
+
+    #[tokio::test]
+    async fn request_issues_token_and_enforces_cooldown() {
+        let (_d, auth) = setup().await;
+        let t0 = "2026-12-23T00:00:00Z";
+        let first = auth
+            .request_password_reset_at("admin@example.com", t0)
+            .await
+            .unwrap();
+        let ResetRequest::Send {
+            token,
+            expires_at,
+            email,
+        } = first
+        else {
+            panic!("first request must send");
+        };
+        assert_eq!(email, "admin@example.com");
+        assert_eq!(expires_at, "2026-12-23T00:30:00Z");
+        assert_eq!(token.len(), 43);
+
+        // Inside the 45 s window nothing new is issued.
+        assert_eq!(
+            auth.request_password_reset_at("admin@example.com", "2026-12-23T00:00:44Z")
+                .await
+                .unwrap(),
+            ResetRequest::Cooldown
+        );
+        // At 45 s a new token replaces the old one.
+        let second = auth
+            .request_password_reset_at("admin@example.com", "2026-12-23T00:00:45Z")
+            .await
+            .unwrap();
+        assert!(matches!(second, ResetRequest::Send { .. }));
+        assert_eq!(
+            auth.confirm_password_reset_at(&token, "New-Password-99!", "2026-12-23T00:01:00Z")
+                .await
+                .unwrap(),
+            ConfirmOutcome::TokenInvalid,
+            "replaced token must not work"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_address_is_indistinguishable_from_cooldown() {
+        let (_d, auth) = setup().await;
+        assert_eq!(
+            auth.request_password_reset_at("nobody@example.com", "2026-12-23T00:00:00Z")
+                .await
+                .unwrap(),
+            ResetRequest::Unknown
+        );
+    }
+
+    #[tokio::test]
+    async fn confirm_updates_password_once_and_revokes_sessions() {
+        let (_d, auth) = setup().await;
+        let token = match auth
+            .request_password_reset_at("admin@example.com", "2026-12-23T00:00:00Z")
+            .await
+            .unwrap()
+        {
+            ResetRequest::Send { token, .. } => token,
+            other => panic!("expected Send, got {other:?}"),
+        };
+        let old_session = auth.login("admin@example.com", PASSWORD).await.unwrap();
+
+        let outcome = auth
+            .confirm_password_reset_at(&token, "New-Password-99!", "2026-12-23T00:05:00Z")
+            .await
+            .unwrap();
+        assert_eq!(outcome, ConfirmOutcome::Updated);
+        assert!(auth.session_admin(&old_session).await.is_err());
+        // Replay is rejected with the same outcome as an unknown token.
+        assert_eq!(
+            auth.confirm_password_reset_at(&token, "Another-Password-88!", "2026-12-23T00:06:00Z")
+                .await
+                .unwrap(),
+            ConfirmOutcome::TokenInvalid
+        );
+        assert_eq!(
+            auth.confirm_password_reset_at(
+                "not-a-token",
+                "Another-Password-88!",
+                "2026-12-23T00:06:00Z"
+            )
+            .await
+            .unwrap(),
+            ConfirmOutcome::TokenInvalid
+        );
+        // Old password no longer works, new one does.
+        assert!(auth.login("admin@example.com", PASSWORD).await.is_err());
+        assert!(
+            auth.login("admin@example.com", "New-Password-99!")
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn confirm_rejects_policy_violation_expiry_and_reuse() {
+        let (_d, auth) = setup().await;
+        let token = match auth
+            .request_password_reset_at("admin@example.com", "2026-12-23T00:00:00Z")
+            .await
+            .unwrap()
+        {
+            ResetRequest::Send { token, .. } => token,
+            other => panic!("expected Send, got {other:?}"),
+        };
+        assert_eq!(
+            auth.confirm_password_reset_at(&token, "short", "2026-12-23T00:05:00Z")
+                .await
+                .unwrap(),
+            ConfirmOutcome::Policy(PolicyViolation::TooShort)
+        );
+        assert_eq!(
+            auth.confirm_password_reset_at(&token, PASSWORD, "2026-12-23T00:05:00Z")
+                .await
+                .unwrap(),
+            ConfirmOutcome::Reused
+        );
+        assert_eq!(
+            auth.confirm_password_reset_at(&token, "New-Password-99!", "2026-12-23T00:30:00Z")
+                .await
+                .unwrap(),
+            ConfirmOutcome::TokenInvalid,
+            "30 minutes is expired"
+        );
+    }
+
+    #[tokio::test]
+    async fn google_login_requires_verified_email_matching_existing_admin() {
+        let (_d, auth) = setup().await;
+        assert!(
+            auth.complete_google_login(true, "admin@example.com")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            auth.complete_google_login(true, "ADMIN@example.com")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            auth.complete_google_login(false, "admin@example.com")
+                .await
+                .unwrap(),
+            None,
+            "unverified email must not authenticate"
+        );
+        assert_eq!(
+            auth.complete_google_login(true, "new@example.com")
+                .await
+                .unwrap(),
+            None,
+            "unknown email must not authenticate"
+        );
+        assert_eq!(
+            auth.admin_count().await.unwrap(),
+            1,
+            "Google never creates an admin"
+        );
     }
 }
 
