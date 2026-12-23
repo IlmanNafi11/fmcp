@@ -26,6 +26,7 @@ const LOGIN_PATH = "/api/login";
 
 /** Full pages (basename included) that must never be bounced to login. */
 const LOGIN_PAGE = `${APP_BASENAME}/login`;
+const RESET_PAGES = [`${APP_BASENAME}/reset-password`, `${APP_BASENAME}/reset-password/`] as const;
 
 /**
  * URL for the session-expired bounce, or `null` when already on the
@@ -36,6 +37,15 @@ const LOGIN_PAGE = `${APP_BASENAME}/login`;
 export function loginBounceUrl(fullPathWithSearch: string): string | null {
   const pathname = fullPathWithSearch.split("?")[0];
   if (pathname === LOGIN_PAGE || pathname === LOGIN_PAGE + "/") {
+    return null;
+  }
+  // The reset flow is reached unauthenticated; its own 401 handler must
+  // surface the failure instead of bouncing to login and losing the token.
+  if (
+    pathname === RESET_PAGES[0] ||
+    pathname === RESET_PAGES[1] ||
+    pathname.startsWith(RESET_PAGES[1])
+  ) {
     return null;
   }
   return `${LOGIN_PAGE}?next=${encodeURIComponent(fullPathWithSearch)}`;

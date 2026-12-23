@@ -1,6 +1,7 @@
 import { lazy, Suspense } from "react";
 import { Link, Navigate, Route, Routes, useLocation } from "react-router";
 import { Login } from "./pages/Login";
+import { ResetPassword } from "./pages/ResetPassword";
 import { Layout } from "./pages/Layout";
 // Route-level code-split: each page (+ its Radix/dialog surface) loads
 // on first visit instead of bloating the initial /workspace bundle.
@@ -115,10 +116,17 @@ export function App() {
   const { data: me, isPending, isError } = useMe();
   const location = useLocation();
 
-  if (location.pathname === "/login") {
+  const publicPage =
+    location.pathname === "/login" ||
+    location.pathname === "/reset-password" ||
+    location.pathname.startsWith("/reset-password/");
+  if (publicPage) {
     return (
       <Routes>
         <Route path="/login" element={<Login />} />
+        <Route path="/reset-password" element={<ResetPassword />} />
+        <Route path="/reset-password/sent" element={<ResetPassword />} />
+        <Route path="/reset-password/change" element={<ResetPassword />} />
         <Route path="*" element={<Navigate to="/login" replace />} />
       </Routes>
     );

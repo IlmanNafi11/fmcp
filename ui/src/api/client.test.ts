@@ -35,4 +35,17 @@ describe("loginBounceUrl", () => {
       "/workspace/login?next=%2Fworkspace%2Flogin-help",
     );
   });
+
+  test("never bounces from an unauthenticated reset-password page", () => {
+    assert.equal(loginBounceUrl("/workspace/reset-password"), null);
+    assert.equal(loginBounceUrl("/workspace/reset-password/sent?email=a%40b.c"), null);
+    assert.equal(loginBounceUrl("/workspace/reset-password/change?token=tok"), null);
+  });
+
+  test("a similar reset-password-looking prefix is still bounced", () => {
+    assert.equal(
+      loginBounceUrl("/workspace/reset-password-help"),
+      "/workspace/login?next=%2Fworkspace%2Freset-password-help",
+    );
+  });
 });
