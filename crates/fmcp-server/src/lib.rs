@@ -104,11 +104,17 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/virtual-mcp/{id}",
-            axum::routing::put(handlers::virtual_mcp::update).delete(handlers::virtual_mcp::delete),
+            axum::routing::get(handlers::virtual_mcp::get)
+                .put(handlers::virtual_mcp::update)
+                .delete(handlers::virtual_mcp::delete),
         )
         .route(
             "/api/virtual-mcp/{id}/tools",
             axum::routing::put(handlers::virtual_mcp::set_tools),
+        )
+        .route(
+            "/api/virtual-mcp/{id}/view",
+            axum::routing::get(handlers::virtual_mcp::view_detail),
         )
         .route(
             "/api/virtual-mcp/{id}/preview-tools",
