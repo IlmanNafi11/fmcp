@@ -1,43 +1,49 @@
-# Plan: Servers page, Catalogs dialog, server icons, `/mcp/[slug]` endpoint
+# Plan: Virtual MCP page, read-only View, Disable/Enable and `/mcp/<slug>`
 
-Design: `docs/architecture/` (ADR-003 slug registry, ADR-004 icons in SQLite; `contracts.md` §6–11, `data.md`, `building-blocks.md`, `diagrams/flow-mcp-endpoint.svg`).
-Specs: `design-project/docs/design/specs/servers.md`, `specs/servers-catalog.md`, `components.md` → Create Server Dialog, `assets.md`.
-Tasks: `tasks/todo.md`. Previous plan archived at `tasks/archive/2026-12-23-server-page-baseurl/`.
+Design: `docs/architecture/` (ADR-005 `/mcp/<slug>`, ADR-006 `virtual_mcps.enabled`, ADR-007 tool naming; `contracts.md` §12–15, `data.md` → Virtual MCP lifecycle, `building-blocks.md` → Virtual MCP section, `diagrams/flow-virtual-mcp-disable.svg`).
+Spec: `design-project/docs/design/specs/virtual-mcp.md`, `components.md` → Virtual MCP Actions Menu, Tool row, Dropdown Menu.
+Tasks: `tasks/todo.md`. Previous Servers pass archived at `tasks/archive/2026-12-24-servers-page-baseurl/`.
 
 ## Approach
 
-Risk-first on the routing invariant (a slug must mean one target), then the screen that depends on it:
+Risk-first on the data and gateway contract, then the screen that consumes it:
 
 ```
-U1 migration 0013 + slug registry (fmcp-store)          ← risk-first: one namespace, reserved slugs
- └─ U2 scope by target kind + slug middleware (fmcp-core, fmcp-mcp, fmcp-server)
-     ├─ U3 icon storage + endpoint (fmcp-store, fmcp-server)
-     │   └─ U4 catalog shape + no boot seeding (fmcp-store, fmcp-server)
-     │       └─ U5 Servers page per Straye (ui)  ← consumes U2/U3/U4 contracts
-     │           └─ U6 Catalogs dialog + Create Server dialog with Icon (ui)
-     │               └─ U7 browser proof at 1440×900 and 390×844, CHANGELOG, full gate
+U1 migration 0014 + store (enabled, atomic create/update with rules)   ← risk-first: schema + one transaction
+ └─ U2 handlers §12/§13 (VmcpView fields, POST/PUT with tools+enabled, partial toggle, 409 slug_taken)
+     ├─ U3 handlers §14 (GET /{id}/view per-server breakdown)
+     ├─ U4 gateway §15 (mount.rs: disabled VMCP omitted from /mcp, generic 403 on /mcp/<slug>)
+     │   └─ [checkpoint: backend green]
+     └─ U5 UI api layer (types, toggle patches cached row, view fetch)
+         └─ U6 Virtual MCP page per Straye (list, empty states, 390px cards, actions menu)
+             └─ U7 Create/Update dialog per Straye (600px, server rows, ToolGroup, footer Enable)
+                 └─ U8 View dialog per Straye (720×558, per-server cards, Update from View)
+                     └─ [checkpoint: UI green] U9 browser proof at 1440×900 and 390×844, feature doc, CHANGELOG, full gate
 ```
 
 Order notes:
 
-- **U1** carries the data risk: cross-table uniqueness, reserved words, backfill of existing rows, and the atomic claim inside both repos' transactions. Everything else assumes it.
-- **U2** is the contract fix the issue names: `/mcp/{slug}` must serve a server *and* a virtual MCP, with direct-server-grant semantics for a server slug. It ships with route tests for HTTP, SSE and STDIO upstreams before any UI work.
-- **U3** and **U4** are independent of each other after U2; both are backend-only and can be verified with `curl`/tests.
-- **U5/U6** consume only `contracts.md`: `ServerView.base_url`, `icon_url`, the extended catalog and the existing mutations. They keep every legacy `data-testid` used by `.verify` and `ui/src/pages/*.test.tsx`.
-- **U7** proves the visual surface in the bundled Chrome at both breakpoints against the specs, then runs the full gate.
+- **U1** carries the data risk: `0014` adds `enabled` with a default so existing rows stay served, and the store moves row + slug + rules + `enabled` into one `BEGIN IMMEDIATE` transaction (`data.md` invariant table). Every later unit assumes it.
+- **U2** is the API contract `contracts.md` §12–13: `VmcpView` gains `enabled`, `base_url`, `server_count`, `tools_exposed`, `tools_total`; one `POST`/`PUT` carries `tools` and `enabled`; `{ "enabled": bool }` alone is the toggle; a cross-kind slug conflict answers `409 slug_taken`. `PUT /:id/tools` and `preview-tools` stay for the virtual-key grants editor.
+- **U3** and **U4** are independent after U2; both are backend-only and verified by route tests.
+- **U5** is the UI contract: types that mirror §12–14, and a toggle mutation that patches the cached list row from the `200` body (no refetch, no reload — `building-blocks.md` direction rule).
+- **U6–U8** rewrite the page per `specs/virtual-mcp.md`: the two recorded overrides hold (endpoint cell prints `/mcp/<slug>`, no Namespace field). Legacy behaviour the virtual-key editor still calls (`preview-tools`, `GrantsEditor`, `VmcpServerOption`) is kept; `VmcpForm.tsx` is replaced by `VirtualMcpFormDialog.tsx` and its one remaining import (`VmcpServerOption`) moves with it.
+- **U9** proves the surface in bundled Chrome at both breakpoints against the spec measurements, then runs the full gate.
 
 ## Risks
 
 | Risk | Mitigation |
 |---|---|
-| Cross-table slug collision in an existing DB | Backfill registers servers first and only non-colliding VMCPs; the upgrade query lists collisions; `/mcp/{slug}` returns the generic 403 for the unregistered side until renamed (ADR-003 consequences) |
-| Removing boot seeding surprises an operator with a previously non-empty table | The table starts empty by design (issue); existing boot-seeded rows remain until the admin deletes them, and the empty state only appears when the list is empty — `data.md` pre-existing data notes |
-| SVG icon becomes stored XSS in the console origin | Handler rejects doctype/script/on*/foreignObject/external refs; the endpoint sends `Content-Security-Policy: default-src 'none'; sandbox` + `nosniff`; tests cover both |
-| Icon bytes slow the 5 s status poll | `COLUMNS` excludes `icon_bytes`; list returns `icon_url` only; test asserts the list JSON has no base64 |
-| Reserved slugs collide with the SSE routes | `endpoint_slugs` CHECK + handler validation reject `sse` and `messages`; test creates both and expects 400 |
-| Straye fidelity regressions while rewriting `Servers.tsx` | Keep every `server-*`/`servers-*` test id; browser check against `specs/servers.md` measurements (64px rows, 52px header, 240×36 search, 72px actions column) |
-| `ServerForm` is 556 lines and already used by authorize flows | Extract, do not rewrite blind: keep `toServerInput`/`formFromServer` semantics and the blank-secret-omits-`auth` rule; add `icon` as an optional third field of row 1 |
+| Existing databases hold virtual MCPs that must stay served after `0014` | The column defaults to `1` with no backfill; store test opens a pre-0014-shaped fixture, runs migrations, asserts `enabled = 1` and `/mcp/<slug>` still serves |
+| A partial `PUT {enabled:false}` accidentally resets name, slug or rules | Handler treats absent fields as keep; route test flips twice and asserts slug, name, description, rules and registry row unchanged |
+| A failed create leaves a VMCP row or slug claim behind | Row, slug claim, rules and `enabled` share one `BEGIN IMMEDIATE`; store test forces a rule failure and asserts zero rows in `virtual_mcps`, `virtual_mcp_tools`, `endpoint_slugs` |
+| Disabled VMCP leaks existence through a different error | `/mcp/<slug>` disabled branch returns the same `forbidden()` body as unknown and ungranted; test compares the three bodies byte for byte |
+| Counts in the table disagree with the View dialog | Both paths call `fmcp-core::grants::visible_tools`; handler test asserts `sum(included) = tools_exposed` and each card's `included + excluded = tools_total` |
+| "Nothing checked means all tools" contradicts an empty rule set | UI sends `{server_id, tool_pattern: "*", mode: "include"}` for a group with nothing checked (or all checked); handler test asserts one stored `*` rule and `/mcp/<slug>` lists every tool of that server |
+| Rewriting the page breaks the virtual-key grants editor | `GrantsEditor` keeps `useVmcpPreview` and its `grant-*` ids; its component test and `drive/keys-and-mcp.mjs` run in the checkpoint and full gate |
+| Straye fidelity regressions | Follow `specs/virtual-mcp.md` measurements (64px rows, 52px header, 240×36 search, 212px menu, 720×558 View, 600px Create, 101px mobile card) and assert them in `drive/virtual-mcp-geometry.mjs` |
+| 390px has no Create/View dialog in the spec | Both open the desktop dialogs until a mobile form is designed (recorded assumption in `docs/architecture/plan.md`) |
 
 ## Out of scope
 
-Dashboard, Virtual MCP page, Virtual Keys page, Logs page UI; Straye/design-project edits; new auth modes in the catalog; moving icons out of SQLite.
+Dashboard, Virtual Keys and Logs page UI; Servers page changes; Straye/design-project edits; per-server namespace storage or a new tool prefix (ADR-007); a mobile-specific Create or View sheet; moving `enabled` out of `virtual_mcps`.
