@@ -78,6 +78,10 @@ drive virtual-keys \
   env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
   BASE="$(cat "$SCRATCH/base")" \
   bun "$ROOT/.verify/drive/keys-and-mcp.mjs"
+drive logs \
+  env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
+  BASE="$(cat "$SCRATCH/base")" \
+  bun "$ROOT/.verify/drive/logs.mjs"
 drive virtual-mcp \
   env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
   BASE="$(cat "$SCRATCH/base")" ECHO_BIN="$ROOT/target/debug/fmcp-test-echo-mcp" \

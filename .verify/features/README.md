@@ -16,6 +16,7 @@ narrowing the map.
 | Servers | UI + REST + geometry/dialogs | `drive/servers.mjs`, `drive/servers-geometry.mjs` | [servers.md](servers.md) |
 | Virtual MCP | UI + REST + geometry/dialogs | `drive/virtual-mcp.mjs`, `drive/virtual-mcp-geometry.mjs` | [virtual-mcp.md](virtual-mcp.md) |
 | Virtual keys & grants | UI + REST | `drive/keys-and-mcp.mjs` | [virtual-keys.md](virtual-keys.md) |
+| Logs | UI + REST | `drive/logs.mjs` | [logs.md](logs.md) |
 | MCP inbound endpoint | MCP protocol | `drive/api.sh` | [mcp-inbound.md](mcp-inbound.md) |
 | CLI and STDIO bridge | CLI + protocol | `drive/api.sh` | [cli-and-bridge.md](cli-and-bridge.md) |
 | Admin auth (login, Google, reset) | UI + REST | `drive/auth.mjs` | [admin-auth.md](admin-auth.md) |
@@ -27,12 +28,11 @@ Driven by the redirect-policy smoke (`.verify/helpers/smoke.sh`, see
 - [oauth-authorization.md](oauth-authorization.md) — OAuth2 code flow with redirect-policy fallback
 - [admin-ui.md](admin-ui.md) — the embedded React admin UI (SPA)
 
-Not yet mapped (candidates, each needs its own drive first): Logs page,
-OAuth authorize/disconnect for
-`oauth2_code` against a real provider. The catalog picker, its search
-and prefill and the no-write discard guard are driven by
-`drive/servers-geometry.mjs`; onboarding a real provider still needs
-credentials.
+Not yet mapped (candidates, each needs its own drive first): OAuth
+authorize/disconnect for `oauth2_code` against a real provider. The
+catalog picker, its search and prefill and the no-write discard guard
+are driven by `drive/servers-geometry.mjs`; onboarding a real provider
+still needs credentials.
 
 Adding a feature: create `<feature>.md` from the sections below, add a
 row here and in `.verify/README.md`'s Drive table, and make sure a drive

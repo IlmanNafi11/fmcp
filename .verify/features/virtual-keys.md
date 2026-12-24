@@ -9,8 +9,9 @@ servers/VMCPs and tools a key sees.
   place the token appears.
 - Grants editor per key: target kind (server / virtual MCP), target,
   all / include / exclude tool modes.
-- Revoke (audit trail: revoked keys stay in the table, action hidden).
-- Status badge: active / expired / revoked.
+- Revoke (audit trail: revoked keys stay in the table; the menu hides
+  Revoke but keeps Grants visible and disabled).
+- Status badge: `Active` / `Expired` / `Revoked`.
 
 ## How to get to it (user POV)
 
@@ -44,3 +45,6 @@ listed (evidence `vk-create.json`, `vk-list.json`).
 - The token is shown once: the drive captures it from the dialog
   before closing it.
 - A key with no grants sees no tools: grant before listing.
+- `keys-and-mcp.mjs` creates its own key through the UI; the
+  redirect-policy smoke additionally checks the REST create/list path
+  (`vk-create.json`, `vk-list.json`).

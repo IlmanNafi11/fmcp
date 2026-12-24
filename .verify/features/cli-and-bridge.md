@@ -8,9 +8,11 @@ STDIO-only MCP clients.
 - `fmcp serve [--config]` (the harness target).
 - `fmcp admin create --email … [--password-stdin]`.
 - `fmcp health --url <base>`: exit 0 healthy, 1 otherwise.
-- `fmcp stdio --url --key [--slug]`: newline JSON-RPC on stdin/stdout,
-  `Mcp-Session-Id` reused, session DELETEd on stdin EOF, diagnostics on
-  stderr only.
+- `fmcp stdio --url --key [--slug] [--allow-cidrs]`: newline JSON-RPC on
+  stdin/stdout, `Mcp-Session-Id` reused, session DELETEd on stdin EOF,
+  diagnostics on stderr only. `--slug` validates `[a-z0-9-]{1,40}`
+  without leading/trailing/double hyphen; `--allow-cidrs` accepts a
+  comma-separated CIDR list and mirrors `FMCP_UPSTREAM_ALLOW_CIDRS`.
 
 ## How to get to it (user POV)
 
@@ -32,5 +34,8 @@ config `command: fmcp, args: [stdio, --url, …, --key, fmk_…]`.
   messages (sleep) and only then closes.
 - stdout is the MCP channel: parse only stdout, send diagnostics to
   stderr (`2>/dev/null` in the drive).
-- `admin create` against a dir that already has admins fails; the
-  fixture admin is seeded by `serve` via env instead.
+- `admin create` is repeatable: only a duplicate email conflicts; a
+  different email succeeds on a populated directory. Only `serve`'s env
+  seeding (`FMCP_ADMIN_EMAIL` / `FMCP_ADMIN_PASSWORD`, used by the
+  feature-map fixture) skips when admins already exist; the redirect
+  helper harness creates its admin with `admin create --password-stdin`.

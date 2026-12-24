@@ -40,13 +40,15 @@ Any MCP client pointed at `http://<host>:<port>/mcp` with header
 - revoked key → 401 on `/mcp`.
 
 ## Gotchas
-- Known product gap (2026-12-23): creating a server or virtual MCP whose
-  slug is reserved (`sse`, `messages`) is refused, but the store's
-  `Storage` error surfaces as `500` instead of the contracted `400
-  validation_error` (`contracts.md` §6, §10). The drive asserts refusal,
-  not the status.
+- Known product gap (2026-12-23): creating a **server** whose slug is
+  reserved (`sse`, `messages`) is refused, but the store's `Storage`
+  error surfaces as `500` instead of the contracted `400
+  validation_error` (`contracts.md` §6, §10). Virtual MCP creation
+  validates the reserved slug before the store and answers `400`. The
+  drive asserts server refusal, not the status.
 - A fresh install has zero servers: `/mcp` and `/mcp/<slug>` are only
-  reachable after a drive creates its own targets.
+  reachable after a drive creates its own targets (`api.sh` and
+  `keys-and-mcp.mjs` both create their own).
 
 - Handshake order matters: `initialize` → read `mcp-session-id` →
   `notifications/initialized` → request with the session header.

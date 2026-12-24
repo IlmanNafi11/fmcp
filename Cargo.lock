@@ -930,6 +930,7 @@ dependencies = [
  "async-trait",
  "axum",
  "bytes",
+ "clap",
  "criterion",
  "flate2",
  "fmcp-auth",

@@ -14,7 +14,8 @@ Disable/Enable lifecycle.
   `Enabled`/`Disabled`; Endpoint prints the gateway `/mcp/<slug>` with a
   copy button.
 - 390px cards: status merged into the head, meta reads
-  `<n> servers · <exposed> of <total> tools`, URL row shortened.
+  `<n> servers · <exposed> of <total> tools` when enabled (a disabled
+  card shows only the server count), URL row shortened.
 - Search over name, slug and description, with a no-match state.
 - Row actions menu: Update, View, Disable/Enable (partial
   `PUT {"enabled": bool}` that patches the cached row from the response —
@@ -23,8 +24,9 @@ Disable/Enable lifecycle.
   Description counter, attached server rows + add picker, one tool group
   per server with filter, tri-state select-all over the whole group and
   collapsed rows, summary `<exposed> of <total> selected`, footer Enable
-  switch. Nothing checked in a group submits one `{tool_pattern:"*",
-  mode:"include"}` rule; `409 slug_taken` renders under Slug.
+  switch. Nothing checked in a group, or every known tool checked,
+  submits one `{tool_pattern:"*", mode:"include"}` rule; otherwise one
+  include rule per selected name. `409 slug_taken` renders under Slug.
 - View dialog: 720×558 read-only, driven only by
   `GET /api/virtual-mcp/{id}/view`; one card per attached server in attach
   order with Included chips and the 196px Excluded list; an unavailable
@@ -91,17 +93,18 @@ with 24px insets, the scrim not dismissing the form, the 390px bar/card
 - The endpoint cell prints the gateway path `/mcp/<slug>` (recorded
   override from `docs/architecture/building-blocks.md`); the Straye spec's
   `/virtual/<slug>` copy is the deviation, not the code.
-- Tool names are exact selections, not patterns: checking a subset sends
-  one `tool_pattern` include rule per name, while nothing checked sends a
-  single `*`.
+- Tool names are exact selections, not globs: checking a subset sends one
+  `tool_pattern` include rule per name, while nothing checked (or every
+  known tool checked) sends a single `*`.
 - Radix menus and dialogs animate: use `clickTestId` (stable hit target)
   and `settleAnimations` before measuring geometry.
 - A row's menu trigger id is `vmcp-actions-<vmcp id>`; the fixture lookup
   must use the id returned by `POST /api/virtual-mcp`, not the slug.
-- The geometry drive removes its VMCPs and servers before returning so the
-  later drives see a clean list.
+- The geometry drive removes its VMCPs before returning; the servers it
+  created (`ui-books`, `ui-notes`) are cleaned up at the start of
+  `virtual-mcp.mjs` on the next run.
 
 NOTICED BUT NOT TOUCHING: `.verify/drive/api.sh` still creates a VMCP
-through the legacy `PUT /api/virtual-mcp/:id/tools` route; it keeps
-passing because that route is intentionally retained for the grants
-editor.
+through the legacy `PUT /api/virtual-mcp/:id/tools` route, which is still
+mounted server-side; the UI's `useSetVmcpTools` hook has no page caller
+(the grants editor edits key grants, not VMCP rules).
