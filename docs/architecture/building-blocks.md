@@ -85,3 +85,28 @@ No new crate boundary or dependency direction is created beyond optional `reqwes
 - `fmcp-store` owns the `virtual_mcps.enabled` write and the transactional rules replace; handlers never issue raw SQL or a second rule-write path.
 - `mount.rs` filtering by `enabled` sits in the handler layer next to grants; `fmcp-core` stays storage-free, and `fmcp-mcp` stays free of `fmcp-store`.
 - No per-server namespace column, field or gateway prefix is introduced in this pass (ADR-007).
+
+## Virtual Keys page, create/edit, rotate and view building blocks (2026-12-24)
+
+| Module | Role | May depend on | Must not know about |
+|---|---|---|---|
+| `ui/src/pages/VirtualKeys.tsx` (rewritten) | Straye Virtual Keys screen: 64px top bar (title, `<filtered> of <total>`, 240×36 search, `New key`), 52px panel header (`All virtual keys`, count badge, sort), 8-column table or 390px key card, desktop + 390px empty states, row menu (View grants, Rotate, Edit, rule, Revoke), revoke confirmation, Create/Edit dialog and the Created dialog | `api/virtual.ts`, `components/EmptyState`, new `views/virtual-keys/*` components, shared `components/ui/*` | SQLite, token hashing, grant validation rules |
+| `ui/src/pages/views/virtual-keys/VirtualKeysList.tsx` (new) | Panel header, table head/rows (Name, Key mask text, Created, Expires, Status dot + label, MCP servers chips, Virtual MCPs chips, Actions), 390px key card, empty state with the 20/8/24/16 spacers; status from the server `status` field; **no copy control on the mask** | `api/virtual.ts` view types, `components/ui/*` | Writes; renders from props |
+| `ui/src/pages/views/virtual-keys/ActionsMenu.tsx` (new) | 212px menu: View grants, Rotate (Active only), Edit, one rule, Revoke (not on revoked); focus/Escape/return-focus; item names `Rotate <name> key`, `Actions for <name>` trigger | existing `components/ui/dropdown-menu` | Form, grant or rotation logic |
+| `ui/src/pages/views/virtual-keys/KeyFormDialog.tsx` (new, replaces the inline create form and `GrantsEditor.tsx`) | 560px Create/Edit dialog: Name, Expires select with exactly `30 days`/`90 days`/`1 year`/`Never` (+ `Keep current expiry` on a legacy key), two grant blocks (MCP servers, Virtual MCPs) with Select all, counts and the summary line, validation `Grant at least one server or virtual MCP.`, footer Cancel + `Create key`/`Save changes`. Keeps a checked target's stored grant rows; new targets emit `all` | `api/virtual.ts` (key create/update/get), `api/servers.ts` (`useServers`), `api/virtual.ts` (`useVmcps`) | Token value; SQLite; the gateway |
+| `ui/src/pages/views/virtual-keys/KeyCreatedDialog.tsx` (rewritten `views/KeyCreatedDialog.tsx`) | 540px Created dialog from the spec: success line, key box with Copy, amber warning callout, `Where the key goes` snippet, footer Close + `Copy and close`; Escape and scrim blocked until copied once; focus on Copy; polite live region for copy result | `lib/clipboard.ts`, `components/ui/dialog` | Creating the key; the list |
+| `ui/src/pages/views/virtual-keys/KeyGrantsViewDialog.tsx` (new) | Read-only View grants dialog: one block per kind (MCP servers, Virtual MCPs), each target with its `all` or include/exclude patterns and its `enabled`/invalid state; footer Close + Edit | `api/virtual.ts` (`GET /{id}/view`) | Writes; token |
+| `fmcp-server` `handlers/virtual_keys.rs` | `VirtualKeyView` gains `status`, `expiry_preset`, `created_by_email`, `rotation_count`, `rotated_from_id`, `grants_summary`; adds `GET /{id}`, `GET /{id}/view`, `PUT /{id}`, `POST /{id}/rotate`; `POST` takes `expiry_preset` + `grants`; removes `GET/PUT /{id}/grants`; maps presets to `expires_at`; validates grants via the existing rules; owner email from `AuthedAdmin`; `no-store` on create/rotate | `fmcp-store::VirtualRepo`, `fmcp-core::grants::Pattern`, `fmcp-core::crypto::generate_virtual_key`, `AppState` | UI layout; raw SQL |
+| `fmcp-store` `virtual_keys.rs` (+ `virtual.rs` structs) | `VirtualKey` gains the four columns; `create_key_with_grants`, `update_key`, `rotate_key` (all `BEGIN IMMEDIATE`, atomic); `KEY_COLUMNS` extended; `NewKey` takes preset/owner/grants; migration `0015` | SQLite only | HTTP, UI, gateway |
+| `fmcp-auth` `virtual_key.rs` | Unchanged: hash lookup rejects `revoked_at` and expired `expires_at`; a rotated key is revoked, so no grace branch is added | unchanged | — |
+
+### Direction rules
+
+- The plaintext token is produced only by `POST /api/virtual-keys` and `POST /api/virtual-keys/{id}/rotate` and is returned only there with `Cache-Control: no-store`; no other endpoint, list, view or dialog reads or persists it (ADR-008).
+- The table row never renders a copy control; the Created dialog is the only copy surface.
+- Create and Edit each send one request that carries name, preset and grants; the UI never chains create-then-grant and never calls a grants endpoint.
+- Grant validation (target exists, scope, mode, pattern, at least one) lives in `fmcp-server` handlers; the UI mirrors the empty-grant message for fast feedback only.
+- `fmcp-store` owns all `virtual_keys` and `virtual_key_grants` writes; rotate's revoke and insert share one transaction; handlers never issue raw SQL.
+- Status comes from the server-computed `VirtualKeyView.status`; the UI never decides Active/Expired/Revoked from raw timestamps.
+- A save with the same preset never rewrites `expires_at`; only a preset change on an Active key recomputes it.
+- `expires_at` for a preset is computed server-side from `now`; the browser never sends an absolute timestamp for a new or re-preset key.

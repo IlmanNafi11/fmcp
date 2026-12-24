@@ -1,128 +1,128 @@
-# Virtual MCP page, read-only View, Disable/Enable and `/mcp/<slug>` - Task List
+# Virtual Keys page, atomic create/edit, View grants, Rotate and empty default - Task List
 
-Design: `docs/architecture/` (`contracts.md` §12–15, `data.md` → Virtual MCP lifecycle, `building-blocks.md` → Virtual MCP section, ADR-005, ADR-006, ADR-007, `diagrams/flow-virtual-mcp-disable.svg`).
-Plan: `tasks/plan.md`. Spec: `design-project/docs/design/specs/virtual-mcp.md`, `components.md` → Virtual MCP Actions Menu, Tool row, Dropdown Menu.
+Design: `docs/architecture/` (`contracts.md` §16–22, `data.md` → Virtual keys, `domain.md` → Virtual key pass, `building-blocks.md` → Virtual Keys page, ADR-008, ADR-009, ADR-010, `diagrams/flow-virtual-key-rotate.svg`).
+Plan: `tasks/plan.md`. Spec: `design-project/docs/design/specs/virtual-keys.md`, `components.md` → Virtual Key Actions Menu.
 
 Rules: `CONSTRAINTS.md` not weakened; no suppression/stub comments; rmcp only in `fmcp-mcp`
-(`sh scripts/check-arch.sh`); secrets never logged or returned; one slug authority (`endpoint_slugs`);
-legacy `vmcp-*` / `vmcps-*` test ids kept until the page cutover (U6) explicitly replaces them.
+(`sh scripts/check-arch.sh`); the plaintext key is returned only by create and rotate with
+`Cache-Control: no-store`; no column stores token material; status comes from the server.
 
-Status: **complete** — U1–U9 done and verified (2026-12-24).
+Status: **complete** — U1–U9 done. Proof: `bash scripts/verify.sh` exits 0; mutation proof recorded in `.verify/README.md`.
 
-## Phase 1: Data and gateway contract (risk-first)
+## Phase 1: Data and API contract (risk-first)
 
-- [x] U1: Migration 0014 + `enabled` and atomic rules in the store
+- [x] U1: Migration 0015 + transactional key repo
 
-  **Does:** `0014_virtual_mcp_enabled.sql` adds `enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1))` to `virtual_mcps`; `Vmcp` and `NewVmcp` carry `enabled` (default `true`); `create_vmcp` and `update_vmcp` write row + slug claim/rename + optional full rule replacement + `enabled` in one `BEGIN IMMEDIATE`; `set_vmcp_enabled(id, bool)`; `tools_for_vmcp` orders by `virtual_mcp_tools.rowid`; `list_vmcp_rules` helper for an N+1-free list.
+  **Does:** adds `0015_virtual_key_preset_owner_rotation.sql` (`expiry_preset TEXT CHECK (expiry_preset IN ('30d','90d','1y','never'))`, `created_by_email TEXT`, `rotation_count INTEGER NOT NULL DEFAULT 0`, `rotated_from_id TEXT`); `VirtualKey` gains the four columns and `KEY_COLUMNS` selects them; adds `NewKeyWithGrants` and the transactional `create_key_with_grants` (key + grants in one `BEGIN IMMEDIATE`, refuses empty grants, records preset/owner/lineage), `update_key(id, name, expiry_preset, expires_at, grants)` (same-preset save keeps `expires_at`; non-Active change refused), `rotate_key(id, actor_email)` (conditional revoke + replacement insert + grant copy in one transaction, returns the replacement and token), and `list_keys_with_summary()` (keys plus `grants_summary`, no N+1); legacy `create_key`/`NewKey` stay for test fixtures and leave the new columns at their defaults.
 
-  **Done when:** a pre-0014 database migrated forward reads `enabled = 1` for every row; `INSERT ... enabled = 2` fails the CHECK; creating with rules persists row, registry entry and rules together and a failed rule write leaves zero rows in all three tables; `set_vmcp_enabled` flips only the row and never touches `endpoint_slugs`, `virtual_mcp_tools` or grants; rules read back in insertion order.
+  **Done when:** a legacy-shaped fixture migrated forward reads `expiry_preset = null`, `created_by_email = null`, `rotation_count = 0`, `rotated_from_id = null`; `INSERT ... expiry_preset = '45d'` fails the CHECK; creating with grants writes key and grants together and an empty grant set is rejected; a forced grant failure leaves zero rows in `virtual_keys` and `virtual_key_grants`; an update with the same preset keeps `expires_at` byte-identical, a different preset on Active recomputes it, a change on a non-Active key returns conflict; two racing rotates yield one revoked old key and one replacement, and a forced insert failure leaves the old key active; the summary returns distinct server/vmcp ids and `scoped_rows` from stored rows.
 
-  **Proof:** `cargo test -p fmcp-store virtual && cargo test -p fmcp-store slug_registry`
+  **Proof:** `cargo test -p fmcp-store virtual`
 
-  **Touches:** `crates/fmcp-store/migrations/0014_virtual_mcp_enabled.sql`, `crates/fmcp-store/src/virtual.rs`, `crates/fmcp-store/src/slug_registry.rs`
+  **Touches:** `crates/fmcp-store/migrations/0015_virtual_key_preset_owner_rotation.sql`, `crates/fmcp-store/src/virtual.rs`, `crates/fmcp-store/src/virtual_keys.rs`
 
   **Depends on:** none
 
-- [x] U2: Virtual MCP handlers per contracts §12–13
+- [x] U2: Virtual key handlers and routes per contracts §16–22
 
-  **Does:** `VmcpView` adds `enabled`, `base_url` (`<public_base_url>/mcp/<slug>` or null), `server_count`, `tools_exposed`, `tools_total` (counts from `visible_tools`; exposed/total 0 when disabled); `GET /api/virtual-mcp` and `GET /api/virtual-mcp/{id}` serve them; `POST`/`PUT` accept `enabled` and `tools` atomically (absent keeps, `[]` clears); `{ "enabled": bool }` alone is the toggle; validation adds `description` > 200 and maps a cross-kind slug conflict to `409 slug_taken` with the message in `contracts.md` §13; `PUT /{id}/tools` and `preview-tools` stay.
+  **Does:** `VirtualKeyView` adds `status`, `expiry_preset`, `created_by_email`, `rotation_count`, `rotated_from_id`, `grants_summary`; preset→`expires_at` mapping server-side (`30d`/`90d`/`1y`/`never`); `GET /api/virtual-keys` serves the extended view; `POST /api/virtual-keys` takes name (1–60), `expiry_preset` and non-empty `grants` validated with the existing §22 rules and owner from `AuthedAdmin.email`, returns `201` `no-store` with token; `GET /{id}` returns `{ key, grants }`; `GET /{id}/view` returns `{ key, servers, vmcps }` with names/slugs/`enabled` and stale targets kept as nulls; `PUT /{id}` applies optional name/preset/grants atomically and `409 key_not_active` on non-Active change; `POST /{id}/rotate` returns the replacement `201` `no-store` or `409 key_not_active`; removes `GET/PUT /{id}/grants`; `DELETE /{id}` unchanged; updates `admin_routes.rs`, `.verify/drive/api.sh` and `.verify/helpers/smoke.sh` to the new create body and routes.
 
-  **Done when:** create with two servers and rules returns `201` with counts and no second call; `PUT {"enabled":false}` returns `enabled:false`, `tools_exposed:0`, `tools_total:0` and leaves slug, name, description and rules unchanged; reusing a server slug returns `409 {"error":{"code":"slug_taken","message":"\`<slug>\` is already used by another server."}}`; a 201-char description returns `400 validation_error` naming `description`; unknown id returns `404 not_found`.
+  **Done when:** create with a server and VMCP grant returns `201` with the token, view fields and counts; `grants: []` returns `400 {"error":{"code":"validation_error","message":"validation error: grants: at least one server or virtual mcp"}}` and writes nothing; unknown target / wrong `server_id` scope / bad mode or pattern name their field; `PUT` same preset keeps `expires_at`; `PUT` on an expired key returns `409 key_not_active`; `POST /{id}/rotate` returns `201` with a fresh token and `no-store`, the old token fails `401 invalid_api_key`, and a second rotate returns `409`; `GET /{id}/view` keeps a deleted target as `name: null`, `enabled: false`; the removed grants routes return `404`.
 
-  **Proof:** `cargo test -p fmcp-server --test virtual_mcp_routes`
+  **Proof:** `cargo test -p fmcp-server --test virtual_keys_routes && cargo test -p fmcp-server --test admin_routes && sh scripts/check-arch.sh`
 
-  **Touches:** `crates/fmcp-server/src/handlers/virtual_mcp.rs`, `crates/fmcp-server/src/lib.rs`, `crates/fmcp-server/src/api_error.rs`, `crates/fmcp-server/tests/virtual_mcp_routes.rs`
+  **Touches:** `crates/fmcp-server/src/handlers/virtual_keys.rs`, `crates/fmcp-server/src/lib.rs`, `crates/fmcp-server/tests/virtual_keys_routes.rs`, `crates/fmcp-server/tests/admin_routes.rs`, `.verify/drive/api.sh`, `.verify/helpers/smoke.sh`
 
   **Depends on:** U1
 
-- [x] U3: Read-only View endpoint per contracts §14
+  **Checkpoint:** `cargo test --workspace && sh scripts/check-arch.sh` green before U3 starts.
 
-  **Does:** `GET /api/virtual-mcp/{id}/view` returns `{ vmcp, servers: [{ server_id, server_slug, server_name, status, tools_total, included, excluded }] }` — one entry per attached server in attach order, raw tool names sorted, `included + excluded = tools_total` for `ready`, an attached server with no snapshot is `200` `status: "unavailable"` with empty lists.
+## Phase 2: Screen and dialogs
 
-  **Done when:** a two-server fixture with partial selections returns per-card counts whose `sum(included)` equals the list's `tools_exposed` and whose `tools_total` sums to the list's `tools_total`; a server without a snapshot yields `200` with `unavailable`; the endpoint never writes (rules and `updated_at` unchanged after GET).
+- [x] U3: UI API types and hooks per contracts §16–21
 
-  **Proof:** `cargo test -p fmcp-server --test virtual_mcp_routes view`
+  **Does:** `ui/src/api/virtual.ts` extends `VirtualKeyView` with `status`, `expiry_preset`, `created_by_email`, `rotation_count`, `rotated_from_id`, `grants_summary`; adds `VirtualKeyStatus`, `ExpiryPreset`, `GrantSummary`, `KeyDetailResponse`, `KeyViewResponse`, `KeyViewTarget`, `UpdateKeyInput`, `RotateKeyResponse`; adds `useCreateKey`, `useKeyDetail(id)`, `useKeyView(id)`, `useUpdateKey`, `useRotateKey`, `useVirtualKeys` polling at 5 s; keeps the legacy `useCreateVirtualKey`, `useKeyGrants`, `useSetGrants`, `keyStatusLabel`, `CreateKeyInput` compiling until the U8 cutover; `virtual.test.ts` covers the new types' wire mapping.
 
-  **Touches:** `crates/fmcp-server/src/handlers/virtual_mcp.rs`, `crates/fmcp-server/src/lib.rs`, `crates/fmcp-server/tests/virtual_mcp_routes.rs`
+  **Done when:** `npm test` passes including the new key wire-shape cases; typecheck and typecheck:test pass; `useCreateKey` posts `{name, expiry_preset, grants}` and `useRotateKey` posts to `/{id}/rotate` with a `no-store`-bearing token response type.
 
-  **Depends on:** U2
+  **Proof:** `cd ui && npm test && npm run typecheck && npm run typecheck:test`
 
-- [x] U4: Disabled VMCP on the public gateway per contracts §15
-
-  **Does:** `union_rules` skips granted virtual MCPs with `enabled = false`; `slug_middleware` VMCP branch reads the row first and returns the generic `forbidden()` when disabled, before building a scope; slug registry entry and key grants are left intact.
-
-  **Done when:** with a granted key, disabling VMCP V makes `/mcp/{V.slug}` return a `403` body byte-identical to an unknown slug while `/mcp` still lists the other granted targets' tools; re-enabling restores both without re-granting; `design` stays owned while disabled (a server create on that slug returns `409`); `/mcp` tests stay green.
-
-  **Proof:** `cargo test -p fmcp-server --test inbound_slug disabled && cargo test -p fmcp-mcp inbound`
-
-  **Touches:** `crates/fmcp-server/src/handlers/mount.rs`, `crates/fmcp-server/tests/inbound_slug.rs`
+  **Touches:** `ui/src/api/virtual.ts`, `ui/src/api/virtual.test.ts`
 
   **Depends on:** U2
 
-  **Checkpoint:** `cargo test --workspace && sh scripts/check-arch.sh` green before U5 starts.
+- [x] U4: Key Create/Edit dialog per Straye
 
-## Phase 2: Screen
+  **Does:** adds `ui/src/pages/views/virtual-keys/KeyFormDialog.tsx`: 560px surface, header title/subtitle, Name field (1–60) with hint, Expires select with exactly `30 days`, `90 days`, `1 year`, `Never` (plus `Keep current expiry (<date>)` on a legacy key), two grant blocks — `MCP servers` and `Virtual MCPs` — each with `<n> of <total> selected`, tri-state `Select all` (`Select all MCP servers` / `Select all virtual MCPs`), checkbox rows named `Grant <name>`, server brand tile when `icon_url` exists, meta showing `· disabled` for a disabled target, a live summary line, validation `Grant at least one server or virtual MCP.` on submit with an empty selection, footer Cancel + `Create key`/`Save changes`; mode create emits `all` grants for ticked targets, mode edit preserves stored scoped grant rows of kept targets and emits `all` only for newly ticked targets; name/preset/grants go in one submit.
 
-- [x] U5: UI API layer per contracts §12–14
+  **Done when:** the dialog renders the spec order and tab order; clearing both blocks and submitting shows `Grant at least one server or virtual MCP.` and keeps the dialog open; a checked target in edit mode keeps its `include`/`exclude` grant rows untouched; a target in both lists appears once per list; submit calls the parent once with `{name, expiry_preset, grants}`.
 
-  **Does:** `ui/src/api/virtual.ts` extends `VmcpView` (`enabled`, `base_url`, `server_count`, `tools_exposed`, `tools_total`), `VmcpInput` (`enabled?`, `tools?`), adds `VmcpViewDialogResponse`/`useVmcpView(id)`, and `useToggleVmcp()` sending only `{"enabled": b}` and patching the cached list row from the response (no invalidation, no refetch); `VMCPS_QUERY_KEY` poll stays at 5 s while the page is open; `VmcpForm.tsx`'s `VmcpServerOption` type moves into `api/virtual.ts` so `GrantsEditor` no longer imports the form.
+  **Proof:** `cd ui && bun test src/pages/virtual-keys-form.test.tsx && npm run typecheck && npm run typecheck:test`
 
-  **Done when:** `useToggleVmcp` on success replaces only the matching row in the query cache with the returned view, and on error leaves the cache untouched for the caller to restore; `npm test` passes `virtual.test.ts` including the new toggle patch case.
+  **Touches:** `ui/src/pages/views/virtual-keys/KeyFormDialog.tsx`, `ui/src/pages/virtual-keys-form.test.tsx`, `ui/package.json`
 
-  **Proof:** `cd ui && npm test && npm run typecheck`
+  **Depends on:** U3
 
-  **Touches:** `ui/src/api/virtual.ts`, `ui/src/api/virtual.test.ts`, `ui/src/pages/views/GrantsEditor.tsx`
+- [x] U5: Created dialog and View grants dialog per Straye
 
-  **Depends on:** U2
+  **Does:** rewrites `ui/src/pages/views/virtual-keys/KeyCreatedDialog.tsx` (540px): success line `Key created. This is the only time it is shown.`, key box with Copy and meta strip `<name> · expires <date> · <n> servers · <n> virtual MCPs`, amber `You cannot see this key again` callout, `Where the key goes` snippet, footer `Close` + `Copy and close`, focus on Copy, Escape and scrim blocked until copied once, copy label `Copied`/`Copy failed` for 2 s with a polite live region; adds `ui/src/pages/views/virtual-keys/KeyGrantsViewDialog.tsx` (read-only: one block per kind, target name/slug/disabled mark, `all` or include/exclude patterns, stale target shown as removed, footer Close + Edit); keeps test ids `key-created-dialog`, `key-created-token`, `key-created-copy`, `key-created-close`.
 
-- [x] U6: Virtual MCP page per Straye
+  **Done when:** Escape and scrim do not close Created before Copy is pressed; pressing Copy enables dismissal and `Copy and close` copies then closes; the snippet never contains the key; View grants renders both blocks from a fixture and never issues a write; Edit calls back to the parent.
 
-  **Does:** rewrites `ui/src/pages/VirtualMcp.tsx` and adds `ui/src/pages/views/virtual-mcp/{VirtualMcpList,ActionsMenu}.tsx`: 64px top bar (title + `N of N`, 240×36 search over name/slug/description, New virtual MCP), 52px panel header (`All virtual MCPs`, badge, sort), 5-column table (`NAME`, `ENDPOINT`, `TOOLS`, `STATUS`, `ACTIONS`; 64px rows; endpoint `https://<origin>/mcp/<slug>` with copy; Tools `<exposed> of <total>` empty when disabled; dot + `Enabled`/`Disabled`), desktop and 390px empty states with the spec copy, 390px 101px cards (status merged, URL row shortened, disabled drops the tool count), 212px actions menu (Update, View, Disable/Enable, rule, Delete) with pressed fill, flip-up placement and polite live-region announcement; toggle patches the row in place and returns focus to that row's trigger.
+  **Proof:** `cd ui && bun test src/pages/virtual-keys-dialogs.test.tsx && npm run typecheck && npm run typecheck:test`
 
-  **Done when:** an empty DB renders the empty state and no table head; three fixture rows render the spec columns, one disabled row shows muted dot + `Disabled` and an empty Tools cell; filtering to no match keeps the header and shows the no-match state; clicking Disable sends one `PUT {"enabled":false}` and the row flips without a reload and without a list refetch; the trigger is named `Actions for <name>` and the toggle item `Disable <name>` / `Enable <name>`.
+  **Touches:** `ui/src/pages/views/virtual-keys/KeyCreatedDialog.tsx`, `ui/src/pages/views/virtual-keys/KeyGrantsViewDialog.tsx`, `ui/src/pages/virtual-keys-dialogs.test.tsx`, `ui/src/components/interactions.test.tsx`, `ui/package.json`
 
-  **Proof:** `cd ui && npm run typecheck && npm run typecheck:test && bun test src/pages/virtual-mcp-page.test.tsx`
+  **Depends on:** U3
 
-  **Touches:** `ui/src/pages/VirtualMcp.tsx`, `ui/src/pages/views/virtual-mcp/VirtualMcpList.tsx`, `ui/src/pages/views/virtual-mcp/ActionsMenu.tsx`, `ui/src/pages/virtual-mcp-page.test.tsx`, `ui/src/styles.css`
+- [x] U6: List table, 390px cards, empty states and Actions menu
 
-  **Depends on:** U5
+  **Does:** adds `ui/src/pages/views/virtual-keys/VirtualKeysList.tsx` (top bar 64px with title, `<filtered> of <total>`, 240×36 search matching name and label only, `New key`; 52px panel header `All virtual keys` with count badge and sort; 8-column table with spec widths and 64px rows: Name tile/name/meta, mask `fmk_••••••••••••<label tail>` with **no copy control**, Created date+year, Expires date+year or `Never`, Status dot+label from server `status`, MCP servers chips (two then `+n`, `None`), Virtual MCPs chips, Actions button; 390px card 175–181px with labelled rows; desktop and 390px empty states with `No virtual keys yet`, `Create your first key`, `A key is shown once, right after you create it.`; no table head when empty) and `ActionsMenu.tsx` (212px: View grants, Rotate on Active only, Edit, rule, Revoke on non-revoked; names `Rotate <name> key`, trigger `Actions for <name>`).
 
-- [x] U7: Create/Update dialog per Straye
+  **Done when:** empty list renders the empty state and no table head; four fixture rows render the eight columns with mask text containing no token; search filters on name and suffix and updates `<filtered> of <total>`; the mask cell contains no button; an Expired row's menu has View grants, Edit, Revoke and no Rotate; a Revoked row's menu has View grants and Edit only; the Rotate item is named for its row.
 
-  **Does:** adds `ui/src/pages/views/virtual-mcp/{VirtualMcpFormDialog,ToolGroup}.tsx` and removes `ui/src/pages/views/VmcpForm.tsx`: 600px dialog with Name + Slug (derived on first keystroke, locked `/mcp/` segment, 10px mono endpoint line), Description with `<n> / 200` counter, attached server rows (`role="list"`, remove disabled at one) + Add another server picker, one `ToolGroup` per attached server (18px mark, name, `<n> tools`, 26px filter with tri-state select-all and `<n> selected`, 28px rows, 3 collapsed / 8 expanded cap, `Show <n> more`, empty-filter line, fetch-error line), summary `<exposed> of <total> selected` (`aria-live="polite"`), footer Enable switch (default on) + Cancel + Create endpoint / Save changes; "nothing checked" sends `{server_id, tool_pattern:"*", mode:"include"}`; one submit sends one `POST`/`PUT`; `slug_taken` shows under Slug, `validation_error` under its field.
+  **Proof:** `cd ui && bun test src/pages/virtual-keys-list.test.tsx && npm run typecheck && npm run typecheck:test`
 
-  **Done when:** the dialog renders at 600px with the spec's order and tab order; attaching two servers shows two groups with independent filters and select-all acting on filtered-out rows; leaving a group unchecked submits one `*` include rule for it and the summary reads `<total> of <total> selected`; a duplicate slug shows "`<slug>` is already used by another server." and keeps the dialog open; Update prefills every value from the VMCP and its rules.
+  **Touches:** `ui/src/pages/views/virtual-keys/VirtualKeysList.tsx`, `ui/src/pages/views/virtual-keys/ActionsMenu.tsx`, `ui/src/pages/virtual-keys-list.test.tsx`, `ui/package.json`
 
-  **Proof:** `cd ui && npm run typecheck && npm run typecheck:test && bun test src/components/interactions.test.tsx src/pages/virtual-mcp-form.test.tsx`
+  **Depends on:** U4, U5
 
-  **Touches:** `ui/src/pages/views/virtual-mcp/VirtualMcpFormDialog.tsx`, `ui/src/pages/views/virtual-mcp/ToolGroup.tsx`, `ui/src/pages/views/VmcpForm.tsx` (deleted), `ui/src/components/interactions.test.tsx`, `ui/src/pages/virtual-mcp-form.test.tsx`
+- [x] U7: Virtual Keys page cutover
+
+  **Does:** rewrites `ui/src/pages/VirtualKeys.tsx` to compose the list, menus and dialogs: loads keys and servers/VMCPs, wires Create → `useCreateKey` → Created dialog; Edit → `useKeyDetail` → prefilled `KeyFormDialog` → `useUpdateKey` (a `409 key_not_active` keeps the dialog open with the message and offers Rotate/Create); View grants → `useKeyView` → `KeyGrantsViewDialog` with Edit handoff; Rotate → confirm naming the key and saying the old key stops working immediately → `useRotateKey` → Created dialog; Revoke → confirm → `useRevokeVirtualKey`; empty state is the default on zero keys; list updates from the mutation responses/invalidation; errors stay in their dialog or page alert.
+
+  **Done when:** on an empty database `/workspace/virtual-keys` shows the empty state and no table head; creating with name, `90 days` and two grants sends one `POST /api/virtual-keys` and opens Created with the token; the table row then renders mask, status, chips and meta from the response; Edit saves name, preset and grants in one `PUT`; Rotate confirms, calls `POST /{id}/rotate` once, leaves the old row `Revoked`, adds the replacement `Active` and opens Created with the new token; Revoke marks the row `Revoked`.
+
+  **Proof:** `cd ui && bun test src/pages/virtual-keys-page.test.tsx && npm run typecheck && npm run typecheck:test`
+
+  **Touches:** `ui/src/pages/VirtualKeys.tsx`, `ui/src/pages/virtual-keys-page.test.tsx`, `ui/src/pages/views/virtual-keys/ActionsMenu.tsx`, `ui/package.json`
 
   **Depends on:** U6
 
-- [x] U8: Read-only View dialog per Straye
+- [x] U8: Remove the legacy grants editor and old create path
 
-  **Does:** adds `ui/src/pages/views/virtual-mcp/VirtualMcpViewDialog.tsx` and wires it to the row menu and Update-from-View: 720×558 surface, header subtitle `Read-only view · <n> servers · <exposed> of <total> tools exposed`, endpoint strip with status dot, one card per server (`role="list"` of `role="listitem"`) with Included chips (last `+<n> more` expands in place) and 196px Excluded list (last `Show <n> more`), all-included hides Excluded and drops `0 excluded`, all-excluded shows `No tools exposed`, unavailable card shows `Tools unavailable — the server did not answer` + Retry, long names truncate with `title`, footer hint + Close + Update; one 24px inset and 16/12px rhythm; scrim click closes; never writes on open.
+  **Does:** deletes `ui/src/pages/views/GrantsEditor.tsx`, `ui/src/pages/views/KeyCreatedDialog.tsx`, and the legacy key helpers/hooks in `ui/src/api/virtual.ts` (`useCreateVirtualKey`, `useKeyGrants`, `useSetGrants`, `keyStatusLabel`, old `CreateKeyInput`, `KEY_GRANTS_QUERY_KEY`); moves the key-created tests in `ui/src/components/interactions.test.tsx` to the new dialog; fixes `ui/src/components/ToolPicker.tsx` comment reference; updates the `ui/package.json` `test:components` file list; replaces any test asserting the old grants route or date input.
 
-  **Done when:** opening View issues only `GET /api/virtual-mcp/{id}/view` and renders one card per attached server in attach order with counts matching the fixture (`14+10`, `27+4`, sum 41 of 55); an unavailable server card shows the retry line while the rest render; Update closes View and opens the prefilled 600px form; Close and scrim dismiss.
+  **Done when:** `grep -rn "GrantsEditor\|useKeyGrants\|useSetGrants\|/grants\|keyStatusLabel\|useCreateVirtualKey" ui/src crates scripts .verify` returns no live call site (only historical docs or removed-route tests); `npm test`, `npm run test:components` and both typechecks pass.
 
-  **Proof:** `cd ui && npm run typecheck && npm run typecheck:test && bun test src/pages/virtual-mcp-view.test.tsx`
+  **Proof:** `cd ui && npm test && npm run test:components && npm run typecheck && npm run typecheck:test`
 
-  **Touches:** `ui/src/pages/views/virtual-mcp/VirtualMcpViewDialog.tsx`, `ui/src/pages/VirtualMcp.tsx`, `ui/src/pages/virtual-mcp-view.test.tsx`
+  **Touches:** `ui/src/pages/views/GrantsEditor.tsx` (deleted), `ui/src/pages/views/KeyCreatedDialog.tsx` (deleted), `ui/src/api/virtual.ts`, `ui/src/components/interactions.test.tsx`, `ui/src/components/ToolPicker.tsx`, `ui/package.json`
 
   **Depends on:** U7
 
-  **Checkpoint:** `cd ui && npm run typecheck && npm run typecheck:test && npm test && npm run test:components` green before U9 starts.
+  **Checkpoint:** `cd ui && npm test && npm run test:components && npm run typecheck && npm run typecheck:test` and `cargo test --workspace` green before U9 starts.
 
 ## Phase 3: Proof
 
-- [x] U9: Browser proof, feature doc, CHANGELOG, full gate
+- [x] U9: Browser proof, geometry drive, feature doc, CHANGELOG, full gate
 
-  **Does:** adds `.verify/drive/virtual-mcp.mjs` and `.verify/drive/virtual-mcp-geometry.mjs` to `.verify/lib/smoke.sh` (empty → Create with two servers → row counts → Disable/Enable without reload → View dialog → Update from View → Delete), asserts geometry at 1440×900 and 390×844 (64px row, 52px header, 240×30+ search, 212px menu, 720×558 View, 600px Create, 101px card, 24px insets) and writes screenshots to `.verify/evidence/virtual-mcp/`; adds `.verify/features/virtual-mcp.md` and a row in `.verify/features/README.md`; updates `CHANGELOG.md` `[Unreleased]`.
+  **Does:** rewrites `.verify/drive/keys-and-mcp.mjs` for the new flow (empty state → Create with `90 days` + Echo grant → Created copy → token reaches `/mcp` → Edit name/preset → Rotate confirm → old token 401 → replacement lists the tool → Revoke) and adds `.verify/drive/virtual-keys-geometry.mjs` asserting 1440×900 and 390×844 numbers (64px top bar, 52px panel header, 64px rows, column starts aligned, key mask not a control, 212px menu, 560px Create, 540px Created, 175–181px card) with screenshots in `.verify/evidence/virtual-keys/`; maps both drives in `.verify/lib/smoke.sh` and `.verify/features/virtual-keys.md` + `.verify/features/README.md`; updates `CHANGELOG.md` `[Unreleased]`.
 
-  **Done when:** `bash scripts/verify.sh` exits 0 with the new drives in the feature-map stage; the geometry drive fails on a wrong row height, menu width or dialog inset and passes on the spec numbers; the feature doc lists the driven sub-features and gotchas.
+  **Done when:** `bash scripts/verify.sh` exits 0 with both new drives in the feature-map stage; the geometry drive fails on a wrong row height, menu width or dialog width and passes on the spec numbers; the feature doc names the driven sub-features and gotchas; `cargo fmt --check`, clippy and the architecture guard pass.
 
   **Proof:** `bash scripts/verify.sh`
 
-  **Touches:** `.verify/drive/virtual-mcp.mjs`, `.verify/drive/virtual-mcp-geometry.mjs`, `.verify/lib/smoke.sh`, `.verify/features/virtual-mcp.md`, `.verify/features/README.md`, `CHANGELOG.md`
+  **Touches:** `.verify/drive/keys-and-mcp.mjs`, `.verify/drive/virtual-keys-geometry.mjs`, `.verify/lib/smoke.sh`, `.verify/features/virtual-keys.md`, `.verify/features/README.md`, `CHANGELOG.md`
 
-  **Depends on:** U4, U8
+  **Depends on:** U8

@@ -9,6 +9,36 @@ Release channels and promotion (`dev` → `staging` → `main`) are described in
 tag (`vX.Y.Z`); unreleased work accumulates under **Unreleased**.
 
 ## [Unreleased]
+- **Virtual Keys page rebuilt to the Straye design**: 64px top bar with
+  title, `<filtered> of <total>` count, 240×36 search and `New key`; a
+  52px panel header (`All virtual keys`, count badge, sort); an eight-column
+  table (Name, Key, Created, Expires, Status, MCP servers, Virtual MCPs,
+  Actions) with 64px rows and 390px cards (175–181px). The Key cell is
+  `fmk_` + 12 bullets + four chars of the UUID `display_id` with no copy
+  control; search matches name and label only. A fresh install starts
+  empty: `No virtual keys yet`, `Create your first key`, no table head.
+- **Virtual Keys atomic create/edit and one-time Created dialog**: Create
+  and Edit share one 560px dialog (name, Expires select with `30 days`,
+  `90 days`, `1 year`, `Never`, separate MCP servers and Virtual MCPs
+  grant blocks with select-all and reach summary) and one request.
+  `POST /api/virtual-keys` now requires `expiry_preset` and a non-empty
+  `grants` list and returns the grant summary; `PUT /api/virtual-keys/{id}`
+  saves name, preset and grants together (a non-Active key returns
+  `409 key_not_active`); `GET /{id}` returns the key and grants;
+  `GET /{id}/view` feeds the read-only View grants dialog. The legacy
+  `GET/PUT /api/virtual-keys/{id}/grants` routes are removed. The 540px
+  Created dialog is the only surface showing the plaintext key (ADR-008),
+  copies it with a `Key copied` live announcement, and blocks Escape/scrim
+  close until copied once.
+- **Virtual Keys Rotate and row menu**: the row menu offers View grants,
+  Rotate `<name>` key (Active keys only), Edit, a rule, and Revoke. Rotate
+  confirms, calls `POST /api/virtual-keys/{id}/rotate` once, immediately
+  revokes the old key (no grace window, ADR-009), and returns a
+  replacement with the same name, absolute expiry and grants; the old row
+  reads `Revoked`, the replacement `rotated 1×`. Migration `0015` adds
+  `expiry_preset`, `created_by_email`, `rotation_count` and
+  `rotated_from_id` (nullable/defaulted so legacy rows keep working) and
+  the row meta reads `<owner> · <rotation note>`.
 - **Virtual MCP page rebuilt to the Straye design**: 64px top bar with
   title, `N of N` count, 240×36 search and New virtual MCP; a 52px panel
   header; a five-column table (Name, Endpoint, Tools, Status, Actions)

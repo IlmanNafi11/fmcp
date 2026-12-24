@@ -209,3 +209,87 @@ Example response: `{"vmcp":{"id":"0a1b…","slug":"design","name":"Design and do
 
 Example request: `POST /mcp/design` with `Authorization: Bearer fmk_live_…` and `{"jsonrpc":"2.0","id":1,"method":"tools/list"}` while `design` is disabled
 Example response: `403 {"error":{"code":"forbidden","message":"Forbidden."}}`. After `PUT /api/virtual-mcp/0a1b…` with `{"enabled":true}`, the same request returns `200` with the VMCP's composed tools in `result.tools`.
+
+## Virtual Keys page, create/edit, rotate and view operations (2026-12-24)
+
+Additive on the same admin router (`crates/fmcp-server/src/lib.rs`), except the one breaking change called out in §17 (create now requires grants and an expiry preset) and the removal of `GET/PUT /api/virtual-keys/{id}/grants` (§22). Error shape unchanged (`ApiError`). Consumers: the FMCP SPA (`ui/src/pages/VirtualKeys.tsx`), the `.verify` drives (`.verify/drive/keys-and-mcp.mjs`) and the route/acceptance tests. There is no third-party consumer. Consumers ignore unknown response fields; producers never reuse a field name with a new meaning. `VirtualKeyView` gains fields only; `display_id` keeps its UUID-derived, non-secret meaning (ADR-008).
+
+### 16. `GET /api/virtual-keys`
+
+- **Intent:** render the Straye Virtual Keys table: name with meta, mask, created, expires, status, the two grant summaries and the row menu, from one list call.
+- **Input:** admin session, no parameters.
+- **Output:** `200` JSON array of `VirtualKeyView`: existing `id`, `name`, `display_id`, `created_at`, `expires_at`, `revoked_at`, `last_used_at` plus `status: "active" | "expired" | "revoked"` (computed server-side, one definition for table and menu: `revoked` when `revoked_at` is set, else `expired` when `expires_at <= now`, else `active`), `expiry_preset: "30d" | "90d" | "1y" | "never" | null` (`null` for a pre-`0015` custom expiry), `created_by_email: string | null`, `rotation_count: integer`, `rotated_from_id: string | null`, and `grants_summary: { server_ids: string[], vmcp_ids: string[], scoped_rows: integer }` (distinct targets; `scoped_rows` counts stored grants with a `server_id` scope or a `tool_pattern`). The response never carries a token, a token tail or any hash.
+- **Failures:** `401 invalid_credentials`; `500 storage_error` (caller shows the load error with retry).
+- **Idempotency:** safe GET. **Timeout/retry:** local SQLite, < 50 ms for 200 rows; the SPA polls every 5 s while the page is open.
+- **Volume:** one poll per open Virtual Keys page per 5 s.
+
+Example request: `GET /api/virtual-keys`
+Example response: `[{"id":"4d9a…","name":"Design ops","display_id":"fmk_…4f2a","created_at":"2026-12-10T08:00:00Z","expires_at":"2027-03-10T08:00:00Z","revoked_at":null,"last_used_at":"2026-12-24T07:12:00Z","status":"active","expiry_preset":"90d","created_by_email":"alan@example.com","rotation_count":0,"rotated_from_id":null,"grants_summary":{"server_ids":["6f0f…"],"vmcp_ids":["0a1b…"],"scoped_rows":0}}]`
+
+### 17. `POST /api/virtual-keys` (atomic key + expiry preset + grants)
+
+- **Intent:** create a usable key in one request, the way the Straye Create dialog collects it: name, how long it lives, and what it may reach.
+- **Input:** JSON `{ "name": string, "expiry_preset": "30d" | "90d" | "1y" | "never", "grants": [{ "target_kind": "server" | "vmcp", "target_id": string, "server_id"?: string, "tool_pattern"?: string, "mode": "all" | "include" | "exclude" }] }`. `name` trimmed, 1–60 chars. `expiry_preset` maps to `expires_at = now + 30 days | 90 days | 1 year` (UTC, computed server-side) or `null` for `never`. `grants` must hold at least one valid entry and is validated exactly as §22's old `PUT .../grants` validated it (target exists, server target scopes only to itself, VMCP scope is a member server, `mode` and `tool_pattern` valid). The owner email is taken from the session (`AuthedAdmin.email`), never from the body.
+- **Output:** `201` `{ …VirtualKeyView, "token": "fmk_…" }` with `Cache-Control: no-store`. The key row, its `expiry_preset`, its owner and every grant row are written in one `BEGIN IMMEDIATE` transaction.
+- **Failures:** `400 validation_error` with the field in the message (`name`, `expiry_preset`, `grants` empty or invalid, `target_id` unknown server/virtual mcp, `server_id` scope, `mode`, `tool_pattern`); `401 invalid_credentials`; `500 storage_error` with no key row and no grant rows written. Caller shows the message under the matching field and keeps the dialog open.
+- **Idempotency:** not idempotent; a retry after a lost response creates a second key. The UI disables `Create key` while the request is in flight and never retries automatically. **Timeout/retry:** < 100 ms local, one transaction.
+- **Volume:** low; admin creates, a handful per hour.
+
+Example request: `POST /api/virtual-keys` with `{"name":"Design ops","expiry_preset":"90d","grants":[{"target_kind":"server","target_id":"6f0f…","server_id":"6f0f…","mode":"all"},{"target_kind":"vmcp","target_id":"0a1b…","mode":"all"}]}`
+Example response (201): `{"id":"4d9a…","name":"Design ops","display_id":"fmk_…4f2a","created_at":"2026-12-24T09:00:00Z","expires_at":"2027-03-24T09:00:00Z","revoked_at":null,"last_used_at":null,"status":"active","expiry_preset":"90d","created_by_email":"alan@example.com","rotation_count":0,"rotated_from_id":null,"grants_summary":{"server_ids":["6f0f…"],"vmcp_ids":["0a1b…"],"scoped_rows":0},"token":"fmk_…"}`. The same body with `"grants":[]` returns `400 {"error":{"code":"validation_error","message":"validation error: grants: at least one server or virtual mcp"}}` and writes nothing.
+
+### 18. `GET /api/virtual-keys/{id}` (detail with the stored grant rows)
+
+- **Intent:** seed the Edit dialog with what is actually stored (name, preset, owner, expiry) and hand the stored grant rows to the read-only View grants dialog, replacing `GET .../grants`.
+- **Input:** admin session; `{id}` path.
+- **Output:** `200` `{ "key": VirtualKeyView, "grants": StoredGrant[] }`. `StoredGrant` keeps the existing read-back shape (`target: { "Server": id } | { "Vmcp": id }`, optional `server_id`, `tool_pattern: string | null`, `mode`), so the UI mapper `grantWireToGroups` reads it unchanged.
+- **Failures:** `401 invalid_credentials`; `404 not_found` for an unknown id (caller closes the dialog and shows the list error); `500 storage_error`.
+- **Idempotency:** safe GET. **Timeout/retry:** local, < 50 ms.
+- **Volume:** one per Edit or View grants open.
+
+Example request: `GET /api/virtual-keys/4d9a…`
+Example response: `{"key":{"id":"4d9a…","name":"Design ops","status":"active","expiry_preset":"90d","rotation_count":0,"…":""},"grants":[{"target":{"Server":"6f0f…"},"server_id":"6f0f…","tool_pattern":null,"mode":"all"},{"target":{"Vmcp":"0a1b…"},"tool_pattern":"search_*","mode":"include"}]}`
+
+### 19. `GET /api/virtual-keys/{id}/view` (read-only View grants)
+
+- **Intent:** answer the menu's View grants with names and reach, never with a write, and never with a token.
+- **Input:** admin session; `{id}` path.
+- **Output:** `200` `{ "key": VirtualKeyView, "servers": [{ "id", "name", "slug", "enabled": boolean, "tools": { "all": boolean, "include": [string], "exclude": [string] } }], "vmcps": [{ "id", "name", "slug", "enabled": boolean, "tools": { … } }] }`. One entry per distinct granted target in first-seen grant order; `tools.all = true` when the target carries a pattern-less `all` grant and both lists are empty. Names and slugs resolve through `fmcp-store`; a target row that no longer exists is reported as `name: null`, `slug: null`, `enabled: false` and kept, so a stale grant is visible instead of silently vanishing.
+- **Failures:** `401 invalid_credentials`; `404 not_found`; `500 storage_error`.
+- **Idempotency:** safe GET, never writes. **Timeout/retry:** local, < 100 ms for 50 targets.
+- **Volume:** one per View grants open.
+
+Example request: `GET /api/virtual-keys/4d9a…/view`
+Example response: `{"key":{"id":"4d9a…","name":"Design ops","status":"active"},"servers":[{"id":"6f0f…","name":"Canva","slug":"canva","enabled":true,"tools":{"all":true,"include":[],"exclude":[]}}],"vmcps":[{"id":"0a1b…","name":"Design and docs","slug":"design","enabled":true,"tools":{"all":false,"include":["search_*"],"exclude":[]}}]}`
+
+### 20. `PUT /api/virtual-keys/{id}` (atomic edit)
+
+- **Intent:** edit name, expiry preset and grants of one key from the same dialog that created it.
+- **Input:** JSON with any of `name`, `expiry_preset`, `grants` (full replacement of the stored set when present, at least one entry). Absent field = keep stored value. `expires_at` is recomputed only when the key is Active **and** `expiry_preset` differs from the stored preset; re-sending the stored preset keeps the existing absolute `expires_at` (a save never extends a lifetime). The server replaces the grant rows with the sent set; the UI keeps the stored rows of a target that stays checked (see `ADR-010`).
+- **Output:** `200` `VirtualKeyView` (no token). Row update and grant replacement commit in one transaction.
+- **Failures:** `400 validation_error` (`name`, `expiry_preset`, `grants` invalid or empty); `404 not_found`; `409 key_not_active` `{"error":{"code":"key_not_active","message":"This key is expired or revoked; its expiry and grants cannot be edited."}}` when `name`/`expiry_preset`/`grants` would change on a non-Active key (the caller keeps the dialog open and offers Create or Rotate); `401`; `500 storage_error` with nothing changed.
+- **Idempotency:** idempotent for the same body. **Timeout/retry:** < 100 ms local.
+- **Volume:** low; admin edits.
+
+Example request: `PUT /api/virtual-keys/4d9a…` with `{"name":"Design ops (laptop)","expiry_preset":"1y","grants":[{"target_kind":"server","target_id":"6f0f…","server_id":"6f0f…","mode":"all"}]}`
+Example response (200): `{"id":"4d9a…","name":"Design ops (laptop)","expires_at":"2027-12-24T09:00:00Z","expiry_preset":"1y","status":"active","grants_summary":{"server_ids":["6f0f…"],"vmcp_ids":[],"scoped_rows":0},"…":""}`
+
+### 21. `POST /api/virtual-keys/{id}/rotate` (replacement, old key revoked immediately)
+
+- **Intent:** replace a live credential in one action: mint a key with the same name, expiry and grants, then revoke the old one at once (ADR-009).
+- **Input:** admin session; `{id}` path; empty body. The key must be `active`.
+- **Processing:** one `BEGIN IMMEDIATE` transaction: conditional `UPDATE virtual_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)` (one winner under concurrency, otherwise `409`); insert the replacement with the same `name`, `expiry_preset` and absolute `expires_at` (never → `NULL`), `created_by_email = session email`, `rotation_count = old + 1`, `rotated_from_id = old.id`, a fresh `generate_virtual_key()` token and its SHA-256 hash; copy every `virtual_key_grants` row of the old key to the replacement.
+- **Output:** `201` `{ …VirtualKeyView, "token": "fmk_…" }` with `Cache-Control: no-store`. The old row stays listed as `revoked`; its `rotated_from_id` stays `null` and the replacement points back through `rotated_from_id`.
+- **Failures:** `404 not_found`; `409 key_not_active` when the key is revoked or expired; `401 invalid_credentials`; `500 storage_error` with the old key still active (rollback). Caller shows the message and keeps the row unchanged.
+- **Idempotency:** not idempotent; a retry rotates the replacement again. The UI never retries automatically and asks for confirmation before the first call. **Timeout/retry:** < 100 ms local, one transaction.
+- **Volume:** low; admin rotates a leaked or lost key.
+
+Example request: `POST /api/virtual-keys/4d9a…/rotate`
+Example response (201): `{"id":"8b21…","name":"Design ops","display_id":"fmk_…8b21","expires_at":"2027-03-10T08:00:00Z","expiry_preset":"90d","status":"active","rotation_count":1,"rotated_from_id":"4d9a…","grants_summary":{"server_ids":["6f0f…"],"vmcp_ids":["0a1b…"],"scoped_rows":1},"token":"fmk_…"}`. A second call on `4d9a…` returns `409 {"error":{"code":"key_not_active","message":"This key is expired or revoked; its expiry and grants cannot be edited."}}`.
+
+### 22. `DELETE /api/virtual-keys/{id}` (unchanged) and the removed grants routes
+
+- **Intent:** revoke in place, keeping the row for audit, as today.
+- **Input / Output / Failures:** unchanged: `204` on success, `404 not_found` for an unknown id, `401 invalid_credentials`, `500 storage_error`. Revoking an already revoked key is `204` and keeps the first `revoked_at` (idempotent).
+- **Removed:** `GET /api/virtual-keys/{id}/grants` and `PUT /api/virtual-keys/{id}/grants` are superseded by §18 (read) and §20 (write). This is a breaking removal for the SPA, the `.verify` drives and the route tests, which are updated in the same implementation change; no third-party consumer exists (the admin router is session-guarded and only the SPA calls it).
+- **Breaking-change classification:** `POST /api/virtual-keys` gaining required `expiry_preset` and `grants` is breaking (old bodies are rejected); `GET /api/virtual-keys` gaining fields is additive; removing the grants routes is breaking for the same SPA-only consumer set. Both are accepted because the producer and consumer ship in one binary.

@@ -91,12 +91,17 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/virtual-keys/{id}",
-            axum::routing::delete(handlers::virtual_keys::revoke),
+            axum::routing::get(handlers::virtual_keys::get)
+                .put(handlers::virtual_keys::update)
+                .delete(handlers::virtual_keys::revoke),
         )
         .route(
-            "/api/virtual-keys/{id}/grants",
-            axum::routing::get(handlers::virtual_keys::get_grants)
-                .put(handlers::virtual_keys::set_grants),
+            "/api/virtual-keys/{id}/view",
+            axum::routing::get(handlers::virtual_keys::view),
+        )
+        .route(
+            "/api/virtual-keys/{id}/rotate",
+            axum::routing::post(handlers::virtual_keys::rotate),
         )
         .route(
             "/api/virtual-mcp",

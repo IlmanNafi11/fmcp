@@ -49,8 +49,8 @@ export interface ToolPickerProps {
 }
 
 /**
- * Checkbox list for one server's tools (Task 7), shared by VmcpForm
- * and GrantsEditor. Search filters by name/title/description;
+ * Checkbox list for one server's tools (Task 7). Search filters by
+ * name/title/description;
  * select-all/clear act on the visible rows only. Stored patterns
  * that are not exact names present in `tools` render as removable
  * chips above the list (D4) so legacy globs round-trip visibly

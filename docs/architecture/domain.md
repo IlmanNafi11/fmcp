@@ -53,3 +53,25 @@
 - "nothing checked" in a group means every fetched tool of that server is exposed; it is stored as an `include` rule with `tool_pattern = "*"` for that server, not as the absence of a rule.
 - "View" shows raw upstream tool names (the Straye copy's tool labels); the gateway prefix `__<vmcp-slug>__<tool>` is the exposed callable name.
 - "Total" is the sum of the attached servers' cached snapshot tool counts; "exposed" counts distinct exposed names actually admitted by the VMCP rules.
+
+## Virtual keys: one-time credential, presets, grants and rotation (2026-12-24)
+
+| Domain concept | Owner | Invariant |
+|---|---|---|
+| Virtual key credential | `fmcp-store` (`VirtualRepo`) + `fmcp-auth` (`VirtualKeyAuth`) | A key is `fmk_` + 43 base64url characters; only its SHA-256 hash is stored, and the plaintext exists only in the create/rotate response and the Created dialog. No other form of it is persisted (ADR-008). |
+| Key status | `fmcp-server` (`VirtualKeyView.status`) | `revoked` when `revoked_at` is set, else `expired` when `expires_at <= now`, else `active`. One definition for the table, the menu and the auth path; colour is never the only signal. |
+| Key lifetime | `fmcp-server` (preset → `expires_at`) | A key is created with one of `30 days`, `90 days`, `1 year`, `Never`; `never` means `expires_at IS NULL`. Saving the same preset again never moves `expires_at`; changing it on an Active key recomputes it. |
+| Key owner | `fmcp-server` (`AuthedAdmin.email` → `created_by_email`) | The owner is the admin session that created or rotated the key, taken from the session and never from the request body. Legacy rows have no owner and read `migration · no owner`. |
+| Key grant set | `fmcp-store` (`virtual_key_grants`) | A key reaches exactly its stored grants; a key with no grant cannot be created or saved. Grants are server targets or virtual MCP targets, never one merged list. |
+| Key rotation | `fmcp-store` (`VirtualRepo::rotate_key`) | Rotation mints a new key with the same name, preset, absolute `expires_at` and grant rows, and revokes the old key in the same transaction. The old credential stops authenticating on the next call; there is no grace window (ADR-009). |
+| Key lineage | `virtual_keys.rotated_from_id`, `rotation_count` | The old row stays for audit and reads `revoked`; the replacement points back to it. Rotating a revoked or expired key is impossible (`409 key_not_active`). |
+| Empty key list | UI over `GET /api/virtual-keys` | A fresh database has zero `virtual_keys` rows; the page shows the empty state and no table head until an admin creates a key. |
+
+### Language notes
+
+- "Empty" for Virtual Keys means zero stored rows (`[]`), not a search with no match and not a seeded set; no migration or boot path inserts a key.
+- "Mask" is `fmk_`, 12 bullets and the first 4 characters of `display_id` (UUID-derived). It is a label, not a recoverable fragment, and it is never a control.
+- "Copy" exists only in the Created dialog (`Copy`, `Copy and close`); the table has no copy action.
+- "Rotate" replaces the credential, not the lifetime: the replacement keeps the old key's absolute `expires_at`.
+- "View grants" is read-only; it shows names, the endpoint or server kind, and `all` vs include/exclude patterns, and writes nothing.
+- "Edit" changes name, expiry preset and the target membership of grants; tool-level patterns of a kept target are preserved, not re-authored.
