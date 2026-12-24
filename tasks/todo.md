@@ -7,7 +7,7 @@ Rules: `CONSTRAINTS.md` not weakened; no suppression/stub comments; rmcp only in
 (`sh scripts/check-arch.sh`); the plaintext key is returned only by create and rotate with
 `Cache-Control: no-store`; no column stores token material; status comes from the server.
 
-Status: **in progress** — U1, U2 done; U3 next.
+Status: **in progress** — U1, U2, U3 done; U4 next.
 
 ## Phase 1: Data and API contract (risk-first)
 
@@ -39,7 +39,7 @@ Status: **in progress** — U1, U2 done; U3 next.
 
 ## Phase 2: Screen and dialogs
 
-- [ ] U3: UI API types and hooks per contracts §16–21
+- [x] U3: UI API types and hooks per contracts §16–21
 
   **Does:** `ui/src/api/virtual.ts` extends `VirtualKeyView` with `status`, `expiry_preset`, `created_by_email`, `rotation_count`, `rotated_from_id`, `grants_summary`; adds `VirtualKeyStatus`, `ExpiryPreset`, `GrantSummary`, `KeyDetailResponse`, `KeyViewResponse`, `KeyViewTarget`, `UpdateKeyInput`, `RotateKeyResponse`; adds `useCreateKey`, `useKeyDetail(id)`, `useKeyView(id)`, `useUpdateKey`, `useRotateKey`, `useVirtualKeys` polling at 5 s; keeps the legacy `useCreateVirtualKey`, `useKeyGrants`, `useSetGrants`, `keyStatusLabel`, `CreateKeyInput` compiling until the U8 cutover; `virtual.test.ts` covers the new types' wire mapping.
 

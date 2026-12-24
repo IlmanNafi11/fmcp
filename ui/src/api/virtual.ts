@@ -129,6 +129,19 @@ export interface PreviewResponse {
   stale_by_server: Record<string, boolean>;
 }
 
+/** Server-computed key status (contracts §16); never recomputed in the UI. */
+export type VirtualKeyStatus = "active" | "expired" | "revoked";
+
+/** The four Straye Expires choices; `null` on a legacy custom-expiry key. */
+export type ExpiryPreset = "30d" | "90d" | "1y" | "never";
+
+/** Distinct granted targets plus the count of scoped grant rows. */
+export interface GrantSummary {
+  server_ids: string[];
+  vmcp_ids: string[];
+  scoped_rows: number;
+}
+
 /** `GET /api/virtual-keys` element: never carries the plaintext token. */
 export interface VirtualKeyView {
   id: string;
@@ -138,6 +151,12 @@ export interface VirtualKeyView {
   expires_at: string | null;
   revoked_at: string | null;
   last_used_at: string | null;
+  status: VirtualKeyStatus;
+  expiry_preset: ExpiryPreset | null;
+  created_by_email: string | null;
+  rotation_count: number;
+  rotated_from_id: string | null;
+  grants_summary: GrantSummary;
 }
 
 /** `POST /api/virtual-keys` response: the view plus the one-time token. */
@@ -145,10 +164,81 @@ export interface CreatedKey extends VirtualKeyView {
   token: string;
 }
 
+/** `POST /api/virtual-keys/:id/rotate` response: same token-bearing shape. */
+export type RotateKeyResponse = CreatedKey;
+
 /** Create-key body; `expires_at` omitted when the admin leaves it blank. */
 export interface CreateKeyInput {
   name: string;
   expires_at?: string;
+}
+
+/** Create body sent by the new dialog (contracts §17). */
+export interface CreateKeyWithGrantsInput {
+  name: string;
+  expiry_preset: ExpiryPreset;
+  grants: GrantInput[];
+}
+
+/** Partial edit body (contracts §20): absent fields keep stored values. */
+export interface UpdateKeyInput {
+  name?: string;
+  expiry_preset?: ExpiryPreset;
+  grants?: GrantInput[];
+}
+
+/** `GET /api/virtual-keys/:id` response (§18): view plus stored grant rows. */
+export interface KeyDetailResponse {
+  key: VirtualKeyView;
+  grants: StoredGrant[];
+}
+
+/** Reach of one granted target in View grants (`tools.all` = pattern-less all). */
+export interface KeyViewTools {
+  all: boolean;
+  include: string[];
+  exclude: string[];
+}
+
+/** One granted target for View grants; stale rows keep nulls + disabled. */
+export interface KeyViewTarget {
+  id: string;
+  name: string | null;
+  slug: string | null;
+  enabled: boolean;
+  tools: KeyViewTools;
+}
+
+/** `GET /api/virtual-keys/:id/view` response (§19); never writes. */
+export interface KeyViewResponse {
+  key: VirtualKeyView;
+  servers: KeyViewTarget[];
+  vmcps: KeyViewTarget[];
+}
+
+/** Straye Expires label for one preset; `null` (legacy) keeps the stored date. */
+export function expiryPresetLabel(preset: ExpiryPreset | null): string {
+  switch (preset) {
+    case "30d":
+      return "30 days";
+    case "90d":
+      return "90 days";
+    case "1y":
+      return "1 year";
+    case "never":
+      return "Never";
+    case null:
+      return "Keep current expiry";
+  }
+}
+
+/**
+ * Mask shown in the table: `fmk_` + 12 bullets + the last 4 characters of
+ * the UUID-derived `display_id` (never a token fragment, ADR-008).
+ */
+export function keyMask(displayId: string): string {
+  const tail = displayId.slice(-4);
+  return `fmk_${"•".repeat(12)}${tail}`;
 }
 
 /** Grant target kind (`target_kind` on the wire). */
@@ -523,11 +613,79 @@ export function useSetVmcpTools() {
   });
 }
 
-/** Virtual key list (token-free views only). */
-export function useVirtualKeys() {
+/** Virtual key list (token-free views only); polls every 5 s per §16. */
+export function useVirtualKeys(options: { refetchInterval?: number | false } = {}) {
   return useQuery<VirtualKeyView[]>({
     queryKey: VIRTUAL_KEYS_QUERY_KEY,
     queryFn: () => api<VirtualKeyView[]>("/api/virtual-keys"),
+    refetchInterval: options.refetchInterval ?? 5000,
+  });
+}
+
+/** Atomic create (§17): name, expiry preset and grants in one request. */
+export function useCreateKey() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: CreateKeyWithGrantsInput) =>
+      api<CreatedKey>("/api/virtual-keys", {
+        method: "POST",
+        body: JSON.stringify(input),
+      }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: VIRTUAL_KEYS_QUERY_KEY });
+    },
+  });
+}
+
+/** Key detail with stored grant rows (§18); seeds the Edit dialog. */
+export function useKeyDetail(id: string | null) {
+  return useQuery<KeyDetailResponse>({
+    queryKey: ["virtual-key-detail", id] as const,
+    queryFn: () =>
+      api<KeyDetailResponse>(`/api/virtual-keys/${encodeURIComponent(id ?? "")}`),
+    enabled: id !== null,
+  });
+}
+
+/** Read-only View grants data (§19). */
+export function useKeyView(id: string | null) {
+  return useQuery<KeyViewResponse>({
+    queryKey: ["virtual-key-view", id] as const,
+    queryFn: () =>
+      api<KeyViewResponse>(`/api/virtual-keys/${encodeURIComponent(id ?? "")}/view`),
+    enabled: id !== null,
+  });
+}
+
+/** Atomic edit (§20): optional name, preset and full grant replacement. */
+export function useUpdateKey() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, input }: { id: string; input: UpdateKeyInput }) =>
+      api<VirtualKeyView>(`/api/virtual-keys/${encodeURIComponent(id)}`, {
+        method: "PUT",
+        body: JSON.stringify(input),
+      }),
+    onSuccess: (_data, variables) => {
+      void queryClient.invalidateQueries({ queryKey: VIRTUAL_KEYS_QUERY_KEY });
+      void queryClient.invalidateQueries({
+        queryKey: ["virtual-key-detail", variables.id],
+      });
+    },
+  });
+}
+
+/** Rotate (§21): mints a replacement and revokes the old key at once. */
+export function useRotateKey() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) =>
+      api<RotateKeyResponse>(`/api/virtual-keys/${encodeURIComponent(id)}/rotate`, {
+        method: "POST",
+      }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: VIRTUAL_KEYS_QUERY_KEY });
+    },
   });
 }
 

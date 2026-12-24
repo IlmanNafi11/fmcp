@@ -1,15 +1,22 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
+  expiryPresetLabel,
   grantWireToGroups,
   groupsToGrantInputs,
   groupsToVmcpInputs,
   isExactToolName,
+  keyMask,
   keyStatusLabel,
   patchVmcpRow,
   rulesToGroups,
   toVmcpInput,
+  type GrantInput,
+  type KeyDetailResponse,
+  type KeyViewResponse,
   type StoredGrant,
+  type UpdateKeyInput,
+  type VirtualKeyView,
   type VmcpView,
 } from "./virtual.ts";
 
@@ -421,5 +428,98 @@ describe("keyStatusLabel", () => {
       revoked_at: "2026-12-10T00:00:00Z",
     };
     assert.equal(keyStatusLabel(both), "Revoked");
+  });
+});
+
+describe("virtual key wire shapes (§16-21)", () => {
+  const view: VirtualKeyView = {
+    id: "k1",
+    name: "Design ops",
+    display_id: "fmk_…4f2a",
+    created_at: "2026-12-10T08:00:00Z",
+    expires_at: "2027-03-10T08:00:00Z",
+    revoked_at: null,
+    last_used_at: null,
+    status: "active",
+    expiry_preset: "90d",
+    created_by_email: "alan@example.com",
+    rotation_count: 0,
+    rotated_from_id: null,
+    grants_summary: { server_ids: ["srv-a"], vmcp_ids: ["vm-1"], scoped_rows: 1 },
+  };
+
+  test("key view carries the server-computed status and grant summary", () => {
+    // Round-trip through JSON as the API client parses it.
+    const parsed = JSON.parse(JSON.stringify(view)) as VirtualKeyView;
+    assert.equal(parsed.status, "active");
+    assert.equal(parsed.expiry_preset, "90d");
+    assert.equal(parsed.created_by_email, "alan@example.com");
+    assert.equal(parsed.rotation_count, 0);
+    assert.equal(parsed.rotated_from_id, null);
+    assert.deepEqual(parsed.grants_summary, {
+      server_ids: ["srv-a"],
+      vmcp_ids: ["vm-1"],
+      scoped_rows: 1,
+    });
+  });
+
+  test("detail response pairs the view with stored grants", () => {
+    const detail: KeyDetailResponse = { key: view, grants: [storedGrant()] };
+    assert.deepEqual(grantWireToGroups(detail.grants), [
+      {
+        targetKind: "vmcp",
+        targetId: "vm-1",
+        serverId: "srv-a",
+        all: false,
+        include: ["echo"],
+        exclude: [],
+      },
+    ]);
+  });
+
+  test("view response keeps a stale target with nulls and disabled", () => {
+    const response: KeyViewResponse = {
+      key: view,
+      servers: [
+        {
+          id: "srv-a",
+          name: null,
+          slug: null,
+          enabled: false,
+          tools: { all: true, include: [], exclude: [] },
+        },
+      ],
+      vmcps: [],
+    };
+    assert.equal(response.servers[0].name, null);
+    assert.equal(response.servers[0].enabled, false);
+    assert.equal(response.servers[0].tools.all, true);
+  });
+
+  test("update body omits absent fields and carries the full grant list when present", () => {
+    const grants: GrantInput[] = [
+      { target_kind: "server", target_id: "srv-a", server_id: "srv-a", mode: "all" },
+    ];
+    const input: UpdateKeyInput = { name: "Design ops (laptop)", expiry_preset: "1y", grants };
+    assert.deepEqual(JSON.parse(JSON.stringify(input)), {
+      name: "Design ops (laptop)",
+      expiry_preset: "1y",
+      grants: [{ target_kind: "server", target_id: "srv-a", server_id: "srv-a", mode: "all" }],
+    });
+    const partial: UpdateKeyInput = { expiry_preset: "never" };
+    assert.deepEqual(Object.keys(partial), ["expiry_preset"]);
+  });
+
+  test("expiry preset labels match the four Straye options", () => {
+    assert.equal(expiryPresetLabel("30d"), "30 days");
+    assert.equal(expiryPresetLabel("90d"), "90 days");
+    assert.equal(expiryPresetLabel("1y"), "1 year");
+    assert.equal(expiryPresetLabel("never"), "Never");
+    assert.equal(expiryPresetLabel(null), "Keep current expiry");
+  });
+
+  test("mask is fmk_ + 12 bullets + the display label tail", () => {
+    assert.equal(keyMask("fmk_…4f2a"), "fmk_••••••••••••4f2a");
+    assert.equal(keyMask("fmk_…4f2a").includes("•"), true);
   });
 });
