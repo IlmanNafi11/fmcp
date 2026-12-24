@@ -253,7 +253,7 @@ function stubFetch(options: {
             .map((g) => g.target_id),
           scoped_rows: 0,
         },
-        token: "fmk_live_9f4c2b7a1e6d8345b0c7a2e5d1f8b3c6",
+        token: "fmk_test_00000000000000000000000000000000",
       };
       store.keys = [...store.keys, created];
       return json(201, created);
@@ -339,7 +339,7 @@ function stubFetch(options: {
         revoked_at: null,
         rotation_count: Number(old.rotation_count ?? 0) + 1,
         rotated_from_id: old.id,
-        token: "fmk_live_replacement000000000000000000000000000",
+        token: "fmk_test_11111111111111111111111111111111",
       };
       store.keys = store.keys.map((k) => (k.id === id ? revoked : k)).concat(replacement);
       return json(201, replacement);
@@ -416,7 +416,7 @@ describe("Virtual Keys page", () => {
 
     expect(await waitFor(() => byTestId("key-created-token") !== null)).toBe(true);
     expect(byTestId("key-created-token")?.textContent).toBe(
-      "fmk_live_9f4c2b7a1e6d8345b0c7a2e5d1f8b3c6",
+      "fmk_test_00000000000000000000000000000000",
     );
 
     const posts = store.calls.filter((call) => call.method === "POST" && call.url === "/api/virtual-keys");
@@ -553,7 +553,7 @@ describe("Virtual Keys page", () => {
     await click("virtual-key-rotate-confirm-action");
     expect(await waitFor(() => byTestId("key-created-token") !== null)).toBe(true);
     expect(byTestId("key-created-token")?.textContent).toBe(
-      "fmk_live_replacement000000000000000000000000000",
+      "fmk_test_11111111111111111111111111111111",
     );
     const rotates = store.calls.filter(
       (c) => c.method === "POST" && c.url === "/api/virtual-keys/k-1/rotate",

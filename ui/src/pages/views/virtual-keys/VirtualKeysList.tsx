@@ -293,8 +293,12 @@ export function VirtualKeysTable({
   return (
     <table className="w-full table-fixed border-collapse" data-testid="virtual-keys-table">
       <colgroup>
-        <col style={{ width: "calc((100% - 650px) * 0.5227)" }} />
-        <col style={{ width: "calc((100% - 650px) * 0.4773)" }} />
+        {/* Name 1.15 : Key 1.05. Chrome drops calc() lengths on <col>, so
+            the ratio is expressed as percentages of the table width; the
+            fixed tracks below then take their 650px and the two flexible
+            tracks share the rest in that ratio. */}
+        <col style={{ width: "52.27%" }} />
+        <col style={{ width: "47.73%" }} />
         <col style={{ width: "96px" }} />
         <col style={{ width: "96px" }} />
         <col style={{ width: "104px" }} />
@@ -375,7 +379,7 @@ export function VirtualKeyCard({
     <div
       data-testid="virtual-key-card"
       data-status={row.status}
-      className="flex flex-col border-b border-hairline px-4 py-3 last:border-b-0"
+      className="flex flex-col border-b border-hairline px-4 py-4 last:border-b-0"
     >
       <div className="flex items-center gap-2.5">
         <KeyTile />

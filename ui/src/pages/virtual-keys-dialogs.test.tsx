@@ -74,7 +74,7 @@ const CREATED: CreatedKey = {
   rotation_count: 0,
   rotated_from_id: null,
   grants_summary: { server_ids: ["srv-a", "srv-b"], vmcp_ids: ["vm-1"], scoped_rows: 0 },
-  token: "fmk_live_9f4c2b7a1e6d8345b0c7a2e5d1f8b3c6",
+  token: "fmk_test_00000000000000000000000000000000",
 };
 
 const VIEW: KeyViewResponse = {
