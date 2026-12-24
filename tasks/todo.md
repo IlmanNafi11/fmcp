@@ -7,7 +7,7 @@ Rules: `CONSTRAINTS.md` not weakened; no suppression/stub comments; rmcp only in
 (`sh scripts/check-arch.sh`); the plaintext key is returned only by create and rotate with
 `Cache-Control: no-store`; no column stores token material; status comes from the server.
 
-Status: **in progress** — U1, U2, U3 done; U4 next.
+Status: **in progress** — U1, U2, U3, U4 done; U5 next.
 
 ## Phase 1: Data and API contract (risk-first)
 
@@ -51,7 +51,7 @@ Status: **in progress** — U1, U2, U3 done; U4 next.
 
   **Depends on:** U2
 
-- [ ] U4: Key Create/Edit dialog per Straye
+- [x] U4: Key Create/Edit dialog per Straye
 
   **Does:** adds `ui/src/pages/views/virtual-keys/KeyFormDialog.tsx`: 560px surface, header title/subtitle, Name field (1–60) with hint, Expires select with exactly `30 days`, `90 days`, `1 year`, `Never` (plus `Keep current expiry (<date>)` on a legacy key), two grant blocks — `MCP servers` and `Virtual MCPs` — each with `<n> of <total> selected`, tri-state `Select all` (`Select all MCP servers` / `Select all virtual MCPs`), checkbox rows named `Grant <name>`, server brand tile when `icon_url` exists, meta showing `· disabled` for a disabled target, a live summary line, validation `Grant at least one server or virtual MCP.` on submit with an empty selection, footer Cancel + `Create key`/`Save changes`; mode create emits `all` grants for ticked targets, mode edit preserves stored scoped grant rows of kept targets and emits `all` only for newly ticked targets; name/preset/grants go in one submit.
 
