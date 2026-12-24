@@ -230,6 +230,7 @@ export function KeyFormDialog({
   currentExpiresAt = null,
   pending,
   error,
+  conflict = null,
   onSubmit,
   onClose,
 }: {
@@ -243,6 +244,8 @@ export function KeyFormDialog({
   currentExpiresAt?: string | null;
   pending: boolean;
   error: string | null;
+  /** Offered when a save hits `409 key_not_active`: Rotate or start a new key. */
+  conflict?: { onRotate: () => void; onCreate: () => void } | null;
   onSubmit: (payload: KeyFormPayload) => void;
   onClose: () => void;
 }) {
@@ -459,6 +462,31 @@ export function KeyFormDialog({
               {error}
             </Alert>
           )}
+
+          {error !== null && conflict !== null ? (
+            <div className="flex flex-wrap items-center gap-2" data-testid="key-form-conflict-actions">
+              <Button
+                type="button"
+                variant="outline"
+                data-testid="key-form-conflict-rotate"
+                disabled={pending}
+                onClick={conflict.onRotate}
+                className="text-[12px]/[16px] font-medium"
+              >
+                Rotate {values.name.trim().length > 0 ? values.name.trim() : "this"} key
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                data-testid="key-form-conflict-create"
+                disabled={pending}
+                onClick={conflict.onCreate}
+                className="text-[12px]/[16px] font-medium"
+              >
+                Create a new key
+              </Button>
+            </div>
+          ) : null}
 
           <div className="flex flex-col gap-1.5">
             <Label

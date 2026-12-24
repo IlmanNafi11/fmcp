@@ -536,6 +536,7 @@ export function VirtualKeysList({
   isPending,
   isError,
   errorMessage,
+  actionError = null,
   pending = false,
 }: {
   keys: VirtualKeyView[];
@@ -545,6 +546,8 @@ export function VirtualKeysList({
   isPending?: boolean;
   isError?: boolean;
   errorMessage?: string | null;
+  /** Page-level mutation failure shown above the panel. */
+  actionError?: string | null;
   pending?: boolean;
 }) {
   const [query, setQuery] = useState("");
@@ -589,7 +592,12 @@ export function VirtualKeysList({
         </div>
       </header>
 
-      <div className="flex min-h-0 flex-1 flex-col px-3.5 py-3.5 sm:p-8">
+      <div className="flex min-h-0 flex-1 flex-col gap-3 px-3.5 py-3.5 sm:p-8">
+        {actionError !== null ? (
+          <Alert variant="destructive" role="alert" data-testid="virtual-keys-action-error">
+            {actionError}
+          </Alert>
+        ) : null}
         <section
           className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-line bg-panel"
           aria-label="Virtual keys"

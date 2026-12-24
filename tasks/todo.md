@@ -7,7 +7,7 @@ Rules: `CONSTRAINTS.md` not weakened; no suppression/stub comments; rmcp only in
 (`sh scripts/check-arch.sh`); the plaintext key is returned only by create and rotate with
 `Cache-Control: no-store`; no column stores token material; status comes from the server.
 
-Status: **in progress** — U1, U2, U3, U4, U5, U6 done; U7 next.
+Status: **in progress** — U1–U7 done; U8 next.
 
 ## Phase 1: Data and API contract (risk-first)
 
@@ -87,7 +87,7 @@ Status: **in progress** — U1, U2, U3, U4, U5, U6 done; U7 next.
 
   **Depends on:** U4, U5
 
-- [ ] U7: Virtual Keys page cutover
+- [x] U7: Virtual Keys page cutover
 
   **Does:** rewrites `ui/src/pages/VirtualKeys.tsx` to compose the list, menus and dialogs: loads keys and servers/VMCPs, wires Create → `useCreateKey` → Created dialog; Edit → `useKeyDetail` → prefilled `KeyFormDialog` → `useUpdateKey` (a `409 key_not_active` keeps the dialog open with the message and offers Rotate/Create); View grants → `useKeyView` → `KeyGrantsViewDialog` with Edit handoff; Rotate → confirm naming the key and saying the old key stops working immediately → `useRotateKey` → Created dialog; Revoke → confirm → `useRevokeVirtualKey`; empty state is the default on zero keys; list updates from the mutation responses/invalidation; errors stay in their dialog or page alert.
 
