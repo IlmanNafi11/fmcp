@@ -7,7 +7,7 @@ Rules: `CONSTRAINTS.md` not weakened; no suppression/stub comments; rmcp only in
 (`sh scripts/check-arch.sh`); the plaintext key is returned only by create and rotate with
 `Cache-Control: no-store`; no column stores token material; status comes from the server.
 
-Status: **in progress** — U1–U7 done; U8 next.
+Status: **in progress** — U1–U8 done; U9 next.
 
 ## Phase 1: Data and API contract (risk-first)
 
@@ -99,7 +99,7 @@ Status: **in progress** — U1–U7 done; U8 next.
 
   **Depends on:** U6
 
-- [ ] U8: Remove the legacy grants editor and old create path
+- [x] U8: Remove the legacy grants editor and old create path
 
   **Does:** deletes `ui/src/pages/views/GrantsEditor.tsx`, `ui/src/pages/views/KeyCreatedDialog.tsx`, and the legacy key helpers/hooks in `ui/src/api/virtual.ts` (`useCreateVirtualKey`, `useKeyGrants`, `useSetGrants`, `keyStatusLabel`, old `CreateKeyInput`, `KEY_GRANTS_QUERY_KEY`); moves the key-created tests in `ui/src/components/interactions.test.tsx` to the new dialog; fixes `ui/src/components/ToolPicker.tsx` comment reference; updates the `ui/package.json` `test:components` file list; replaces any test asserting the old grants route or date input.
 

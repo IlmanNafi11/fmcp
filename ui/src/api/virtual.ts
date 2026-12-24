@@ -8,22 +8,19 @@ import { api } from "./client.ts";
  * - VMCP view: flattened `Vmcp` fields plus `tools: VmcpToolRule[]`
  *   (`{ server_id, tool_pattern, mode: "include"|"exclude" }`).
  * - Key view: `VirtualKeyView` — never carries the plaintext token.
- *   The create response (`CreatedKey`) flattens the view and adds
+ *   The create/rotate response (`CreatedKey`) flattens the view and adds
  *   `token`, the only place the token ever appears.
- * - Grants PUT body: `{ grants: [{ target_kind, target_id, tool_pattern?, mode }] }`
- *   with `mode: "all"|"include"|"exclude"`; the response is the stored
- *   grant list in store shape (`{ target: { Server|Vmcp: id }, ... }`),
- *   which the editor treats as opaque read-back only (there is no GET
- *   grants endpoint, so an editor session starts from rows the user
- *   builds in-session rather than re-reading the store).
+ * - Key write bodies carry `{ name, expiry_preset, grants }` (contracts
+ *   §17/§20); stored grants come back in store shape (`{ target: { Server|Vmcp: id }, ... }`)
+ *   from `GET /api/virtual-keys/:id` (§18).
  * - Preview: `GET /api/virtual-mcp/:id/preview-tools` →
  *   `{ tools: [...], stale_by_server: { server_id: bool } }`; the map
  *   covers member servers that contribute zero rows (no snapshot), whose
  *   staleness no per-tool flag could carry. Resolved server-side through
  *   the same matcher the inbound MCP path uses.
  *
- * Pure mapping helpers (`toVmcpInput`, `keyStatusLabel`, and the
- * grant/rule group mappers) are exported for unit tests
+ * Pure mapping helpers (`toVmcpInput`, `isExactToolName`, and the
+ * VMCP rule group mappers) are exported for unit tests
  * (`virtual.test.ts`, run with `node --test` like `servers.test.ts`).
  * They follow the servers.ts omission rule: blank/irrelevant fields are
  * omitted, never sent as empty strings — the server validates patterns
@@ -167,13 +164,7 @@ export interface CreatedKey extends VirtualKeyView {
 /** `POST /api/virtual-keys/:id/rotate` response: same token-bearing shape. */
 export type RotateKeyResponse = CreatedKey;
 
-/** Create-key body; `expires_at` omitted when the admin leaves it blank. */
-export interface CreateKeyInput {
-  name: string;
-  expires_at?: string;
-}
-
-/** Create body sent by the new dialog (contracts §17). */
+/** Create body sent by the Key Create dialog (contracts §17). */
 export interface CreateKeyWithGrantsInput {
   name: string;
   expiry_preset: ExpiryPreset;
@@ -247,7 +238,7 @@ export type GrantTargetKind = "server" | "vmcp";
 /** Grant mode over its target. */
 export type GrantMode = "all" | "include" | "exclude";
 
-/** `PUT /api/virtual-keys/:id/grants` body element. */
+/** One grant in a key create (§17) or edit (§20) body. */
 export interface GrantInput {
   target_kind: GrantTargetKind;
   target_id: string;
@@ -263,8 +254,8 @@ export interface GrantInput {
 }
 
 /**
- * One stored grant as read back by `GET /api/virtual-keys/:id/grants`
- * (D1). Mirrors the store's `Grant` wire shape exactly: `target` is
+ * One stored grant as read back by `GET /api/virtual-keys/:id` (§18).
+ * Mirrors the store's `Grant` wire shape exactly: `target` is
  * externally tagged, `server_id` is absent for unscoped legacy rows,
  * and `tool_pattern` is `null` for pattern-less (`all`) grants.
  */
@@ -276,22 +267,6 @@ export interface StoredGrant {
 }
 
 /**
- * Editor unit for key grants (D3): one (target, server scope)
- * partition carrying its include/exclude pattern sets. `all=true`
- * means a single pattern-less `all` grant and both sets are empty;
- * a VMCP target with `serverId: null` is the legacy target-wide
- * scope and must serialize without `server_id`.
- */
-export interface GrantGroup {
-  targetKind: GrantTargetKind;
-  targetId: string;
-  serverId: string | null;
-  all: boolean;
-  include: string[];
-  exclude: string[];
-}
-
-/**
  * Editor unit for VMCP rules: VMCP rules are always scoped to one
  * upstream server, so a group is one server's include/exclude sets.
  */
@@ -299,13 +274,6 @@ export interface VmcpGroup {
   serverId: string;
   include: string[];
   exclude: string[];
-}
-
-/** Badge label for a key row; revoked wins over expired. */
-export function keyStatusLabel(key: Pick<VirtualKeyView, "revoked_at" | "expires_at">): string {
-  if (key.revoked_at !== null) return "Revoked";
-  if (key.expires_at !== null && Date.parse(key.expires_at) < Date.now()) return "Expired";
-  return "Active";
 }
 
 /**
@@ -347,99 +315,6 @@ function pushPattern(set: string[], pattern: string | null | undefined): void {
   const trimmed = pattern.trim();
   if (trimmed.length === 0 || set.includes(trimmed)) return;
   set.push(trimmed);
-}
-
-/**
- * Stored grants (D1 readback) → editor groups, keyed by
- * (target kind, target id, server scope) in first-seen order.
- * Same-named tools on different servers never merge: the server
- * scope is part of the key, so `get_users` scoped to server A and
- * `get_users` scoped to server B stay in separate groups (D2).
- * An `all` row marks its group `all` and contributes no patterns.
- */
-export function grantWireToGroups(grants: StoredGrant[]): GrantGroup[] {
-  const groups: GrantGroup[] = [];
-  const byKey = new Map<string, GrantGroup>();
-  for (const grant of grants) {
-    let targetKind: GrantTargetKind;
-    let targetId: string;
-    if ("Server" in grant.target) {
-      targetKind = "server";
-      targetId = grant.target.Server;
-    } else {
-      targetKind = "vmcp";
-      targetId = grant.target.Vmcp;
-    }
-    const serverId = grant.server_id ?? null;
-    const key = `${targetKind}\u0000${targetId}\u0000${serverId ?? ""}`;
-    let group = byKey.get(key);
-    if (group === undefined) {
-      group = {
-        targetKind,
-        targetId,
-        serverId,
-        all: false,
-        include: [],
-        exclude: [],
-      };
-      byKey.set(key, group);
-      groups.push(group);
-    }
-    if (grant.mode === "all") {
-      group.all = true;
-    } else if (grant.mode === "include") {
-      pushPattern(group.include, grant.tool_pattern);
-    } else {
-      pushPattern(group.exclude, grant.tool_pattern);
-    }
-  }
-  return groups;
-}
-
-/**
- * Editor groups → PUT grant inputs. `all` groups emit exactly one
- * pattern-less `all` row (stray patterns are ignored: an `all` grant
- * already covers the whole scope). Server targets always carry
- * `server_id === targetId`; VMCP targets carry `server_id` only when
- * scoped, so legacy unscoped grants round-trip unscoped. Blank
- * patterns are dropped, duplicates de-duplicated, and include rows
- * precede exclude rows within a group.
- */
-export function groupsToGrantInputs(groups: GrantGroup[]): GrantInput[] {
-  const inputs: GrantInput[] = [];
-  for (const group of groups) {
-    const targetId = group.targetId.trim();
-    if (targetId.length === 0) continue;
-    const base: GrantInput = {
-      target_kind: group.targetKind,
-      target_id: targetId,
-      mode: "all",
-    };
-    // Scope attaches BEFORE the all-branch: a scoped `all` group must
-    // re-emit its server_id, or saving silently widens it to a
-    // target-wide grant (/ship Critical).
-    if (group.targetKind === "server") {
-      base.server_id = targetId;
-    } else if (group.serverId !== null && group.serverId.trim().length > 0) {
-      base.server_id = group.serverId.trim();
-    }
-    if (group.all) {
-      inputs.push(base);
-      continue;
-    }
-    const seen = new Set<string>();
-    const emit = (patterns: string[], mode: "include" | "exclude"): void => {
-      for (const raw of patterns) {
-        const pattern = raw.trim();
-        if (pattern.length === 0 || seen.has(pattern)) continue;
-        seen.add(pattern);
-        inputs.push({ ...base, tool_pattern: pattern, mode });
-      }
-    };
-    emit(group.include, "include");
-    emit(group.exclude, "exclude");
-  }
-  return inputs;
 }
 
 /**
@@ -689,18 +564,6 @@ export function useRotateKey() {
   });
 }
 
-/** Create a key; the response carries the plaintext token exactly once. */
-export function useCreateVirtualKey() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (input: CreateKeyInput) =>
-      api<CreatedKey>("/api/virtual-keys", { method: "POST", body: JSON.stringify(input) }),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: VIRTUAL_KEYS_QUERY_KEY });
-    },
-  });
-}
-
 /** Revoke a key in place (the record stays for audit; badge updates). */
 export function useRevokeVirtualKey() {
   const queryClient = useQueryClient();
@@ -710,32 +573,5 @@ export function useRevokeVirtualKey() {
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: VIRTUAL_KEYS_QUERY_KEY });
     },
-  });
-}
-
-export const KEY_GRANTS_QUERY_KEY = ["virtual-key-grants"] as const;
-
-/**
- * Stored grants for one key (D1 readback), so the editor seeds from
- * reality — scoped grants and legacy patterns included — instead of
- * starting blank. Disabled until a key is selected.
- */
-export function useKeyGrants(keyId: string | null) {
-  return useQuery<StoredGrant[]>({
-    queryKey: [...KEY_GRANTS_QUERY_KEY, keyId] as const,
-    queryFn: () =>
-      api<StoredGrant[]>(`/api/virtual-keys/${encodeURIComponent(keyId ?? "")}/grants`),
-    enabled: keyId !== null,
-  });
-}
-
-/** Replace a key's grant set. */
-export function useSetGrants() {
-  return useMutation({
-    mutationFn: ({ id, input }: { id: string; input: { grants: GrantInput[] } }) =>
-      api<unknown>(`/api/virtual-keys/${encodeURIComponent(id)}/grants`, {
-        method: "PUT",
-        body: JSON.stringify(input),
-      }),
   });
 }
