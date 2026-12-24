@@ -135,6 +135,7 @@ Feature map (drives and the features they prove):
 | [virtual-mcp](features/virtual-mcp.md) | `.verify/drive/virtual-mcp.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… ECHO_BIN=… bun .verify/drive/virtual-mcp.mjs` |
 | [virtual-mcp geometry](features/virtual-mcp.md) | `.verify/drive/virtual-mcp-geometry.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… ECHO_BIN=… bun .verify/drive/virtual-mcp-geometry.mjs` |
 | [virtual-keys](features/virtual-keys.md) | `.verify/drive/keys-and-mcp.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… bun .verify/drive/keys-and-mcp.mjs` |
+| [virtual-keys geometry](features/virtual-keys.md) | `.verify/drive/virtual-keys-geometry.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… bun .verify/drive/virtual-keys-geometry.mjs` |
 | [logs](features/logs.md) | `.verify/drive/logs.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… bun .verify/drive/logs.mjs` |
 | [mcp-inbound](features/mcp-inbound.md) | `.verify/drive/api.sh` | `bash .verify/drive/api.sh` |
 | [cli-and-bridge](features/cli-and-bridge.md) | `.verify/drive/api.sh` | `bash .verify/drive/api.sh` |
@@ -237,7 +238,34 @@ the instance's data dir and scratch logs, and never touch
 
 A harness that never fails is a rubber stamp. Record:
 
-### Current record (valid for the harness as of 2026-12-24)
+### Current record (valid for the harness as of 2026-12-25)
+
+- Date: 2026-12-25 (local date of the run; `%cs` compares against it)
+- Feature: Virtual Keys page geometry, dialogs and 390px card
+  (`drive/virtual-keys-geometry.mjs`). It runs after
+  `drive/servers-geometry.mjs` and before `drive/logs.mjs` in
+  `.verify/lib/smoke.sh`.
+- Command: `bash .verify/lib/smoke.sh` (the feature-map stage of
+  `bash scripts/verify.sh`; the same mutation fails there)
+- Mutation: `h-16` -> `h-14` on the key row in
+  `ui/src/pages/views/virtual-keys/VirtualKeysList.tsx` (the documented
+  64px row).
+- Result: exit 1, first failing drive and lines:
+
+```
+servers-geometry: drive ok
+virtual-keys-geometry: DRIVE FAILED: row: h 56 != 64 (box {"x":289,"y":253,"w":1118,"h":56})
+doctor: ok (pid 493357, http://127.0.0.1:40747)
+smoke: evidence in .verify/evidence/smoke-20261224T215511Z
+smoke: FAILED (drive 'virtual-keys-geometry' exited 1; see the output above)
+cleanup: instance stopped; evidence kept in .verify/evidence
+```
+
+After restoring the file, `bash .verify/lib/smoke.sh` exits 0
+(`smoke: ok`, evidence `smoke-20261224T215311Z`) and
+`bash scripts/verify.sh` exits 0 the same day.
+
+### Earlier records
 
 - Date: 2026-12-24 (local date of the run; `%cs` compares against it)
 - Feature: Servers page geometry, Catalogs/Create dialogs, 390px cards
@@ -263,8 +291,6 @@ verify: FAILED in stage 'smoke-feature-map' (exit 1)
 
 After restoring the file, `bash scripts/verify.sh` exits 0
 ("verify: all stages passed", same day).
-
-### Earlier records
 
 - Date: 2026-12-23 (local date of the run; `%cs` compares against it)
 - Feature: Servers page geometry, Catalogs/Create dialogs, 390px cards

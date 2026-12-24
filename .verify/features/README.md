@@ -15,7 +15,7 @@ narrowing the map.
 |---|---|---|---|
 | Servers | UI + REST + geometry/dialogs | `drive/servers.mjs`, `drive/servers-geometry.mjs` | [servers.md](servers.md) |
 | Virtual MCP | UI + REST + geometry/dialogs | `drive/virtual-mcp.mjs`, `drive/virtual-mcp-geometry.mjs` | [virtual-mcp.md](virtual-mcp.md) |
-| Virtual keys & grants | UI + REST | `drive/keys-and-mcp.mjs` | [virtual-keys.md](virtual-keys.md) |
+| Virtual keys & grants | UI + REST + geometry/dialogs | `drive/keys-and-mcp.mjs`, `drive/virtual-keys-geometry.mjs` | [virtual-keys.md](virtual-keys.md) |
 | Logs | UI + REST | `drive/logs.mjs` | [logs.md](logs.md) |
 | MCP inbound endpoint | MCP protocol | `drive/api.sh` | [mcp-inbound.md](mcp-inbound.md) |
 | CLI and STDIO bridge | CLI + protocol | `drive/api.sh` | [cli-and-bridge.md](cli-and-bridge.md) |

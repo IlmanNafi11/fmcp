@@ -7,7 +7,7 @@ Rules: `CONSTRAINTS.md` not weakened; no suppression/stub comments; rmcp only in
 (`sh scripts/check-arch.sh`); the plaintext key is returned only by create and rotate with
 `Cache-Control: no-store`; no column stores token material; status comes from the server.
 
-Status: **in progress** — U1–U8 done; U9 next.
+Status: **complete** — U1–U9 done. Proof: `bash scripts/verify.sh` exits 0; mutation proof recorded in `.verify/README.md`.
 
 ## Phase 1: Data and API contract (risk-first)
 
@@ -115,7 +115,7 @@ Status: **in progress** — U1–U8 done; U9 next.
 
 ## Phase 3: Proof
 
-- [ ] U9: Browser proof, geometry drive, feature doc, CHANGELOG, full gate
+- [x] U9: Browser proof, geometry drive, feature doc, CHANGELOG, full gate
 
   **Does:** rewrites `.verify/drive/keys-and-mcp.mjs` for the new flow (empty state → Create with `90 days` + Echo grant → Created copy → token reaches `/mcp` → Edit name/preset → Rotate confirm → old token 401 → replacement lists the tool → Revoke) and adds `.verify/drive/virtual-keys-geometry.mjs` asserting 1440×900 and 390×844 numbers (64px top bar, 52px panel header, 64px rows, column starts aligned, key mask not a control, 212px menu, 560px Create, 540px Created, 175–181px card) with screenshots in `.verify/evidence/virtual-keys/`; maps both drives in `.verify/lib/smoke.sh` and `.verify/features/virtual-keys.md` + `.verify/features/README.md`; updates `CHANGELOG.md` `[Unreleased]`.
 

@@ -65,6 +65,13 @@ api POST /api/mcp-servers \
 api POST /api/mcp-servers \
   '{"slug":"disc-key","name":"Disc","transport":"streamable_http","url":"http://127.0.0.1:9/mcp","enabled":false,"auth_mode":"api_key","auth":{"api_key":{"location":"header","name":"X-Custom-Key","value":"sk-live"},"headers":{"X-Tenant":"t1"}}}' > /dev/null
 
+# Virtual Keys first on the fresh instance: keys are revoked, never
+# deleted, and api.sh creates + revokes its own key, so the empty-state
+# proof needs the zero-key database before any other drive writes one.
+drive virtual-keys \
+  env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
+  BASE="$(cat "$SCRATCH/base")" \
+  bun "$ROOT/.verify/drive/keys-and-mcp.mjs"
 drive api bash "$ROOT/.verify/drive/api.sh"
 drive servers \
   env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
@@ -74,10 +81,10 @@ drive servers-geometry \
   env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
   BASE="$(cat "$SCRATCH/base")" \
   bun "$ROOT/.verify/drive/servers-geometry.mjs"
-drive virtual-keys \
+drive virtual-keys-geometry \
   env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
   BASE="$(cat "$SCRATCH/base")" \
-  bun "$ROOT/.verify/drive/keys-and-mcp.mjs"
+  bun "$ROOT/.verify/drive/virtual-keys-geometry.mjs"
 drive logs \
   env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
   BASE="$(cat "$SCRATCH/base")" \
