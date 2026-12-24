@@ -11,8 +11,9 @@
 - Catalog install path: the Catalogs dialog (1040px, search over
   name/category/transport/auth, category pills with counts, 4-column
   cards) → **Add** opens the Create server form prefilled with the
-  entry's endpoint, transport and auth mode and writes nothing until
-  submit. The admin then edits the URL/auth and enables it.
+  entry's endpoint, transport and auth mode (and `enabled: true`) and
+  writes nothing until submit. The admin then edits the URL/auth and
+  submits.
 - Free-form server creation (`POST /api/mcp-servers`) with transport
   `streamable_http` / `sse` / `stdio`, auth mode `none` / `api_key` /
   `oauth2_client_credentials` / `oauth2_code`; slug is a global
@@ -30,8 +31,11 @@
   mobile `servers-add-mobile`); row actions enable/test/authorize.
 
 ## Driving it with the harness
-The smoke drives the free-form creation path (the catalog canva row points
-at the real `mcp.canva.com`, which the harness must not touch):
+The feature-map browser drive exercises the picker
+(`servers-geometry.mjs`: Catalogs dialog, search, prefill, discard
+guard), and the redirect-policy smoke drives the free-form creation path
+(the catalog canva row points at the real `mcp.canva.com`, which the
+harness must not touch):
 
 ```bash
 source .verify/run/env

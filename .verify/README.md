@@ -132,7 +132,10 @@ Feature map (drives and the features they prove):
 |---|---|---|
 | [servers](features/servers.md) | `.verify/drive/servers.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… ECHO_BIN=… bun .verify/drive/servers.mjs` |
 | [servers geometry](features/servers.md) | `.verify/drive/servers-geometry.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… bun .verify/drive/servers-geometry.mjs` |
+| [virtual-mcp](features/virtual-mcp.md) | `.verify/drive/virtual-mcp.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… ECHO_BIN=… bun .verify/drive/virtual-mcp.mjs` |
+| [virtual-mcp geometry](features/virtual-mcp.md) | `.verify/drive/virtual-mcp-geometry.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… ECHO_BIN=… bun .verify/drive/virtual-mcp-geometry.mjs` |
 | [virtual-keys](features/virtual-keys.md) | `.verify/drive/keys-and-mcp.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… bun .verify/drive/keys-and-mcp.mjs` |
+| [logs](features/logs.md) | `.verify/drive/logs.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… bun .verify/drive/logs.mjs` |
 | [mcp-inbound](features/mcp-inbound.md) | `.verify/drive/api.sh` | `bash .verify/drive/api.sh` |
 | [cli-and-bridge](features/cli-and-bridge.md) | `.verify/drive/api.sh` | `bash .verify/drive/api.sh` |
 | [admin-auth](features/admin-auth.md) | `.verify/drive/auth.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… bun .verify/drive/auth.mjs` (Google path: add `EXPECT_GOOGLE=1` and launch with the three Google keys) |
@@ -169,8 +172,9 @@ protocol methods. No coordinates, no tab order.
 
 Every drive writes to `.verify/evidence/` (git-ignored, kept forever):
 
-- `servers/*.png`, `keys/*.png` — screenshots of the action and the
-  resulting state (form filled, confirm dialog, post-action page).
+- `servers/*.png`, `keys/*.png`, `virtual-mcp/*.png`, `logs/*.png`,
+  `auth/*.png` — screenshots of the action and the resulting state (form
+  filled, confirm dialog, post-action page).
 - `smoke-<UTC timestamp>/` per feature-map smoke run: `serve.out`,
   `serve.err` (server log from the run) and `run.txt` (date, commit,
   exit status).
@@ -232,6 +236,35 @@ the instance's data dir and scratch logs, and never touch
 ## Mutation proof
 
 A harness that never fails is a rubber stamp. Record:
+
+### Current record (valid for the harness as of 2026-12-24)
+
+- Date: 2026-12-24 (local date of the run; `%cs` compares against it)
+- Feature: Servers page geometry, Catalogs/Create dialogs, 390px cards
+  (`drive/servers-geometry.mjs`). It runs before `drive/logs.mjs` in
+  `.verify/lib/smoke.sh`, so the failing run stopped at
+  servers-geometry; the Logs drive is proven green in the same day's
+  passing run (`.verify/evidence/smoke-20261224T063533Z`, `logs: drive ok`).
+- Command: `bash scripts/verify.sh`
+- Mutation: `w-[240px]` -> `w-[300px]` on the `servers-search` input in
+  `ui/src/pages/Servers.tsx` (the documented 240x36 search box).
+- Result: exit 1, first failing stage and lines:
+
+```
+geometry: top bar 64px, count "3 of 3"
+servers-geometry: DRIVE FAILED: search: w 300 != 240 (box {"x":873,"y":78,"w":300,"h":36})
+doctor: ok (pid …, http://127.0.0.1:…)
+smoke: evidence in .verify/evidence/smoke-20261224T055840Z
+smoke: FAILED (drive 'servers-geometry' exited 1; see the output above)
+cleanup: instance stopped; evidence kept in .verify/evidence
+
+verify: FAILED in stage 'smoke-feature-map' (exit 1)
+```
+
+After restoring the file, `bash scripts/verify.sh` exits 0
+("verify: all stages passed", same day).
+
+### Earlier records
 
 - Date: 2026-12-23 (local date of the run; `%cs` compares against it)
 - Feature: Servers page geometry, Catalogs/Create dialogs, 390px cards

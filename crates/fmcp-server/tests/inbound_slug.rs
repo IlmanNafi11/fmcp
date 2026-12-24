@@ -126,11 +126,15 @@ async fn fixture() -> Fx {
         .await
         .unwrap();
     let vmcp = vrepo
-        .create_vmcp(&NewVmcp {
-            slug: "writing".into(),
-            name: "Writing".into(),
-            description: None,
-        })
+        .create_vmcp(
+            &NewVmcp {
+                slug: "writing".into(),
+                name: "Writing".into(),
+                description: None,
+                enabled: true,
+            },
+            None,
+        )
         .await
         .unwrap();
     vrepo
@@ -339,6 +343,121 @@ async fn vmcp_slug_serves_only_the_vmcp_view() {
     );
 }
 
+async fn union_tools(fx: &Fx, client: &reqwest::Client) -> Vec<String> {
+    let url = format!("{}/mcp", fx.base);
+    let (status, sid, _, _) = post_rpc(client, &url, Some(&fx.token_all), &init_body(), None).await;
+    assert_eq!(status, 200);
+    let sid = sid.expect("session id");
+    let _ = post_rpc(
+        client,
+        &url,
+        Some(&fx.token_all),
+        &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        Some(&sid),
+    )
+    .await;
+    let (_, _, datas, _) = post_rpc(
+        client,
+        &url,
+        Some(&fx.token_all),
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+        Some(&sid),
+    )
+    .await;
+    let mut names: Vec<String> = datas[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_owned))
+        .collect();
+    names.sort();
+    names
+}
+
+/// Disabled VMCP (contracts §15, ADR-006): `/mcp/{slug}` answers the same
+/// generic 403 as an unknown slug, `/mcp` union omits its tools and keeps
+/// the other granted targets, and the slug stays owned while disabled.
+/// Re-enabling restores both endpoints without re-granting.
+#[tokio::test]
+async fn disabled_vmcp_is_forbidden_on_slug_and_omitted_from_union() {
+    let fx = fixture().await;
+    let client = reqwest::Client::new();
+    let vrepo = VirtualRepo::new(fx.state.store.pool().clone());
+    let vmcp = vrepo
+        .get_vmcp_by_slug("writing")
+        .await
+        .unwrap()
+        .expect("fixture VMCP exists");
+
+    // Baseline: enabled VMCP serves its slug and appears in the union.
+    assert_eq!(
+        list_tools(&client, &fx.base, "writing", &fx.token_all).await,
+        vec!["__writing__echo".to_string()]
+    );
+    assert!(
+        union_tools(&fx, &client)
+            .await
+            .contains(&"__writing__echo".to_string())
+    );
+
+    vrepo.set_vmcp_enabled(&vmcp.id, false).await.unwrap();
+
+    let disabled = post_rpc(
+        &client,
+        &format!("{}/mcp/writing", fx.base),
+        Some(&fx.token_all),
+        &init_body(),
+        None,
+    )
+    .await;
+    let unknown = post_rpc(
+        &client,
+        &format!("{}/mcp/no-such-slug", fx.base),
+        Some(&fx.token_all),
+        &init_body(),
+        None,
+    )
+    .await;
+    assert_eq!(disabled.0, 403, "disabled slug: {}", disabled.3);
+    assert_eq!(
+        disabled.3, unknown.3,
+        "disabled and unknown slug must be byte-identical"
+    );
+    let names = union_tools(&fx, &client).await;
+    assert_eq!(
+        names,
+        vec![
+            "__http-echo__echo".to_string(),
+            "__sse-echo__echo".to_string(),
+            "__stdio-echo__echo".to_string(),
+        ],
+        "union keeps the other granted targets and omits the disabled VMCP"
+    );
+    // The slug stays owned by the disabled VMCP while it is disabled.
+    let registry = fmcp_store::SlugRegistryRepo::new(fx.state.store.pool().clone());
+    assert!(registry.is_claimed("writing").await.unwrap());
+    let owner = registry
+        .resolve_slug("writing")
+        .await
+        .unwrap()
+        .expect("slug still resolves while disabled");
+    assert_eq!(owner.kind, fmcp_store::TargetKind::Vmcp);
+    assert_eq!(owner.id, vmcp.id);
+
+    vrepo.set_vmcp_enabled(&vmcp.id, true).await.unwrap();
+    assert_eq!(
+        list_tools(&client, &fx.base, "writing", &fx.token_all).await,
+        vec!["__writing__echo".to_string()],
+        "re-enable restores the slug without re-granting"
+    );
+    assert!(
+        union_tools(&fx, &client)
+            .await
+            .contains(&"__writing__echo".to_string()),
+        "re-enable restores union membership"
+    );
+}
+
 #[tokio::test]
 async fn unknown_and_ungranted_slug_are_the_same_forbidden() {
     let fx = fixture().await;
@@ -415,11 +534,15 @@ async fn deleting_the_target_stops_serving_its_slug() {
     // The word is reusable: a VMCP may now take it.
     let vrepo = VirtualRepo::new(fx.state.store.pool().clone());
     vrepo
-        .create_vmcp(&NewVmcp {
-            slug: "sse-echo".into(),
-            name: "Reused".into(),
-            description: None,
-        })
+        .create_vmcp(
+            &NewVmcp {
+                slug: "sse-echo".into(),
+                name: "Reused".into(),
+                description: None,
+                enabled: true,
+            },
+            None,
+        )
         .await
         .expect("released slug must be claimable");
 }

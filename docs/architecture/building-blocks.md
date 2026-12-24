@@ -57,3 +57,31 @@ No new crate boundary or dependency direction is created beyond optional `reqwes
 - The slug registry is the only authority for `/mcp/[slug]`; `mount.rs` must not query `virtual_mcps` directly for slug resolution anymore.
 - `fmcp-store` owns all slug writes; handlers never `INSERT` into `endpoint_slugs` themselves.
 - `fmcp-mcp` stays free of `fmcp-store`; scope filtering by target kind lives in `fmcp-mcp::inbound`.
+
+## Virtual MCP page, view, enable/disable and public endpoint building blocks (2026-12-24)
+
+| Module | Role | May depend on | Must not know about |
+|---|---|---|---|
+| `ui/src/pages/VirtualMcp.tsx` (rewritten) | Straye Virtual MCP screen: 64px top bar (title + `N of N`, search, New virtual MCP), panel with 52px header + sort, 5-column table or 390px cards, desktop + mobile empty states, row actions menu, View and Create/Update dialogs, delete confirmation | `api/virtual.ts`, `lib/connect.ts`, `lib/session.ts`, new `views/virtual-mcp/*` components, shared `components/ui/*` | Gateway middleware, SQLite, slug registry internals |
+| `ui/src/pages/views/virtual-mcp/VirtualMcpList.tsx` (new) | Panel header, table head/rows (Name, Endpoint, Tools, Status, Actions), 390px endpoint card, empty state with 64px illustration and the 20/8/24/16 spacers; status dot + `Enabled`/`Disabled`, copy button, row menu trigger | `api/virtual.ts` view types, `CopyEndpointButton` pattern from `views/servers/`, `components/ui/*` | Write endpoints; it renders from props |
+| `ui/src/pages/views/virtual-mcp/ActionsMenu.tsx` (new) | 212px menu with Update, View, Disable/Enable (label flips, same height), one rule, Delete; focus/Escape/return-focus; open-anchor pressed fill | existing `components/ui/dropdown-menu` | Form or gateway logic |
+| `ui/src/pages/views/virtual-mcp/VirtualMcpFormDialog.tsx` (new, replaces `views/VmcpForm.tsx` when the page cutover lands) | 600px Create/Update dialog: Name, Slug with `<origin>/mcp/<slug>` preview, Description with counter, attached server rows + Add another server picker, per-server tool group (head, filter, select-all, collapsed 3 rows / 8-row cap, `Show <n> more`), summary `<exposed> of <total> selected`, footer Enable switch + Cancel + primary | `api/virtual.ts`, `api/servers.ts` (`useServers`, `useServerTools`), new `ToolGroup` | Endpoint path shape; gateway internals |
+| `ui/src/pages/views/virtual-mcp/ToolGroup.tsx` (new) | One attached server's group: 18px mark, name, `<n> tools`, 26px filter with select-all + count, 28px tool rows, empty-filter line, fetch-error line, collapsed/expanded list | `api/servers.ts` tool snapshot shape, `components/ui/checkbox` | Storing rules or mapping groups to wire input |
+| `ui/src/pages/views/virtual-mcp/VirtualMcpViewDialog.tsx` (new) | 720×558 read-only dialog: header subtitle, endpoint strip with status, one card per attached server with Included chips and 196px Excluded list, `+n more` / `Show n more`, footer Close + Update | `api/virtual.ts` view type, `components/ui/dialog` | Write endpoints; it never mutates |
+| `fmcp-server` `handlers/virtual_mcp.rs` | Adds `enabled`, `base_url`, `server_count`, `tools_exposed`, `tools_total` to `VmcpView`; `GET /api/virtual-mcp/{id}/view`; `POST`/`PUT` accept optional `enabled` and `tools` (atomic row + slug + rules); partial `PUT` flips `enabled`; validation and error codes; `preview-tools` stays for grants UI | `fmcp-store::VirtualRepo`, `SlugRegistryRepo`, `fmcp-core::grants::visible_tools`, `AppState` (tool snapshots, config) | UI layout; upstream credentials |
+| `fmcp-store` `virtual.rs` | `Vmcp.enabled: bool` from migration `0014`; `set_vmcp_enabled(id, bool)`; transactional create/update taking optional rules; `list_vmcps` / `get_vmcp` include `enabled`; rule read order = insertion (rowid); migration adds `enabled INTEGER NOT NULL DEFAULT 1` | SQLite only | HTTP, UI, gateway |
+| `fmcp-store` `slug_registry.rs` | Unchanged authority for `/mcp/{slug}`; resolve returns target kind + id only (enabled is read from the target row in the handler) | SQLite only | Gateway policy |
+| `fmcp-server` `handlers/mount.rs` | `union_rules` skips grants to virtual MCPs with `enabled = false`; `slug_middleware` VMCP branch returns the same generic 403 when the resolved VMCP is disabled (before grant/scope building) | `VirtualRepo`, `SlugRegistryRepo`, `fmcp-core` | UI; upstream transport selection |
+| `fmcp-core` `grants.rs` (`visible_tools`) | Keeps `__<vmcp-slug>__<tool>` naming; VMCP-wins dedupe already keeps the first attached server's tool when two servers share a raw name; the exposed count is distinct names. No per-server namespace | existing matcher | DB, HTTP |
+
+### Direction rules
+
+- UI renders the virtual MCP endpoint from `VirtualMcpView.base_url` when present, otherwise `resolveBaseUrl(me.public_base_url, origin)` + `/mcp/<slug>`; it never prints `/virtual/<slug>`.
+- A disabled row is still listed, copied, viewed, updated and deletable; only the public gateway and the Tools cell change (Tools empty, status dot + `Disabled`).
+- Enable/disable is one partial `PUT /api/virtual-mcp/{id}` carrying only `enabled`; the page patches the cached list row from the response instead of refetching everything, and never reloads.
+- The View dialog reads `GET /api/virtual-mcp/{id}/view`; it never derives included/excluded counts by re-implementing the matcher in the browser, and it never writes.
+- A Create/Update dialog submits VMCP fields, `enabled` and the full rule list in one `POST`/`PUT`; a failed save leaves neither a VMCP row nor rule rows behind (one SQLite transaction).
+- "Nothing checked in a group" is sent as `{server_id, tool_pattern: "*", mode: "include"}`; the UI never sends an empty rule list for an attached server that should expose all its tools.
+- `fmcp-store` owns the `virtual_mcps.enabled` write and the transactional rules replace; handlers never issue raw SQL or a second rule-write path.
+- `mount.rs` filtering by `enabled` sits in the handler layer next to grants; `fmcp-core` stays storage-free, and `fmcp-mcp` stays free of `fmcp-store`.
+- No per-server namespace column, field or gateway prefix is introduced in this pass (ADR-007).

@@ -426,9 +426,11 @@ async fn all_admin_routes_require_auth() {
         ("PUT", "/api/virtual-keys/some-id/grants"),
         ("GET", "/api/virtual-mcp"),
         ("POST", "/api/virtual-mcp"),
+        ("GET", "/api/virtual-mcp/some-id"),
         ("PUT", "/api/virtual-mcp/some-id"),
         ("DELETE", "/api/virtual-mcp/some-id"),
         ("PUT", "/api/virtual-mcp/some-id/tools"),
+        ("GET", "/api/virtual-mcp/some-id/view"),
         ("GET", "/api/virtual-mcp/some-id/preview-tools"),
     ];
     for (method, uri) in matrix {

@@ -8,13 +8,21 @@ an account.
 
 - Add a server by hand (STDIO, Streamable HTTP, SSE) or from the catalog.
 - Status per server: disabled / connecting / connected (n tools) /
-  reconnecting / needs_reauth / failed.
-- Tools dialog (live snapshot from the upstream).
+  reconnecting / needs_reauth / failed (`ServerStatus` in
+  `crates/fmcp-mcp/src/types.rs`).
+- Tools dialog (the cached snapshot from `GET /api/mcp-servers/{id}/tools`;
+  the view carries a `stale` flag and the dialog labels a cached snapshot
+  "stale (served from cache)").
 - Test connection, enable/disable toggle, edit, delete.
 - **Disconnect account**: drops the stored credential (OAuth token or
   API key value) locally, keeps headers and OAuth client, reconnects so
   the server parks in `needs_reauth`.
-- Authorize (OAuth2 code) — opens the provider URL.
+- Authorize (OAuth2 code) — calls `POST …/oauth/authorize` and opens the
+  in-page AuthorizeDialog, which offers an "Open sign-in page" link
+  (`target=_blank`) plus a paste-URL fallback; nothing navigates this tab
+  automatically. The provider round trip itself is driven by the
+  redirect-policy smoke against the mock provider, see
+  `oauth-authorization.md`.
 
 ## How to get to it (user POV)
 

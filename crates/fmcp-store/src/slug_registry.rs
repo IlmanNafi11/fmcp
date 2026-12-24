@@ -241,11 +241,15 @@ mod endpoint_slugs {
         let virt = VirtualRepo::new(fx.store.pool().clone());
 
         let err = virt
-            .create_vmcp(&NewVmcp {
-                slug: "canva".into(),
-                name: "Canva".into(),
-                description: None,
-            })
+            .create_vmcp(
+                &NewVmcp {
+                    slug: "canva".into(),
+                    name: "Canva".into(),
+                    description: None,
+                    enabled: true,
+                },
+                None,
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, FmcpError::Conflict(_)), "got {err:?}");
@@ -267,11 +271,15 @@ mod endpoint_slugs {
         assert!(matches!(err, FmcpError::Storage(_)), "got {err:?}");
         let virt = VirtualRepo::new(fx.store.pool().clone());
         let err = virt
-            .create_vmcp(&NewVmcp {
-                slug: "messages".into(),
-                name: "Messages".into(),
-                description: None,
-            })
+            .create_vmcp(
+                &NewVmcp {
+                    slug: "messages".into(),
+                    name: "Messages".into(),
+                    description: None,
+                    enabled: true,
+                },
+                None,
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, FmcpError::Storage(_)), "got {err:?}");
@@ -338,15 +346,19 @@ mod endpoint_slugs {
         let fx = open().await;
         let virt = VirtualRepo::new(fx.store.pool().clone());
         let mut vmcp = virt
-            .create_vmcp(&NewVmcp {
-                slug: "design".into(),
-                name: "Design".into(),
-                description: None,
-            })
+            .create_vmcp(
+                &NewVmcp {
+                    slug: "design".into(),
+                    name: "Design".into(),
+                    description: None,
+                    enabled: true,
+                },
+                None,
+            )
             .await
             .unwrap();
         vmcp.slug = "design-two".into();
-        virt.update_vmcp(&vmcp).await.unwrap();
+        virt.update_vmcp(&vmcp, None).await.unwrap();
         assert_eq!(fx.registry.resolve_slug("design").await.unwrap(), None);
         assert_eq!(
             fx.registry.resolve_slug("design-two").await.unwrap(),

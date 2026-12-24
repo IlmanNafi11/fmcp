@@ -187,7 +187,7 @@ const APP_BASENAME: &str = "/workspace";
 
 /// Gateway endpoint shown as the row's Base URL, or `None` when the
 /// deployment has no `public_base_url` (the UI then uses the page origin).
-fn gateway_base_url(state: &AppState, slug: &str) -> Option<String> {
+pub(crate) fn gateway_base_url(state: &AppState, slug: &str) -> Option<String> {
     let base = state
         .cfg
         .public_base_url

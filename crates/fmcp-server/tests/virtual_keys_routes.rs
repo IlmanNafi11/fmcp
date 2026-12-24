@@ -456,11 +456,15 @@ async fn get_grants_returns_stored_scoped_grants() {
         .await
         .unwrap();
     let vmcp = vrepo
-        .create_vmcp(&fmcp_store::r#virtual::NewVmcp {
-            slug: "d1scope".into(),
-            name: "D1 scope".into(),
-            description: None,
-        })
+        .create_vmcp(
+            &fmcp_store::r#virtual::NewVmcp {
+                slug: "d1scope".into(),
+                name: "D1 scope".into(),
+                description: None,
+                enabled: true,
+            },
+            None,
+        )
         .await
         .unwrap();
     vrepo
@@ -565,11 +569,15 @@ async fn scoped_grants_validate_against_targets() {
         .await
         .unwrap();
     let vmcp = vrepo
-        .create_vmcp(&fmcp_store::r#virtual::NewVmcp {
-            slug: "d2scope".into(),
-            name: "D2 scope".into(),
-            description: None,
-        })
+        .create_vmcp(
+            &fmcp_store::r#virtual::NewVmcp {
+                slug: "d2scope".into(),
+                name: "D2 scope".into(),
+                description: None,
+                enabled: true,
+            },
+            None,
+        )
         .await
         .unwrap();
     vrepo

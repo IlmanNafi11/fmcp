@@ -1,0 +1,413 @@
+// Create/Update virtual MCP dialog (`docs/design/specs/virtual-mcp.md` →
+// Create dialog): 600px surface, server attachment, per-server tool groups
+// with independent filters and select-all, "nothing checked means all"
+// submission, duplicate-slug field error, and Update prefill.
+// bun + happy-dom; modules under test import after installDom() (the repo
+// harness exception: Radix and React read DOM globals at module load).
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router";
+
+import {
+  act,
+  installDom,
+  mount,
+  render,
+  uninstallDom,
+  unmount,
+  type Mounted,
+} from "../components/dom-harness";
+
+let mounted: Mounted;
+
+beforeEach(() => {
+  installDom();
+  mounted = mount();
+});
+
+const realFetch = globalThis.fetch;
+
+afterEach(() => {
+  Object.defineProperty(globalThis, "fetch", {
+    value: realFetch,
+    configurable: true,
+    writable: true,
+  });
+  unmount(mounted);
+  uninstallDom();
+});
+
+function byTestId(id: string): HTMLElement | null {
+  return document.querySelector(`[data-testid="${id}"]`) as HTMLElement | null;
+}
+
+async function settle(ms = 40): Promise<void> {
+  await act(async () => {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    setTimeout(resolve, ms);
+    await promise;
+  });
+}
+
+async function waitFor(check: () => boolean, timeoutMs = 3000): Promise<boolean> {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    if (check()) return true;
+    await settle(25);
+  }
+  return check();
+}
+
+async function click(id: string): Promise<void> {
+  const el = byTestId(id);
+  expect(el).not.toBeNull();
+  await act(async () => {
+    el!.click();
+  });
+  await settle(60);
+}
+
+async function typeInto(id: string, text: string): Promise<void> {
+  const input = byTestId(id) as HTMLInputElement | HTMLTextAreaElement;
+  input.focus();
+  const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value")?.set;
+  if (setter) setter.call(input, "");
+  else input.value = "";
+  input.dispatchEvent(new window.InputEvent("input", { bubbles: true }));
+  await act(async () => {});
+  for (const ch of text) {
+    input.dispatchEvent(new window.KeyboardEvent("keydown", { key: ch, bubbles: true }));
+    if (setter) setter.call(input, input.value + ch);
+    else input.value += ch;
+    input.dispatchEvent(new window.InputEvent("input", { bubbles: true, data: ch }));
+    input.dispatchEvent(new window.KeyboardEvent("keyup", { key: ch, bubbles: true }));
+    await act(async () => {});
+  }
+}
+
+function serverView(id: string, slug: string, name: string): Record<string, unknown> {
+  return {
+    id,
+    slug,
+    name,
+    transport: "streamable_http",
+    url: "https://upstream.example/mcp",
+    command: null,
+    args: [],
+    env_keys: [],
+    auth_mode: "none",
+    auth: {
+      auth_mode: "none",
+      has_api_key: false,
+      api_key_location: null,
+      api_key_header: null,
+      has_oauth_client_secret: false,
+      oauth_client_id: null,
+      header_names: [],
+    },
+    enabled: true,
+    created_at: "2026-12-20T00:00:00Z",
+    updated_at: "2026-12-20T00:00:00Z",
+    verified_at: null,
+    status: { status: "connected", tools: 3, since: "2026-12-20T00:00:00Z" },
+    base_url: `https://pub.example.com/mcp/${slug}`,
+    icon_url: null,
+  };
+}
+
+function vmcpView(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id: "vm-1",
+    slug: "design",
+    name: "Design and docs",
+    description: "Docs and design tools",
+    created_at: "2026-12-23T09:10:00Z",
+    updated_at: "2026-12-23T09:10:00Z",
+    enabled: true,
+    base_url: "https://pub.example.com/mcp/design",
+    server_count: 2,
+    tools_exposed: 3,
+    tools_total: 5,
+    tools: [
+      { server_id: "srv-canva", tool_pattern: "alpha", mode: "include" },
+      { server_id: "srv-canva", tool_pattern: "beta", mode: "include" },
+      { server_id: "srv-notion", tool_pattern: "*", mode: "include" },
+    ],
+    ...overrides,
+  };
+}
+
+const TOOLS: Record<string, string[]> = {
+  "srv-canva": ["alpha", "beta", "gamma"],
+  "srv-notion": ["notion_a", "notion_b"],
+};
+
+interface Calls {
+  creates: unknown[];
+  updates: { url: string; body: unknown }[];
+}
+
+function stubFetch(options: {
+  vmcps?: Record<string, unknown>[];
+  createStatus?: number;
+  createBody?: unknown;
+}): Calls {
+  const calls: Calls = { creates: [], updates: [] };
+  const fetchStub = async (input: unknown, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : "";
+    const method = init?.method ?? "GET";
+    if (url.startsWith("/api/me")) {
+      return {
+        status: 200,
+        ok: true,
+        text: async () => JSON.stringify({ email: "a@b.c", public_base_url: "https://pub.example.com" }),
+      };
+    }
+    if (url.startsWith("/api/mcp-servers") && url.endsWith("/tools")) {
+      const serverId = url.match(/\/api\/mcp-servers\/([^/]+)\/tools/)?.[1] ?? "";
+      return {
+        status: 200,
+        ok: true,
+        text: async () =>
+          JSON.stringify({
+            server_id: serverId,
+            tools: (TOOLS[serverId] ?? []).map((name) => ({ name })),
+            fetched_at: "2026-01-01T00:00:00Z",
+            stale: false,
+          }),
+      };
+    }
+    if (url.startsWith("/api/mcp-servers")) {
+      return {
+        status: 200,
+        ok: true,
+        text: async () =>
+          JSON.stringify([
+            serverView("srv-canva", "canva", "Canva"),
+            serverView("srv-notion", "notion", "Notion"),
+          ]),
+      };
+    }
+    if (url === "/api/virtual-mcp" && method === "POST") {
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      calls.creates.push(body);
+      const status = options.createStatus ?? 201;
+      return {
+        status,
+        ok: status < 400,
+        text: async () => JSON.stringify(options.createBody ?? vmcpView({ id: "vm-new" })),
+      };
+    }
+    if (url.startsWith("/api/virtual-mcp/") && method === "PUT") {
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      calls.updates.push({ url, body });
+      return { status: 200, ok: true, text: async () => JSON.stringify(vmcpView()) };
+    }
+    if (url === "/api/virtual-mcp" && method === "GET") {
+      return { status: 200, ok: true, text: async () => JSON.stringify(options.vmcps ?? []) };
+    }
+    return {
+      status: 404,
+      ok: false,
+      text: async () => JSON.stringify({ error: { code: "not_found", message: "no stub" } }),
+    };
+  };
+  Object.defineProperty(globalThis, "fetch", {
+    value: fetchStub,
+    configurable: true,
+    writable: true,
+  });
+  return calls;
+}
+
+async function mountPage(options: Parameters<typeof stubFetch>[0]): Promise<Calls> {
+  const calls = stubFetch(options);
+  const { VirtualMcp } = await import("./VirtualMcp.tsx");
+  await render(
+    mounted,
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <MemoryRouter initialEntries={["/virtual-mcp"]}>
+        <VirtualMcp />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  await settle(60);
+  return calls;
+}
+
+async function pickServer(serverId: string): Promise<void> {
+  const select = byTestId("vmcp-form-add-server") as HTMLSelectElement;
+  expect(select).not.toBeNull();
+  await act(async () => {
+    select.value = serverId;
+    select.dispatchEvent(new window.Event("change", { bubbles: true }));
+  });
+  await settle(80);
+}
+
+describe("Virtual MCP Create/Update dialog", () => {
+  test("Create dialog renders the spec order and derives the slug from Name", async () => {
+    await mountPage({ vmcps: [] });
+    expect(await waitFor(() => byTestId("vmcps-empty") !== null)).toBe(true);
+    await click("vmcps-empty-add");
+    expect(await waitFor(() => byTestId("vmcp-form-modal-panel") !== null)).toBe(true);
+    expect(byTestId("vmcp-form-modal-panel")?.className).toContain("max-w-[600px]");
+
+    await typeInto("vmcp-form-name", "Design and docs");
+    await settle(40);
+    expect((byTestId("vmcp-form-slug") as HTMLInputElement).value).toBe("design-and-docs");
+    expect(byTestId("vmcp-form-endpoint")?.textContent).toBe(
+      "https://pub.example.com/mcp/design-and-docs",
+    );
+    await typeInto("vmcp-form-description", "Docs and design tools");
+    await settle(40);
+    expect(byTestId("vmcp-form-description-counter")?.textContent).toBe("21 / 200");
+
+    // No servers attached: Create is disabled with the hint.
+    expect((byTestId("vmcp-form-submit") as HTMLButtonElement).disabled).toBe(true);
+    expect(byTestId("vmcp-form-no-servers")?.textContent).toContain("Attach at least one server");
+    expect(byTestId("vmcp-form-submit")?.textContent).toContain("Create endpoint");
+  });
+
+  test("attaching two servers shows two independent groups; select-all acts on hidden rows", async () => {
+    await mountPage({ vmcps: [] });
+    await click("vmcps-empty-add");
+    expect(await waitFor(() => byTestId("vmcp-form-name") !== null)).toBe(true);
+
+    await pickServer("srv-canva");
+    await pickServer("srv-notion");
+    expect(await waitFor(() => byTestId("vmcp-tool-group-srv-notion") !== null)).toBe(true);
+    // Summary with nothing checked = all tools.
+    expect(byTestId("vmcp-form-summary")?.textContent).toBe("5 of 5 selected");
+
+    // Filter Canva to rows that do not include beta, then select-all: the
+    // whole group is selected, including the filtered-out beta.
+    await typeInto("vmcp-group-filter-srv-canva", "alpha");
+    await settle(60);
+    const rows = Array.from(
+      document.querySelectorAll('[data-testid="vmcp-tool-group-srv-canva"] li label'),
+    );
+    expect(rows.length).toBe(1);
+    await click("vmcp-group-select-all-srv-canva");
+    expect(byTestId("vmcp-group-selected-srv-canva")?.textContent).toContain("3 selected");
+    // Notion group is independent and still counts its full list.
+    expect(byTestId("vmcp-group-selected-srv-notion")?.textContent).toContain("2 selected");
+    expect(byTestId("vmcp-form-summary")?.textContent).toBe("5 of 5 selected");
+  });
+
+  test("nothing checked in a group submits one `*` include rule for it", async () => {
+    const calls = await mountPage({ vmcps: [] });
+    await click("vmcps-empty-add");
+    expect(await waitFor(() => byTestId("vmcp-form-name") !== null)).toBe(true);
+    await typeInto("vmcp-form-name", "Design and docs");
+    await typeInto("vmcp-form-description", "Docs and design tools");
+    await pickServer("srv-canva");
+    await pickServer("srv-notion");
+    expect(await waitFor(() => byTestId("vmcp-tool-group-srv-notion") !== null)).toBe(true);
+    expect(byTestId("vmcp-form-summary")?.textContent).toBe("5 of 5 selected");
+    expect(byTestId("vmcp-form-summary")?.getAttribute("aria-live")).toBe("polite");
+
+    await click("vmcp-form-submit");
+    expect(await waitFor(() => calls.creates.length === 1)).toBe(true);
+    expect(calls.creates[0]).toEqual({
+      slug: "design-and-docs",
+      name: "Design and docs",
+      description: "Docs and design tools",
+      enabled: true,
+      tools: [
+        { server_id: "srv-canva", tool_pattern: "*", mode: "include" },
+        { server_id: "srv-notion", tool_pattern: "*", mode: "include" },
+      ],
+    });
+    expect(await waitFor(() => byTestId("vmcp-form-modal-panel") === null)).toBe(true);
+  });
+
+  test("a duplicate slug shows the contract sentence under Slug and keeps the dialog open", async () => {
+    const calls = await mountPage({
+      vmcps: [],
+      createStatus: 409,
+      createBody: {
+        error: {
+          code: "slug_taken",
+          message: "`canva` is already used by another server.",
+        },
+      },
+    });
+    await click("vmcps-empty-add");
+    expect(await waitFor(() => byTestId("vmcp-form-name") !== null)).toBe(true);
+    await typeInto("vmcp-form-name", "Canva");
+    await pickServer("srv-canva");
+    expect(await waitFor(() => byTestId("vmcp-tool-group-srv-canva") !== null)).toBe(true);
+    await click("vmcp-form-submit");
+    expect(await waitFor(() => calls.creates.length === 1)).toBe(true);
+    expect(await waitFor(() => (document.body.textContent ?? "").includes("`canva` is already used by another server."))).toBe(true);
+    expect(byTestId("vmcp-form-modal-panel")).not.toBeNull();
+    expect(byTestId("vmcp-form-error")).toBeNull();
+    expect(byTestId("vmcp-form-slug")?.getAttribute("aria-invalid")).toBe("true");
+  });
+
+  test("Update prefills every value from the VMCP and its rules", async () => {
+    const calls = await mountPage({ vmcps: [vmcpView()] });
+    expect(await waitFor(() => byTestId("vmcp-actions-vm-1") !== null)).toBe(true);
+    const trigger = byTestId("vmcp-actions-vm-1")!;
+    // Radix menus open on pointerdown, not click.
+    await act(async () => {
+      trigger.click();
+      trigger.dispatchEvent(
+        new window.PointerEvent("pointerdown", {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 1,
+          pointerType: "mouse",
+          button: 0,
+        }),
+      );
+    });
+    await settle(80);
+    const edit = byTestId("vmcp-edit")!;
+    await act(async () => {
+      edit.dispatchEvent(
+        new window.PointerEvent("pointerdown", {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 1,
+          pointerType: "mouse",
+          button: 0,
+        }),
+      );
+      edit.click();
+    });
+    await settle(80);
+
+    expect(await waitFor(() => byTestId("vmcp-form-modal-panel") !== null)).toBe(true);
+    expect((byTestId("vmcp-form-name") as HTMLInputElement).value).toBe("Design and docs");
+    expect((byTestId("vmcp-form-slug") as HTMLInputElement).value).toBe("design");
+    expect((byTestId("vmcp-form-description") as HTMLTextAreaElement).value).toBe(
+      "Docs and design tools",
+    );
+    expect(byTestId("vmcp-form-enabled")?.getAttribute("aria-checked")).toBe("true");
+    expect(byTestId("vmcp-form-submit")?.textContent).toContain("Save changes");
+    expect(byTestId("vmcp-attached-srv-canva")).not.toBeNull();
+    expect(byTestId("vmcp-attached-srv-notion")).not.toBeNull();
+    expect(await waitFor(() => byTestId("vmcp-tool-group-srv-notion") !== null)).toBe(true);
+    // Canva prefill kept the two exact includes (alpha, beta), Notion the `*`.
+    await settle(60);
+    expect(byTestId("vmcp-group-selected-srv-canva")?.textContent).toContain("2 selected");
+    expect(byTestId("vmcp-group-selected-srv-notion")?.textContent).toContain("2 selected");
+    expect(byTestId("vmcp-form-summary")?.textContent).toBe("4 of 5 selected");
+
+    await click("vmcp-form-submit");
+    expect(await waitFor(() => calls.updates.length === 1)).toBe(true);
+    expect(calls.updates[0].body).toEqual({
+      slug: "design",
+      name: "Design and docs",
+      description: "Docs and design tools",
+      enabled: true,
+      tools: [
+        { server_id: "srv-canva", tool_pattern: "alpha", mode: "include" },
+        { server_id: "srv-canva", tool_pattern: "beta", mode: "include" },
+        { server_id: "srv-notion", tool_pattern: "*", mode: "include" },
+      ],
+    });
+  });
+});

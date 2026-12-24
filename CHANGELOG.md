@@ -9,6 +9,35 @@ Release channels and promotion (`dev` → `staging` → `main`) are described in
 tag (`vX.Y.Z`); unreleased work accumulates under **Unreleased**.
 
 ## [Unreleased]
+- **Virtual MCP page rebuilt to the Straye design**: 64px top bar with
+  title, `N of N` count, 240×36 search and New virtual MCP; a 52px panel
+  header; a five-column table (Name, Endpoint, Tools, Status, Actions)
+  with 64px rows and 390px cards. Each row's Endpoint is the gateway path
+  `<base>/mcp/<slug>`. Tools reads `<exposed> of <total>` from the rules
+  (`0 of 0` and an empty cell when disabled). The row menu offers Update,
+  View, Disable/Enable and Delete: Disable/Enable sends a partial
+  `PUT /api/virtual-mcp/{id}` with only `{"enabled": bool}` and patches
+  the cached row from the response without a refetch or reload.
+  Delete confirms with the endpoint URL named. `GET /api/virtual-mcp` now
+  carries `enabled`, `base_url`, `server_count`, `tools_exposed` and
+  `tools_total`; `POST`/`PUT` accept `enabled` and `tools` atomically in
+  one SQLite transaction.
+- **Virtual MCP Create/Update dialog**: 600px with Name, derived Slug
+  (`/mcp/` prefix and resolved endpoint line), Description counter, attached
+  server rows and one tool group per server with its own filter, tri-state
+  select-all over the whole group, collapsed rows and `<n> selected`
+  count. Nothing checked in a group submits one `*` include rule. `409
+  slug_taken` shows under Slug and keeps the dialog open; the scrim does
+  not dismiss the form.
+- **Virtual MCP View dialog**: read-only 720×558 dialog fed by
+  `GET /api/virtual-mcp/{id}/view`, with the endpoint strip and status dot,
+  one card per attached server in attach order (Included chips, 196px
+  Excluded list), an unavailable-server card with Retry, and Update to
+  open the prefilled form.
+- **Disabled virtual MCPs stop serving**: a disabled endpoint is omitted
+  from the `/mcp` union and its `/mcp/<slug>` answers the same generic
+  `403 forbidden` as an unknown slug, while its slug, rules and grants stay
+  stored for re-enable.
 - **Servers page rebuilt to the Straye design**: 64px top bar with title,
   `N of N` count, 240×36 search, Catalogs and Add server; a 52px panel
   header; a five-column table (Name, Base URL, Transport, Status,

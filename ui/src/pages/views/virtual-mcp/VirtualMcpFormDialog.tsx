@@ -1,0 +1,568 @@
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { X } from "lucide-react";
+import type { VmcpServerOption, VmcpToolInput, VmcpView } from "../../../api/virtual";
+import { isExactToolName } from "../../../api/virtual";
+import { useServerTools } from "../../../api/servers";
+import { Alert } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { ServerIcon } from "../servers/ServerIcon";
+import { ToolGroup } from "./ToolGroup";
+import { cn } from "@/lib/utils";
+
+/**
+ * Create/Update dialog (`docs/design/specs/virtual-mcp.md` → Create
+ * dialog): 600px surface, Name + Slug on row 1 (slug derived from name
+ * until edited, locked `/mcp/` prefix, resolved endpoint in a 10px mono
+ * line), Description with a `<n> / 200` counter, attached server rows
+ * (`role="list"`, remove disabled at one) + "Add another server", one
+ * `ToolGroup` per attached server, the live `<exposed> of <total>
+ * selected` summary, and a pinned footer with the Enable switch, Cancel
+ * and the primary action.
+ *
+ * Selection model: an empty selection means every tool of that server, so
+ * it submits `{ server_id, tool_pattern: "*", mode: "include" }` (spec →
+ * "nothing checked in a group means every tool of that server is
+ * exposed"; building-blocks direction rule). One submit sends the VMCP
+ * fields, `enabled` and the full rule list in one POST/PUT.
+ */
+
+export interface AttachedServerState {
+  serverId: string;
+  /** Checked tool names; empty = every tool of this server. */
+  selected: string[];
+}
+
+export interface VmcpFormValues {
+  slug: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  attached: AttachedServerState[];
+}
+
+/** Initial dialog state for a new VMCP: no servers attached yet. */
+export function blankVmcpDialog(): VmcpFormValues {
+  return { slug: "", name: "", description: "", enabled: true, attached: [] };
+}
+
+/**
+ * Initial dialog state from a stored VMCP: exact includes prefill as
+ * checked tools, an `include *` rule prefill as "every tool" (empty
+ * selection), and one attached row per distinct server in rule order.
+ */
+export function dialogFromVmcp(vmcp: VmcpView): VmcpFormValues {
+  const byServer = new Map<string, AttachedServerState>();
+  for (const rule of vmcp.tools) {
+    const serverId = rule.server_id.trim();
+    if (serverId.length === 0) continue;
+    let entry = byServer.get(serverId);
+    if (entry === undefined) {
+      entry = { serverId, selected: [] };
+      byServer.set(serverId, entry);
+    }
+    if (
+      rule.mode === "include" &&
+      rule.tool_pattern.trim() !== "*" &&
+      isExactToolName(rule.tool_pattern)
+    ) {
+      const pattern = rule.tool_pattern.trim();
+      if (!entry.selected.includes(pattern)) entry.selected.push(pattern);
+    }
+  }
+  // A server whose only rule was `include *` has an empty selection,
+  // which already means "every tool".
+  return {
+    slug: vmcp.slug,
+    name: vmcp.name,
+    description: vmcp.description ?? "",
+    enabled: vmcp.enabled,
+    attached: [...byServer.values()],
+  };
+}
+
+/**
+ * Dialog state → PUT/POST body: one include rule per server, with a
+ * single `*` when the group has nothing checked or every tool checked.
+ * `knownTools` is the fetched snapshot per server so "all checked" can be
+ * recognised; an unknown snapshot with a non-empty selection still sends
+ * the exact names.
+ */
+export function dialogToVmcpPayload(
+  values: VmcpFormValues,
+  knownTools: Record<string, string[]>,
+): {
+  slug: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  tools: VmcpToolInput[];
+} {
+  const tools: VmcpToolInput[] = [];
+  for (const attached of values.attached) {
+    const names = knownTools[attached.serverId] ?? [];
+    const allSelected =
+      attached.selected.length === 0 ||
+      (names.length > 0 && names.every((name) => attached.selected.includes(name)));
+    if (allSelected) {
+      tools.push({ server_id: attached.serverId, tool_pattern: "*", mode: "include" });
+    } else {
+      for (const name of attached.selected) {
+        tools.push({ server_id: attached.serverId, tool_pattern: name, mode: "include" });
+      }
+    }
+  }
+  return {
+    slug: values.slug.trim(),
+    name: values.name.trim(),
+    description: values.description.trim(),
+    enabled: values.enabled,
+    tools,
+  };
+}
+
+/** Name → slug, the same derivation the Servers form uses. */
+export function vmcpSlugify(name: string): string {
+  return name
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40);
+}
+
+const FIELD_ERROR_CLASS = "mt-1 text-[11px]/[16px] text-destructive";
+
+function Field({
+  label,
+  hint,
+  counter,
+  error,
+  children,
+}: {
+  label: string;
+  hint?: ReactNode;
+  counter?: ReactNode;
+  error?: string;
+  children: ReactNode;
+}) {
+  return (
+    <div>
+      <div className="flex items-baseline justify-between gap-2">
+        <span className="text-[13px]/[18px] font-medium text-label">{label}</span>
+        {counter}
+      </div>
+      <div className="mt-1">{children}</div>
+      {error !== undefined ? (
+        <p className={FIELD_ERROR_CLASS} role="alert">
+          {error}
+        </p>
+      ) : hint !== undefined ? (
+        <p className="mt-1 text-[11px]/[16px] text-faint">{hint}</p>
+      ) : null}
+    </div>
+  );
+}
+
+/** One attached server row: 24px mark, name, `<n> tools`, remove. */
+function AttachedServerRow({
+  server,
+  disabled,
+  canRemove,
+  onRemove,
+}: {
+  server: VmcpServerOption;
+  disabled: boolean;
+  canRemove: boolean;
+  onRemove: () => void;
+}) {
+  const toolsQuery = useServerTools(server.id);
+  const count = toolsQuery.data?.tools.length;
+  return (
+    <li
+      className="flex h-10 items-center gap-2.5 rounded-lg border border-line bg-glass px-2.5"
+      data-testid={`vmcp-attached-${server.id}`}
+    >
+      <ServerIcon name={server.name} slug={server.slug} size={24} />
+      <span className="min-w-0 flex-1 truncate text-[13px] text-ink">{server.name}</span>
+      <span className="shrink-0 font-mono text-[11px] text-faint">
+        {count === undefined ? "… tools" : `${count} tools`}
+      </span>
+      <button
+        type="button"
+        aria-label={`Remove ${server.name}`}
+        data-testid={`vmcp-attached-remove-${server.id}`}
+        disabled={disabled || !canRemove}
+        onClick={onRemove}
+        className="inline-flex size-7 items-center justify-center rounded-md text-muted hover:bg-glass-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
+      >
+        <X className="size-3.5" aria-hidden="true" />
+      </button>
+    </li>
+  );
+}
+
+/** One attached server's ToolGroup, fed by the server's tool snapshot. */
+function AttachedServerGroup({
+  server,
+  selected,
+  disabled,
+  onChange,
+  onKnownTools,
+}: {
+  server: VmcpServerOption;
+  selected: string[];
+  disabled: boolean;
+  onChange: (next: string[]) => void;
+  onKnownTools: (serverId: string, names: string[]) => void;
+}) {
+  const toolsQuery = useServerTools(server.id);
+  const tools = useMemo(() => toolsQuery.data?.tools ?? [], [toolsQuery.data]);
+  useEffect(() => {
+    onKnownTools(
+      server.id,
+      tools.map((tool) => tool.name),
+    );
+  }, [server.id, tools, onKnownTools]);
+  return (
+    <ToolGroup
+      serverId={server.id}
+      serverName={server.name}
+      serverSlug={server.slug}
+      tools={tools}
+      loading={toolsQuery.isPending}
+      error={toolsQuery.isError}
+      selected={selected}
+      disabled={disabled}
+      onChange={onChange}
+    />
+  );
+}
+
+/** Native picker option carrying its server's tool count. */
+function ServerPickerOption({ server }: { server: VmcpServerOption }) {
+  return (
+    <option value={server.id}>
+      {server.name} — {server.toolCount ?? 0} tools
+    </option>
+  );
+}
+
+export function VirtualMcpFormDialog({
+  mode,
+  initial,
+  servers,
+  endpointBase,
+  pending,
+  error,
+  slugError,
+  onSubmit,
+  onClose,
+}: {
+  mode: "create" | "edit";
+  initial: VmcpFormValues;
+  servers: VmcpServerOption[];
+  /** Deployment origin; the endpoint line renders `<endpointBase>/mcp/<slug>`. */
+  endpointBase: string;
+  pending: boolean;
+  error: string | null;
+  slugError: string | null;
+  onSubmit: (values: VmcpFormValues, knownTools: Record<string, string[]>) => void;
+  onClose: () => void;
+}) {
+  const [values, setValues] = useState<VmcpFormValues>(initial);
+  const [slugTouched, setSlugTouched] = useState(mode === "edit");
+  const [knownTools, setKnownTools] = useState<Record<string, string[]>>({});
+  const [localError, setLocalError] = useState<string | null>(null);
+
+  const serverById = useMemo(() => {
+    const map = new Map<string, VmcpServerOption>();
+    for (const server of servers) map.set(server.id, server);
+    return map;
+  }, [servers]);
+
+  const attachedIds = new Set(values.attached.map((entry) => entry.serverId));
+  // The picker lists connected servers not yet attached; a server with no
+  // live snapshot has no tool count to show and is left out.
+  const unattached = servers.filter(
+    (server) => !attachedIds.has(server.id) && server.toolCount !== undefined,
+  );
+
+  // Summary is summed across groups: an empty selection counts every tool.
+  let exposed = 0;
+  let total = 0;
+  for (const attached of values.attached) {
+    const names = knownTools[attached.serverId] ?? [];
+    total += names.length;
+    exposed += attached.selected.length === 0 ? names.length : attached.selected.length;
+  }
+
+  function setField<K extends "name" | "slug" | "description">(key: K, value: string): void {
+    setLocalError(null);
+    setValues((prev) => ({
+      ...prev,
+      [key]: value,
+      slug: key === "name" && !slugTouched ? vmcpSlugify(value) : prev.slug,
+    }));
+  }
+
+  function attachServer(serverId: string): void {
+    if (serverId.length === 0 || attachedIds.has(serverId)) return;
+    setValues((prev) => ({
+      ...prev,
+      attached: [...prev.attached, { serverId, selected: [] }],
+    }));
+  }
+
+  function removeServer(serverId: string): void {
+    setValues((prev) => ({
+      ...prev,
+      attached: prev.attached.filter((entry) => entry.serverId !== serverId),
+    }));
+  }
+
+  const reportKnownTools = useCallback((serverId: string, names: string[]) => {
+    setKnownTools((prev) => {
+      const existing = prev[serverId];
+      if (
+        existing !== undefined &&
+        existing.length === names.length &&
+        existing.every((name, index) => name === names[index])
+      ) {
+        return prev;
+      }
+      return { ...prev, [serverId]: names };
+    });
+  }, []);
+
+  function setSelected(serverId: string, selected: string[]): void {
+    setValues((prev) => ({
+      ...prev,
+      attached: prev.attached.map((entry) =>
+        entry.serverId === serverId ? { ...entry, selected } : entry,
+      ),
+    }));
+  }
+
+  function submit(): void {
+    if (values.attached.length === 0) {
+      setLocalError("Attach at least one server");
+      return;
+    }
+    onSubmit(values, knownTools);
+  }
+
+  const endpointLine = `${endpointBase.replace(/\/+$/, "")}/mcp/${values.slug || "…"}`;
+  const canSubmit = values.attached.length > 0 && !pending;
+
+  return (
+    <form
+      noValidate
+      onSubmit={(e) => {
+        e.preventDefault();
+        submit();
+      }}
+      className="flex min-h-0 flex-1 flex-col"
+      data-testid="vmcp-form"
+    >
+      <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto px-6 pb-4 pt-0">
+        {error !== null && (
+          <Alert variant="destructive" role="alert" data-testid="vmcp-form-error">
+            {error}
+          </Alert>
+        )}
+
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+          <Field label="Name">
+            <input
+              data-testid="vmcp-form-name"
+              aria-label="Name"
+              placeholder="Design and docs"
+              value={values.name}
+              autoFocus
+              maxLength={64}
+              onChange={(e) => setField("name", e.target.value)}
+              className="h-10 w-full rounded-lg border border-line bg-glass px-3 text-[13px] text-ink outline-none placeholder:text-faint focus-visible:ring-2 focus-visible:ring-ring/40"
+              required
+            />
+          </Field>
+          <Field label="Slug" error={slugError ?? undefined}>
+            <div
+              className={cn(
+                "flex h-10 items-center rounded-lg border bg-glass pl-3 focus-within:ring-2 focus-within:ring-ring/40",
+                slugError !== null ? "border-destructive/60" : "border-line",
+              )}
+            >
+              <span className="font-mono text-[13px] text-faint">/mcp/</span>
+              <input
+                data-testid="vmcp-form-slug"
+                aria-label="Slug"
+                placeholder="design"
+                value={values.slug}
+                aria-invalid={slugError !== null || undefined}
+                onChange={(e) => {
+                  setSlugTouched(true);
+                  setField("slug", e.target.value);
+                }}
+                className="h-full min-w-0 flex-1 bg-transparent pr-3 font-mono text-[13px] text-ink outline-none placeholder:text-faint"
+                required
+              />
+            </div>
+          </Field>
+        </div>
+        <p
+          className="-mt-1 font-mono text-[10px]/[14px] text-faint"
+          data-testid="vmcp-form-endpoint"
+          title={endpointLine}
+        >
+          {endpointLine}
+        </p>
+
+        <Field
+          label="Description"
+          counter={
+            <span
+              className={cn(
+                "font-mono text-[11px]",
+                values.description.length > 200 ? "text-destructive" : "text-faint",
+              )}
+              data-testid="vmcp-form-description-counter"
+            >
+              {values.description.length} / 200
+            </span>
+          }
+        >
+          <textarea
+            data-testid="vmcp-form-description"
+            aria-label="Description"
+            placeholder="Optional description"
+            value={values.description}
+            rows={2}
+            onChange={(e) => setField("description", e.target.value)}
+            className="h-16 w-full resize-none rounded-lg border border-line bg-glass px-3 py-2 text-[13px] text-ink outline-none placeholder:text-faint focus-visible:ring-2 focus-visible:ring-ring/40"
+          />
+        </Field>
+
+        <div>
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="text-[13px]/[18px] font-medium text-label">Servers</span>
+            <span className="text-[11px]/[16px] text-faint">
+              {values.attached.length} attached
+            </span>
+          </div>
+          {values.attached.length === 0 ? (
+            <p
+              className={localError !== null ? FIELD_ERROR_CLASS : "mt-1 text-[11px]/[16px] text-faint"}
+              role={localError !== null ? "alert" : undefined}
+              data-testid="vmcp-form-no-servers"
+            >
+              {localError ?? "Attach at least one server"}
+            </p>
+          ) : (
+            <ul className="mt-1.5 flex flex-col gap-1.5" role="list" data-testid="vmcp-form-servers">
+              {values.attached.map((entry) => {
+                const server = serverById.get(entry.serverId);
+                if (server === undefined) return null;
+                return (
+                  <AttachedServerRow
+                    key={entry.serverId}
+                    server={server}
+                    disabled={pending}
+                    canRemove={values.attached.length > 1}
+                    onRemove={() => removeServer(entry.serverId)}
+                  />
+                );
+              })}
+            </ul>
+          )}
+          <div className="mt-2 flex items-center gap-2">
+            <select
+              data-testid="vmcp-form-add-server"
+              aria-label="Add another server"
+              value=""
+              disabled={pending || unattached.length === 0}
+              onChange={(e) => {
+                attachServer(e.target.value);
+                e.currentTarget.value = "";
+              }}
+              className="console-quiet h-8 rounded-md px-2 text-xs text-label outline-none focus-visible:ring-2 focus-visible:ring-ring/40 disabled:opacity-40"
+            >
+              <option value="">+ Add another server</option>
+              {unattached.map((server) => (
+                <ServerPickerOption key={server.id} server={server} />
+              ))}
+            </select>
+          </div>
+        </div>
+
+        <div>
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="text-[13px]/[18px] font-medium text-label">Tool rules</span>
+            <span
+              className="font-mono text-[11px] text-faint"
+              aria-live="polite"
+              data-testid="vmcp-form-summary"
+            >
+              {exposed} of {total} selected
+            </span>
+          </div>
+          <p className="mt-1 text-[11px]/[16px] text-faint">
+            One group per server. Nothing checked in a group exposes every tool of that server.
+          </p>
+          <div className="mt-2 flex flex-col gap-2" data-testid="vmcp-form-groups">
+            {values.attached.map((entry) => {
+              const server = serverById.get(entry.serverId);
+              if (server === undefined) return null;
+              return (
+                <AttachedServerGroup
+                  key={entry.serverId}
+                  server={server}
+                  selected={entry.selected}
+                  disabled={pending}
+                  onChange={(next) => setSelected(entry.serverId, next)}
+                  onKnownTools={reportKnownTools}
+                />
+              );
+            })}
+          </div>
+        </div>
+      </div>
+
+      <div className="flex shrink-0 items-center justify-between gap-3 border-t border-white/10 px-6 py-3.5">
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={values.enabled}
+            aria-label="Enable endpoint"
+            data-testid="vmcp-form-enabled"
+            disabled={pending}
+            onClick={() => setValues((prev) => ({ ...prev, enabled: !prev.enabled }))}
+            className="console-switch"
+          >
+            <span aria-hidden="true" />
+          </button>
+          <div className="leading-tight">
+            <p className="text-xs/[16px] font-medium text-label">Enable endpoint</p>
+            <p className="text-[10px]/[14px] text-faint">
+              {values.enabled ? "Served at its endpoint on save." : "Saved, but serves nothing."}
+            </p>
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          <Button type="button" variant="outline" onClick={onClose} disabled={pending}>
+            Cancel
+          </Button>
+          <Button
+            type="submit"
+            data-testid="vmcp-form-submit"
+            disabled={!canSubmit}
+            className="bg-ink text-black hover:bg-ink/90"
+          >
+            {pending ? "Saving…" : mode === "create" ? "Create endpoint" : "Save changes"}
+          </Button>
+        </div>
+      </div>
+    </form>
+  );
+}
+

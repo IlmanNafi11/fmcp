@@ -48,18 +48,56 @@ export interface VmcpView {
   description: string | null;
   created_at: string;
   updated_at: string;
+  enabled: boolean;
+  /** `<public_base_url>/mcp/<slug>` when configured, else null. */
+  base_url: string | null;
+  server_count: number;
+  tools_exposed: number;
+  tools_total: number;
   tools: VmcpToolRule[];
 }
 
 /**
- * POST/PUT body for a VMCP. Optional fields are OMITTED when blank so an
- * edit without a slug/name leaves the stored value untouched (the update
- * handler only applies `Some` fields).
+ * POST/PUT body for a VMCP (contracts §13). Optional fields are
+ * OMITTED when absent so an edit without a slug/name leaves the stored
+ * value untouched (the update handler only applies `Some` fields).
+ * `tools` present replaces the full rule set; absent keeps it; `[]`
+ * clears it. `enabled` absent keeps the stored flag.
  */
 export interface VmcpInput {
   slug?: string;
   name?: string;
   description?: string;
+  enabled?: boolean;
+  tools?: VmcpToolInput[];
+}
+
+/** One attached server's read-only breakdown (`GET /:id/view`). */
+export interface VmcpServerView {
+  server_id: string;
+  server_slug: string;
+  server_name: string;
+  status: "ready" | "unavailable";
+  tools_total: number;
+  included: string[];
+  excluded: string[];
+}
+
+/** `GET /api/virtual-mcp/:id/view` envelope for the View dialog. */
+export interface VmcpDetailView {
+  vmcp: VmcpView;
+  servers: VmcpServerView[];
+}
+
+/** Minimal server shape a VMCP rules editor needs (id + display label). */
+export interface VmcpServerOption {
+  id: string;
+  slug: string;
+  name: string;
+  /** Tools known from the server list status; undefined when not connected. */
+  toolCount?: number;
+  /** VMCP options only: member server ids from the VMCP's rules. */
+  memberServerIds?: string[];
 }
 
 /** `PUT /api/virtual-mcp/:id/tools` body element. */
@@ -370,10 +408,55 @@ export const VMCPS_QUERY_KEY = ["virtual-mcp"] as const;
 export const VIRTUAL_KEYS_QUERY_KEY = ["virtual-keys"] as const;
 
 /** VMCP list (each element carries its rule set). */
-export function useVmcps() {
+export function useVmcps(options: { refetchInterval?: number | false } = {}) {
   return useQuery<VmcpView[]>({
     queryKey: VMCPS_QUERY_KEY,
     queryFn: () => api<VmcpView[]>("/api/virtual-mcp"),
+    refetchInterval: options.refetchInterval ?? false,
+  });
+}
+
+/**
+ * Replace one row in a cached VMCP list with the returned view. Pure so
+ * the toggle patch is testable; other rows keep their identity.
+ */
+export function patchVmcpRow(rows: VmcpView[], updated: VmcpView): VmcpView[] {
+  return rows.map((row) => (row.id === updated.id ? updated : row));
+}
+
+/**
+ * Read-only View dialog data (`GET /api/virtual-mcp/:id/view`): per
+ * attached server included/excluded tool lists plus the VMCP header.
+ * Disabled until a VMCP is selected.
+ */
+export function useVmcpView(id: string | null) {
+  return useQuery<VmcpDetailView>({
+    queryKey: ["virtual-mcp-view", id] as const,
+    queryFn: () =>
+      api<VmcpDetailView>(`/api/virtual-mcp/${encodeURIComponent(id ?? "")}/view`),
+    enabled: id !== null,
+  });
+}
+
+/**
+ * Flip a VMCP's `enabled` flag with a partial PUT `{"enabled": b}`.
+ * On success only the matching cached list row is replaced from the
+ * response — no invalidation, no refetch, no reload. On failure the
+ * cache is left untouched so the caller restores its own state.
+ */
+export function useToggleVmcp() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, enabled }: { id: string; enabled: boolean }) =>
+      api<VmcpView>(`/api/virtual-mcp/${encodeURIComponent(id)}`, {
+        method: "PUT",
+        body: JSON.stringify({ enabled }),
+      }),
+    onSuccess: (updated) => {
+      queryClient.setQueryData<VmcpView[]>(VMCPS_QUERY_KEY, (prev) =>
+        prev === undefined ? prev : patchVmcpRow(prev, updated),
+      );
+    },
   });
 }
 

@@ -228,11 +228,15 @@ async fn bench_fixture() -> BenchFixture {
         .expect("create_key");
 
     let vmcp = vrepo
-        .create_vmcp(&NewVmcp {
-            slug: "bench-vmcp".into(),
-            name: "Bench VMCP".into(),
-            description: None,
-        })
+        .create_vmcp(
+            &NewVmcp {
+                slug: "bench-vmcp".into(),
+                name: "Bench VMCP".into(),
+                description: None,
+                enabled: true,
+            },
+            None,
+        )
         .await
         .expect("create_vmcp");
     // Store has no `All` rule mode; include-all is `*` Include.

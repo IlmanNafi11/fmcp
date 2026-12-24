@@ -4,21 +4,26 @@
 - Served by the binary itself (`--features embed-ui`): `GET /` → 303
   `/workspace`, `/workspace/*` → asset or SPA fallback; API 404s stay
   JSON (`not_found` fallback never swallowed).
-- Pages: Login, Servers (incl. AuthorizeDialog), Virtual Keys, Virtual
-  MCP, Logs.
-- Component harness: bun + happy-dom (`ui/src/components/dom-harness`),
-  drives real components by `data-testid`.
+- Pages: Login, Reset Password, Servers (incl. AuthorizeDialog), Virtual
+  Keys, Virtual MCP, Logs.
+- Component tests: bun `.tsx` suites under `ui/src/pages/`
+  (`*.test.tsx`, plus `ui/src/components/*.test.tsx`) drive real
+  components by `data-testid`; `npm run test:components` runs them.
 
 ## How to get to it (user POV)
 - Browser at `http://127.0.0.1:8080` (or the deployment origin): login →
   `/workspace/servers` etc.
 
 ## Driving it with the harness
-- Real browser drives on a live instance (`smoke.sh`): `drive/auth.mjs`
+- Real browser drives on a live instance (`.verify/lib/smoke.sh`; the
+  redirect-policy run is `.verify/helpers/smoke.sh`): `drive/auth.mjs`
   (login, reset pages, guarded routes), `drive/servers.mjs` (Servers
   page, dialogs, disconnect), `drive/servers-geometry.mjs` (layout
   measurements, Catalogs/Create dialogs, 390px cards),
-  `drive/keys-and-mcp.mjs` (Virtual Keys page + grants).
+  `drive/keys-and-mcp.mjs` (Virtual Keys page + grants),
+  `drive/virtual-mcp.mjs` / `drive/virtual-mcp-geometry.mjs` (Virtual
+  MCP page, View dialog, breakpoints), `drive/logs.mjs` (Logs page,
+  filters, polling).
 - Workspace drives navigate through the side nav (`layout-nav-*`), not
   direct URLs, so a broken guard or link shows up as a failure; auth
   pages are reached directly (`login-*` ids, reset routes).
@@ -39,5 +44,6 @@ cd ui && npm run test:components
 - The binary embeds `ui/dist` at COMPILE time: after changing UI source,
   rebuild (`cargo build -p fmcp --features embed-ui`) or the served app
   is stale; `launch.sh` does not force it (cargo rebuilds on fingerprint).
-- Login flow in a real browser needs `cookie_secure=false` (loopback
-  http) or a TLS origin — the harness config sets it explicitly.
+- Login flow in a real browser needs a non-Secure cookie over loopback
+  http; the helper config sets `cookie_secure=false` explicitly, and the
+  feature-map config leaves `public_base_url` unset.

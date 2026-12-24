@@ -33,3 +33,23 @@
 - "Grant" for a virtual MCP slug means a `GrantTarget::Vmcp(id)` grant on the key.
 - "Slug" is `[a-z0-9-]`, 1–40 chars, no leading/trailing dash, no double hyphen (`is_valid_slug`), unchanged; the new rules are cross-table uniqueness and the two reserved words.
 - "Base URL" shown in the UI is the gateway endpoint (`[public_base_url]/mcp/[slug]`), never the upstream URL; copying it copies the gateway URL.
+
+## Virtual MCP page, lifecycle and public endpoint (2026-12-24)
+
+| Domain concept | Owner | Invariant |
+|---|---|---|
+| Virtual MCP lifecycle | `fmcp-store` (`VirtualRepo`, `virtual_mcps.enabled`) | A virtual MCP starts enabled. `enabled = false` keeps the row, its slug registry entry, its rules and every virtual-key grant, but removes it from the gateway until re-enabled. |
+| Virtual MCP base URL | `fmcp-server` handlers (`VirtualMcpView.base_url`) | `<public_base_url>/mcp/<slug>`, or `null` when `public_base_url` is unset and the UI composes the origin via `resolveBaseUrl`. It is the same URL shape as an MCP server because both resolve through `endpoint_slugs` (ADR-005). |
+| Virtual MCP public scope | `fmcp-server` (`mount.rs`) | `/mcp` is the union of granted enabled MCP servers and granted enabled virtual MCPs. `/mcp/<slug>` serves a granted enabled VMCP; a disabled, unknown or ungranted target answers the same generic `403 forbidden`, and the slug stays owned while disabled (ADR-006). |
+| Virtual MCP tool name | `fmcp-core` (`visible_tools`) | Exposed name stays `__<vmcp-slug>__<tool>`. A raw tool name offered by two attached servers in the same VMCP collapses to one exposed name (first attached server wins) because no per-server namespace exists (ADR-007). |
+| Virtual MCP attach order | `fmcp-store` (`virtual_mcp_tools`) | Rule rows are inserted in the order the Create form lists attached servers and read back in that order (rowid); there is no separate position column. |
+| Virtual MCP view | `fmcp-server` (`GET /api/virtual-mcp/{id}/view`) | Read-only per-server breakdown: `included.length + excluded.length = tools_total`; the sum of included counts equals the list's `tools_exposed`; View never writes. |
+| Virtual MCP empty default | UI over `GET /api/virtual-mcp` | A fresh database has zero `virtual_mcps` rows; the page shows the empty state and no table head until an admin creates one. |
+
+### Language notes
+
+- "Empty" for Virtual MCP means zero stored rows (`[]` from the list endpoint), not a filter with no match and not a seeded mock set.
+- "Disable" flips one persisted bit; it is not delete, not revoke, and it never edits grants or the slug registry.
+- "nothing checked" in a group means every fetched tool of that server is exposed; it is stored as an `include` rule with `tool_pattern = "*"` for that server, not as the absence of a rule.
+- "View" shows raw upstream tool names (the Straye copy's tool labels); the gateway prefix `__<vmcp-slug>__<tool>` is the exposed callable name.
+- "Total" is the sum of the attached servers' cached snapshot tool counts; "exposed" counts distinct exposed names actually admitted by the VMCP rules.
