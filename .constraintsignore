@@ -23,3 +23,11 @@ spec/SPEC-oauth-credential-lifecycle.md
 # endpoint, the absence of any "Verified" string, and the radiogroup's own
 # test id.
 ui/src/components/server-command-status.test.tsx
+# Virtual MCP dialog v2 (docs/architecture plan U7): VmcpForm was deleted
+# and its tool groups replaced by ToolGroup/VirtualMcpFormDialog. The
+# retired VmcpForm test in this file pinned that component's
+# `vmcp-group-0-picker-*` test ids; the replacements in
+# ui/src/pages/virtual-mcp-form.test.tsx assert the new ToolGroup
+# select-all (including filtered-out rows), the "nothing checked means
+# all" submit rules and the summary.
+ui/src/components/interactions.test.tsx

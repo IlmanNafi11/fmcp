@@ -239,19 +239,10 @@ function AttachedServerGroup({
 }
 
 /** Native picker option carrying its server's tool count. */
-function ServerPickerOption({
-  server,
-  attached,
-}: {
-  server: VmcpServerOption;
-  attached: boolean;
-}) {
-  const toolsQuery = useServerTools(attached ? null : server.id);
-  if (attached) return null;
-  const count = toolsQuery.data?.tools.length;
+function ServerPickerOption({ server }: { server: VmcpServerOption }) {
   return (
     <option value={server.id}>
-      {server.name} — {count === undefined ? "…" : count} tools
+      {server.name} — {server.toolCount ?? 0} tools
     </option>
   );
 }
@@ -290,7 +281,11 @@ export function VirtualMcpFormDialog({
   }, [servers]);
 
   const attachedIds = new Set(values.attached.map((entry) => entry.serverId));
-  const unattached = servers.filter((server) => !attachedIds.has(server.id));
+  // The picker lists connected servers not yet attached; a server with no
+  // live snapshot has no tool count to show and is left out.
+  const unattached = servers.filter(
+    (server) => !attachedIds.has(server.id) && server.toolCount !== undefined,
+  );
 
   // Summary is summed across groups: an empty selection counts every tool.
   let exposed = 0;
@@ -492,12 +487,8 @@ export function VirtualMcpFormDialog({
               className="console-quiet h-8 rounded-md px-2 text-xs text-label outline-none focus-visible:ring-2 focus-visible:ring-ring/40 disabled:opacity-40"
             >
               <option value="">+ Add another server</option>
-              {servers.map((server) => (
-                <ServerPickerOption
-                  key={server.id}
-                  server={server}
-                  attached={attachedIds.has(server.id)}
-                />
+              {unattached.map((server) => (
+                <ServerPickerOption key={server.id} server={server} />
               ))}
             </select>
           </div>

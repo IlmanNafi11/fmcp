@@ -2,7 +2,8 @@
 //!
 //! Built only under `--features test-fixtures` (`[[bin]]` in
 //! `crates/fmcp-mcp/Cargo.toml`). Speaks MCP over stdio with one `echo`
-//! tool: returns the `text` argument verbatim.
+//! tool: returns the `text` argument verbatim. `--tools a,b,c` serves
+//! that fixed tool set instead (the browser drive's multi-tool servers).
 
 use rmcp::{
     ServiceExt,
@@ -62,8 +63,31 @@ impl rmcp::ServerHandler for Echo {
     }
 }
 
+/// Tool names from `--tools a,b,c`, when the flag is present.
+fn tools_arg() -> Option<Vec<String>> {
+    let args: Vec<String> = std::env::args().collect();
+    args.get(1..)?
+        .windows(2)
+        .find(|pair| pair[0] == "--tools")
+        .map(|pair| {
+            pair[1]
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if let Some(names) = tools_arg() {
+        let running = fmcp_mcp::fixture::EchoN::new(names)
+            .serve(rmcp::transport::stdio())
+            .await?;
+        running.waiting().await?;
+        return Ok(());
+    }
     let service = Echo::new();
     let running = service.serve(rmcp::transport::stdio()).await?;
     running.waiting().await?;

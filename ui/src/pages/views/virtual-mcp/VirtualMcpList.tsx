@@ -378,7 +378,10 @@ export function VirtualMcpEmpty({ onCreate }: { onCreate: () => void }) {
 export function PanelHeader({ total }: { total: number }) {
   const empty = total === 0;
   return (
-    <div className="flex h-12 shrink-0 items-center justify-between border-b border-hairline px-4 sm:h-[52px] sm:px-5">
+    <div
+      className="flex h-12 shrink-0 items-center justify-between border-b border-hairline px-4 sm:h-[52px] sm:px-5"
+      data-testid="vmcps-panel-header"
+    >
       <div className="flex items-center gap-2">
         <h2 className="text-sm/[20px] font-semibold text-ink">All virtual MCPs</h2>
         <span

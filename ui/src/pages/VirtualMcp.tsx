@@ -24,6 +24,7 @@ import {
   VmcpCard,
   VmcpTable,
   VirtualMcpEmpty,
+  vmcpEndpoint,
   type ServerMark,
   type VmcpRowHandlers,
 } from "./views/virtual-mcp/VirtualMcpList";
@@ -99,6 +100,7 @@ export function VirtualMcp() {
     id: server.id,
     slug: server.slug,
     name: server.name,
+    toolCount: server.status.status === "connected" ? server.status.tools : undefined,
   }));
 
   const shown = useMemo(() => {
@@ -307,16 +309,20 @@ export function VirtualMcp() {
       {formMode.kind !== "closed" && (
         <DialogShell
           title={formMode.kind === "create" ? "Create virtual MCP" : `Update ${formMode.vmcp.name}`}
+          subtitle={
+            <p className="-mt-0.5 text-[13px]/[18px] text-muted">
+              {formMode.kind === "create"
+                ? "Compose upstream servers under one endpoint and pick which tools it exposes."
+                : "Saves the endpoint, its attached servers and its tool rules together."}
+            </p>
+          }
           testId="vmcp-form-modal"
           onClose={() => setFormMode({ kind: "closed" })}
+          titleClassName="leading-[24px] tracking-[-0.2px]"
+          dismissOnOutsideClick={false}
           panelClassName="flex max-h-[calc(100dvh-32px)] w-full max-w-[600px] flex-col gap-0 overflow-hidden rounded-2xl border-white/10 bg-elevated p-0"
-          headerClassName="shrink-0 px-6 pt-[22px] pb-3.5"
+          headerClassName="shrink-0 px-6 pt-[22px] pb-4"
         >
-          <p className="-mt-1 px-6 pb-3 text-[13px]/[18px] text-muted">
-            {formMode.kind === "create"
-              ? "Compose upstream servers under one endpoint and pick which tools it exposes."
-              : "Saves the endpoint, its attached servers and its tool rules together."}
-          </p>
           <VirtualMcpFormDialog
             key={formMode.kind === "edit" ? formMode.vmcp.id : "create"}
             mode={formMode.kind === "create" ? "create" : "edit"}
@@ -363,11 +369,21 @@ export function VirtualMcp() {
       >
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Delete virtual MCP?</AlertDialogTitle>
+            <AlertDialogTitle>
+              {deleteTarget ? `Delete ${deleteTarget.name}?` : "Delete virtual MCP?"}
+            </AlertDialogTitle>
             <AlertDialogDescription>
-              {deleteTarget
-                ? `“${deleteTarget.name}” will be permanently removed. Keys granted to it will lose its tools.`
-                : ""}
+              {deleteTarget ? (
+                <>
+                  The endpoint{" "}
+                  <code className="font-mono text-label" data-testid="vmcp-delete-endpoint">
+                    {vmcpEndpoint(deleteTarget, origin)}
+                  </code>{" "}
+                  will stop answering. Keys granted to it lose its tools immediately.
+                </>
+              ) : (
+                ""
+              )}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

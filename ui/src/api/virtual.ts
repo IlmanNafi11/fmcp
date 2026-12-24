@@ -94,6 +94,8 @@ export interface VmcpServerOption {
   id: string;
   slug: string;
   name: string;
+  /** Tools known from the server list status; undefined when not connected. */
+  toolCount?: number;
   /** VMCP options only: member server ids from the VMCP's rules. */
   memberServerIds?: string[];
 }

@@ -41,21 +41,25 @@ function CardHead({
       >
         {server.server_name}
       </span>
-      <span className="shrink-0 font-mono text-[10px]/[14px] text-faint">
-        {server.status === "ready" ? `${server.tools_total} tools` : ""}
-      </span>
-      <span className="ml-auto flex shrink-0 items-center gap-2 font-mono text-[10px]/[14px] text-muted">
-        <span className="inline-flex items-center gap-1 text-success">
-          <span aria-hidden="true">●</span>
-          {server.included.length} included
-        </span>
-        {server.status === "ready" && !allIncluded ? (
-          <span className="inline-flex items-center gap-1 text-destructive">
-            <span aria-hidden="true">●</span>
-            {server.excluded.length} excluded
+      {server.status === "ready" ? (
+        <>
+          <span className="shrink-0 font-mono text-[10px]/[14px] text-faint">
+            {server.tools_total} tools
           </span>
-        ) : null}
-      </span>
+          <span className="ml-auto flex shrink-0 items-center gap-2 font-mono text-[10px]/[14px] text-muted">
+            <span className="inline-flex items-center gap-1 text-success">
+              <span aria-hidden="true">●</span>
+              {server.included.length} included
+            </span>
+            {!allIncluded ? (
+              <span className="inline-flex items-center gap-1 text-destructive">
+                <span aria-hidden="true">●</span>
+                {server.excluded.length} excluded
+              </span>
+            ) : null}
+          </span>
+        </>
+      ) : null}
     </div>
   );
 }
@@ -106,6 +110,7 @@ function IncludedColumn({ server }: { server: VmcpServerView }) {
       {allIncluded && expanded && server.included.length > INCLUDED_PREVIEW ? (
         <button
           type="button"
+          aria-expanded={expanded}
           onClick={() => setExpanded(false)}
           className="mt-1 font-mono text-[10px] text-muted underline underline-offset-2 hover:text-ink"
         >
@@ -240,7 +245,9 @@ export function VirtualMcpViewDialog({
       }
       testId="vmcp-view-modal"
       onClose={onClose}
-      panelClassName="flex max-h-[calc(100dvh-32px)] w-full max-w-[720px] flex-col gap-0 overflow-hidden rounded-2xl border-white/10 bg-elevated p-0"
+      closeFirst
+      titleClassName="leading-[24px] tracking-[-0.2px]"
+      panelClassName="flex h-[558px] max-h-[calc(100dvh-32px)] w-full max-w-[720px] flex-col gap-0 overflow-hidden rounded-2xl border-white/10 bg-elevated p-0"
       headerClassName="shrink-0 px-6 pt-[22px] pb-4"
     >
       {isPending ? (
