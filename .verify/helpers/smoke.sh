@@ -131,10 +131,12 @@ EOF
 fi
 
 # --- Feature: virtual keys --------------------------------------------------
-req -H 'Content-Type: application/json' -d '{"name":"verify-key"}' -X POST "$BASE/api/virtual-keys" \
+req -H 'Content-Type: application/json' \
+  -d "{\"name\":\"verify-key\",\"expiry_preset\":\"never\",\"grants\":[{\"target_kind\":\"server\",\"target_id\":\"$CANVA_ID\",\"mode\":\"all\"}]}" \
+  -X POST "$BASE/api/virtual-keys" \
   | python3 -c 'import json,sys;d=json.load(sys.stdin);d["token"]=d["token"][:4]+"REDACTED";json.dump(d,open(sys.argv[1],"w"))' "$EVIDENCE/vk-create.json"
-python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));assert d["token"].startswith("fmk_")' "$EVIDENCE/vk-create.json" \
-  && pass "virtual key created" || fail "virtual key" "$(head -c 80 "$EVIDENCE/vk-create.json")"
+python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));assert d["token"].startswith("fmk_");assert d["status"]=="active";assert d["grants_summary"]["server_ids"]==["'"$CANVA_ID"'"]' "$EVIDENCE/vk-create.json" \
+  && pass "virtual key created" || fail "virtual key" "$(head -c 120 "$EVIDENCE/vk-create.json")"
 req "$BASE/api/virtual-keys" -o "$EVIDENCE/vk-list.json"
 grep -q '"name":"verify-key"' "$EVIDENCE/vk-list.json" \
   && pass "virtual key listed" || fail "virtual key list" "$(head -c 200 "$EVIDENCE/vk-list.json")"

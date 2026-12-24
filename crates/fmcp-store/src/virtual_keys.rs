@@ -121,21 +121,7 @@ async fn insert_key_row(
 fn summarize(rows: &[(String, String, String, String)]) -> GrantsSummary {
     let mut summary = GrantsSummary::default();
     for (kind, target_id, server_id, pattern) in rows {
-        let bucket = if kind == "server" {
-            &mut summary.server_ids
-        } else {
-            &mut summary.vmcp_ids
-        };
-        if !bucket.contains(target_id) {
-            bucket.push(target_id.clone());
-        }
-        // A server-target grant stores its own id as `server_id`; that is
-        // the target itself, not a scope. Only a different scope or a tool
-        // pattern counts as a scoped row.
-        let scoped = !pattern.is_empty() || (!server_id.is_empty() && server_id != target_id);
-        if scoped {
-            summary.scoped_rows += 1;
-        }
+        summary.add_row(kind, target_id, server_id, pattern);
     }
     summary
 }
@@ -143,8 +129,7 @@ fn summarize(rows: &[(String, String, String, String)]) -> GrantsSummary {
 async fn load_grants(conn: &mut SqliteConnection, key_id: &str) -> Result<Vec<Grant>, FmcpError> {
     let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
         "SELECT target_kind, target_id, server_id, tool_pattern, mode \
-         FROM virtual_key_grants WHERE key_id = ? \
-         ORDER BY target_kind, target_id, server_id, mode",
+         FROM virtual_key_grants WHERE key_id = ? ORDER BY rowid",
     )
     .bind(key_id)
     .fetch_all(&mut *conn)

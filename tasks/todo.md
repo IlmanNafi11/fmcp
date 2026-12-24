@@ -7,7 +7,7 @@ Rules: `CONSTRAINTS.md` not weakened; no suppression/stub comments; rmcp only in
 (`sh scripts/check-arch.sh`); the plaintext key is returned only by create and rotate with
 `Cache-Control: no-store`; no column stores token material; status comes from the server.
 
-Status: **in progress** — U1 done; U2 next.
+Status: **in progress** — U1, U2 done; U3 next.
 
 ## Phase 1: Data and API contract (risk-first)
 
@@ -23,7 +23,7 @@ Status: **in progress** — U1 done; U2 next.
 
   **Depends on:** none
 
-- [ ] U2: Virtual key handlers and routes per contracts §16–22
+- [x] U2: Virtual key handlers and routes per contracts §16–22
 
   **Does:** `VirtualKeyView` adds `status`, `expiry_preset`, `created_by_email`, `rotation_count`, `rotated_from_id`, `grants_summary`; preset→`expires_at` mapping server-side (`30d`/`90d`/`1y`/`never`); `GET /api/virtual-keys` serves the extended view; `POST /api/virtual-keys` takes name (1–60), `expiry_preset` and non-empty `grants` validated with the existing §22 rules and owner from `AuthedAdmin.email`, returns `201` `no-store` with token; `GET /{id}` returns `{ key, grants }`; `GET /{id}/view` returns `{ key, servers, vmcps }` with names/slugs/`enabled` and stale targets kept as nulls; `PUT /{id}` applies optional name/preset/grants atomically and `409 key_not_active` on non-Active change; `POST /{id}/rotate` returns the replacement `201` `no-store` or `409 key_not_active`; removes `GET/PUT /{id}/grants`; `DELETE /{id}` unchanged; updates `admin_routes.rs`, `.verify/drive/api.sh` and `.verify/helpers/smoke.sh` to the new create body and routes.
 

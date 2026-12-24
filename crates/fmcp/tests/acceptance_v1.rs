@@ -283,30 +283,6 @@ async fn stack() -> (tempfile::TempDir, Serve, String, String) {
     let github_id = create_server("mock-github", github_url);
     let _notion_id = create_server("mock-notion", notion_url);
 
-    let (status, key) = api_json(
-        &serve.addr,
-        &cookie,
-        "POST",
-        "/api/virtual-keys",
-        Some(json!({ "name": "acceptance" })),
-    );
-    assert_eq!(status, 201, "create key: {key}");
-    let token = key["token"].as_str().expect("token").to_owned();
-    let key_id = key["id"].as_str().expect("key id").to_owned();
-
-    let (status, _) = api_json(
-        &serve.addr,
-        &cookie,
-        "PUT",
-        &format!("/api/virtual-keys/{key_id}/grants"),
-        Some(json!({
-            "grants": [
-                { "target_kind": "server", "target_id": github_id, "mode": "all" }
-            ]
-        })),
-    );
-    assert_eq!(status, 200, "set grants");
-
     let (status, vmcp) = api_json(
         &serve.addr,
         &cookie,
@@ -330,19 +306,23 @@ async fn stack() -> (tempfile::TempDir, Serve, String, String) {
     );
     assert_eq!(status, 200, "set vmcp tools");
 
-    let (status, _) = api_json(
+    // Create the key with both grants in one atomic request (§17).
+    let (status, key) = api_json(
         &serve.addr,
         &cookie,
-        "PUT",
-        &format!("/api/virtual-keys/{key_id}/grants"),
+        "POST",
+        "/api/virtual-keys",
         Some(json!({
+            "name": "acceptance",
+            "expiry_preset": "never",
             "grants": [
                 { "target_kind": "server", "target_id": github_id, "mode": "all" },
                 { "target_kind": "vmcp", "target_id": vmcp_id, "mode": "all" }
             ]
         })),
     );
-    assert_eq!(status, 200, "set grants incl vmcp");
+    assert_eq!(status, 201, "create key: {key}");
+    let token = key["token"].as_str().expect("token").to_owned();
 
     (dir, serve, base, token)
 }

@@ -1,20 +1,25 @@
 //! REST handlers for virtual keys (`/api/virtual-keys`).
 //!
-//! The plaintext token is returned exactly once, in the create response;
-//! every other response serializes [`VirtualKeyView`], which has no token field.
+//! The plaintext token is returned exactly once, in the create and rotate
+//! responses; every other response serializes [`VirtualKeyView`], which has
+//! no token field.
 
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
+use time::Duration;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use fmcp_core::error::FmcpError;
 use fmcp_core::grants::Pattern;
 use fmcp_store::VirtualRepo;
-use fmcp_store::r#virtual::{Grant, GrantMode, GrantTarget, NewKey, VirtualKey};
+use fmcp_store::r#virtual::{
+    Grant, GrantMode, GrantTarget, GrantsSummary, KeyStatus, NewKeyWithGrants, UpdateKey,
+    VirtualKey,
+};
 
 use crate::api_error::ApiError;
 use crate::middleware::AuthedAdmin;
@@ -36,6 +41,55 @@ fn not_found(what: &str) -> ApiError {
     ApiError::from(FmcpError::NotFound(format!("{what} not found")))
 }
 
+/// The one `409 key_not_active` body (contracts §20/§21).
+fn key_not_active() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "key_not_active",
+        "This key is expired or revoked; its expiry and grants cannot be edited.",
+    )
+}
+
+fn map_error(err: FmcpError) -> ApiError {
+    match err {
+        FmcpError::KeyNotActive => key_not_active(),
+        other => other.into(),
+    }
+}
+
+/// `expiry_preset` → absolute `expires_at` (UTC, computed server-side):
+/// `30d` / `90d` / `1y` (365 days) or `null` for `never`. Unknown preset is
+/// a `400 validation_error` naming the field. Exposed for route tests.
+pub fn preset_expires_at(preset: &str, now: OffsetDateTime) -> Result<Option<String>, ApiError> {
+    let days = match preset {
+        "30d" => Some(30),
+        "90d" => Some(90),
+        "1y" => Some(365),
+        "never" => None,
+        _ => {
+            return Err(validation(
+                "expiry_preset",
+                "must be 30d, 90d, 1y, or never",
+            ));
+        }
+    };
+    Ok(days.map(|days| {
+        let at = (now + Duration::days(days))
+            .replace_nanosecond(0)
+            .unwrap_or(now);
+        at.format(&Rfc3339).unwrap_or_default()
+    }))
+}
+
+fn valid_name(name: &str) -> Result<String, ApiError> {
+    let trimmed = name.trim();
+    let len = trimmed.chars().count();
+    if len == 0 || len > 60 {
+        return Err(validation("name", "must be 1-60 characters"));
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// Key fields safe to serialize; never carries the plaintext token.
 #[derive(Debug, Clone, Serialize)]
 pub struct VirtualKeyView {
@@ -46,10 +100,16 @@ pub struct VirtualKeyView {
     pub expires_at: Option<String>,
     pub revoked_at: Option<String>,
     pub last_used_at: Option<String>,
+    pub status: KeyStatus,
+    pub expiry_preset: Option<String>,
+    pub created_by_email: Option<String>,
+    pub rotation_count: i64,
+    pub rotated_from_id: Option<String>,
+    pub grants_summary: GrantsSummary,
 }
 
-impl From<&VirtualKey> for VirtualKeyView {
-    fn from(key: &VirtualKey) -> Self {
+impl VirtualKeyView {
+    fn new(key: &VirtualKey, summary: GrantsSummary, now: OffsetDateTime) -> Self {
         Self {
             id: key.id.clone(),
             name: key.name.clone(),
@@ -58,18 +118,31 @@ impl From<&VirtualKey> for VirtualKeyView {
             expires_at: key.expires_at.clone(),
             revoked_at: key.revoked_at.clone(),
             last_used_at: key.last_used_at.clone(),
+            status: key.status_at(now),
+            expiry_preset: key.expiry_preset.clone(),
+            created_by_email: key.created_by_email.clone(),
+            rotation_count: key.rotation_count,
+            rotated_from_id: key.rotated_from_id.clone(),
+            grants_summary: summary,
         }
     }
 }
 
 #[derive(Debug, Deserialize)]
 pub struct CreateKeyInput {
-    pub name: String,
     #[serde(default)]
-    pub expires_at: Option<String>,
+    pub name: Option<String>,
+    #[serde(default)]
+    pub expiry_preset: Option<String>,
+    /// Kept as raw JSON so malformed entries surface as field-named
+    /// `validation_error` (`target_kind`, `target_id`, `server_id`,
+    /// `mode`, `tool_pattern`) instead of an axum deserialization rejection.
+    #[serde(default)]
+    pub grants: Option<serde_json::Value>,
 }
 
-/// `POST /api/virtual-keys` — the only response that ever carries `token`.
+/// `POST /api/virtual-keys` response (and `POST /{id}/rotate`): the view
+/// plus the one-time token.
 #[derive(Debug, Serialize)]
 pub struct CreatedKey {
     #[serde(flatten)]
@@ -77,127 +150,70 @@ pub struct CreatedKey {
     pub token: String,
 }
 
-pub async fn list(
-    State(state): State<AppState>,
-    _admin: AuthedAdmin,
-) -> Result<Json<Vec<VirtualKeyView>>, ApiError> {
-    let keys = repo(&state).list_keys().await?;
-    Ok(Json(keys.iter().map(VirtualKeyView::from).collect()))
-}
-
-pub async fn create(
-    State(state): State<AppState>,
-    _admin: AuthedAdmin,
-    Json(input): Json<CreateKeyInput>,
-) -> Result<Response, ApiError> {
-    let name = input.name.trim();
-    if name.is_empty() {
-        return Err(validation("name", "required"));
-    }
-    if let Some(expires_at) = &input.expires_at {
-        OffsetDateTime::parse(expires_at, &Rfc3339)
-            .map_err(|_| validation("expires_at", "must be an RFC3339 timestamp"))?;
-    }
-    let (key, token) = repo(&state)
-        .create_key(&NewKey {
-            name: name.to_owned(),
-            expires_at: input.expires_at.clone(),
-        })
-        .await?;
-    // `no-store`: this is the only response carrying the plaintext
-    // token; shared proxies/log layers must never retain it.
+fn no_store_created(view: VirtualKeyView, token: String) -> Response {
+    // `no-store`: these are the only responses carrying the plaintext
+    // token; shared proxies/log layers must never retain them.
     let mut headers = HeaderMap::new();
     headers.insert(
         axum::http::header::CACHE_CONTROL,
         "no-store".parse().expect("static cache-control value"),
     );
-    Ok((
+    (
         StatusCode::CREATED,
         headers,
-        Json(CreatedKey {
-            view: VirtualKeyView::from(&key),
-            token,
-        }),
+        Json(CreatedKey { view, token }),
     )
-        .into_response())
+        .into_response()
 }
 
-/// `DELETE /api/virtual-keys/:id` — revoke in place (record kept for audit).
-pub async fn revoke(
-    State(state): State<AppState>,
-    _admin: AuthedAdmin,
-    Path(id): Path<String>,
-) -> Result<StatusCode, ApiError> {
-    repo(&state).revoke_key(&id).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Debug, Deserialize)]
-pub struct GrantInput {
-    pub target_kind: String,
-    pub target_id: String,
-    /// Originating upstream server scope (D2): for `server` targets it
-    /// must equal `target_id` when present; for `vmcp` targets it must
-    /// name a server that has rules in that VMCP. Omitted = target-wide
-    /// legacy grant.
-    #[serde(default)]
-    pub server_id: Option<String>,
-    #[serde(default)]
-    pub tool_pattern: Option<String>,
-    pub mode: String,
-}
-
-/// `GET /api/virtual-keys/:id/grants` — the stored grant set, so the
-/// editor seeds from reality (scoped grants, legacy patterns) instead
-/// of starting blank (D1).
-pub async fn get_grants(
-    State(state): State<AppState>,
-    _admin: AuthedAdmin,
-    Path(id): Path<String>,
-) -> Result<Json<Vec<Grant>>, ApiError> {
-    let vrepo = repo(&state);
-    if vrepo.get_key(&id).await?.is_none() {
-        return Err(not_found("virtual key"));
+/// Validate a grant array per the §22 rules (target exists, server target
+/// scopes only to itself, VMCP scope is a member server, `mode` and
+/// `tool_pattern` valid) with per-request existence caches (a grant set
+/// often repeats one target across tool patterns). Empty is rejected.
+async fn validate_grants(
+    state: &AppState,
+    vrepo: &VirtualRepo,
+    raw: &serde_json::Value,
+) -> Result<Vec<Grant>, ApiError> {
+    let items = raw
+        .as_array()
+        .ok_or_else(|| validation("grants", "must be a list of grant entries"))?;
+    if items.is_empty() {
+        return Err(validation("grants", "at least one server or virtual mcp"));
     }
-    Ok(Json(vrepo.grants_for_key(&id).await?))
-}
-
-#[derive(Debug, Deserialize)]
-pub struct GrantsInput {
-    #[serde(default)]
-    pub grants: Vec<GrantInput>,
-}
-
-/// `PUT /api/virtual-keys/:id/grants` — replace the key's grant set.
-pub async fn set_grants(
-    State(state): State<AppState>,
-    _admin: AuthedAdmin,
-    Path(id): Path<String>,
-    Json(input): Json<GrantsInput>,
-) -> Result<Json<Vec<Grant>>, ApiError> {
-    let vrepo = repo(&state);
-    if vrepo.get_key(&id).await?.is_none() {
-        return Err(not_found("virtual key"));
-    }
-    let mut grants = Vec::with_capacity(input.grants.len());
-    // Existence/rule lookups are cached per request: a grant set often
-    // repeats the same target (one per tool pattern), and re-querying
-    // per grant was pure N+1 on the admin path. Lookups still happen
-    // at the same point in each iteration, so error precedence — and
-    // the first failing grant — is unchanged.
+    let field_str = |item: &serde_json::Value, name: &str| -> Result<String, ApiError> {
+        item.get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| validation(name, "must be a string"))
+    };
+    let opt_str = |item: &serde_json::Value, name: &str| -> Result<Option<String>, ApiError> {
+        match item.get(name) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(validation(name, "must be a string")),
+        }
+    };
+    let mut grants = Vec::with_capacity(items.len());
     let servers = state.mcp_servers_repo();
-    let mut server_exists: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
-    let mut vmcp_exists: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
-    let mut vmcp_scope_ids: std::collections::HashMap<&str, std::collections::HashSet<String>> =
+    let mut server_exists: std::collections::HashMap<String, bool> =
         std::collections::HashMap::new();
-    for g in &input.grants {
-        let target = match (g.target_kind.as_str(), g.target_id.as_str()) {
+    let mut vmcp_exists: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    let mut vmcp_scope_ids: std::collections::HashMap<String, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
+    for item in items {
+        let target_kind = field_str(item, "target_kind")?;
+        let target_id = field_str(item, "target_id")?;
+        let scope = opt_str(item, "server_id")?;
+        let tool_pattern = opt_str(item, "tool_pattern")?;
+        let mode_str = field_str(item, "mode")?;
+        let target = match (target_kind.as_str(), target_id.as_str()) {
             ("server", target_id) => {
                 let exists = match server_exists.get(target_id) {
                     Some(&e) => e,
                     None => {
                         let e = servers.get(target_id).await?.is_some();
-                        server_exists.insert(target_id, e);
+                        server_exists.insert(target_id.to_owned(), e);
                         e
                     }
                 };
@@ -205,7 +221,7 @@ pub async fn set_grants(
                     return Err(validation("target_id", "unknown server"));
                 }
                 // D2: a server target may only scope to itself.
-                if let Some(scope) = &g.server_id
+                if let Some(scope) = &scope
                     && scope != target_id
                 {
                     return Err(validation(
@@ -220,7 +236,7 @@ pub async fn set_grants(
                     Some(&e) => e,
                     None => {
                         let e = vrepo.get_vmcp(target_id).await?.is_some();
-                        vmcp_exists.insert(target_id, e);
+                        vmcp_exists.insert(target_id.to_owned(), e);
                         e
                     }
                 };
@@ -228,17 +244,15 @@ pub async fn set_grants(
                     return Err(validation("target_id", "unknown virtual mcp"));
                 }
                 // D2: a scoped VMCP grant may only address a server that
-                // actually contributes rules to this VMCP, so a scoped
-                // include can never silently mean nothing — or another
-                // server's tool.
-                if let Some(scope) = &g.server_id {
+                // actually contributes rules to this VMCP.
+                if let Some(scope) = &scope {
                     let scope_ids = match vmcp_scope_ids.get(target_id) {
                         Some(ids) => ids,
                         None => {
                             let rules = vrepo.tools_for_vmcp(target_id).await?;
                             let ids: std::collections::HashSet<String> =
                                 rules.into_iter().map(|r| r.server_id).collect();
-                            vmcp_scope_ids.entry(target_id).or_insert(ids)
+                            vmcp_scope_ids.entry(target_id.to_owned()).or_insert(ids)
                         }
                     };
                     if !scope_ids.contains(scope) {
@@ -252,29 +266,331 @@ pub async fn set_grants(
             }
             _ => return Err(validation("target_kind", "must be server or vmcp")),
         };
-        let mode = match g.mode.as_str() {
+        let mode = match mode_str.as_str() {
             "all" => GrantMode::All,
             "include" => GrantMode::Include,
             "exclude" => GrantMode::Exclude,
             _ => return Err(validation("mode", "must be all, include, or exclude")),
         };
-        if let Some(pattern) = &g.tool_pattern {
+        if let Some(pattern) = &tool_pattern {
             Pattern::parse(pattern)
                 .map_err(|_| validation("tool_pattern", "invalid glob pattern"))?;
         }
-        // Server-target grants are stored scoped to their own server
-        // (D2); VMCP targets keep the caller's scope (None = legacy).
+        // Server-target grants are stored scoped to their own server (D2);
+        // VMCP targets keep the caller's scope (None = legacy).
         let server_id = match &target {
             GrantTarget::Server(id) => Some(id.clone()),
-            GrantTarget::Vmcp(_) => g.server_id.clone(),
+            GrantTarget::Vmcp(_) => scope.clone(),
         };
         grants.push(Grant {
             target,
             server_id,
-            tool_pattern: g.tool_pattern.clone(),
+            tool_pattern,
             mode,
         });
     }
-    vrepo.set_grants(&id, &grants).await?;
-    Ok(Json(grants))
+    Ok(grants)
+}
+
+fn valid_preset(preset: &str) -> Result<(), ApiError> {
+    preset_expires_at(preset, OffsetDateTime::now_utc()).map(|_| ())
+}
+
+pub async fn list(
+    State(state): State<AppState>,
+    _admin: AuthedAdmin,
+) -> Result<Json<Vec<VirtualKeyView>>, ApiError> {
+    let now = OffsetDateTime::now_utc();
+    let rows = repo(&state).list_keys_with_summary().await?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|row| VirtualKeyView::new(&row.key, row.summary, now))
+            .collect(),
+    ))
+}
+
+/// `POST /api/virtual-keys` — create the key, its expiry preset, its owner
+/// (from the session) and its grants in one transaction.
+pub async fn create(
+    State(state): State<AppState>,
+    admin: AuthedAdmin,
+    Json(input): Json<CreateKeyInput>,
+) -> Result<Response, ApiError> {
+    let name = valid_name(
+        input
+            .name
+            .as_deref()
+            .ok_or_else(|| validation("name", "required"))?,
+    )?;
+    let preset = input
+        .expiry_preset
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| validation("expiry_preset", "required"))?
+        .to_owned();
+    let expires_at = preset_expires_at(&preset, OffsetDateTime::now_utc())?;
+    let vrepo = repo(&state);
+    let raw_grants = input.grants.as_ref();
+    let grants = match raw_grants {
+        Some(raw) => validate_grants(&state, &vrepo, raw).await?,
+        None => return Err(validation("grants", "at least one server or virtual mcp")),
+    };
+    let summary = GrantsSummary::from_grants(&grants);
+    let (key, token) = vrepo
+        .create_key_with_grants(&NewKeyWithGrants {
+            name,
+            expiry_preset: Some(preset),
+            expires_at,
+            created_by_email: Some(admin.email.to_lowercase()),
+            grants,
+        })
+        .await
+        .map_err(map_error)?;
+    Ok(no_store_created(
+        VirtualKeyView::new(&key, summary, OffsetDateTime::now_utc()),
+        token,
+    ))
+}
+
+/// One entry of `GET /api/virtual-keys/{id}`.
+#[derive(Debug, Serialize)]
+pub struct KeyDetail {
+    pub key: VirtualKeyView,
+    pub grants: Vec<Grant>,
+}
+
+/// `GET /api/virtual-keys/{id}` — the key view plus its stored grant rows.
+pub async fn get(
+    State(state): State<AppState>,
+    _admin: AuthedAdmin,
+    Path(id): Path<String>,
+) -> Result<Json<KeyDetail>, ApiError> {
+    let vrepo = repo(&state);
+    let key = vrepo
+        .get_key(&id)
+        .await?
+        .ok_or_else(|| not_found("virtual key"))?;
+    let grants = vrepo.grants_for_key(&id).await?;
+    let summary = GrantsSummary::from_grants(&grants);
+    Ok(Json(KeyDetail {
+        key: VirtualKeyView::new(&key, summary, OffsetDateTime::now_utc()),
+        grants,
+    }))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ViewTools {
+    pub all: bool,
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+}
+
+/// One granted target resolved for the read-only View grants dialog.
+/// A target row that no longer exists keeps its place with `name: null`,
+/// `slug: null`, `enabled: false`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ViewTarget {
+    pub id: String,
+    pub name: Option<String>,
+    pub slug: Option<String>,
+    pub enabled: bool,
+    pub tools: ViewTools,
+}
+
+#[derive(Debug, Serialize)]
+pub struct KeyViewResponse {
+    pub key: VirtualKeyView,
+    pub servers: Vec<ViewTarget>,
+    pub vmcps: Vec<ViewTarget>,
+}
+
+fn push_unique(list: &mut Vec<String>, value: &str) {
+    if !list.iter().any(|v| v == value) {
+        list.push(value.to_owned());
+    }
+}
+
+/// `GET /api/virtual-keys/{id}/view` — read-only View grants: names, slugs,
+/// enabled state and reach per distinct granted target in first-seen grant
+/// order. Never writes and never carries a token.
+pub async fn view(
+    State(state): State<AppState>,
+    _admin: AuthedAdmin,
+    Path(id): Path<String>,
+) -> Result<Json<KeyViewResponse>, ApiError> {
+    let vrepo = repo(&state);
+    let key = vrepo
+        .get_key(&id)
+        .await?
+        .ok_or_else(|| not_found("virtual key"))?;
+    let grants = vrepo.grants_for_key(&id).await?;
+    let summary = GrantsSummary::from_grants(&grants);
+    let servers_repo = state.mcp_servers_repo();
+    let mut server_targets: Vec<ViewTarget> = Vec::new();
+    let mut vmcp_targets: Vec<ViewTarget> = Vec::new();
+    for grant in &grants {
+        let (kind, target_id) = match &grant.target {
+            GrantTarget::Server(id) => ("server", id.as_str()),
+            GrantTarget::Vmcp(id) => ("vmcp", id.as_str()),
+        };
+        let list = if kind == "server" {
+            &mut server_targets
+        } else {
+            &mut vmcp_targets
+        };
+        let entry = match list.iter_mut().find(|t| t.id == target_id) {
+            Some(entry) => entry,
+            None => {
+                let (name, slug, enabled) = if kind == "server" {
+                    match servers_repo.get(target_id).await? {
+                        Some(rec) => (Some(rec.name), Some(rec.slug), rec.enabled),
+                        None => (None, None, false),
+                    }
+                } else {
+                    match vrepo.get_vmcp(target_id).await? {
+                        Some(vmcp) => (Some(vmcp.name), Some(vmcp.slug), vmcp.enabled),
+                        None => (None, None, false),
+                    }
+                };
+                list.push(ViewTarget {
+                    id: target_id.to_owned(),
+                    name,
+                    slug,
+                    enabled,
+                    tools: ViewTools {
+                        all: false,
+                        include: Vec::new(),
+                        exclude: Vec::new(),
+                    },
+                });
+                list.last_mut().expect("just pushed")
+            }
+        };
+        match grant.mode {
+            GrantMode::All => {
+                if grant.tool_pattern.is_none() {
+                    entry.tools.all = true;
+                }
+            }
+            GrantMode::Include => {
+                if let Some(pattern) = &grant.tool_pattern {
+                    push_unique(&mut entry.tools.include, pattern);
+                }
+            }
+            GrantMode::Exclude => {
+                if let Some(pattern) = &grant.tool_pattern {
+                    push_unique(&mut entry.tools.exclude, pattern);
+                }
+            }
+        }
+    }
+    for entry in server_targets.iter_mut().chain(vmcp_targets.iter_mut()) {
+        // `all` is only honest when no pattern narrows the target.
+        if !entry.tools.include.is_empty() || !entry.tools.exclude.is_empty() {
+            entry.tools.all = false;
+        }
+    }
+    Ok(Json(KeyViewResponse {
+        key: VirtualKeyView::new(&key, summary, OffsetDateTime::now_utc()),
+        servers: server_targets,
+        vmcps: vmcp_targets,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateKeyInput {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub expiry_preset: Option<String>,
+    #[serde(default)]
+    pub grants: Option<serde_json::Value>,
+    /// Accepted and ignored: the server computes `expires_at` from the
+    /// preset and never lets a save extend a lifetime by absolute date.
+    #[serde(default)]
+    pub expires_at: Option<serde_json::Value>,
+}
+
+/// `PUT /api/virtual-keys/{id}` — atomic edit of name, expiry preset and
+/// grants. Absent fields keep their stored value; `expires_at` is recomputed
+/// only when the preset differs from the stored preset on an Active key.
+pub async fn update(
+    State(state): State<AppState>,
+    _admin: AuthedAdmin,
+    Path(id): Path<String>,
+    Json(input): Json<UpdateKeyInput>,
+) -> Result<Json<VirtualKeyView>, ApiError> {
+    let name = match &input.name {
+        Some(name) => Some(valid_name(name)?),
+        None => None,
+    };
+    let expiry_preset = match &input.expiry_preset {
+        Some(preset) => {
+            valid_preset(preset)?;
+            Some(preset.clone())
+        }
+        None => None,
+    };
+    let vrepo = repo(&state);
+    let grants = match &input.grants {
+        Some(raw) => Some(validate_grants(&state, &vrepo, raw).await?),
+        None => None,
+    };
+    let expires_at = match &expiry_preset {
+        Some(preset) => preset_expires_at(preset, OffsetDateTime::now_utc())?,
+        None => None,
+    };
+    let updated = vrepo
+        .update_key(
+            &id,
+            &UpdateKey {
+                name,
+                expiry_preset,
+                expires_at,
+                grants: grants.clone(),
+            },
+        )
+        .await
+        .map_err(map_error)?;
+    let stored_grants = match grants {
+        Some(grants) => grants,
+        None => vrepo.grants_for_key(&id).await?,
+    };
+    let summary = GrantsSummary::from_grants(&stored_grants);
+    Ok(Json(VirtualKeyView::new(
+        &updated,
+        summary,
+        OffsetDateTime::now_utc(),
+    )))
+}
+
+/// `POST /api/virtual-keys/{id}/rotate` — mint a replacement with the same
+/// name, preset, absolute expiry and grant rows, and revoke the old key at
+/// once in one transaction.
+pub async fn rotate(
+    State(state): State<AppState>,
+    admin: AuthedAdmin,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let vrepo = repo(&state);
+    let (replacement, token) = vrepo
+        .rotate_key(&id, Some(&admin.email.to_lowercase()))
+        .await
+        .map_err(map_error)?;
+    let grants = vrepo.grants_for_key(&replacement.id).await?;
+    let summary = GrantsSummary::from_grants(&grants);
+    Ok(no_store_created(
+        VirtualKeyView::new(&replacement, summary, OffsetDateTime::now_utc()),
+        token,
+    ))
+}
+
+/// `DELETE /api/virtual-keys/:id` — revoke in place (record kept for audit).
+pub async fn revoke(
+    State(state): State<AppState>,
+    _admin: AuthedAdmin,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    repo(&state).revoke_key(&id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }

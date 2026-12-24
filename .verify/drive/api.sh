@@ -59,11 +59,11 @@ check "disconnect of unknown id is 404" \
   test "$(api_status POST "/api/mcp-servers/no-such-id/disconnect")" = "404"
 
 # --- virtual key + MCP inbound ---------------------------------------
-KEY="$(api POST /api/virtual-keys '{"name":"api-drive-key"}')"
+KEY="$(api POST /api/virtual-keys "{\"name\":\"api-drive-key\",\"expiry_preset\":\"never\",\"grants\":[{\"target_kind\":\"server\",\"target_id\":\"$ECHO_ID\",\"mode\":\"all\"}]}")"
 TOKEN="$(jq -r .token <<<"$KEY")"
 KEY_ID="$(jq -r .id <<<"$KEY")"
-api PUT "/api/virtual-keys/$KEY_ID/grants" \
-  "{\"grants\":[{\"target_kind\":\"server\",\"target_id\":\"$ECHO_ID\",\"mode\":\"all\"}]}" > /dev/null
+check "create response carries the server grant summary" \
+  test "$(jq -r '.grants_summary.server_ids[0] // empty' <<<"$KEY")" = "$ECHO_ID"
 LIST="$(node "$ROOT/.verify/lib/mcp_rpc.mjs" "$BASE" "$TOKEN" list)"
 check "union tools/list is exactly the granted tool" grep -q '"__echo__echo"' <<<"$LIST"
 check "no ungranted tool is listed" \
@@ -79,8 +79,12 @@ check "hidden tool call is JSON-RPC -32601" grep -q '"code":-32601' <<<"$DENIED"
 VMCP_ID="$(api POST /api/virtual-mcp '{"slug":"writing","name":"Writing"}' | jq -r .id)"
 api PUT "/api/virtual-mcp/$VMCP_ID/tools" \
   "{\"tools\":[{\"server_id\":\"$ECHO_ID\",\"tool_pattern\":\"echo\",\"mode\":\"include\"}]}" > /dev/null
-api PUT "/api/virtual-keys/$KEY_ID/grants" \
+api PUT "/api/virtual-keys/$KEY_ID" \
   "{\"grants\":[{\"target_kind\":\"server\",\"target_id\":\"$ECHO_ID\",\"mode\":\"all\"},{\"target_kind\":\"vmcp\",\"target_id\":\"$VMCP_ID\",\"mode\":\"all\"}]}" > /dev/null
+check "PUT by id returns both grant targets in the summary" \
+  test "$(api GET "/api/virtual-keys/$KEY_ID" | jq -r '.key.grants_summary.vmcp_ids[0] // empty')" = "$VMCP_ID"
+check "View grants lists the VMCP target by name" \
+  test "$(api GET "/api/virtual-keys/$KEY_ID/view" | jq -r '.vmcps[0].name')" = "Writing"
 PREVIEW="$(api GET "/api/virtual-mcp/$VMCP_ID/preview-tools" | jq -r '.tools[].exposed_name' | sort | tr '\n' ' ')"
 LIST2="$(node "$ROOT/.verify/lib/mcp_rpc.mjs" "$BASE" "$TOKEN" list | jq -r '.result.tools[].name' | grep '^__writing__' | sort | tr '\n' ' ')"
 check "VMCP preview equals the per-slug wire view" test "$PREVIEW" = "$LIST2"
