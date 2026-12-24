@@ -7,7 +7,7 @@ Rules: `CONSTRAINTS.md` not weakened; no suppression/stub comments; rmcp only in
 (`sh scripts/check-arch.sh`); the plaintext key is returned only by create and rotate with
 `Cache-Control: no-store`; no column stores token material; status comes from the server.
 
-Status: **in progress** — U1, U2, U3, U4 done; U5 next.
+Status: **in progress** — U1, U2, U3, U4, U5 done; U6 next.
 
 ## Phase 1: Data and API contract (risk-first)
 
@@ -63,7 +63,7 @@ Status: **in progress** — U1, U2, U3, U4 done; U5 next.
 
   **Depends on:** U3
 
-- [ ] U5: Created dialog and View grants dialog per Straye
+- [x] U5: Created dialog and View grants dialog per Straye
 
   **Does:** rewrites `ui/src/pages/views/virtual-keys/KeyCreatedDialog.tsx` (540px): success line `Key created. This is the only time it is shown.`, key box with Copy and meta strip `<name> · expires <date> · <n> servers · <n> virtual MCPs`, amber `You cannot see this key again` callout, `Where the key goes` snippet, footer `Close` + `Copy and close`, focus on Copy, Escape and scrim blocked until copied once, copy label `Copied`/`Copy failed` for 2 s with a polite live region; adds `ui/src/pages/views/virtual-keys/KeyGrantsViewDialog.tsx` (read-only: one block per kind, target name/slug/disabled mark, `all` or include/exclude patterns, stale target shown as removed, footer Close + Edit); keeps test ids `key-created-dialog`, `key-created-token`, `key-created-copy`, `key-created-close`.
 
