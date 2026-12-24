@@ -7,11 +7,11 @@ Rules: `CONSTRAINTS.md` not weakened; no suppression/stub comments; rmcp only in
 (`sh scripts/check-arch.sh`); the plaintext key is returned only by create and rotate with
 `Cache-Control: no-store`; no column stores token material; status comes from the server.
 
-Status: **awaiting approval** — plan written 2026-12-24, no unit started.
+Status: **in progress** — U1 done; U2 next.
 
 ## Phase 1: Data and API contract (risk-first)
 
-- [ ] U1: Migration 0015 + transactional key repo
+- [x] U1: Migration 0015 + transactional key repo
 
   **Does:** adds `0015_virtual_key_preset_owner_rotation.sql` (`expiry_preset TEXT CHECK (expiry_preset IN ('30d','90d','1y','never'))`, `created_by_email TEXT`, `rotation_count INTEGER NOT NULL DEFAULT 0`, `rotated_from_id TEXT`); `VirtualKey` gains the four columns and `KEY_COLUMNS` selects them; adds `NewKeyWithGrants` and the transactional `create_key_with_grants` (key + grants in one `BEGIN IMMEDIATE`, refuses empty grants, records preset/owner/lineage), `update_key(id, name, expiry_preset, expires_at, grants)` (same-preset save keeps `expires_at`; non-Active change refused), `rotate_key(id, actor_email)` (conditional revoke + replacement insert + grant copy in one transaction, returns the replacement and token), and `list_keys_with_summary()` (keys plus `grants_summary`, no N+1); legacy `create_key`/`NewKey` stay for test fixtures and leave the new columns at their defaults.
 
