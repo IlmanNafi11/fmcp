@@ -174,3 +174,52 @@ Pre-existing data notes: an existing database may hold virtual MCPs created befo
 ### Configuration secrets
 
 No new secret. `base_url` is derived from existing `public_base_url` (trailing slash trimmed) or null. Rules, tool lists and `enabled` are admin-only data; `GET /api/virtual-mcp/{id}/view` sits inside the admin router with `AuthedAdmin` and never exposes upstream credentials or tool input schemas.
+
+## Virtual keys: preset, owner, rotation lineage and atomic grants (2026-12-24)
+
+Owner for every entity below: `fmcp-store` (`VirtualRepo`, file `virtual_keys.rs`); `fmcp-server` handlers validate inputs and call repo methods. No handler writes `virtual_keys` or `virtual_key_grants` directly. `token_hash` keeps its single writer (`VirtualRepo::create_key` and, new, `VirtualRepo::rotate_key`); `display_id` keeps its UUID-derived, non-secret derivation (migration `0010`, ADR-008).
+
+### `virtual_keys` (existing, migration `0015_virtual_key_preset_owner_rotation.sql`)
+
+| Field | Type | Null | Rule |
+|---|---|---|---|
+| expiry_preset | TEXT, CHECK `IN ('30d', '90d', '1y', 'never')` | yes | The Straye Expires choice that produced `expires_at`; `NULL` on rows created before this change with a custom date. `never` always pairs with `expires_at IS NULL`. Read back as `expiry_preset: null` for legacy rows, and Edit offers "Keep current expiry". |
+| created_by_email | TEXT | yes | Lowercased email of the admin session that created or rotated the key (`AuthedAdmin.email`). `NULL` on legacy rows; the table then reads the spec's `migration · no owner` instead of an invented owner. Personal data, admin-only. |
+| rotation_count | INTEGER NOT NULL DEFAULT 0 | no | Number of times this key's name has been re-minted through Rotate; the replacement carries `old.rotation_count + 1`. |
+| rotated_from_id | TEXT | yes | The key this row replaced. No FK (the old row must survive even if a future hard delete removes it); `NULL` for original keys. |
+
+No column holds the plaintext token, a token tail, a ciphertext of it or any other recoverable form. `token_hash` stays SHA-256 only; `display_id` stays `fmk_…<first 4 of id>`.
+
+### `virtual_key_grants` (existing, unchanged)
+
+Grant rows stay `(key_id, target_kind, target_id, server_id, tool_pattern, mode)` with the extended UNIQUE from `0011`. Create, edit and rotate write them through `VirtualRepo` inside the caller's transaction; the server never emits a second grant-write path.
+
+Invariants:
+
+| Invariant | Where enforced |
+|---|---|
+| No recoverable secret at rest | No column holds plaintext or ciphertext of the token; a store test scans every `virtual_keys` value for the created token and its last 4 characters |
+| A key always has at least one grant | `POST /api/virtual-keys` and `PUT /api/virtual-keys/{id}` reject an empty `grants` with `400 validation_error`; repo `create_key`/`update_key` refuse an empty set before the insert |
+| Create, edit and rotate are atomic | Key row (and its preset, owner, lineage) and grant rows commit in one `BEGIN IMMEDIATE`; a failure leaves neither a key without grants nor grants without a key |
+| Saving never extends a lifetime | `expires_at` is recomputed only when `expiry_preset` differs from the stored value and the key is Active; the same preset keeps the stored absolute timestamp |
+| Rotation is all-or-nothing | The conditional `UPDATE … SET revoked_at` and the replacement insert share one transaction; a failed insert rolls the revoke back, so the old key stays valid |
+| One definition of Active | `status` is computed once in Rust (`revoked_at` set → `revoked`; else `expires_at <= now` → `expired`; else `active`); the UI does not recompute it from raw timestamps |
+| Legacy rows keep working | `expiry_preset` and `created_by_email` are nullable; a legacy row reads `null` and behaves as before; no backfill invents an owner |
+
+### Consistency
+
+Strong within SQLite transactions. Consequences: a create or edit that fails validation writes no key row; a rotate that fails at the insert leaves the old key active with its grants; a grant edit replaces the whole set or none of it; two concurrent rotates produce one `201` and one `409`, never two replacements.
+
+### Migration (expand and contract)
+
+| Step | Ships alone | What it does | Verified by | Rollback |
+|---|---|---|---|---|
+| 1 expand | yes | `0015_virtual_key_preset_owner_rotation.sql` adds `expiry_preset TEXT CHECK (expiry_preset IN ('30d','90d','1y','never'))`, `created_by_email TEXT`, `rotation_count INTEGER NOT NULL DEFAULT 0`, `rotated_from_id TEXT` to `virtual_keys`; existing rows keep `NULL`/`NULL`/`0`/`NULL` | `sqlite3 <db> ".schema virtual_keys"` shows the four columns and the CHECK; a test inserting `expiry_preset = '45d'` fails; a fixture DB with legacy rows lists them with `expiry_preset: null` | `ALTER TABLE virtual_keys DROP COLUMN` for each of the four (verify the deployed SQLite supports it on a DB copy before merging); the previous binary ignores the extra columns |
+| 2 application write/read | yes | `VirtualRepo` gains `create_key_with_grants`, `update_key`, `rotate_key` (all transactional); `VirtualKeyView` adds `status`, `expiry_preset`, `created_by_email`, `rotation_count`, `rotated_from_id`, `grants_summary`; handlers add `GET /{id}`, `GET /{id}/view`, `PUT /{id}`, `POST /{id}/rotate`, drop `GET/PUT /{id}/grants`; UI rewritten to `specs/virtual-keys.md` with the one Create/Edit dialog, View grants, Rotate and the empty default | Store tests: atomic create, empty-grant rejection, preset mapping for the four options, same-preset save keeps `expires_at`, rotate copies grants and revokes old, failed rotate keeps old active, legacy rows read `null` preset; route tests per `contracts.md` §16–22; UI tests for the four expiry labels, one request per create/edit, and no copy control in the row | Deploy the previous binary with the four columns unused; the old routes and UI keep working (they never read the new columns) |
+| 3 cleanup | after step 2 stable | Delete `ui/src/pages/views/GrantsEditor.tsx` and the old create/expiry date input path once the new dialog ships; keep `grantWireToGroups` (used by View grants) | `grep -rn "GrantsEditor" ui/src` returns nothing; grants editor tests replaced by View grants tests | restore from git |
+
+Pre-existing data notes: existing keys have `expiry_preset = NULL`, `created_by_email = NULL`, `rotation_count = 0`, `rotated_from_id = NULL`; they authenticate and are granted exactly as before. Their Edit dialog seeds `Keep current expiry (<date>)` because their absolute `expires_at` came from a date picker that no preset reproduces. Existing grants stay scoped and editable only at target level; their scoped rows are preserved when the target stays checked. No migration rewrites a key, a hash or a grant.
+
+### Configuration secrets
+
+No new secret. `created_by_email` is admin identity data, not a credential; the token is still stored only as a hash; no new key, file or config setting is introduced.
