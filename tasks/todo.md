@@ -8,7 +8,7 @@ Rules: `CONSTRAINTS.md` not weakened; no suppression/stub comments; rmcp only in
 test id preserved.
 
 Status: **all units done, full gate green** (2026-12-23; `bash scripts/verify.sh`).
-Status: **in progress** — U1–U8 done, U9 open (2026-12-24).
+Status: **complete** — U1–U9 done and verified (2026-12-24).
 
 ## Phase 1: Slug namespace and routing (risk-first)
 
