@@ -7,7 +7,7 @@ Rules: `CONSTRAINTS.md` not weakened; no suppression/stub comments; rmcp only in
 (`sh scripts/check-arch.sh`); the plaintext key is returned only by create and rotate with
 `Cache-Control: no-store`; no column stores token material; status comes from the server.
 
-Status: **in progress** — U1, U2, U3, U4, U5 done; U6 next.
+Status: **in progress** — U1, U2, U3, U4, U5, U6 done; U7 next.
 
 ## Phase 1: Data and API contract (risk-first)
 
@@ -75,7 +75,7 @@ Status: **in progress** — U1, U2, U3, U4, U5 done; U6 next.
 
   **Depends on:** U3
 
-- [ ] U6: List table, 390px cards, empty states and Actions menu
+- [x] U6: List table, 390px cards, empty states and Actions menu
 
   **Does:** adds `ui/src/pages/views/virtual-keys/VirtualKeysList.tsx` (top bar 64px with title, `<filtered> of <total>`, 240×36 search matching name and label only, `New key`; 52px panel header `All virtual keys` with count badge and sort; 8-column table with spec widths and 64px rows: Name tile/name/meta, mask `fmk_••••••••••••<label tail>` with **no copy control**, Created date+year, Expires date+year or `Never`, Status dot+label from server `status`, MCP servers chips (two then `+n`, `None`), Virtual MCPs chips, Actions button; 390px card 175–181px with labelled rows; desktop and 390px empty states with `No virtual keys yet`, `Create your first key`, `A key is shown once, right after you create it.`; no table head when empty) and `ActionsMenu.tsx` (212px: View grants, Rotate on Active only, Edit, rule, Revoke on non-revoked; names `Rotate <name> key`, trigger `Actions for <name>`).
 
