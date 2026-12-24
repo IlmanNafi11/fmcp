@@ -1,49 +1,55 @@
-# Plan: Virtual MCP page, read-only View, Disable/Enable and `/mcp/<slug>`
+# Plan: Virtual Keys page, atomic create/edit, View grants, Rotate and empty default
 
-Design: `docs/architecture/` (ADR-005 `/mcp/<slug>`, ADR-006 `virtual_mcps.enabled`, ADR-007 tool naming; `contracts.md` §12–15, `data.md` → Virtual MCP lifecycle, `building-blocks.md` → Virtual MCP section, `diagrams/flow-virtual-mcp-disable.svg`).
-Spec: `design-project/docs/design/specs/virtual-mcp.md`, `components.md` → Virtual MCP Actions Menu, Tool row, Dropdown Menu.
-Tasks: `tasks/todo.md`. Previous Servers pass archived at `tasks/archive/2026-12-24-servers-page-baseurl/`.
+Design: `docs/architecture/` (`contracts.md` §16–22, `data.md` → Virtual keys, `domain.md` → Virtual key pass, `building-blocks.md` → Virtual Keys page, ADR-008 hash-only, ADR-009 immediate rotate, ADR-010 atomic create/edit, `diagrams/flow-virtual-key-rotate.svg`).
+Spec: `design-project/docs/design/specs/virtual-keys.md`, `components.md` → Virtual Key Actions Menu.
+Tasks: `tasks/todo.md`. Previous Virtual MCP pass archived at `tasks/archive/2026-12-24-virtual-mcp-page/`.
 
 ## Approach
 
-Risk-first on the data and gateway contract, then the screen that consumes it:
+Risk-first on the data and API contract, then the screen that consumes it:
 
 ```
-U1 migration 0014 + store (enabled, atomic create/update with rules)   ← risk-first: schema + one transaction
- └─ U2 handlers §12/§13 (VmcpView fields, POST/PUT with tools+enabled, partial toggle, 409 slug_taken)
-     ├─ U3 handlers §14 (GET /{id}/view per-server breakdown)
-     ├─ U4 gateway §15 (mount.rs: disabled VMCP omitted from /mcp, generic 403 on /mcp/<slug>)
-     │   └─ [checkpoint: backend green]
-     └─ U5 UI api layer (types, toggle patches cached row, view fetch)
-         └─ U6 Virtual MCP page per Straye (list, empty states, 390px cards, actions menu)
-             └─ U7 Create/Update dialog per Straye (600px, server rows, ToolGroup, footer Enable)
-                 └─ U8 View dialog per Straye (720×558, per-server cards, Update from View)
-                     └─ [checkpoint: UI green] U9 browser proof at 1440×900 and 390×844, feature doc, CHANGELOG, full gate
+U1 migration 0015 + store (columns, atomic create/update/rotate, summaries)  ← risk-first: schema + one transaction
+ └─ U2 handlers §16–22 (list view, atomic create, detail, view, atomic edit, rotate, remove grants routes)
+     └─ [checkpoint: cargo test --workspace + check-arch]
+     └─ U3 UI api layer (§16–21 types, hooks, polling; legacy hooks stay until cutover)
+         ├─ U4 KeyFormDialog (560px create/edit: name, expiry select, two grant blocks, summary)
+         ├─ U5 KeyCreatedDialog + View grants dialog
+         │   └─ [checkpoint: UI unit tests + typecheck]
+         ├─ U7 page cutover (VirtualKeys.tsx, list, 390px cards, empty states, ActionsMenu, revoke/rotate confirm)
+         ├─ U8 remove legacy grants editor, old Created dialog, old hooks and dead tests
+         └─ [checkpoint: UI tests + typecheck + npm test]
+             └─ U9 browser drive + geometry drive at 1440×900 and 390×844, feature doc, CHANGELOG, full gate
 ```
 
 Order notes:
 
-- **U1** carries the data risk: `0014` adds `enabled` with a default so existing rows stay served, and the store moves row + slug + rules + `enabled` into one `BEGIN IMMEDIATE` transaction (`data.md` invariant table). Every later unit assumes it.
-- **U2** is the API contract `contracts.md` §12–13: `VmcpView` gains `enabled`, `base_url`, `server_count`, `tools_exposed`, `tools_total`; one `POST`/`PUT` carries `tools` and `enabled`; `{ "enabled": bool }` alone is the toggle; a cross-kind slug conflict answers `409 slug_taken`. `PUT /:id/tools` and `preview-tools` stay for the virtual-key grants editor.
-- **U3** and **U4** are independent after U2; both are backend-only and verified by route tests.
-- **U5** is the UI contract: types that mirror §12–14, and a toggle mutation that patches the cached list row from the `200` body (no refetch, no reload — `building-blocks.md` direction rule).
-- **U6–U8** rewrite the page per `specs/virtual-mcp.md`: the two recorded overrides hold (endpoint cell prints `/mcp/<slug>`, no Namespace field). Legacy behaviour the virtual-key editor still calls (`preview-tools`, `GrantsEditor`, `VmcpServerOption`) is kept; `VmcpForm.tsx` is replaced by `VirtualMcpFormDialog.tsx` and its one remaining import (`VmcpServerOption`) moves with it.
-- **U9** proves the surface in bundled Chrome at both breakpoints against the spec measurements, then runs the full gate.
+- **U1** carries all the risk: migration `0015` is additive and nullable so legacy rows keep working; create, edit and rotate each write the key row and its grant rows in one `BEGIN IMMEDIATE` transaction; rotate is a conditional revoke plus replacement insert, so a failure leaves the old key active. The new `NewKey` shape touches the key-creation fixtures across crates in the same commit so the workspace keeps compiling.
+- **U2** is the contract `contracts.md` §16–22. `POST /api/virtual-keys` becomes breaking (required `expiry_preset` and non-empty `grants`), `GET/PUT /{id}/grants` are removed, and the REST `.verify` scripts (`drive/api.sh`, `helpers/smoke.sh`) move to the new body in the same commit. `DELETE /{id}` is unchanged.
+- **U3–U6** add the new UI contract and the three new dialog components without touching the old page, so every intermediate UI unit typechecks and tests green. The legacy `KeyCreatedDialog`, `GrantsEditor` and grants hooks stay until the cutover deletes them; the new create hook is `useCreateKey` so the old `useCreateVirtualKey` keeps compiling until U8.
+- **U7** is the single screen cutover: `VirtualKeys.tsx` and its `views/virtual-keys/*` components replace the old table, create modal and grants editor, wiring every action: View grants, Rotate (Active only), Edit, Revoke, and Create → Created. Legacy test ids listed in the feature doc are replaced here; `.verify/drive/keys-and-mcp.mjs` is rewritten in U9.
+- **U8** deletes the legacy UI (`GrantsEditor.tsx`, `views/KeyCreatedDialog.tsx`, `useCreateVirtualKey`, `useKeyGrants`, `useSetGrants`, `keyStatusLabel`, old `CreateKeyInput`, old component tests) and updates the component-test map.
+- **U9** proves the surface in bundled Chrome at 1440×900 and 390×844 against the spec measurements and runs the full gate.
+
+Transitional window: between U2 and U7 the old page still sends the pre-§17 create body and calls the removed grants routes, so the browser smoke stage is red until U9; each unit's scoped proof stays green, the first full gate is the final checkpoint. This is accepted because the SPA and API ship in one binary (contracts §22).
 
 ## Risks
 
 | Risk | Mitigation |
 |---|---|
-| Existing databases hold virtual MCPs that must stay served after `0014` | The column defaults to `1` with no backfill; store test opens a pre-0014-shaped fixture, runs migrations, asserts `enabled = 1` and `/mcp/<slug>` still serves |
-| A partial `PUT {enabled:false}` accidentally resets name, slug or rules | Handler treats absent fields as keep; route test flips twice and asserts slug, name, description, rules and registry row unchanged |
-| A failed create leaves a VMCP row or slug claim behind | Row, slug claim, rules and `enabled` share one `BEGIN IMMEDIATE`; store test forces a rule failure and asserts zero rows in `virtual_mcps`, `virtual_mcp_tools`, `endpoint_slugs` |
-| Disabled VMCP leaks existence through a different error | `/mcp/<slug>` disabled branch returns the same `forbidden()` body as unknown and ungranted; test compares the three bodies byte for byte |
-| Counts in the table disagree with the View dialog | Both paths call `fmcp-core::grants::visible_tools`; handler test asserts `sum(included) = tools_exposed` and each card's `included + excluded = tools_total` |
-| "Nothing checked means all tools" contradicts an empty rule set | UI sends `{server_id, tool_pattern: "*", mode: "include"}` for a group with nothing checked (or all checked); handler test asserts one stored `*` rule and `/mcp/<slug>` lists every tool of that server |
-| Rewriting the page breaks the virtual-key grants editor | `GrantsEditor` keeps `useVmcpPreview` and its `grant-*` ids; its component test and `drive/keys-and-mcp.mjs` run in the checkpoint and full gate |
-| Straye fidelity regressions | Follow `specs/virtual-mcp.md` measurements (64px rows, 52px header, 240×36 search, 212px menu, 720×558 View, 600px Create, 101px mobile card) and assert them in `drive/virtual-mcp-geometry.mjs` |
-| 390px has no Create/View dialog in the spec | Both open the desktop dialogs until a mobile form is designed (recorded assumption in `docs/architecture/plan.md`) |
+| Legacy keys read the new columns wrongly or lose behavior | `0015` adds nullable/defaulted columns only; store test opens a legacy-shaped fixture and asserts `expiry_preset = null`, `created_by_email = null`, `rotation_count = 0`, `rotated_from_id = null`, and that auth/grants still work |
+| Save silently extends a lifetime | Store test creates with `90d`, updates with the same preset after a clock shift, asserts byte-identical `expires_at`; a different preset on Active recomputes; a non-Active change returns conflict |
+| A failed create/edit leaves key without grants or grants without key | Create/update share one transaction; store test forces a grant insert failure and asserts neither table has rows for the key |
+| Concurrent rotates mint two replacements | Conditional `UPDATE … WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now)`; test races two rotates and asserts one row revoked and one replacement, and the second returns `409 key_not_active` |
+| Rotate failure revokes the old key anyway | Revoke and insert share one transaction; test forces the insert to fail and asserts the old key stays Active |
+| Empty grants accepted through the API | Handler returns `400 {"error":{"code":"validation_error","message":"validation error: grants: at least one server or virtual mcp"}}`; test asserts no key row and no grant row is written |
+| Scoped grants (migration `0011`) silently widened by checkbox Edit | Dialog keeps a checked target's stored grant rows, writes `all` only for new targets; route test and form test assert a scoped row survives an edit that keeps the target |
+| Grants disappear from a deleted target in View grants | `GET /{id}/view` reports a missing target with `name: null`, `slug: null`, `enabled: false` and keeps it in the list |
+| Status differs between table and menu | One server-computed `status`; handler test asserts revoked beats expired beats active at the boundary; UI never parses timestamps for status |
+| Straye fidelity regressions | Follow `specs/virtual-keys.md` numbers (64px top bar, 52px panel header, 64px rows, 212px menu, 560px Create, 540px Created, 175–181px mobile card); assert them in `drive/virtual-keys-geometry.mjs` |
+| Removing grants routes breaks the virtual MCPs page or other tests | Only the old keys page and `.verify` scripts used them; `admin_routes.rs` and `.verify/drive/api.sh` are updated in U2; grep for `/grants` in the cutover checkpoint |
+| 390px has no Create/Created/menu artboard | Dialogs open the desktop surfaces at 390px as recorded in `docs/architecture/plan.md` assumptions; menu/card geometry is measured from the 390px list artboard |
 
 ## Out of scope
 
-Dashboard, Virtual Keys and Logs page UI; Servers page changes; Straye/design-project edits; per-server namespace storage or a new tool prefix (ADR-007); a mobile-specific Create or View sheet; moving `enabled` out of `virtual_mcps`.
+Dashboard, Servers, Virtual MCP and Logs pages; Straye/design-project edits; a 24-hour rotate grace window (ADR-009); storing or revealing key material (ADR-008); per-tool scoped grant authoring in the key dialog; a mobile-specific Create/Created sheet.
