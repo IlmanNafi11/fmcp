@@ -17,7 +17,7 @@ Plan: `tasks/plan.md`. Previous Virtual Keys pass archived at `tasks/archive/202
 
   **Depends on:** —
 
-- [ ] U2: `GET /api/events` envelope §23 and `GET /api/dashboard/summary` §24
+- [x] U2: `GET /api/events` envelope §23 and `GET /api/dashboard/summary` §24
 
   **Does:** rewrites `crates/fmcp-server/src/handlers/events.rs` to the §23 envelope with `limit`, `level` (incl. `debug`), `source`, `virtual_key_id`, optional `day`, legacy `server_id` alias and the §23 `400` codes; adds `crates/fmcp-server/src/handlers/dashboard.rs` (`GET /api/dashboard/summary`) computing servers total/healthy/degraded from live supervisor status, virtual_mcp total/tools/upstreams from enabled VMCPs + cached snapshots + rules, virtual_keys total/expiring-this-week, and `requests_today` from `today_summary`; registers the route in `crates/fmcp-server/src/lib.rs`; mounts `events` and `dashboard` handlers.
 

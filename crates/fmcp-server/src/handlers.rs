@@ -3,6 +3,7 @@
 pub mod admin;
 pub mod auth_google;
 pub mod catalog;
+pub mod dashboard;
 pub mod events;
 pub mod health;
 pub mod mcp_errormap;
