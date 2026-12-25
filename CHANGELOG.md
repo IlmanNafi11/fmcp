@@ -9,6 +9,33 @@ Release channels and promotion (`dev` → `staging` → `main`) are described in
 tag (`vX.Y.Z`); unreleased work accumulates under **Unreleased**.
 
 ## [Unreleased]
+- **Dashboard page**: `/workspace` is now the Dashboard, out of the app
+  shell's placeholder: a 64px top bar (240×36 search, `Add server`) and
+  four stat cards fed by `GET /api/dashboard/summary` every 10 s — servers
+  (`<healthy> healthy · <degraded> degraded`), virtual MCP tools, keys
+  expiring this week and today's requests (`p95 <ms>ms · <pct>% errors`) —
+  as a 2×2 grid at 390px. The Connect panel lists Claude Code, Cursor,
+  VS Code and Codex configs against `<public_base_url>/mcp`, each copied
+  with its own 26px Copy button and live announcement. The Base URL
+  override input is gone: the endpoint is the configured
+  `public_base_url` or the page origin (ADR-012).
+- **Logs page**: one UTC day of events in a 52px panel with three 224px
+  filter menus (Level, Server, Virtual key; options and counts from the
+  envelope facets, `Reset`/`Apply`, focus trapped), a 240×36 search and a
+  live tail (`N new` chip instead of rows moving under the reader). The
+  five-column table (Time 88, Level 76, Server 150, Message, Virtual key
+  150) shows 48px rows with a 20px level badge, the masked key and the
+  message cause highlighted; 390px swaps in 65px two-line cards. Empty,
+  no-match (`Clear filters`), paused and error states are separate.
+- **Gateway request telemetry**: inbound `/mcp` requests now write one
+  event per request (`debug` for initialize/tools list, `info` for a
+  completed call, `warn`/`error` for rejections and failures) with the
+  endpoint kind, server or virtual MCP, the key's frozen display id and
+  the duration, through a bounded async queue that never blocks a
+  response (ADR-011). `GET /api/events` answers the §23 day envelope
+  (`total`, `filtered_total`, `facets`) and rejects unknown params with
+  the documented codes. Migration `0016` rebuilds `events` for the new
+  columns (legacy rows become `lifecycle`) and the table keeps 30 days.
 - **Virtual Keys page rebuilt to the Straye design**: 64px top bar with
   title, `<filtered> of <total>` count, 240×36 search and `New key`; a
   52px panel header (`All virtual keys`, count badge, sort); an eight-column

@@ -19,7 +19,7 @@ real one, not an example.
 ## What a user touches
 
 - **Admin UI** (`/workspace`, React SPA embedded in the binary) — the
-  primary surface: Servers, Virtual MCP, Virtual Keys, Logs.
+  primary surface: Dashboard, Servers, Virtual MCP, Virtual Keys, Logs.
 - **Admin REST API** (`/api/*`, session cookie `fmcp_session`).
 - **MCP inbound endpoint** (`/mcp`, `/mcp/<slug>`, `/mcp/sse`) for key
   holders, plus `fmcp stdio` as the STDIO bridge.
@@ -136,7 +136,9 @@ Feature map (drives and the features they prove):
 | [virtual-mcp geometry](features/virtual-mcp.md) | `.verify/drive/virtual-mcp-geometry.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… ECHO_BIN=… bun .verify/drive/virtual-mcp-geometry.mjs` |
 | [virtual-keys](features/virtual-keys.md) | `.verify/drive/keys-and-mcp.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… bun .verify/drive/keys-and-mcp.mjs` |
 | [virtual-keys geometry](features/virtual-keys.md) | `.verify/drive/virtual-keys-geometry.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… bun .verify/drive/virtual-keys-geometry.mjs` |
-| [logs](features/logs.md) | `.verify/drive/logs.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… bun .verify/drive/logs.mjs` |
+| [dashboard](features/dashboard.md) | `.verify/drive/dashboard.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… bun .verify/drive/dashboard.mjs` (bare install, before any seed) |
+| [logs](features/logs.md) | `.verify/drive/logs.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… bun .verify/drive/logs.mjs` (empty state: add `LOGS_EMPTY=1` and run before any seed) |
+| [logs + dashboard geometry](features/logs.md) | `.verify/drive/logs-dashboard-geometry.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… bun .verify/drive/logs-dashboard-geometry.mjs` (after the populated logs drive) |
 | [mcp-inbound](features/mcp-inbound.md) | `.verify/drive/api.sh` | `bash .verify/drive/api.sh` |
 | [cli-and-bridge](features/cli-and-bridge.md) | `.verify/drive/api.sh` | `bash .verify/drive/api.sh` |
 | [admin-auth](features/admin-auth.md) | `.verify/drive/auth.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… bun .verify/drive/auth.mjs` (Google path: add `EXPECT_GOOGLE=1` and launch with the three Google keys) |
@@ -174,8 +176,9 @@ protocol methods. No coordinates, no tab order.
 Every drive writes to `.verify/evidence/` (git-ignored, kept forever):
 
 - `servers/*.png`, `keys/*.png`, `virtual-mcp/*.png`, `logs/*.png`,
-  `auth/*.png` — screenshots of the action and the resulting state (form
-  filled, confirm dialog, post-action page).
+  `dashboard/*.png`, `logs-dashboard/*.png`, `auth/*.png` —
+  screenshots of the action and the resulting state (form filled,
+  confirm dialog, post-action page).
 - `smoke-<UTC timestamp>/` per feature-map smoke run: `serve.out`,
   `serve.err` (server log from the run) and `run.txt` (date, commit,
   exit status).
@@ -241,32 +244,40 @@ A harness that never fails is a rubber stamp. Record:
 ### Current record (valid for the harness as of 2026-12-25)
 
 - Date: 2026-12-25 (local date of the run; `%cs` compares against it)
-- Feature: Virtual Keys page geometry, dialogs and 390px card
-  (`drive/virtual-keys-geometry.mjs`). It runs after
-  `drive/servers-geometry.mjs` and before `drive/logs.mjs` in
-  `.verify/lib/smoke.sh`.
+- Feature: Logs and Dashboard geometry, filters and the 390px layouts
+  (`drive/logs-dashboard-geometry.mjs`). It runs last of the two page
+  drives, after the populated `drive/logs.mjs`, in `.verify/lib/smoke.sh`.
 - Command: `bash .verify/lib/smoke.sh` (the feature-map stage of
   `bash scripts/verify.sh`; the same mutation fails there)
-- Mutation: `h-16` -> `h-14` on the key row in
-  `ui/src/pages/views/virtual-keys/VirtualKeysList.tsx` (the documented
-  64px row).
+- Mutation: `h-12` -> `h-11` on the desktop log row in
+  `ui/src/pages/views/logs/LogsList.tsx` (the documented 48px row).
+  Re-run on `3df12c4` after the pass's final commit (the earlier
+  record was `eb2c5ae`).
 - Result: exit 1, first failing drive and lines:
 
 ```
-servers-geometry: drive ok
-virtual-keys-geometry: DRIVE FAILED: row: h 56 != 64 (box {"x":289,"y":253,"w":1118,"h":56})
-doctor: ok (pid 493357, http://127.0.0.1:40747)
-smoke: evidence in .verify/evidence/smoke-20261224T215511Z
-smoke: FAILED (drive 'virtual-keys-geometry' exited 1; see the output above)
+logs: drive ok
+logs-dashboard-geometry: DRIVE FAILED: logs row: h 44 != 48 (box {"x":289,"y":253,"w":1118,"h":44})
+doctor: ok (pid 1525150, http://127.0.0.1:44391)
+smoke: evidence in .verify/evidence/smoke-20261225T172144Z
+smoke: FAILED (drive 'logs-dashboard-geometry' exited 1; see the output above)
 cleanup: instance stopped; evidence kept in .verify/evidence
 ```
 
-After restoring the file, `bash .verify/lib/smoke.sh` exits 0
-(`smoke: ok`, evidence `smoke-20261224T215311Z`) and
-`bash scripts/verify.sh` exits 0 the same day.
+After restoring the file (`sha256sum -c` OK), `bash .verify/lib/smoke.sh`
+exits 0 (`smoke: ok`, evidence `smoke-20261225T172507Z`). Only the row
+height was mutated; the 224px panel, 26px Copy and 65px mobile-row
+assertions in the same drive were not individually mutated.
 
 ### Earlier records
 
+- Date: 2026-12-25 — Virtual Keys page geometry, dialogs and 390px card
+  (`drive/virtual-keys-geometry.mjs`), mutation `h-16` -> `h-14` on the
+  key row in `ui/src/pages/views/virtual-keys/VirtualKeysList.tsx`:
+  `virtual-keys-geometry: DRIVE FAILED: row: h 56 != 64`, exit 1
+  (evidence `smoke-20261224T215511Z`); after restoring, `bash
+  .verify/lib/smoke.sh` exited 0 (evidence `smoke-20261224T215311Z`) and
+  `bash scripts/verify.sh` exited 0 the same day.
 - Date: 2026-12-24 (local date of the run; `%cs` compares against it)
 - Feature: Servers page geometry, Catalogs/Create dialogs, 390px cards
   (`drive/servers-geometry.mjs`). It runs before `drive/logs.mjs` in

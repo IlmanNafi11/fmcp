@@ -329,6 +329,7 @@ fn deps_for(fx: &BenchFixture, scope: ResolvedScope) -> InboundDeps<fmcp_store::
         scope,
         sessions_active: None,
         slug: None,
+        gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
     }
 }
 

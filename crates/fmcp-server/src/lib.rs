@@ -7,6 +7,7 @@ pub mod embed;
 pub mod handlers;
 pub mod middleware;
 pub mod state;
+pub mod telemetry;
 
 use axum::Router;
 
@@ -85,6 +86,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/catalog", axum::routing::get(handlers::catalog::list))
         .route("/api/events", axum::routing::get(handlers::events::list))
+        .route(
+            "/api/dashboard/summary",
+            axum::routing::get(handlers::dashboard::summary),
+        )
         .route(
             "/api/virtual-keys",
             axum::routing::get(handlers::virtual_keys::list).post(handlers::virtual_keys::create),

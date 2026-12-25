@@ -29,23 +29,30 @@ export interface ConnectSnippet {
   code: string;
 }
 
+export type ConfigLanguage = "shell" | "json" | "toml";
+
+/** One Dashboard Connect block: client label, file path and copied text. */
+export interface DashboardConfig {
+  id: "claude-code" | "cursor" | "vscode" | "codex";
+  client: string;
+  path: string;
+  language: ConfigLanguage;
+  code: string;
+}
+
 function trimBase(base: string): string {
   return base.trim().replace(/\/+$/, "");
 }
 
 /**
- * Resolve the public origin guides are built on: explicit override
- * (trimmed, trailing `/` stripped) → `public_base_url` from
- * `/api/me` → the page origin. `public_base_url` is an origin only;
- * locale paths are appended by the snippet builders.
+ * Resolve the public origin guides are built on: `public_base_url`
+ * from `/api/me` (trimmed, trailing `/` stripped) when set, else the
+ * page origin. There is no override argument or storage (ADR-012).
  */
 export function resolveBaseUrl(
   me: { public_base_url: string | null },
-  override: string,
   origin: string,
 ): string {
-  const trimmedOverride = trimBase(override);
-  if (trimmedOverride.length > 0) return trimmedOverride;
   if (me.public_base_url !== null) {
     const trimmed = trimBase(me.public_base_url);
     if (trimmed.length > 0) return trimmed;
@@ -58,14 +65,18 @@ export function resolveBaseUrl(
  * Code snippet. Single quotes preserve everything literally except
  * `'` itself, which closes/reopens around an escaped quote
  * (`'\''`) — the standard idiom. Name is a validated slug in
- * practice; URL comes from config/override and must not break out.
+ * practice; URL comes from config and must not break out.
  */
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 function claudeCode(name: string, url: string): string {
-  return `claude mcp add --transport http ${shellQuote(name)} ${shellQuote(url)} --header "Authorization: Bearer ${TOKEN_PLACEHOLDER}"`;
+  return [
+    `claude mcp add --transport http ${shellQuote(name)} \\`,
+    `  ${shellQuote(url)} \\`,
+    `  --header "Authorization: Bearer ${TOKEN_PLACEHOLDER}"`,
+  ].join("\n");
 }
 
 function cursorJson(name: string, url: string): string {
@@ -103,8 +114,8 @@ function vscodeJson(name: string, url: string): string {
  * TOML basic-string escaping for values interpolated into the Codex
  * snippet. Slugs come from `is_valid_slug` (bare-key safe) and the
  * base URL from the deployment origin, but a base carrying `"` or
- * `\` (e.g. a hand-typed override) must not break out of the quoted
- * string — escape the TOML basic-string specials.
+ * `\` must not break out of the quoted string — escape the TOML
+ * basic-string specials.
  */
 function tomlBasicString(value: string): string {
   return value
@@ -123,11 +134,53 @@ function codexToml(name: string, url: string): string {
   // charset is quoted as a TOML basic string.
   const key = /^[A-Za-z0-9_-]+$/.test(name) ? name : `"${tomlBasicString(name)}"`;
   return [
-    `# Set FMCP_TOKEN to your virtual key first (export FMCP_TOKEN=fmk_…)`,
+    `# export FMCP_TOKEN=${TOKEN_PLACEHOLDER}`,
+    `# FMCP_TOKEN must be exported in the shell that starts Codex`,
     `[mcp_servers.${key}]`,
     `url = "${tomlBasicString(url)}"`,
     `bearer_token_env_var = "FMCP_TOKEN"`,
   ].join("\n");
+}
+
+/**
+ * The four Dashboard Connect blocks for `base`, in spec order: Claude
+ * Code (`shell`), Cursor (`~/.cursor/mcp.json`), VS Code
+ * (`.vscode/mcp.json`) and Codex (`~/.codex/config.toml`), all against
+ * the union endpoint `<base>/mcp`.
+ */
+export function buildDashboardConfigs(base: string): DashboardConfig[] {
+  const root = trimBase(base);
+  const url = `${root}/mcp`;
+  return [
+    {
+      id: "claude-code",
+      client: "Claude Code",
+      path: "shell",
+      language: "shell",
+      code: claudeCode("fmcp", url),
+    },
+    {
+      id: "cursor",
+      client: "Cursor",
+      path: "~/.cursor/mcp.json",
+      language: "json",
+      code: cursorJson("fmcp", url),
+    },
+    {
+      id: "vscode",
+      client: "VS Code",
+      path: ".vscode/mcp.json",
+      language: "json",
+      code: vscodeJson("fmcp", url),
+    },
+    {
+      id: "codex",
+      client: "Codex",
+      path: "~/.codex/config.toml",
+      language: "toml",
+      code: codexToml("fmcp", url),
+    },
+  ];
 }
 
 /**

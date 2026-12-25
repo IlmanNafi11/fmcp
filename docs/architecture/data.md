@@ -223,3 +223,62 @@ Pre-existing data notes: existing keys have `expiry_preset = NULL`, `created_by_
 ### Configuration secrets
 
 No new secret. `created_by_email` is admin identity data, not a credential; the token is still stored only as a hash; no new key, file or config setting is introduced.
+
+## Events: gateway telemetry, virtual-key snapshot, debug level and 30-day retention (2026-12-25)
+
+`events` is rebuilt by migration `0016_event_telemetry.sql` to carry gateway request telemetry and the frozen virtual-key label (`events` was introduced in `0008_event_log.sql`).
+
+| Column | Type / check | Meaning |
+|---|---|---|
+| `id` | `INTEGER PRIMARY KEY AUTOINCREMENT` | unchanged |
+| `at` | `TEXT NOT NULL` | RFC3339 UTC timestamp, stamped by the repo |
+| `level` | `TEXT NOT NULL CHECK (level IN ('debug','info','warn','error'))` | `debug` added; lifecycle rows keep their values |
+| `kind` | `TEXT NOT NULL DEFAULT 'lifecycle' CHECK (kind IN ('lifecycle','gateway'))` | row family; legacy rows copy as `lifecycle` |
+| `server_id` | `TEXT` | upstream server source (existing; no FK so events survive server deletion) |
+| `vmcp_id` | `TEXT` | virtual MCP source on VMCP-originated rejections; no FK |
+| `endpoint` | `TEXT CHECK (endpoint IN ('server','vmcp','union'))` | arrival route kind of a gateway request; `NULL` on lifecycle |
+| `virtual_key_id` | `TEXT` | authenticated key id on gateway rows; no FK |
+| `virtual_key_display_id` | `TEXT` | frozen `fmk_…xxxx` label at emit time; never token-derived |
+| `duration_ms` | `INTEGER CHECK (duration_ms IS NULL OR duration_ms >= 0)` | server-side handling time of the MCP method |
+| `outcome` | `TEXT CHECK (outcome IN ('ok','error'))` | result family for `Requests today`; `NULL` on lifecycle |
+| `message`, `detail` | `TEXT NOT NULL`, `TEXT` | existing, client-safe text |
+
+Indexes: `idx_events_at (at DESC, id DESC)` (existing order), `idx_events_kind_at (kind, at)`, `idx_events_server (server_id)`, `idx_events_key (virtual_key_id)`.
+
+### Invariants and enforcement
+
+| Invariant | Enforcement |
+|---|---|
+| A row is either `lifecycle` or `gateway`: a gateway row has `outcome`, `duration_ms`, `endpoint`, `virtual_key_id` and `virtual_key_display_id` non-null; a lifecycle row has all five null | store test per append path; SQL check in `list`/summary queries filters `kind = 'gateway'`; migration copies legacy rows with `kind = 'lifecycle'` |
+| One gateway row per authenticated MCP request, plus one per post-auth 403; zero for 401 or host rejection | single emit point in the inbound handler and one in `mount.rs`; route tests count rows after one request, after a 401 and after a 403 |
+| No secret in `events`: no token, hash or token tail | `virtual_key_display_id` is the UUID-derived `display_id` label (`fmk_…` + 4 chars) copied from `virtual_keys.display_id`; store test scans every column value for the token and its tail |
+| A key's mask on an event survives rotate, revoke and delete | snapshot column, no join for display; store/handler test rotates/revokes/deletes a key and asserts the old rows keep the same label and the filter still lists the key |
+| Source precedence is deterministic: `server_id` → `vmcp_id` → `endpoint='union'` → `gateway` | one SQL expression used for list filtering and facet buckets; handler test asserts cell bucket and filter result agree |
+| `Events today` = gateway rows with `at` in `[UTC day start, next day start)`; lifecycle rows excluded | `today_summary(day)` filters `kind = 'gateway'`; store test seeds yesterday/today and lifecycle rows and asserts totals |
+| `p95_ms` is nearest-rank: sort durations ascending, take element at `ceil(0.95 * n)` (1-based), rounded to the nearest integer ms; `NULL` when `n = 0`; `error_rate = errors / total` (0 when `n = 0`) | pure helper in store tested against hand-computed lists; handler test asserts exact DTO |
+| Retention is 30 days by `at`; no row-count cap | `prune_older_than(cutoff)` called at boot and every `PRUNE_EVERY` gateway appends; store test inserts 18k same-day rows + a 31-day-old row and asserts only the old row is deleted; `MAX_EVENTS`/`prune_to_cap` removed |
+| A fresh database has zero events | no seed or backfill; boot/migration test asserts `COUNT(*) = 0` |
+| Dashboard summary agrees with the list endpoints at the same snapshot | handler tests compare `servers.total` with `GET /api/mcp-servers`, `virtual_mcp.total` with `GET /api/virtual-mcp`, `virtual_keys.total` with `GET /api/virtual-keys` on one fixture |
+
+### Consistency
+
+- Gateway rows are written through one bounded queue (`capacity = 1024`) drained by a single writer task that batches inserts in a transaction; a full queue drops the event and increments a counter/log warning. Dropped rows can make `Requests today` a lower bound, never a double count; the response path never awaits the writer.
+- Lifecycle appends keep their existing synchronous path and share the same non-blocking `EventSink` contract; both families land in the same `events` table.
+- Read paths use one snapshot per request (`GET /api/events` computes items + counts in one transaction; `GET /api/dashboard/summary` computes all four groups in one read).
+- `events` stays behind `EventsRepo`; no handler or task issues raw SQL.
+
+### Migration (expand and contract)
+
+| Step | Unit | What ships | Rollback |
+|---|---|---|---|
+| 1 expand | `0016_event_telemetry.sql` | Create `events_new` with the new columns and CHECKs; copy every row with `kind = 'lifecycle'` and null gateway fields; drop the old table; rename; recreate the four indexes. Old binaries keep reading the old column names and inserting lifecycle rows (`kind` defaults); new binaries tolerate legacy rows. Verify on a DB copy that `sqlite_sequence` keeps `max(id)` so ids never repeat. | Down migration recreates the pre-0016 table copying only `id, at, level, server_id, message, detail` (drops `debug` rows created in the window and all gateway rows); verified on a DB copy before merging. |
+| 2 application read/write | store + handlers + telemetry units | Core types, `EventsRepo` new columns/facets/summary/prune, §23 envelope + §24 summary, queue + mount context + inbound emission, Logs/Dashboard UI. Ships in the same binary as the SPA. | Revert to the previous binary on the already-migrated DB: old reads use named columns, old inserts default `kind='lifecycle'`, gateway rows are ignored by old queries. |
+| 3 cleanup | final unit | Remove `MAX_EVENTS`, `prune_to_cap`, the old `ConnectGuide.tsx` override input, the old `CodeBlock` usage where replaced, the seven-argument `resolveBaseUrl` call sites, and the old array-typed events client; keep `server_id` query acceptance as the documented alias for `source=server:<id>` (no compat shim for the envelope shape, SPA-only consumer). | Revert the cleanup commit; data stays compatible both ways. |
+
+### Pre-existing data notes
+
+Existing rows read as `kind = 'lifecycle'` with `endpoint`, `virtual_key_id`, `virtual_key_display_id`, `duration_ms`, `outcome`, `vmcp_id` null and their original levels/ids preserved. Existing virtual keys have a `display_id` (migration `0009`); events emitted before migration 0016 have no key label and those lifecycle rows are not filterable by key. `sqlite_sequence` is preserved by copying ids into the rebuilt AUTOINCREMENT table; verify on a DB copy.
+
+### Configuration secrets
+
+No new secret. `virtual_key_display_id` is a non-secret UUID-derived label, not a credential; no token, hash or tail is added to `events` or to any response. Queue capacity, prune cadence and the 30-day retention constant are code constants, not config settings.

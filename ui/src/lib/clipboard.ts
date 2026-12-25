@@ -1,5 +1,5 @@
 /**
- * Copy-button label shared by `CodeBlock` and `KeyCreatedDialog`, plus the
+ * Copy-button label shared by the copy controls, plus the
  * clipboard write the console's copy controls share.
  *
  * Kept in a `.ts` module (not inside the `.tsx` components) so the

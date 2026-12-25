@@ -420,6 +420,7 @@ async fn all_admin_routes_require_auth() {
         ("PUT", "/api/mcp-servers/by-slug/github"),
         ("GET", "/api/catalog"),
         ("GET", "/api/events"),
+        ("GET", "/api/dashboard/summary"),
         ("GET", "/api/virtual-keys"),
         ("POST", "/api/virtual-keys"),
         ("GET", "/api/virtual-keys/some-id"),

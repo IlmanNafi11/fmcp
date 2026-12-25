@@ -75,3 +75,27 @@
 - "Rotate" replaces the credential, not the lifetime: the replacement keeps the old key's absolute `expires_at`.
 - "View grants" is read-only; it shows names, the endpoint or server kind, and `all` vs include/exclude patterns, and writes nothing.
 - "Edit" changes name, expiry preset and the target membership of grants; tool-level patterns of a kept target are preserved, not re-authored.
+
+## Dashboard, Logs and gateway telemetry (2026-12-25)
+
+| Domain concept | Owner | Invariant |
+|---|---|---|
+| Event row (`events`) | `fmcp-store` (`EventsRepo`), written through `fmcp_core::events::EventSink` | One row is either a `lifecycle` event (supervisor/runtime) or a `gateway` request event (inbound MCP request). A gateway row always carries `virtual_key_id`, `virtual_key_display_id`, `endpoint`, `duration_ms` and `outcome`; a lifecycle row carries none of those and is never counted in `Requests today`. |
+| Gateway request event | `fmcp-mcp` inbound handler + `fmcp-server` mount middleware | One row per authenticated MCP request (`initialize`, `tools/list`, `tools/call`) on `/mcp` or `/mcp/<slug>`, plus one per post-auth `403 forbidden`; `401 invalid_api_key` and host-rejected requests write none. Emission never changes the response status or body. |
+| Event source (Logs SERVER cell) | Derived in `fmcp-store` / `fmcp-server` | A row has exactly one displayed source, in precedence order: `server:<server_id>` → `vmcp:<vmcp_id>` → `union` (arrival on `/mcp` with no server) → `gateway` (no source). The SERVER filter matches that same bucket, so a row's cell and its filter value never disagree. |
+| Virtual key snapshot on an event | `fmcp-store` (`events.virtual_key_id`, `events.virtual_key_display_id`) | The snapshot is `virtual_key_display_id`, the UUID-derived `fmk_…xxxx` label copied at emit time; it is frozen across rotate/revoke/delete and is never token-derived. A revoked/deleted key keeps its mask; its filter row is dimmed but selectable. |
+| Request metrics (Dashboard) | `fmcp-server` `GET /api/dashboard/summary` over `fmcp-store` | `Requests today` counts gateway rows in the current UTC day and nothing else; `p95_ms` is nearest-rank over their `duration_ms`; `errors` counts `outcome = 'error'`; `error_rate = errors / total` (0 when total is 0). Lifecycle rows are excluded. |
+| Log retention | `fmcp-server` boot + `EventsRepo` cadence prune | Rows older than 30 days are deleted; no fixed row-count cap exists. The empty-state copy names the same 30 days. |
+| Dashboard summary | `fmcp-server` `GET /api/dashboard/summary` | Every count equals what the corresponding list endpoint reports at the same moment: servers total = list rows, VMCP total/tools/upstreams = enabled VMCPs + cached snapshots, keys total = list rows, expiring-this-week = Active keys with `now < expires_at <= now + 7d`. |
+| Connect configuration | `ui/src/lib/connect.ts` + Dashboard Connect panel | The base URL is `public_base_url` when set, else the page origin, with no override input; the four configs are exact template strings carrying only the `fmk_<your-virtual-key>` placeholder, and Copy copies that exact string. |
+| Empty Logs default | Logs page | With zero events the screen shows `No events yet`, the three filter inputs and no table head; nothing seeds or backfills events. |
+
+### Language notes
+
+- "Source" of an event is the SERVER cell value and the Server filter bucket; it is the upstream server when one served the call, otherwise the virtual MCP, otherwise `Union` or `Gateway`.
+- "Requests today" means authenticated gateway requests (`initialize`, `tools/list`, `tools/call`) in the current UTC calendar day — not lifecycle events, not rejected 401s.
+- "Masked key" is `fmk_` + 12 bullets + the first 4 characters of `display_id` (the same `keyMask` helper the Virtual Keys table uses), never the whole key.
+- "Today" is the UTC calendar day for both the Logs list window and the Dashboard request counts (assumption recorded in `plan.md`).
+- "Server filter" is the Logs axis that filters every source kind (MCP server, virtual MCP, union, gateway) even though its label reads `Server`.
+- "Empty" means no events exist at all; "no match" means events exist but the active filters match none. The first shows `No events yet`, the second `No events match these filters`.
+- "Source snapshot" is the key label captured on the event row, distinct from the live `virtual_keys` row; the log never joins back to read a live name.

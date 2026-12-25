@@ -31,3 +31,12 @@ ui/src/components/server-command-status.test.tsx
 # select-all (including filtered-out rows), the "nothing checked means
 # all" submit rules and the summary.
 ui/src/components/interactions.test.tsx
+# Logs/Dashboard pass U8 (ADR-012, contracts §23/§26): `eventsPath` lost the
+# legacy `serverId` param (the page now sends `level`/`source`/`virtual_key_id`
+# from the §23 envelope), so one old assertion was rewritten in place against
+# the new query shape; assertion count grew 6 -> 7.
+ui/src/api/events.test.ts
+# Same pass: `resolveBaseUrl` lost its Base URL override argument (ADR-012),
+# so the two override assertions were rewritten against the two-arg
+# `public_base_url`/origin resolution; assertion count grew 37 -> 49.
+ui/src/components/connect.test.ts

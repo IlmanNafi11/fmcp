@@ -1248,12 +1248,12 @@ impl RuntimeService {
         server_id: Option<&str>,
         message: &str,
     ) {
-        let event = fmcp_core::events::NewEvent {
+        let event = fmcp_core::events::NewEvent::lifecycle(
             level,
-            server_id: server_id.map(str::to_owned),
-            message: message.to_owned(),
-            detail: None,
-        };
+            server_id.map(str::to_owned),
+            message.to_owned(),
+            None,
+        );
         match tokio::time::timeout(Duration::from_secs(5), self.event_sink.append(event)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => tracing::warn!(error = %e, "runtime event sink failed"),
@@ -1749,12 +1749,12 @@ impl RuntimeService {
         // event is best-effort (the sink itself is the only store).
         {
             let sink = self.event_sink.clone();
-            let event = fmcp_core::events::NewEvent {
-                level: fmcp_core::events::EventLevel::Info,
-                server_id: server_id.map(str::to_owned),
-                message: format!("stdio runtime download started: {label}"),
-                detail: None,
-            };
+            let event = fmcp_core::events::NewEvent::lifecycle(
+                fmcp_core::events::EventLevel::Info,
+                server_id.map(str::to_owned),
+                format!("stdio runtime download started: {label}"),
+                None,
+            );
             tokio::spawn(async move {
                 match tokio::time::timeout(Duration::from_secs(5), sink.append(event)).await {
                     Ok(Ok(())) => {}
@@ -1973,12 +1973,12 @@ impl RuntimeService {
         // the install itself has already succeeded.
         {
             let sink = self.event_sink.clone();
-            let event = fmcp_core::events::NewEvent {
-                level: fmcp_core::events::EventLevel::Info,
-                server_id: server_id.map(str::to_owned),
-                message: format!("stdio runtime download installed: {label} ({byte_len})"),
-                detail: None,
-            };
+            let event = fmcp_core::events::NewEvent::lifecycle(
+                fmcp_core::events::EventLevel::Info,
+                server_id.map(str::to_owned),
+                format!("stdio runtime download installed: {label} ({byte_len})"),
+                None,
+            );
             tokio::spawn(async move {
                 match tokio::time::timeout(Duration::from_secs(5), sink.append(event)).await {
                     Ok(Ok(())) => {}

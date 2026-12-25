@@ -1,55 +1,55 @@
-# Plan: Virtual Keys page, atomic create/edit, View grants, Rotate and empty default
+# Plan: Dashboard and Logs pages, gateway telemetry, masked virtual keys and no base URL override
 
-Design: `docs/architecture/` (`contracts.md` §16–22, `data.md` → Virtual keys, `domain.md` → Virtual key pass, `building-blocks.md` → Virtual Keys page, ADR-008 hash-only, ADR-009 immediate rotate, ADR-010 atomic create/edit, `diagrams/flow-virtual-key-rotate.svg`).
-Spec: `design-project/docs/design/specs/virtual-keys.md`, `components.md` → Virtual Key Actions Menu.
-Tasks: `tasks/todo.md`. Previous Virtual MCP pass archived at `tasks/archive/2026-12-24-virtual-mcp-page/`.
+Design: `docs/architecture/` (`contracts.md` §23–26, `data.md` → Events, `domain.md` → Dashboard/Logs pass, `building-blocks.md` → Dashboard/Logs pass, ADR-011 gateway telemetry, ADR-012 public base URL authority, `diagrams/flow-gateway-telemetry.svg`).
+Spec: `design-project/docs/design/specs/logs.md`, `specs/dashboard.md`, `specs/mobile.md`, `components.md` → Log Filter Menu / Log Level Badge.
+Tasks: `tasks/todo.md`. Previous Virtual Keys pass archived at `tasks/archive/2026-12-25-logs-dashboard-page/`.
 
 ## Approach
 
-Risk-first on the data and API contract, then the screen that consumes it:
+Risk-first on the event schema and telemetry path, then the two screens that consume it:
 
 ```
-U1 migration 0015 + store (columns, atomic create/update/rotate, summaries)  ← risk-first: schema + one transaction
- └─ U2 handlers §16–22 (list view, atomic create, detail, view, atomic edit, rotate, remove grants routes)
-     └─ [checkpoint: cargo test --workspace + check-arch]
-     └─ U3 UI api layer (§16–21 types, hooks, polling; legacy hooks stay until cutover)
-         ├─ U4 KeyFormDialog (560px create/edit: name, expiry select, two grant blocks, summary)
-         ├─ U5 KeyCreatedDialog + View grants dialog
-         │   └─ [checkpoint: UI unit tests + typecheck]
-         ├─ U7 page cutover (VirtualKeys.tsx, list, 390px cards, empty states, ActionsMenu, revoke/rotate confirm)
-         ├─ U8 remove legacy grants editor, old Created dialog, old hooks and dead tests
-         └─ [checkpoint: UI tests + typecheck + npm test]
-             └─ U9 browser drive + geometry drive at 1440×900 and 390×844, feature doc, CHANGELOG, full gate
+U1 migration 0016 + core event types + store (columns, facets, summary, 30-day prune)
+ └─ U2 handlers §23 envelope + §24 dashboard summary
+     ├─ U3 gateway telemetry emission (auth display_id, mount context + 403, queue writer, inbound timing)
+     │   └─ [checkpoint: cargo test --workspace + check-arch]
+     └─ U4 UI api layer (§23 types/hook, dashboard summary hook, connect.ts origin rule + templates)
+         ├─ U5 Logs page rewrite (top bar, panel, 5-column table, 390px rows, empty/no-match, Live)
+         ├─ U6 Log Filter Menu component + three inputs with facets, counts and keyboard contract
+         ├─ U7 Dashboard page rewrite (top bar, four stat cards, Connect panel + copy buttons, 390px)
+         └─ U8 remove override call sites, retire ConnectGuide/old CodeBlock usage and old tests
+             └─ [checkpoint: UI tests + typecheck + npm test]
+                 └─ U9 browser drives at 1440×900 and 390×844, feature docs, CHANGELOG, full gate
 ```
 
 Order notes:
 
-- **U1** carries all the risk: migration `0015` is additive and nullable so legacy rows keep working; create, edit and rotate each write the key row and its grant rows in one `BEGIN IMMEDIATE` transaction; rotate is a conditional revoke plus replacement insert, so a failure leaves the old key active. The new `NewKey` shape touches the key-creation fixtures across crates in the same commit so the workspace keeps compiling.
-- **U2** is the contract `contracts.md` §16–22. `POST /api/virtual-keys` becomes breaking (required `expiry_preset` and non-empty `grants`), `GET/PUT /{id}/grants` are removed, and the REST `.verify` scripts (`drive/api.sh`, `helpers/smoke.sh`) move to the new body in the same commit. `DELETE /{id}` is unchanged.
-- **U3–U6** add the new UI contract and the three new dialog components without touching the old page, so every intermediate UI unit typechecks and tests green. The legacy `KeyCreatedDialog`, `GrantsEditor` and grants hooks stay until the cutover deletes them; the new create hook is `useCreateKey` so the old `useCreateVirtualKey` keeps compiling until U8.
-- **U7** is the single screen cutover: `VirtualKeys.tsx` and its `views/virtual-keys/*` components replace the old table, create modal and grants editor, wiring every action: View grants, Rotate (Active only), Edit, Revoke, and Create → Created. Legacy test ids listed in the feature doc are replaced here; `.verify/drive/keys-and-mcp.mjs` is rewritten in U9.
-- **U8** deletes the legacy UI (`GrantsEditor.tsx`, `views/KeyCreatedDialog.tsx`, `useCreateVirtualKey`, `useKeyGrants`, `useSetGrants`, `keyStatusLabel`, old `CreateKeyInput`, old component tests) and updates the component-test map.
-- **U9** proves the surface in bundled Chrome at 1440×900 and 390×844 against the spec measurements and runs the full gate.
+- **U1** carries all the risk: migration `0016` rebuilds `events` (CHECK for `debug`, gateway columns, legacy rows copied as `lifecycle`); `fmcp_core::events` gains `EventLevel::Debug` and the constructors; `EventsRepo` returns the envelope data and computes the UTC-day summary and age prune. The rebuilt table must preserve `sqlite_sequence` and stay readable by the old binary (named columns, `kind` default).
+- **U2** is additive API: `/api/events` becomes the §23 envelope (breaking for the bundled SPA only), adds `source`/`virtual_key_id`/`day` filters and `debug`; `/api/dashboard/summary` is new. Existing route tests asserting the bare array are updated here.
+- **U3** wires the emit path: `AuthenticatedKey.display_id`, `GatewayContext` extension in `mount.rs`, bounded queue + writer task, inbound timing for `initialize`/`list_tools`/`call_tool`, messages/levels per §25. Nothing awaits the queue on the request path.
+- **U4** updates the typed client and pure helpers before any screen changes: envelope types, filter path builder, dashboard hook, two-argument `resolveBaseUrl` and the four dashboard templates in `lib/connect.ts`.
+- **U5–U7** build the new screens against the Straye numbers. Legacy `ConnectGuide.tsx` and the old `Home` stay until U7/U8 cut over, so each intermediate UI unit compiles.
+- **U8** deletes `ConnectGuide.tsx` and the override call-site argument (`Servers.tsx`, `VirtualMcp.tsx`, `ServerForm.tsx`), retires the old three-card `Home`, and updates every affected test/component map.
+- **U9** proves both surfaces in bundled Chrome at 1440×900 and 390×844 and runs the full gate.
 
-Transitional window: between U2 and U7 the old page still sends the pre-§17 create body and calls the removed grants routes, so the browser smoke stage is red until U9; each unit's scoped proof stays green, the first full gate is the final checkpoint. This is accepted because the SPA and API ship in one binary (contracts §22).
+Transitional window: between U2 and U5/U7 the SPA still expects the old array from `/api/events` and the old `/api/me`-driven Dashboard; browser smoke stays red until U9 while each unit's scoped proof stays green. Accepted because the SPA and API ship in one binary (§26).
 
 ## Risks
 
 | Risk | Mitigation |
 |---|---|
-| Legacy keys read the new columns wrongly or lose behavior | `0015` adds nullable/defaulted columns only; store test opens a legacy-shaped fixture and asserts `expiry_preset = null`, `created_by_email = null`, `rotation_count = 0`, `rotated_from_id = null`, and that auth/grants still work |
-| Save silently extends a lifetime | Store test creates with `90d`, updates with the same preset after a clock shift, asserts byte-identical `expires_at`; a different preset on Active recomputes; a non-Active change returns conflict |
-| A failed create/edit leaves key without grants or grants without key | Create/update share one transaction; store test forces a grant insert failure and asserts neither table has rows for the key |
-| Concurrent rotates mint two replacements | Conditional `UPDATE … WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now)`; test races two rotates and asserts one row revoked and one replacement, and the second returns `409 key_not_active` |
-| Rotate failure revokes the old key anyway | Revoke and insert share one transaction; test forces the insert to fail and asserts the old key stays Active |
-| Empty grants accepted through the API | Handler returns `400 {"error":{"code":"validation_error","message":"validation error: grants: at least one server or virtual mcp"}}`; test asserts no key row and no grant row is written |
-| Scoped grants (migration `0011`) silently widened by checkbox Edit | Dialog keeps a checked target's stored grant rows, writes `all` only for new targets; route test and form test assert a scoped row survives an edit that keeps the target |
-| Grants disappear from a deleted target in View grants | `GET /{id}/view` reports a missing target with `name: null`, `slug: null`, `enabled: false` and keeps it in the list |
-| Status differs between table and menu | One server-computed `status`; handler test asserts revoked beats expired beats active at the boundary; UI never parses timestamps for status |
-| Straye fidelity regressions | Follow `specs/virtual-keys.md` numbers (64px top bar, 52px panel header, 64px rows, 212px menu, 560px Create, 540px Created, 175–181px mobile card); assert them in `drive/virtual-keys-geometry.mjs` |
-| Removing grants routes breaks the virtual MCPs page or other tests | Only the old keys page and `.verify` scripts used them; `admin_routes.rs` and `.verify/drive/api.sh` are updated in U2; grep for `/grants` in the cutover checkpoint |
-| 390px has no Create/Created/menu artboard | Dialogs open the desktop surfaces at 390px as recorded in `docs/architecture/plan.md` assumptions; menu/card geometry is measured from the 390px list artboard |
+| Rebuilding `events` loses ids, sequence or legacy rows | `0016` copies every row with explicit ids and `kind = 'lifecycle'`; store test opens a pre-0016 fixture, migrates, asserts row count, ids, `max(id)` and `sqlite_sequence`; down migration tested on a DB copy |
+| Old binary cannot read the migrated DB | All new columns default/null; old named-column reads and inserts keep working; test with the old SELECT/INSERT statements against the new schema |
+| Gateway emission slows tool calls | `try_send` only, writer task off the request path; test with a full queue and a paused writer asserts the response returns and the event drops with a counter |
+| Double or missing telemetry rows | One emit point per authenticated request in the handler, one for post-auth 403 in `mount.rs`; 401 and host rejection emit none; route tests count rows for each case |
+| Every request recorded floods the table | 30-day age retention with `PRUNE_EVERY` cadence and boot prune; day+kind index; `p95` bounded to one UTC day; `initialize`/`tools/list` are `debug` and can be filtered out |
+| p95/error rate wrong or browser-computed | Nearest-rank helper unit-tested on hand lists; handler test asserts exact DTO against seeded rows; UI renders the fields with no math |
+| Facet counts drift from the table or vanish on 0 | Facets computed server-side with cross-filter rules from the day's option set; handler tests assert 0 counts persist and sums equal `filtered_total` without the axis |
+| Full key leaks through logs, API or DOM | Only `virtual_key_display_id` is stored/returned; tests scan DB columns and API/DOM for the token and tail; `keyMask` used in the cell |
+| `debug` rows break an old CHECK or filter | Migration rebuilds the CHECK; handler validation lists all four; store/handler/UI tests cover `debug` |
+| Base URL override lingers in another page | U8 greps `connect-base-input`, `Base URL override`, and the three-argument `resolveBaseUrl`; every call site is two-argument |
+| Straye fidelity regressions | Follow `specs/logs.md` and `specs/dashboard.md` numbers (64px bars, 52px panel header, 48px rows, 65px mobile rows, 224px menu, 26px Copy, 14px 2×2 grid); asserted in geometry drives |
 
 ## Out of scope
 
-Dashboard, Servers, Virtual MCP and Logs pages; Straye/design-project edits; a 24-hour rotate grace window (ADR-009); storing or revealing key material (ADR-008); per-tool scoped grant authoring in the key dialog; a mobile-specific Create/Created sheet.
+Visual redesign of Login, Servers, Virtual MCP and Virtual Keys; edits to Straye/design-project; implementation code; changing `public_base_url` config or server-side origin resolution; date navigation beyond today; row expanded-message design (spec gap).

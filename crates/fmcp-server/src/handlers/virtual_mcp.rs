@@ -128,10 +128,10 @@ pub struct VmcpDetailView {
     pub servers: Vec<VmcpServerView>,
 }
 
-struct Breakdown {
-    servers: Vec<VmcpServerView>,
+pub(crate) struct Breakdown {
+    pub(crate) servers: Vec<VmcpServerView>,
     server_count: usize,
-    tools_exposed: usize,
+    pub(crate) tools_exposed: usize,
     tools_total: usize,
 }
 
@@ -252,7 +252,7 @@ async fn build_rules(
 /// Per-server rule breakdown from the same matcher the gateway uses.
 /// Disabled VMCPs report zero counts (ADR-006) while keeping the cards'
 /// status honest.
-async fn breakdown(
+pub(crate) async fn breakdown(
     state: &AppState,
     vmcp: &Vmcp,
     rules: &[VmcpToolRule],

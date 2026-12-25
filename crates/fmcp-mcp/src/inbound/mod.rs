@@ -16,6 +16,7 @@ pub mod handler;
 pub mod relay;
 pub mod sse;
 
+use fmcp_core::events::{GatewaySink, NoopGatewaySink};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
@@ -107,6 +108,16 @@ pub struct InboundDeps<R: ServerRepo> {
     pub scope: ResolvedScope,
     pub sessions_active: Option<Arc<AtomicUsize>>,
     pub slug: Option<String>,
+    pub gateway_sink: Arc<dyn GatewaySink>,
+}
+
+impl<R: ServerRepo> InboundDeps<R> {
+    /// Dependencies with a no-op telemetry sink (tests and embedders that
+    /// do not record gateway events).
+    pub fn with_noop_sink(mut self) -> Self {
+        self.gateway_sink = Arc::new(NoopGatewaySink);
+        self
+    }
 }
 
 impl<R: ServerRepo> Clone for InboundDeps<R> {
@@ -118,6 +129,7 @@ impl<R: ServerRepo> Clone for InboundDeps<R> {
             scope: self.scope.clone(),
             sessions_active: self.sessions_active.clone(),
             slug: self.slug.clone(),
+            gateway_sink: self.gateway_sink.clone(),
         }
     }
 }
