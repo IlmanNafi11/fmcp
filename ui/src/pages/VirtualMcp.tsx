@@ -84,7 +84,7 @@ export function VirtualMcp() {
   const viewQuery = useVmcpView(viewFor?.id ?? null);
 
   const origin = useMemo(
-    () => resolveBaseUrl(me.data ?? { public_base_url: null }, "", window.location.origin),
+    () => resolveBaseUrl(me.data ?? { public_base_url: null }, window.location.origin),
     [me.data],
   );
 

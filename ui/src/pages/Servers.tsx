@@ -104,7 +104,7 @@ export function Servers() {
   const [pasteReauthOk, setPasteReauthOk] = useState(false);
 
   const origin = useMemo(
-    () => resolveBaseUrl(me.data ?? { public_base_url: null }, "", window.location.origin),
+    () => resolveBaseUrl(me.data ?? { public_base_url: null }, window.location.origin),
     [me.data],
   );
   const toolsQuery = useServerTools(toolsFor?.id ?? null);
@@ -439,7 +439,7 @@ export function Servers() {
           callbackUrl={
             me.data === undefined
               ? undefined
-              : `${resolveBaseUrl(me.data, "", window.location.origin)}/api/oauth/callback`
+              : `${resolveBaseUrl(me.data, window.location.origin)}/api/oauth/callback`
           }
           onClose={() => setAuthorizeState(null)}
           onComplete={onAuthorizeComplete}

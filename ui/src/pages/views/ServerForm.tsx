@@ -329,7 +329,7 @@ export function ServerForm({
   const me = useMe();
   const callbackUrl = useMemo(() => {
     if (!me.data) return null;
-    return oauthCallbackUrl(resolveBaseUrl(me.data, "", window.location.origin));
+    return oauthCallbackUrl(resolveBaseUrl(me.data, window.location.origin));
   }, [me.data]);
   const [callbackCopied, setCallbackCopied] = useState(false);
 

@@ -34,7 +34,8 @@ import {
  */
 const ALL = "__all__";
 
-const LEVEL_BADGE: Record<EventLevel, "success" | "warning" | "destructive"> = {
+const LEVEL_BADGE: Record<EventLevel, "success" | "warning" | "destructive" | "secondary"> = {
+  debug: "secondary",
   info: "success",
   warn: "warning",
   error: "destructive",
@@ -50,9 +51,10 @@ function LevelBadge({ level }: { level: EventLevel }) {
 
 export function Logs() {
   const [serverId, setServerId] = useState("");
-  const [level, setLevel] = useState("");
+  const [level, setLevel] = useState<EventLevel | "">("");
   const { data: servers } = useServers();
-  const { data: events, isPending, isError, error } = useEvents({ serverId, level });
+  const { data: envelope, isPending, isError, error } = useEvents({ level });
+  const events = envelope?.items ?? [];
 
   const serverName = (id: string | null): string => {
     if (!id) return "—";
@@ -87,13 +89,14 @@ export function Logs() {
           <Label htmlFor="logs-filter-level">Level</Label>
           <Select
             value={level === "" ? ALL : level}
-            onValueChange={(value) => setLevel(value === ALL ? "" : value)}
+            onValueChange={(value) => setLevel(value === ALL ? "" : (value as EventLevel))}
           >
             <SelectTrigger id="logs-filter-level" data-testid="logs-filter-level" className="w-40">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
               <SelectItem value={ALL}>All levels</SelectItem>
+              <SelectItem value="debug">debug</SelectItem>
               <SelectItem value="info">info</SelectItem>
               <SelectItem value="warn">warn</SelectItem>
               <SelectItem value="error">error</SelectItem>
@@ -108,7 +111,7 @@ export function Logs() {
         <Alert variant="destructive" role="alert" data-testid="logs-load-error" className="mt-6">
           Could not load events: {error instanceof Error ? error.message : "unknown error"}
         </Alert>
-      ) : events && events.length === 0 ? (
+      ) : envelope && envelope.items.length === 0 ? (
         <EmptyState
           data-testid="logs-empty"
           className="mt-6"
@@ -127,7 +130,7 @@ export function Logs() {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {(events ?? []).map((event: EventView) => (
+              {events.map((event: EventView) => (
                 <TableRow key={event.id}>
                   <TableCell className="whitespace-nowrap text-muted">{event.at}</TableCell>
                   <TableCell>
