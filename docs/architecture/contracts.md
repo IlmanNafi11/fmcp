@@ -293,3 +293,74 @@ Example response (201): `{"id":"8b21…","name":"Design ops","display_id":"fmk_�
 - **Input / Output / Failures:** unchanged: `204` on success, `404 not_found` for an unknown id, `401 invalid_credentials`, `500 storage_error`. Revoking an already revoked key is `204` and keeps the first `revoked_at` (idempotent).
 - **Removed:** `GET /api/virtual-keys/{id}/grants` and `PUT /api/virtual-keys/{id}/grants` are superseded by §18 (read) and §20 (write). This is a breaking removal for the SPA, the `.verify` drives and the route tests, which are updated in the same implementation change; no third-party consumer exists (the admin router is session-guarded and only the SPA calls it).
 - **Breaking-change classification:** `POST /api/virtual-keys` gaining required `expiry_preset` and `grants` is breaking (old bodies are rejected); `GET /api/virtual-keys` gaining fields is additive; removing the grants routes is breaking for the same SPA-only consumer set. Both are accepted because the producer and consumer ship in one binary.
+
+## Dashboard, Logs and gateway telemetry operations (2026-12-25)
+
+### 23. `GET /api/events` (Logs list, totals, facets and gateway fields)
+
+- **Intent:** feed the Straye Logs screen in one call: newest-first rows for one UTC day, exact totals and cross-filtered facet counts for the three filter menus. Zero rows is a normal `200` envelope, never an error or a populated table.
+- **Input:** admin session. Query: `limit` (default 100, clamped to 1..1000; `0` or non-numeric → 400), `level` (`debug|info|warn|error`), `source` (`server:<id>`, `vmcp:<id>`, `union`, `gateway`), `virtual_key_id` (key id string), `day` (optional `YYYY-MM-DD`, default the current UTC day). Legacy `server_id=<id>` is accepted and equals `source=server:<id>`; when both `source` and `server_id` are given and disagree → `400 invalid_filter`. Unknown query params are ignored.
+- **Output (200):**
+  `{ "day": "2026-12-25", "total": 10, "filtered_total": 10, "items": [EventView], "facets": { "level": {"debug":0,"info":4,"warn":2,"error":4}, "source": [{"source":"server:<id>","count":3}], "virtual_key": [{"id":"<key id>","display_id":"fmk_…4f2a","count":5}] } }`
+  - `EventView`: `{ id, at, level, kind, server_id, vmcp_id, endpoint, virtual_key_id, virtual_key_display_id, duration_ms, outcome, message, detail }`; `level` ∈ `debug|info|warn|error`, `kind` ∈ `lifecycle|gateway`, `endpoint` ∈ `server|vmcp|union|null`, `outcome` ∈ `ok|error|null`.
+  - `items`: rows of `day` matching every active filter, newest first (`at DESC, id DESC`), capped at `limit`. `filtered_total`: count of rows matching every active filter in `day` (before `limit`). `total`: count of rows in `day` with no filters.
+  - `facets.level`: all four keys always present (0 when none), each counting rows in `day` matching `source`, `virtual_key_id` and `day` (ignores the level filter).
+  - `facets.source`: the option set is every source present in `day` (all rows, any filter); each count is rows in `day` matching `level`, `virtual_key_id` (ignores the source filter). Source bucket precedence: `server:<id>` when `server_id` non-null; else `vmcp:<id>` when `vmcp_id` non-null; else `union` when `endpoint='union'`; else `gateway`.
+  - `facets.virtual_key`: options are every distinct `virtual_key_id` present in `day` (rows with a key), with its `display_id` (the newest row's snapshot for that id); counts match `level`, `source` (ignores the key filter). Rows without a key are not an option (`All keys` covers them).
+  - The label is `virtual_key_display_id` only; no token, hash or tail appears anywhere in the response.
+  - Client-side search is not a server filter: the SPA narrows `items` by message text, and the top-bar count reads `<shown> of <filtered_total>`.
+- **Failures:** `400 invalid_level` (`level must be one of: debug, info, warn, error.`), `400 invalid_limit`, `400 invalid_day` (`day must be YYYY-MM-DD.`), `400 invalid_source` (`source must be server:<id>, vmcp:<id>, union or gateway.`), `400 invalid_filter`, `401 unauthorized`, `500 storage_error`.
+- **Idempotency:** safe, read-only `GET`; polling is idempotent.
+- **Timeout and retry:** local SQLite; target < 50 ms for a 20k-row day and 1000-row limit. SPA polls every 10 s (5 s while Live is on); a timeout leaves the last rows and retries on the next tick.
+- **Volume:** one poll per open Logs tab; four aggregate queries per poll (items, totals, three facet queries) covered by `idx_events_kind_at` / `idx_events_at`.
+- **Example request:** `GET /api/events?level=error&limit=100`
+- **Example response:** `{"day":"2026-12-25","total":10,"filtered_total":2,"items":[{"id":42,"at":"2026-12-25T14:02:31Z","level":"error","kind":"gateway","server_id":"srv-canva","vmcp_id":null,"endpoint":"union","virtual_key_id":"key-1","virtual_key_display_id":"fmk_…4f2a","duration_ms":312,"outcome":"error","message":"tools/call failed: upstream returned 502","detail":null}],"facets":{"level":{"debug":0,"info":4,"warn":2,"error":2},"source":[{"source":"server:srv-canva","count":0},{"source":"server:srv-notion","count":2}],"virtual_key":[{"id":"key-1","display_id":"fmk_…4f2a","count":2}]}}`
+
+### 24. `GET /api/dashboard/summary` (four stat cards)
+
+- **Intent:** fill the Straye Dashboard stat cards from live registry state and today's gateway telemetry without the browser loading every row or summing paginated events.
+- **Input:** admin session; no parameters.
+- **Output (200):**
+  `{ "servers": {"total":12,"healthy":10,"degraded":2}, "virtual_mcp": {"total":3,"tools":27,"upstreams":5}, "virtual_keys": {"total":4,"expiring_this_week":1}, "requests_today": {"total":18402,"p95_ms":38,"errors":4,"error_rate":0.0002} }`
+  - `servers`: `total` = rows in `mcp_servers`; `healthy` = rows whose supervisor status is `Connected`; `degraded = total - healthy` (includes disabled, connecting, reconnecting, needs_reauth and failed).
+  - `virtual_mcp`: `total` = rows in `virtual_mcps`; `tools` = sum of exposed tools across enabled virtual MCPs from cached tool snapshots (disabled contribute 0); `upstreams` = number of distinct MCP servers attached by rules of enabled virtual MCPs.
+  - `virtual_keys`: `total` = rows in `virtual_keys` (all statuses); `expiring_this_week` = Active keys with `now < expires_at <= now + 7 days` (keys with `expires_at = NULL` never count).
+  - `requests_today`: gateway rows (`kind = 'gateway'`) with `at` in the current UTC day: `total` = count; `p95_ms` = nearest-rank p95 of `duration_ms` rounded to the nearest integer ms (`null` when `total = 0`); `errors` = `outcome = 'error'`; `error_rate` = `errors / total` (0 when `total = 0`). Lifecycle rows never count.
+  - Server `p95_ms` is `null` when there are no requests. UI formats: value `18,402` (locale comma), meta `p95 38ms · 0.02% errors` (`p95 — · 0.00% errors` when null).
+- **Failures:** `401 unauthorized`, `500 storage_error`.
+- **Idempotency:** safe, read-only `GET`.
+- **Timeout and retry:** local SQLite + in-memory supervisor maps; target < 100 ms. SPA polls every 10 s; a failed poll keeps the last values and shows an inline retry on the next tick.
+- **Volume:** one poll per open Dashboard tab; no per-request write.
+- **Example request:** `GET /api/dashboard/summary`
+- **Example response (empty install):** `{"servers":{"total":0,"healthy":0,"degraded":0},"virtual_mcp":{"total":0,"tools":0,"upstreams":0},"virtual_keys":{"total":0,"expiring_this_week":0},"requests_today":{"total":0,"p95_ms":null,"errors":0,"error_rate":0}}`
+
+### 25. `ANY /mcp` and `ANY /mcp/{slug}` — gateway telemetry amendment to §10 and §15
+
+- **Intent:** record one gateway request event per authenticated MCP request so the Logs VIRTUAL KEY column and the Dashboard `Requests today` card read real, key-attributed traffic. Status codes, headers, bodies and transports are unchanged.
+- **Recorded:** for every authenticated `initialize`, `tools/list` and `tools/call` handled on `/mcp` (union) or `/mcp/{slug}` (server or virtual MCP) — streamable or legacy SSE — exactly one row with `kind = 'gateway'`, `virtual_key_id`, `virtual_key_display_id` (the key's `display_id` snapshot), `endpoint` (`server|vmcp|union`), target ids (`server_id` for the server that served the call or the endpoint; `vmcp_id` for a VMCP-originated path/rejection), `duration_ms` measured around the method body, `outcome` (`ok`/`error`), `level`, and `message`:
+  | Method / result | Level | Outcome | Message |
+  |---|---|---|---|
+  | `initialize` ok | debug | ok | `initialize` |
+  | `tools/list` ok (n tools) | debug | ok | `tools/list (<n> tools)` |
+  | `tools/call` ok | info | ok | `tools/call <exposed-name> completed` |
+  | `tools/list` / `tools/call` fails upstream (`client_rpc_error`) | error | error | `tools/list failed: <category>` / `tools/call failed: <category>` where category is the stable `UpstreamError` class (`upstream unavailable`, `upstream authorization required`, `upstream protocol error`, `upstream configuration error`) — never raw upstream text |
+  | `tools/call` name not visible on `/mcp` or `/mcp/{server}` | warn | error | `tool not listed: <requested-name>` |
+  | `tools/call` name not visible on `/mcp/{vmcp}` and the VMCP's rules excluded or don't include it | warn | error | `tool excluded by rules: <requested-name>` with `vmcp_id` = the VMCP |
+  | post-auth `403 forbidden` (slug unknown, ungranted, disabled VMCP) | warn | error | `request rejected: forbidden`, `server_id`/`vmcp_id` as resolved if any |
+- **Not recorded:** `401 invalid_api_key` (no trusted key identity), host-not-allowed rejections, and aborted/disconnected SSE reads. `405`/`404` transport errors are not MCP requests.
+- **Delivery:** emission uses the bounded queue (`try_send`, capacity 1024) and is never awaited by the request path; a full queue drops the event, increments a counter and logs a warning. A failed write never changes the MCP response.
+- **Failures added:** none on the wire; the only observable effect under pressure is a dropped telemetry row.
+- **Idempotency:** one request produces one row; MCP retries produce their own rows.
+- **Timeout and retry:** emission adds no await on the response; the writer retries the batch on the next tick after a SQLite error.
+- **Volume:** one row per MCP request; at 20k requests/day ~16 MB/day of rows before retention pruning.
+- **Example:** a `tools/call` `__design__list_designs` through `/mcp/design` served by server `srv-canva` returns 200 and writes `{"kind":"gateway","level":"info","server_id":"srv-canva","vmcp_id":null,"endpoint":"vmcp","virtual_key_id":"key-1","virtual_key_display_id":"fmk_…4f2a","duration_ms":41,"outcome":"ok","message":"tools/call __design__list_designs completed"}`; the next `GET /api/events` for the day returns it and `facets.virtual_key` counts it under `key-1`.
+
+### 26. `GET /api/me` and the client origin rule (UI-only amendment; no wire change)
+
+- **Intent:** make `public_base_url` the sole deployment origin authority in the client and remove the base URL override from the UI.
+- **Input:** admin session, unchanged (`GET /api/me`). The response keeps `{ "email": ..., "public_base_url": string | null }`; no override field exists or is added.
+- **Output / client rule:** the SPA resolves the origin once as `trimEnd(public_base_url ?? window.location.origin)`; there is no input, query parameter, localStorage key or function argument that can override it. Every endpoint cell, OAuth callback preview and Connect panel snippet uses that resolved origin.
+- **Connect configuration contract:** the Dashboard Connect panel renders exactly four blocks with these shapes against `<base>` = resolved origin: Claude Code (`shell`, `claude mcp add --transport http 'fmcp' '<base>/mcp' --header "Authorization: Bearer fmk_<your-virtual-key>"`), Cursor (`~/.cursor/mcp.json`, JSON `mcpServers.fmcp` with `url` + `headers.Authorization`), VS Code (`.vscode/mcp.json`, JSON `servers.fmcp` with `type: "http"`, `url`, `headers.Authorization`), Codex (`~/.codex/config.toml`, TOML `[mcp_servers.fmcp]` with `url` and `bearer_token_env_var = "FMCP_TOKEN"` plus the two export comment lines). The placeholder `fmk_<your-virtual-key>` is part of the copied text; no real token is ever inserted.
+- **Failures:** unchanged (`401` when unauthenticated); clipboard write failure shows `Copy failed` without altering the code text or layout width.
+- **Idempotency / timeout / volume:** unchanged; one `/api/me` read per session as today.
+- **Breaking-change classification:** `GET /api/events` changing from a bare array to the envelope in §23 is breaking for its only consumer, the bundled SPA, and ships in the same binary; `level` values are additive (`debug`); §24 is additive; §25 and §26 change no wire shape; removing the `override` argument from `resolveBaseUrl` is internal UI cleanup covered by the typecheck and the call-site grep.
