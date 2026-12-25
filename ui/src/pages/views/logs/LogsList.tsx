@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { ChevronDown, ListTree, Search, SearchX, X } from "lucide-react";
+import { useMemo, useRef, useState } from "react";
+import { ListTree, Search, SearchX } from "lucide-react";
 import type { EventFacets, EventsEnvelope, EventView } from "../../../api/events";
 import { cn } from "@/lib/utils";
 import { LogLevelBadge } from "./LogLevelBadge";
+import { LogFilterMenu, type FilterAxis } from "./LogFilterMenu";
 import {
   displayIdTail,
   eventAriaLabel,
@@ -36,20 +37,6 @@ const EMPTY_FACETS: EventFacets = {
   level: { debug: 0, info: 0, warn: 0, error: 0 },
   source: [],
   virtual_key: [],
-};
-
-type Axis = "level" | "source" | "key";
-
-const AXIS_LABEL: Record<Axis, string> = {
-  level: "level",
-  source: "server",
-  key: "virtual key",
-};
-
-const AXIS_HEADING: Record<Axis, string> = {
-  level: "Level",
-  source: "Server",
-  key: "Virtual key",
 };
 
 function messageMatches(event: EventView, query: string): boolean {
@@ -113,220 +100,6 @@ function LiveToggle({
       />
       {live ? "Live" : "Paused"}
     </button>
-  );
-}
-
-/** One filter input: combobox trigger (rest/set/open) + fixed 224px option panel. */
-function FilterInput({
-  axis,
-  options,
-  value,
-  open,
-  onOpenChange,
-  onSelect,
-  onReset,
-  dimmedValues,
-}: {
-  axis: Axis;
-  options: FilterOption[];
-  value: string;
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  onSelect: (value: string) => void;
-  onReset: () => void;
-  dimmedValues?: Set<string>;
-}) {
-  const triggerRef = useRef<HTMLButtonElement>(null);
-  const panelRef = useRef<HTMLDivElement>(null);
-  const selected = options.find((option) => option.value === value) ?? null;
-  const isSet = value !== "";
-  const accessibleName = isSet
-    ? `Filter by ${AXIS_LABEL[axis]}: ${selected?.label ?? value}`
-    : `Filter by ${AXIS_LABEL[axis]}`;
-
-  useEffect(() => {
-    if (!open) return;
-    const first = panelRef.current?.querySelector<HTMLElement>('[role="option"]');
-    first?.focus();
-  }, [open]);
-
-  function closeAndReturnFocus() {
-    onOpenChange(false);
-    triggerRef.current?.focus();
-  }
-
-  function onTriggerKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
-    if (event.key === "ArrowDown" || event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      onOpenChange(true);
-    } else if (event.key === "Escape" && open) {
-      event.preventDefault();
-      closeAndReturnFocus();
-    }
-  }
-
-  function onPanelKeyDown(event: KeyboardEvent<HTMLDivElement>) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      closeAndReturnFocus();
-      return;
-    }
-    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-    event.preventDefault();
-    const items = Array.from(
-      panelRef.current?.querySelectorAll<HTMLElement>('[role="option"]') ?? [],
-    );
-    if (items.length === 0) return;
-    const index = items.indexOf(document.activeElement as HTMLElement);
-    const next =
-      event.key === "ArrowDown"
-        ? (index + 1) % items.length
-        : (index - 1 + items.length) % items.length;
-    items[next]?.focus();
-  }
-
-  return (
-    <div className="relative flex min-w-0 flex-1 sm:flex-none" data-testid={`logs-filter-${axis}`}>
-      <button
-        ref={triggerRef}
-        type="button"
-        role="combobox"
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        aria-controls={open ? `logs-filter-panel-${axis}` : undefined}
-        aria-label={accessibleName}
-        data-testid={`logs-filter-${axis}-trigger`}
-        data-state={open ? "open" : isSet ? "set" : "rest"}
-        onClick={() => onOpenChange(!open)}
-        onKeyDown={onTriggerKeyDown}
-        className={cn(
-          "flex h-11 min-w-0 flex-1 items-center gap-1.5 rounded-[7px] border px-2.5 text-left text-xs/[16px] transition-colors focus-visible:outline-none sm:h-8 sm:flex-none sm:rounded-lg sm:px-2.5",
-          open
-            ? "border-white/20 bg-glass-strong ring-[3px] ring-white/[0.08]"
-            : isSet
-              ? "border-white/14 bg-glass-strong"
-              : "border-line bg-glass",
-        )}
-      >
-        {isSet && axis === "level" && selected?.level ? (
-          <span
-            aria-hidden="true"
-            className={cn(
-              "size-1.5 shrink-0 rounded-full",
-              selected.level === "error"
-                ? "bg-destructive"
-                : selected.level === "warn"
-                  ? "bg-warning"
-                  : selected.level === "info"
-                    ? "bg-muted"
-                    : "bg-faint",
-            )}
-          />
-        ) : null}
-        <span
-          className={cn(
-            "min-w-0 flex-1 truncate",
-            isSet
-              ? cn("text-ink", axis === "key" && "font-mono text-[11px]/[16px]")
-              : "text-faint",
-          )}
-        >
-          {isSet ? (selected?.label ?? value) : AXIS_HEADING[axis]}
-        </span>
-        {isSet ? (
-          <span
-            role="button"
-            tabIndex={0}
-            aria-label={`Clear ${AXIS_LABEL[axis]} filter`}
-            data-testid={`logs-filter-${axis}-clear`}
-            className="flex size-4 shrink-0 items-center justify-center rounded text-faint hover:text-ink"
-            onClick={(event) => {
-              event.stopPropagation();
-              onReset();
-            }}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" || event.key === " ") {
-                event.preventDefault();
-                event.stopPropagation();
-                onReset();
-              }
-            }}
-          >
-            <X className="size-3" aria-hidden="true" />
-          </span>
-        ) : (
-          <ChevronDown className="size-3 shrink-0 text-faint" aria-hidden="true" />
-        )}
-      </button>
-
-      {open ? (
-        <div
-          ref={panelRef}
-          id={`logs-filter-panel-${axis}`}
-          role="listbox"
-          aria-label={AXIS_HEADING[axis]}
-          data-testid={`logs-filter-${axis}-panel`}
-          onKeyDown={onPanelKeyDown}
-          className="absolute left-0 top-[calc(100%+8px)] z-30 w-[224px] rounded-[10px] border border-white/10 bg-elevated p-1 shadow-[0_12px_32px_rgba(0,0,0,0.6)]"
-        >
-          {options.map((option) => {
-            const isSelected = option.value === value;
-            const dimmed =
-              dimmedValues !== undefined &&
-              option.value !== "" &&
-              dimmedValues.has(option.value);
-            const eventWord = option.count === 1 ? "event" : "events";
-            return (
-              <button
-                key={option.value || "__all__"}
-                type="button"
-                role="option"
-                aria-selected={isSelected}
-                aria-label={`${option.label}, ${option.count} ${eventWord}`}
-                data-testid={`logs-filter-option-${axis}-${option.value || "all"}`}
-                onClick={() => {
-                  onSelect(option.value);
-                  closeAndReturnFocus();
-                }}
-                className={cn(
-                  "flex h-[30px] w-full items-center gap-2 rounded-md px-2 text-left text-xs/[16px] transition-colors hover:bg-glass-strong focus-visible:outline-none focus-visible:bg-glass-strong",
-                  isSelected ? "bg-glass-strong text-ink" : "text-label",
-                  dimmed && "opacity-50",
-                )}
-              >
-                {axis === "level" && option.level ? (
-                  <span
-                    aria-hidden="true"
-                    className={cn(
-                      "size-1.5 shrink-0 rounded-full",
-                      option.level === "error"
-                        ? "bg-destructive"
-                        : option.level === "warn"
-                          ? "bg-warning"
-                          : option.level === "info"
-                            ? "bg-muted"
-                            : "bg-faint",
-                    )}
-                  />
-                ) : null}
-                <span
-                  className={cn(
-                    "min-w-0 flex-1 truncate",
-                    axis === "key" && option.value !== "" && "font-mono text-[11px]/[16px]",
-                  )}
-                >
-                  {option.label}
-                </span>
-                <span className="shrink-0 text-[11px]/[16px] text-faint">{option.count}</span>
-                <span className="w-3 shrink-0 text-[11px]" aria-hidden="true">
-                  {isSelected ? "✓" : ""}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      ) : null}
-    </div>
   );
 }
 
@@ -450,7 +223,7 @@ export interface LogsListProps {
   vmcps: SourceTarget[];
   keyStatus: Map<string, string> | undefined;
   filters: ActiveFilters;
-  onFilterChange: (axis: Axis, value: string) => void;
+  onFilterChange: (axis: FilterAxis, value: string) => void;
   onClearFilters: () => void;
   live: boolean;
   onLiveChange: (live: boolean) => void;
@@ -476,7 +249,7 @@ export function LogsList({
   errorMessage,
 }: LogsListProps) {
   const [query, setQuery] = useState("");
-  const [openAxis, setOpenAxis] = useState<Axis | null>(null);
+  const [openAxis, setOpenAxis] = useState<FilterAxis | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
 
   const serverMap = useMemo(
@@ -497,12 +270,12 @@ export function LogsList({
   const searching = query.trim().length > 0;
   const countText = topBarCount(shown.length, filteredTotal, total, searching);
 
-  const optionsByAxis: Record<Axis, FilterOption[]> = {
+  const optionsByAxis: Record<FilterAxis, FilterOption[]> = {
     level: levelOptions(facets),
     source: sourceOptions(facets, serverMap, vmcpMap),
     key: keyOptions(facets),
   };
-  const valueByAxis: Record<Axis, string> = {
+  const valueByAxis: Record<FilterAxis, string> = {
     level: filters.level,
     source: filters.source,
     key: filters.virtualKeyId,
@@ -615,14 +388,14 @@ export function LogsList({
             </div>
             <div className="flex items-center gap-2" data-testid="logs-filters">
               {(["level", "source", "key"] as const).map((axis) => (
-                <FilterInput
+                <LogFilterMenu
                   key={axis}
                   axis={axis}
                   options={optionsByAxis[axis]}
                   value={valueByAxis[axis]}
                   open={openAxis === axis}
                   onOpenChange={(open) => setOpenAxis(open ? axis : null)}
-                  onSelect={(value) => onFilterChange(axis, value)}
+                  onApply={(value) => onFilterChange(axis, value)}
                   onReset={() => onFilterChange(axis, "")}
                   dimmedValues={axis === "key" ? dimmedKeys : undefined}
                 />

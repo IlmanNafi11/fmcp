@@ -71,6 +71,13 @@ async function click(id: string): Promise<void> {
   await settle();
 }
 
+/** Open a filter input, pick an option and press Apply. */
+async function applyFilter(axis: "level" | "source" | "key", optionValue: string): Promise<void> {
+  await click(`logs-filter-${axis}-trigger`);
+  await click(`logs-filter-option-${axis}-${optionValue || "all"}`);
+  await click(`logs-filter-${axis}-apply`);
+}
+
 async function typeSearch(text: string): Promise<void> {
   const input = byTestId("logs-search") as HTMLInputElement;
   input.focus();
@@ -526,8 +533,7 @@ describe("Logs page", () => {
     expect(await waitFor(() => desktopRows().length === 10)).toBe(true);
 
     // Level = Error → 2 rows.
-    await click("logs-filter-level-trigger");
-    await click("logs-filter-option-level-error");
+    await applyFilter("level", "error");
     expect(
       await waitFor(
         () =>
@@ -538,8 +544,7 @@ describe("Logs page", () => {
     expect(byTestId("logs-count-badge")?.textContent).toBe("2");
 
     // Server = Design and docs → 0 rows → no-match.
-    await click("logs-filter-source-trigger");
-    await click("logs-filter-option-source-vmcp:vm-design");
+    await applyFilter("source", "vmcp:vm-design");
     expect(await waitFor(() => byTestId("logs-no-match") !== null)).toBe(true);
     expect(byTestId("logs-table-head")).toBeNull();
     expect(document.body.textContent).toContain("No events match these filters");
@@ -561,8 +566,7 @@ describe("Logs page", () => {
     expect(byTestId("logs-filter-source-trigger")?.textContent).toContain("Server");
 
     // Apply Level = Error again, then Clear filters.
-    await click("logs-filter-level-trigger");
-    await click("logs-filter-option-level-error");
+    await applyFilter("level", "error");
     expect(await waitFor(() => desktopRows().length === 2)).toBe(true);
     await typeSearch("nothing matches this");
     expect(await waitFor(() => byTestId("logs-no-match") !== null)).toBe(true);
@@ -574,11 +578,9 @@ describe("Logs page", () => {
   test("clear × on a filter input resets only that axis", async () => {
     await mountPage({ events: fixtureEvents() });
     expect(await waitFor(() => desktopRows().length === 10)).toBe(true);
-    await click("logs-filter-level-trigger");
-    await click("logs-filter-option-level-error");
+    await applyFilter("level", "error");
     expect(await waitFor(() => desktopRows().length === 2)).toBe(true);
-    await click("logs-filter-source-trigger");
-    await click("logs-filter-option-source-server:srv-notion");
+    await applyFilter("source", "server:srv-notion");
     expect(await waitFor(() => desktopRows().length === 1)).toBe(true);
 
     await click("logs-filter-level-clear");
@@ -639,22 +641,24 @@ describe("Logs page", () => {
     await click("logs-filter-level-trigger");
     const panel = byTestId("logs-filter-level-panel");
     expect(panel).not.toBeNull();
-    expect(panel!.getAttribute("role")).toBe("listbox");
+    expect(byTestId("logs-filter-level-listbox")?.getAttribute("role")).toBe("listbox");
     const options = Array.from(panel!.querySelectorAll('[role="option"]')) as HTMLElement[];
     // All levels + Error, Warn, Info, Debug.
     expect(options.length).toBe(5);
     expect(options.map((o) => o.getAttribute("aria-label"))).toEqual([
-      "All levels, 11 events",
+      "All levels, 11 events, selected",
       "Error, 2 events",
       "Warn, 3 events",
       "Info, 4 events",
       "Debug, 2 events",
     ]);
     expect(panel!.className).toContain("w-[224px]");
+    expect(byTestId("logs-filter-level-total")?.textContent).toBe("11 events");
 
-    // Pick Error → counts follow the other filters (level facet unchanged by level);
+    // Pick Error and Apply → counts follow the other filters (level facet unchanged by level);
     // then open Server: its options follow Level = Error and keep zero counts.
     await click("logs-filter-option-level-error");
+    await click("logs-filter-level-apply");
     expect(await waitFor(() => desktopRows().length === 2)).toBe(true);
 
     await click("logs-filter-source-trigger");
@@ -663,7 +667,7 @@ describe("Logs page", () => {
       sourcePanel!.querySelectorAll('[role="option"]'),
     ) as HTMLElement[];
     const labels = sourceOptions.map((o) => o.getAttribute("aria-label"));
-    expect(labels).toContain("All servers, 2 events");
+    expect(labels).toContain("All servers, 2 events, selected");
     expect(labels).toContain("Canva, 1 event");
     expect(labels).toContain("Notion, 1 event");
     expect(labels).toContain("Linear, 0 events");
@@ -685,6 +689,7 @@ describe("Logs page", () => {
     expect(keyPanel!.textContent).toContain("fmk_" + "•".repeat(12) + "8b21");
     expect(revoked!.className).toContain("opacity-50");
     await click("logs-filter-option-key-key-2");
+    await click("logs-filter-key-apply");
     expect(await waitFor(() => desktopRows().length === 2)).toBe(true);
     expect(byTestId("logs-filter-key-trigger")?.textContent).toContain("8b21");
   });
@@ -708,7 +713,7 @@ describe("Logs page", () => {
     expect(byTestId("logs-filter-level-panel")).not.toBeNull();
     expect(trigger.getAttribute("aria-expanded")).toBe("true");
 
-    const panel = byTestId("logs-filter-level-panel")!;
+    const panel = byTestId("logs-filter-level-listbox")!;
     await act(async () => {
       panel.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     });

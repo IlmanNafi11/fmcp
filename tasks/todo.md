@@ -57,7 +57,7 @@ Plan: `tasks/plan.md`. Previous Virtual Keys pass archived at `tasks/archive/202
 
   **Depends on:** U2 (contract), U3 optional for live data
 
-- [ ] U5: Logs page rewrite
+- [x] U5: Logs page rewrite
 
   **Does:** rewrites `ui/src/pages/Logs.tsx` and adds `ui/src/pages/views/logs/{LogsList,LogLevelBadge,display}.ts`: 64px top bar (title, `<shown> of <filtered>`/`<n> of <total>` count, 240×36 search, `Live` toggle with pulse), 52px panel header (`All events`, badge, three filter inputs), 5-column desktop table (88/76/150/flex/150, 48px rows) with TIME `HH:MM:SS` local, level badge (dot + uppercase word, word hidden below 640px), SERVER name + `/mcp/<slug>` (`Union`/`Gateway` fallbacks), MESSAGE single-line with cause highlight, VIRTUAL KEY mask via `keyMask` (no copy control, never full key), 390px two-line rows, empty state (`No events yet`, body naming five columns, `Logs are kept for 30 days, then dropped.`, 20/8/24 spacers, no table head, inputs usable), no-match state (`No events match these filters`, body repeating filters + total, `Clear filters` primary, `Search messages instead` ghost clearing filters + focusing search, no table head), client-side search within loaded filtered rows, Live paused behaviour (`Paused`, `N new` chip, polite live region).
 
@@ -69,7 +69,7 @@ Plan: `tasks/plan.md`. Previous Virtual Keys pass archived at `tasks/archive/202
 
   **Depends on:** U4
 
-- [ ] U6: Log Filter Menu component
+- [x] U6: Log Filter Menu component
 
   **Does:** adds `ui/src/pages/views/logs/LogFilterMenu.tsx`: one 224px component rendered as three instances (Level, Server, Virtual key): header axis name + total, option rows 30px with count and tick (6px level dot on Level), rule, footer `Reset` (one axis back to All, closes without applying/refetching) + `Apply` (closes, sets the axis, refetches); options and counts from the §23 envelope facets (never constants), options with zero stay listed; `role="listbox"` named for the axis, `role="option"` with `aria-selected`, accessible names including counts, focus trap and Escape returning focus to the input; filter input states rest/set/open with set value, 6px dot on Level, clear `×` named `Clear <axis> filter`, combobox ARIA contract.
 
