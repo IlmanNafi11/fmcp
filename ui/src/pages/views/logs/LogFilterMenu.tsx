@@ -32,6 +32,20 @@ export const AXIS_HEADING: Record<FilterAxis, string> = {
   key: "Virtual key",
 };
 
+/**
+ * Dropdown anchoring per axis: the bar sits on the panel header's right
+ * edge, so the Server menu would clip past the panel when left-aligned at
+ * desktop width and the Virtual key menu at both widths. Keep every
+ * 224px panel inside the header: Level opens right (left edge at its
+ * trigger), Server aligns right from `sm` up, Virtual key always aligns
+ * right to its trigger's end.
+ */
+const PANEL_POS: Record<FilterAxis, string> = {
+  level: "left-0",
+  source: "left-0 sm:left-auto sm:right-0",
+  key: "right-0",
+};
+
 const LEVEL_DOT: Record<EventLevel, string> = {
   error: "bg-destructive",
   warn: "bg-warning",
@@ -228,7 +242,7 @@ export function LogFilterMenu({
           id={`logs-filter-panel-${axis}`}
           data-testid={`logs-filter-${axis}-panel`}
           onKeyDown={onPanelKeyDown}
-          className="absolute left-0 top-[calc(100%+8px)] z-30 w-[224px] rounded-[10px] border border-white/10 bg-elevated p-1 shadow-[0_12px_32px_rgba(0,0,0,0.6)]"
+          className={`absolute ${PANEL_POS[axis]} top-[calc(100%+8px)] z-30 w-[224px] rounded-[10px] border border-white/10 bg-elevated p-1 shadow-[0_12px_32px_rgba(0,0,0,0.6)]`}
         >
           <div
             className="flex h-7 items-center justify-between gap-2 px-2"

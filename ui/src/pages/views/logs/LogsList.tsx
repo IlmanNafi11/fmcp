@@ -122,7 +122,7 @@ function DesktopRow({
       aria-label={eventAriaLabel(event, source.name)}
       className="h-12 border-b border-hairline transition-colors last:border-b-0 hover:bg-glass focus-visible:bg-glass focus-visible:outline-none"
     >
-      <td className="py-0 pl-5 pr-4">
+      <td className="py-0 pl-4 pr-3">
         <span
           data-testid="log-row-time"
           className="block whitespace-nowrap font-mono text-[11px]/[16px] text-faint"
@@ -130,10 +130,10 @@ function DesktopRow({
           {formatTimeLocal(event.at)}
         </span>
       </td>
-      <td className="py-0 pr-4">
+      <td className="py-0 pr-3">
         <LogLevelBadge level={event.level} />
       </td>
-      <td className="py-0 pr-4" data-testid="log-row-server">
+      <td className="py-0 pr-3" data-testid="log-row-server">
         <div className="flex min-w-0 flex-col">
           <span className="truncate text-xs/[16px] text-label" title={source.name}>
             {source.name}
@@ -148,7 +148,7 @@ function DesktopRow({
       <td className="min-w-0 py-0 pr-4">
         <LogMessage event={event} />
       </td>
-      <td className="min-w-0 py-0 pr-5" data-testid="log-row-key">
+      <td className="min-w-0 py-0 pr-4" data-testid="log-row-key">
         {event.virtual_key_display_id === null ? (
           <span className="font-mono text-[11px]/[16px] text-faint">—</span>
         ) : (
@@ -187,7 +187,7 @@ function MobileRow({
       tabIndex={0}
       role="group"
       aria-label={eventAriaLabel(event, source.name)}
-      className="flex flex-col gap-[5px] border-b border-hairline px-4 py-3 transition-colors last:border-b-0 hover:bg-glass focus-visible:bg-glass focus-visible:outline-none"
+      className="flex h-[65px] flex-col justify-center gap-1 border-b border-hairline px-4 py-0 transition-colors last:border-b-0 hover:bg-glass focus-visible:bg-glass focus-visible:outline-none"
     >
       <div className="flex min-w-0 items-center gap-2">
         <span
@@ -505,11 +505,11 @@ export function LogsList({
                   aria-label="Events"
                 >
                   <colgroup>
-                    <col style={{ width: "104px" }} />
-                    <col style={{ width: "92px" }} />
-                    <col style={{ width: "166px" }} />
+                    <col style={{ width: "88px" }} />
+                    <col style={{ width: "76px" }} />
+                    <col style={{ width: "150px" }} />
                     <col />
-                    <col style={{ width: "170px" }} />
+                    <col style={{ width: "150px" }} />
                   </colgroup>
                   <thead data-testid="logs-table-head">
                     <tr className="h-10 border-b border-hairline">
@@ -520,7 +520,11 @@ export function LogsList({
                             scope="col"
                             className={cn(
                               "sticky top-0 z-10 bg-surface py-0 text-left text-[11px]/[16px] font-medium uppercase tracking-[0.06em] text-faint",
-                              column === 0 ? "pl-5 pr-4" : column === 4 ? "pr-5" : "pr-4",
+                              column === 0
+                                ? "pl-4 pr-3"
+                                : column === 1 || column === 2
+                                  ? "pr-3"
+                                  : "pr-4",
                             )}
                           >
                             {label}
