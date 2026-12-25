@@ -251,19 +251,23 @@ A harness that never fails is a rubber stamp. Record:
   `bash scripts/verify.sh`; the same mutation fails there)
 - Mutation: `h-12` -> `h-11` on the desktop log row in
   `ui/src/pages/views/logs/LogsList.tsx` (the documented 48px row).
+  Re-run on `3df12c4` after the pass's final commit (the earlier
+  record was `eb2c5ae`).
 - Result: exit 1, first failing drive and lines:
 
 ```
 logs: drive ok
 logs-dashboard-geometry: DRIVE FAILED: logs row: h 44 != 48 (box {"x":289,"y":253,"w":1118,"h":44})
-doctor: ok (pid 1446656, http://127.0.0.1:38811)
-smoke: evidence in .verify/evidence/smoke-20261225T162229Z
+doctor: ok (pid 1525150, http://127.0.0.1:44391)
+smoke: evidence in .verify/evidence/smoke-20261225T172144Z
 smoke: FAILED (drive 'logs-dashboard-geometry' exited 1; see the output above)
 cleanup: instance stopped; evidence kept in .verify/evidence
 ```
 
-After restoring the file, `bash .verify/lib/smoke.sh` exits 0
-(`smoke: ok`, evidence `smoke-20261225T162515Z`).
+After restoring the file (`sha256sum -c` OK), `bash .verify/lib/smoke.sh`
+exits 0 (`smoke: ok`, evidence `smoke-20261225T172507Z`). Only the row
+height was mutated; the 224px panel, 26px Copy and 65px mobile-row
+assertions in the same drive were not individually mutated.
 
 ### Earlier records
 
