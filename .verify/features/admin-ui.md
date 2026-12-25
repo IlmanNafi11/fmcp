@@ -4,8 +4,8 @@
 - Served by the binary itself (`--features embed-ui`): `GET /` → 303
   `/workspace`, `/workspace/*` → asset or SPA fallback; API 404s stay
   JSON (`not_found` fallback never swallowed).
-- Pages: Login, Reset Password, Servers (incl. AuthorizeDialog), Virtual
-  Keys, Virtual MCP, Logs.
+- Pages: Login, Reset Password, Dashboard (landing), Servers (incl.
+  AuthorizeDialog), Virtual Keys, Virtual MCP, Logs.
 - Component tests: bun `.tsx` suites under `ui/src/pages/`
   (`*.test.tsx`, plus `ui/src/components/*.test.tsx`) drive real
   components by `data-testid`; `npm run test:components` runs them.
@@ -22,8 +22,11 @@
   measurements, Catalogs/Create dialogs, 390px cards),
   `drive/keys-and-mcp.mjs` (Virtual Keys page + grants),
   `drive/virtual-mcp.mjs` / `drive/virtual-mcp-geometry.mjs` (Virtual
-  MCP page, View dialog, breakpoints), `drive/logs.mjs` (Logs page,
-  filters, polling).
+  MCP page, View dialog, breakpoints), `drive/dashboard.mjs` (Dashboard
+  on a fresh install: stat cards, Connect blocks, Copy),
+  `drive/logs.mjs` (Logs page, filters, polling) and
+  `drive/logs-dashboard-geometry.mjs` (both pages at 1440×900 and
+  390×844).
 - Workspace drives navigate through the side nav (`layout-nav-*`), not
   direct URLs, so a broken guard or link shows up as a failure; auth
   pages are reached directly (`login-*` ids, reset routes).

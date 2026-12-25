@@ -109,7 +109,7 @@ Plan: `tasks/plan.md`. Previous Virtual Keys pass archived at `tasks/archive/202
 
 ## Phase 3: Proof
 
-- [ ] U9: Browser drives, geometry, feature docs, CHANGELOG and full gate
+- [x] U9: Browser drives, geometry, feature docs, CHANGELOG and full gate
 
   **Does:** rewrites `.verify/drive/logs.mjs` (empty state → seeded gateway/lifecycle rows → 5-column table, mask, filter menus + counts, filtered/no-match states, 390px rows) and adds `.verify/drive/dashboard.mjs` (empty install → four stat cards, Connect panel four blocks, Copy label + clipboard text, no override input, 390px layout); adds `.verify/drive/logs-dashboard-geometry.mjs` asserting 1440×900 and 390×844 numbers (64px bars, 52px Logs panel header, 48px rows, 65px mobile rows, 224px filter menu, 26px Copy, 14px 2×2 grid, 390px stat grid) with screenshots in `.verify/evidence/logs-dashboard/`; maps the drives in `.verify/lib/smoke.sh`, `.verify/features/logs.md`, `.verify/features/dashboard.md`, `.verify/features/README.md`; updates `CHANGELOG.md` `[Unreleased]` in user terms; runs `bash scripts/verify.sh`.
 

@@ -55,6 +55,17 @@ drive auth \
   env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
   BASE="$(cat "$SCRATCH/base")" \
   bun "$ROOT/.verify/drive/auth.mjs"
+# Dashboard and the Logs empty state next, still on the bare install:
+# their zero-value proofs (four 0 stat cards, `0 of 0` events) need the
+# database before anything seeds a server, key or event row.
+drive dashboard \
+  env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
+  BASE="$(cat "$SCRATCH/base")" \
+  bun "$ROOT/.verify/drive/dashboard.mjs"
+drive logs-empty \
+  env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
+  BASE="$(cat "$SCRATCH/base")" LOGS_EMPTY=1 \
+  bun "$ROOT/.verify/drive/logs.mjs"
 
 # Seed what the drives need beyond an empty install: an echo upstream
 # and an api_key server (both through the real admin API).
@@ -89,6 +100,10 @@ drive logs \
   env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
   BASE="$(cat "$SCRATCH/base")" \
   bun "$ROOT/.verify/drive/logs.mjs"
+drive logs-dashboard-geometry \
+  env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
+  BASE="$(cat "$SCRATCH/base")" \
+  bun "$ROOT/.verify/drive/logs-dashboard-geometry.mjs"
 drive virtual-mcp \
   env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
   BASE="$(cat "$SCRATCH/base")" ECHO_BIN="$ROOT/target/debug/fmcp-test-echo-mcp" \
