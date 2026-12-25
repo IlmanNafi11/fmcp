@@ -7,6 +7,7 @@ pub mod embed;
 pub mod handlers;
 pub mod middleware;
 pub mod state;
+pub mod telemetry;
 
 use axum::Router;
 

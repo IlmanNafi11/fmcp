@@ -29,7 +29,7 @@ Plan: `tasks/plan.md`. Previous Virtual Keys pass archived at `tasks/archive/202
 
   **Depends on:** U1
 
-- [ ] U3: Gateway telemetry emission
+- [x] U3: Gateway telemetry emission
 
   **Does:** adds `display_id` to `AuthenticatedKey` (`crates/fmcp-auth/src/virtual_key.rs`); adds a `GatewayContext` (key id, display_id, endpoint kind, server/vmcp target ids, route shape) extension stamped in `crates/fmcp-server/src/handlers/mount.rs` for union and slug middleware; adds `crates/fmcp-server/src/telemetry.rs` (bounded `mpsc` capacity 1024, non-blocking `try_send`, single writer task batching inserts through `EventsRepo::append_gateway_batch`, dropped counter + warn log, shutdown flush) and wires it into `AppState`; passes the gateway sink into `InboundDeps` (`fmcp-mcp`); wraps `initialize`, `list_tools`, `call_tool` in `crates/fmcp-mcp/src/inbound/handler.rs` with timing and maps result/err to the §25 level/message/outcome/source table (upstream failure categories from `errormap`, unlisted vs VMCP-excluded); emits one `warn` rejection event from `mount.rs` for post-auth 403; 401 and host rejection emit none.
 

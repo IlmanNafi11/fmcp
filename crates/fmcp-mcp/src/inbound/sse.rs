@@ -21,6 +21,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
+use fmcp_core::events::{GatewayContext, GatewaySink};
 use futures_util::StreamExt;
 use rmcp::ServiceExt;
 use rmcp::model::ClientJsonRpcMessage;
@@ -59,6 +60,7 @@ pub struct SseInboundDeps<R: ServerRepo> {
     pub upstreams: Arc<UpstreamManager<R>>,
     pub scope: ResolvedScope,
     pub sessions_active: Arc<AtomicUsize>,
+    pub gateway_sink: Arc<dyn GatewaySink>,
 }
 
 impl<R: ServerRepo> Clone for SseInboundDeps<R> {
@@ -67,6 +69,7 @@ impl<R: ServerRepo> Clone for SseInboundDeps<R> {
             upstreams: self.upstreams.clone(),
             scope: self.scope.clone(),
             sessions_active: self.sessions_active.clone(),
+            gateway_sink: self.gateway_sink.clone(),
         }
     }
 }
@@ -158,6 +161,7 @@ impl<R: ServerRepo> SseInbound<R> {
             scope: self.state.deps.scope.clone(),
             sessions_active: Some(self.state.deps.sessions_active.clone()),
             slug: None,
+            gateway_sink: self.state.deps.gateway_sink.clone(),
         };
         InboundHandler::new(deps)
     }
@@ -180,6 +184,9 @@ async fn sse_get<R: ServerRepo>(
     // Middleware-resolved scope (fmcp-server) overrides the static one.
     if let Some(scope) = parts.extensions.get::<ResolvedScope>().cloned() {
         handler.relay().set_scope(scope).await;
+    }
+    if let Some(context) = parts.extensions.get::<GatewayContext>().cloned() {
+        handler.relay().set_gateway_context(context).await;
     }
     handler.relay().mark_active();
 
@@ -293,6 +300,11 @@ async fn sse_post<R: ServerRepo>(
     };
     if let Some(scope) = parts.extensions.get::<ResolvedScope>().cloned() {
         relay.set_scope(scope).await;
+    }
+    // Re-stamp the authenticated gateway context per POST (it can change
+    // when a key rotates while the SSE stream stays open).
+    if let Some(context) = parts.extensions.get::<GatewayContext>().cloned() {
+        relay.set_gateway_context(context).await;
     }
     // `ClientJsonRpcMessage` is `RxJsonRpcMessage<RoleServer>` by alias.
     match tx.send(message).await {

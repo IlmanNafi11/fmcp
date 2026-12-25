@@ -185,6 +185,7 @@ fn deps(fx: &Fixture, scope: ResolvedScope) -> InboundDeps<fmcp_store::McpServer
         scope,
         sessions_active: None,
         slug: None,
+        gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
     }
 }
 
@@ -503,6 +504,7 @@ async fn sse_endpoint_event_then_message_works() {
             upstreams: fx.manager.clone(),
             scope,
             sessions_active: counter.clone(),
+            gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
         },
         "/mcp",
     );
@@ -593,6 +595,7 @@ async fn owner_binding_roundtrip_and_unbind_cleanup() {
             upstreams: fx.manager.clone(),
             scope,
             sessions_active: counter,
+            gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
         },
         "/mcp",
     );
@@ -627,6 +630,7 @@ async fn sse_disconnect_closes_session() {
             upstreams: fx.manager.clone(),
             scope,
             sessions_active: counter.clone(),
+            gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
         },
         "/mcp",
     );
@@ -717,6 +721,7 @@ async fn tools_list_db_error_fails_closed_not_empty() {
         scope,
         sessions_active: None,
         slug: None,
+        gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
     };
     let d = Arc::new(deps);
     let service = streamable_service_reaping(

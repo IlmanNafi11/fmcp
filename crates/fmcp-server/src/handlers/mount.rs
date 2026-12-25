@@ -17,6 +17,9 @@ use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::Response;
 use fmcp_auth::virtual_key::AuthenticatedKey;
+use fmcp_core::events::{
+    EndpointKind, EventLevel, EventOutcome, GatewayContext, GatewaySink, NewEvent,
+};
 use fmcp_core::grants::{
     GrantMode as CoreMode, GrantTarget as CoreTarget, ResolvedGrant, ResolvedVmcpRule,
 };
@@ -103,6 +106,35 @@ fn forbidden() -> ApiError {
     ApiError::new(StatusCode::FORBIDDEN, "forbidden", "Forbidden.")
 }
 
+/// Emit the one `warn` gateway row for a post-auth `403 forbidden`
+/// (contracts §25). An unresolved slug route uses the `server` endpoint
+/// kind with no target id, which keeps the gateway-row endpoint non-null
+/// and lands in the `gateway` source bucket.
+fn emit_rejection(
+    state: &AppState,
+    key: &AuthenticatedKey,
+    endpoint: EndpointKind,
+    server_id: Option<String>,
+    vmcp_id: Option<String>,
+    started: std::time::Instant,
+) {
+    let ctx = GatewayContext {
+        endpoint,
+        server_id,
+        vmcp_id,
+        key_id: key.key_id.clone(),
+        key_display_id: key.display_id.clone(),
+    };
+    let elapsed = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+    state.telemetry.emit(NewEvent::gateway(
+        &ctx,
+        EventLevel::Warn,
+        elapsed,
+        EventOutcome::Error,
+        "request rejected: forbidden",
+    ));
+}
+
 /// DNS-rebinding guard delegating to the shared
 /// [`crate::middleware::host_str_allowed`] allowlist (single definition,
 /// also used by the admin-API Host/Origin guard). A missing `Host` is
@@ -152,6 +184,13 @@ async fn union_middleware(
     req.extensions_mut().insert(ResolvedScope::Union {
         grants: core_grants(authenticated.grants.clone()),
         rules,
+    });
+    req.extensions_mut().insert(GatewayContext {
+        endpoint: EndpointKind::Union,
+        server_id: None,
+        vmcp_id: None,
+        key_id: key_id.clone(),
+        key_display_id: authenticated.display_id.clone(),
     });
     let resp = next.run(req).await;
     if let Some(sid) = resp
@@ -245,6 +284,7 @@ async fn slug_middleware(
     mut req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
+    let started = std::time::Instant::now();
     if !host_allowed(&state, &req) {
         return Err(forbidden());
     }
@@ -253,6 +293,14 @@ async fn slug_middleware(
     let authenticated = key.0;
     let registry = SlugRegistryRepo::new(state.store.pool().clone());
     let Some(target) = registry.resolve_slug(&slug).await? else {
+        emit_rejection(
+            &state,
+            &authenticated,
+            EndpointKind::Server,
+            None,
+            None,
+            started,
+        );
         return Err(forbidden());
     };
     let repo = vrepo(&state);
@@ -265,6 +313,14 @@ async fn slug_middleware(
                 .iter()
                 .any(|g| matches!(&g.target, StoreTarget::Server(id) if *id == target.id));
             if !granted {
+                emit_rejection(
+                    &state,
+                    &authenticated,
+                    EndpointKind::Server,
+                    Some(target.id),
+                    None,
+                    started,
+                );
                 return Err(forbidden());
             }
             (SlugScopeTarget::Server(target.id), Vec::new())
@@ -279,9 +335,25 @@ async fn slug_middleware(
                 .iter()
                 .any(|g| matches!(&g.target, StoreTarget::Vmcp(id) if *id == target.id));
             let Some(vmcp) = repo.get_vmcp(&target.id).await? else {
+                emit_rejection(
+                    &state,
+                    &authenticated,
+                    EndpointKind::Vmcp,
+                    None,
+                    Some(target.id),
+                    started,
+                );
                 return Err(forbidden());
             };
             if !granted || !vmcp.enabled {
+                emit_rejection(
+                    &state,
+                    &authenticated,
+                    EndpointKind::Vmcp,
+                    None,
+                    Some(vmcp.id.clone()),
+                    started,
+                );
                 return Err(forbidden());
             }
             let rules = repo.tools_for_vmcp(&vmcp.id).await?;
@@ -292,12 +364,23 @@ async fn slug_middleware(
         }
     };
     let key_id = authenticated.key_id.clone();
+    let (ctx_endpoint, ctx_server_id, ctx_vmcp_id) = match &scope_target {
+        SlugScopeTarget::Server(id) => (EndpointKind::Server, Some(id.clone()), None),
+        SlugScopeTarget::Vmcp(id) => (EndpointKind::Vmcp, None, Some(id.clone())),
+    };
     req.extensions_mut()
         .insert(fmcp_mcp::inbound::sse::SessionOwnerKey(key_id.clone()));
     req.extensions_mut().insert(ResolvedScope::Slug {
         target: scope_target,
         grants: core_grants(authenticated.grants.clone()),
         rules,
+    });
+    req.extensions_mut().insert(GatewayContext {
+        endpoint: ctx_endpoint,
+        server_id: ctx_server_id,
+        vmcp_id: ctx_vmcp_id,
+        key_id: key_id.clone(),
+        key_display_id: authenticated.display_id.clone(),
     });
     let resp = next.run(req).await;
     if let Some(sid) = resp
@@ -326,6 +409,7 @@ fn factory_deps(
         },
         sessions_active: Some(sessions_active),
         slug: None,
+        gateway_sink: Arc::clone(&state.telemetry) as Arc<dyn GatewaySink>,
     }
 }
 
@@ -349,6 +433,7 @@ pub fn inbound_router(state: AppState, sessions_active: SessionsActive) -> Route
             upstreams: state.upstreams.clone(),
             scope: empty_scope(),
             sessions_active: sessions_active.clone(),
+            gateway_sink: Arc::clone(&state.telemetry) as Arc<dyn GatewaySink>,
         },
         "/mcp",
     );
@@ -357,6 +442,7 @@ pub fn inbound_router(state: AppState, sessions_active: SessionsActive) -> Route
             upstreams: state.upstreams.clone(),
             scope: empty_scope(),
             sessions_active: sessions_active.clone(),
+            gateway_sink: Arc::clone(&state.telemetry) as Arc<dyn GatewaySink>,
         },
         "/mcp/{slug}",
     );

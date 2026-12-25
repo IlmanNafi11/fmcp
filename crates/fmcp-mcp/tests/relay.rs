@@ -486,6 +486,7 @@ async fn spawn_inbound(fx: &Fixture) -> String {
         scope,
         sessions_active: None,
         slug: None,
+        gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
     });
     let service = streamable_service_reaping(
         move || Ok(InboundHandler::new((*deps).clone())),
