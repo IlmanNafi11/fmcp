@@ -2,7 +2,7 @@
 // contracts §24): top bar, four stat cards from the summary fixture and
 // the empty install, the Connect panel with four config blocks in spec
 // order, Copy writing the exact displayed string with label/live-region
-// feedback and failure state, no Base URL override input, and the 390px
+// feedback and failure state, no origin override control, and the 390px
 // 2×2 grid semantics.
 // bun + happy-dom; modules under test import after installDom().
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -226,9 +226,23 @@ describe("Dashboard page", () => {
       expect(byTestId(`dashboard-config-${id}-code`)?.textContent).toContain(TOKEN_PLACEHOLDER);
     }
     expect(all).toContain("https://fmcp.example.com/mcp");
-    // No override input anywhere.
-    expect(byTestId("connect-base-input")).toBeNull();
-    expect(all).not.toContain("Base URL override");
+    // No override input anywhere: no text field mentions a base URL or
+    // override, and no stored override surface exists.
+    for (const input of Array.from(document.querySelectorAll("input"))) {
+      const hints = [
+        input.id,
+        input.getAttribute("data-testid"),
+        input.getAttribute("aria-label"),
+        input.getAttribute("placeholder"),
+      ]
+        .filter(Boolean)
+        .join(" ");
+      expect(hints).not.toMatch(/override|base\s*url/i);
+    }
+    // Storage access would throw if an override persisted; the page does
+    // not touch it at all.
+    expect(Object.keys(window.localStorage).length).toBe(0);
+    expect(Object.keys(window.sessionStorage).length).toBe(0);
   });
 
   test("falls back to the page origin when public_base_url is null", async () => {

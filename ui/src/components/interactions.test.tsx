@@ -1,6 +1,6 @@
-// Interaction tests for the CodeBlock clipboard path, the Login
-// password-visibility wiring, and the ToolPicker parent batch handlers
-// (the stale-closure fix lives in the parents).
+// Interaction tests for the Login password-visibility wiring and the
+// ToolPicker parent batch handlers (the stale-closure fix lives in the
+// parents).
 // bun + happy-dom harness (see dom-harness.tsx). Components are
 // imported dynamically AFTER the DOM is installed; only type
 // imports are static.
@@ -41,46 +41,6 @@ async function settle(): Promise<void> {
     await new Promise((r) => setTimeout(r, 10));
   });
 }
-
-/** Stub the clipboard write; returns the written values. */
-function stubClipboard(impl: (text: string) => Promise<void>): string[] {
-  const written: string[] = [];
-  Object.defineProperty(window.navigator, "clipboard", {
-    value: {
-      writeText: async (text: string) => {
-        written.push(text);
-        await impl(text);
-      },
-    },
-    configurable: true,
-  });
-  return written;
-}
-
-describe("CodeBlock clipboard", () => {
-  test("clipboard resolves: label flips to Copied and code was written", async () => {
-    const { CodeBlock } = await import("./CodeBlock.tsx");
-    const written = stubClipboard(async () => {});
-    await render(mounted, <CodeBlock code="hello code" testId="code" />);
-    expect(byTestId("code-copy").textContent).toContain("Copy");
-    byTestId("code-copy").click();
-    await settle();
-    expect(written).toEqual(["hello code"]);
-    expect(byTestId("code-copy").textContent).toContain("Copied");
-  });
-
-  test("clipboard rejects: label stays Copy, code remains visible", async () => {
-    const { CodeBlock } = await import("./CodeBlock.tsx");
-    stubClipboard(async () => {
-      throw new Error("denied");
-    });
-    await render(mounted, <CodeBlock code="hello code" testId="code" />);
-    byTestId("code-copy").click();
-    await settle();
-    expect(byTestId("code-copy").textContent).not.toContain("Copied");
-    expect(byTestId("code-code").textContent).toBe("hello code");
-  });
-});
 
 describe("ToolPicker parent batch handlers (stale-closure regression)", () => {
   // Mirrors the parent-side toggleTools in VmcpForm:

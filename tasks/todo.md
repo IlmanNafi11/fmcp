@@ -93,7 +93,7 @@ Plan: `tasks/plan.md`. Previous Virtual Keys pass archived at `tasks/archive/202
 
   **Depends on:** U4
 
-- [ ] U8: Remove override call sites and retire old components
+- [x] U8: Remove override call sites and retire old components
 
   **Does:** deletes `ui/src/pages/views/ConnectGuide.tsx`; updates `Servers.tsx`, `VirtualMcp.tsx`, `views/ServerForm.tsx` to the two-argument `resolveBaseUrl(me, origin)`; removes the lazy `ConnectGuide` import and `Home` implementation from `App.tsx`; removes `CodeBlock` usage replaced by `ConfigBlock` and deletes `CodeBlock.tsx` if unused; updates all tests asserting the override input, old three-card dashboard, old four-column logs table, old `EventView[]` array or three-argument `resolveBaseUrl`; updates `ui/package.json` test lists.
 
