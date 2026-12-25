@@ -45,7 +45,7 @@ Plan: `tasks/plan.md`. Previous Virtual Keys pass archived at `tasks/archive/202
 
 ## Phase 2: UI
 
-- [ ] U4: UI API layer and connect helpers
+- [x] U4: UI API layer and connect helpers
 
   **Does:** rewrites `ui/src/api/events.ts` (`EventLevel` incl. `debug`, `EventView` with gateway fields, `EventsEnvelope`/`EventFacets`, `eventsPath({level,source,virtualKeyId,limit})`, `useEvents` returning the envelope with 10s poll and 5s while Live, pause support); adds `ui/src/api/dashboard.ts` (`useDashboardSummary`, 10s poll); changes `ui/src/lib/connect.ts` to `resolveBaseUrl(me, origin)` (no override), keeps `buildConnectSnippets(base, vmcpSlugs)` and adds the four dashboard config templates in spec order (Claude Code, Cursor, VS Code, Codex) with the exact strings and placeholder; updates `ui/src/lib/connect` tests and call sites compile via U8.
 
