@@ -81,7 +81,7 @@ Plan: `tasks/plan.md`. Previous Virtual Keys pass archived at `tasks/archive/202
 
   **Depends on:** U5
 
-- [ ] U7: Dashboard page rewrite and Connect panel
+- [x] U7: Dashboard page rewrite and Connect panel
 
   **Does:** moves the Dashboard out of `App.tsx` into `ui/src/pages/Dashboard.tsx` with `ui/src/pages/views/dashboard/{StatCards,ConnectPanel,ConfigBlock}.tsx`: 64px top bar (`Dashboard`, 240×36 search, `Add server` linking to `/servers`); four equal stat cards (Servers / Virtual MCP / Virtual Keys / Requests today) rendering `/api/dashboard/summary` values and formatted meta (`<healthy> healthy · <degraded> degraded`, `tools across <n> upstreams`, `<n> expiring this week`, `p95 <ms>ms · <pct>% errors` or `p95 — · 0.00% errors`), 390px 2×2 grid; Connect panel header (title, endpoint from `resolveBaseUrl`, `HTTP · bearer auth`), 14px 2×2 grid of four config blocks (Claude Code `shell`, Cursor `~/.cursor/mcp.json`, VS Code `.vscode/mcp.json`, Codex `~/.codex/config.toml`) with 13px client + 11px mono path, 26px Copy button named `Copy <client> config`, code surface `pre/code` filling the block, `Copied`/check for 1.5s width-reserved or `Copy failed` in `#F87171`, polite live region; 390px stacked Connect panel and cards in spec order; removes the legacy three-card + `EmptyState` layout from `App.tsx` routing (route to `<Dashboard />`).
 
