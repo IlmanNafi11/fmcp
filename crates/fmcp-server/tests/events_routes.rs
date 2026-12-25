@@ -43,12 +43,12 @@ async fn test_state() -> (tempfile::TempDir, axum::Router, AppState) {
     for (level, server_id, message) in seed {
         state
             .events
-            .append(&NewEvent {
+            .append(&NewEvent::lifecycle(
                 level,
-                server_id: server_id.map(str::to_owned),
-                message: message.to_owned(),
-                detail: None,
-            })
+                server_id.map(str::to_owned),
+                message.to_owned(),
+                None,
+            ))
             .await
             .unwrap();
     }

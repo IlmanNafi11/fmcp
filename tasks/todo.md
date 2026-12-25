@@ -5,7 +5,7 @@ Plan: `tasks/plan.md`. Previous Virtual Keys pass archived at `tasks/archive/202
 
 ## Phase 1: Data and API
 
-- [ ] U1: Event schema, core types and store queries
+- [x] U1: Event schema, core types and store queries
 
   **Does:** adds `crates/fmcp-store/migrations/0016_event_telemetry.sql` rebuilding `events` with `kind`, `level` CHECK incl. `debug`, `vmcp_id`, `endpoint`, `virtual_key_id`, `virtual_key_display_id`, `duration_ms`, `outcome`, copies legacy rows as `lifecycle`, recreates indexes; updates `crates/fmcp-core/src/events.rs` (`EventLevel::Debug`, `EventKind`, `EndpointKind`, `EventOutcome`, extra optional fields, `NewEvent::lifecycle`/`NewEvent::gateway`, `EventSink` unchanged) and every `NewEvent` literal across crates to the constructors; extends `crates/fmcp-store/src/events.rs` with all-column read/write, `append_gateway_batch`, `list(EventFilter)` → `{ items, total, filtered_total, facets }` (cross-filtered facets, source precedence, UTC day window), `today_summary(day)` (total, errors, nearest-rank p95, error_rate), `prune_older_than(cutoff)`; removes `MAX_EVENTS`/`prune_to_cap`; updates `boot.rs` to prune rows older than 30 days.
 

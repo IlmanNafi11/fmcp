@@ -1021,12 +1021,12 @@ async fn emit(
     message: &str,
     detail: Option<String>,
 ) {
-    let event = NewEvent {
+    let event = NewEvent::lifecycle(
         level,
-        server_id: Some(server_id.to_owned()),
-        message: message.to_owned(),
+        Some(server_id.to_owned()),
+        message.to_owned(),
         detail,
-    };
+    );
     match tokio::time::timeout(Duration::from_secs(5), sink.append(event)).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {

@@ -46,13 +46,22 @@ pub async fn list(
         })?),
         None => None,
     };
-    let server_id = query.server_id.as_deref();
-    let events = state
+    let source = query.server_id.as_deref().map(|id| {
+        fmcp_store::events::EventSource::parse(&format!("server:{id}"))
+            .expect("server: prefix always parses")
+    });
+    let list = state
         .events
-        .list(limit, server_id, level)
+        .list(&fmcp_store::events::EventFilter {
+            day: fmcp_store::events::current_utc_day(),
+            limit,
+            level,
+            source,
+            virtual_key_id: None,
+        })
         .await
         .map_err(ApiError::from)?;
-    Ok(Json(events))
+    Ok(Json(list.items))
 }
 
 fn parse_limit(raw: Option<&str>) -> Result<u32, ApiError> {

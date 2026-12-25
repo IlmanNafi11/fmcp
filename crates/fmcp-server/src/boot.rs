@@ -62,10 +62,11 @@ async fn migrate_legacy_secrets(state: &AppState) -> Result<(), FmcpError> {
     Ok(())
 }
 
-/// Best-effort event-log retention: drop rows beyond the newest cap so a
-/// long-lived DB cannot grow without bound. Never fails boot.
+/// Best-effort event-log retention: drop rows older than the 30-day window
+/// (ADR-011; no row-count cap). Never fails boot.
 async fn prune_events(state: &AppState) {
-    if let Err(err) = state.events.prune_to_cap().await {
+    let cutoff = fmcp_store::events::retention_cutoff_rfc3339();
+    if let Err(err) = state.events.prune_older_than(&cutoff).await {
         warn!(error = %err, "event log prune failed; continuing");
     }
 }
