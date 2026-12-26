@@ -102,6 +102,43 @@ Select's presence layer is still dismissing; the drive waits for
 through its own `[aria-label="Close"]` control rather than Escape, which
 the closing layer would swallow.
 
+### Picker state and tool-group expansion (`.verify/drive/console-round2.mjs`)
+
+Runs last in `smoke.sh`, after `console-defects`, on the populated
+registry. It attaches its own three servers (`ui-wide-tools` with 50
+tools, `ui-b2`, `ui-c2`) and asserts:
+
+1. The add-server picker opens on `+ Add another server` and still reads
+   it after every pick: an uncontrolled Select used to commit the chosen
+   item there. Rows appear as `vmcp-attached-<server id>`.
+2. It keeps picking until every server in the registry is attached; then
+   it is disabled and still reads the placeholder.
+3. Removing a row (`vmcp-attached-remove-<id>`) re-enables the picker;
+   the removed server re-attaches with no stale checkmark and the picker
+   returns to the placeholder, disabled again with nothing left to pick.
+4. The 50-tool group's collapsed label reads `Show 47 more`; expanding it
+   shows all 50 checkboxes in a scroll box (`overflow-y: auto`).
+
+```bash
+VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… ECHO_BIN=… bun .verify/drive/console-round2.mjs
+```
+
+Evidence: `.verify/evidence/console-round2/22-vmcp-picker.png`,
+`23-vmcp-picker-disabled.png`, `24-vmcp-reattach.png`,
+`25-vmcp-group-expanded.png`.
+
+Gotchas: the dialog is closed without submitting, so no VMCP is left
+behind, but the three servers stay in the registry (the next run deletes
+and re-seeds them). The 50-tool group sits below the dialog's fold:
+scroll it into view before waiting on visibility, since `waitTestId`
+requires a visible element.
+
+Product observation (not asserted as desired): expanding a group shows
+every row, so `hidden` becomes 0, the Show-more toggle unmounts, and the
+`Show less` branch in `ToolGroup.tsx` is unreachable — an expanded group
+cannot be collapsed again. The drive asserts the toggle's absence and
+this note records the consequence.
+
 ## Gotchas
 
 - Seeded servers must be `connected` with their full tool snapshot before

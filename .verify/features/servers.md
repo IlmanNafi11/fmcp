@@ -78,6 +78,35 @@ Gotchas: the drive registers its own `pickable-echo` STDIO server from
 on which servers an earlier drive left behind. It deletes any stale
 `pickable-echo`/`spare` rows first.
 
+### A server with 50 tools (`.verify/drive/console-round2.mjs`)
+
+Runs last in `smoke.sh`. It registers `ui-wide-tools` from `ECHO_BIN`
+with `--tools tool01,…,tool50` (plus `ui-b2`/`ui-c2`, used by the
+Virtual MCP half) and asserts the Tools dialog stays usable at both
+widths:
+
+1. 1920×927: the panel stays inside its 640px cap, the tool grid spends
+   the width in 3 columns, the list is `overflow-y: auto` and shows all
+   50 rows.
+2. 390×844: the panel stays inside the viewport, the grid is one column,
+   the list owns the scroll (`scrollHeight > clientHeight`), scrolling
+   brings `tool50` fully inside the list's box, and scrolling does not
+   grow the panel. Before the fix the body grew to its content, the
+   capped panel clipped it, and the rows past the fold were unreachable.
+
+```bash
+VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… ECHO_BIN=… bun .verify/drive/console-round2.mjs
+```
+
+Evidence: `.verify/evidence/console-round2/20-tools-50.png`,
+`21-tools-50-scrolled.png`.
+
+Gotchas: short tool names fit three columns at 1920, so the overflow that
+the clipping bug depended on only exists at 390px — the reachability
+assertion lives there. The drive deletes and re-seeds its three servers
+on every run, and `waitConnected` declares the transient `/tools` 404s
+that follow a `connected` flip.
+
 ## Gotchas
 
 - Status is asynchronous: wait for the row text to contain
