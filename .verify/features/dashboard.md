@@ -67,7 +67,24 @@ Copy buttons, `pre/code` surfaces, and the 390px 2×2/stacked layout.
 Evidence is under `.verify/evidence/dashboard/` and
 `.verify/evidence/logs-dashboard/`.
 
+### Console defects (`.verify/drive/console-defects.mjs`)
+
+Runs last in `smoke.sh`, on the pages the other drives filled. Asserts at
+1920×927 that every one of the four config blocks in the Connect panel,
+and the Copy control inside each, ends above the panel's bottom edge
+(`dashboard-connect` vs `dashboard-config-*`), so the card is never cut
+off by a panel that did not grow with its content.
+
+```bash
+VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… bun .verify/drive/console-defects.mjs
+```
+
+Evidence: `.verify/evidence/console-defects/11-dashboard-1920.png`.
+
 ## Gotchas
+- The console-defects drive re-checks the Connect panel after
+  every page has content; if the panel's `overflow` is set to `hidden`
+  instead of growing, the bottom blocks are clipped rather than reported.
 
 - The empty install is the only time every card is zero: the drive must
   run before `api.sh` seeds the echo server (which adds a server row and

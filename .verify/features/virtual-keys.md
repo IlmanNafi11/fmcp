@@ -102,7 +102,34 @@ Evidence is under `.verify/evidence/virtual-keys/` (`01…11` from
 The redirect-policy smoke also creates a key over the REST API and
 asserts it is listed (`vk-create.json`, `vk-list.json`).
 
+### Console defects (`.verify/drive/console-defects.mjs`)
+
+Runs last in `smoke.sh`. At 1920×927 it asserts the grant-chip finding
+from the console review, which failed before its fix:
+
+- No `virtual-key-grant-chip` clips its own label
+  (`scrollWidth <= clientWidth + 1`), so a chip is never cut mid-word.
+- The `virtual-key-grant-chips` strip ends at or before its cell's right
+  edge, and the servers strip stops before the Virtual MCPs cell's left
+  edge — chips used to run into the next column with no gap.
+
+```bash
+VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… ECHO_BIN=… bun .verify/drive/console-defects.mjs
+```
+
+Evidence: `.verify/evidence/console-defects/15-virtual-keys.png`.
+
+Gotchas: the chip count is data-dependent, so the drive seeds its own key
+(`defect-chips-<time>`) with two server grants when no key already has two
+or more, which is what exercises the `+<n>` overflow. The cell budget
+itself is unit-tested in `ui/src/pages/virtual-keys-list.test.tsx`
+(`chipFit`) against widths measured in Chrome, so a metrics drift shows
+up in the fast suite before it reaches the browser.
+
 ## Gotchas
+- The chip strip is measured against the *cell* box, not the table;
+  a chip that overflows into the neighbouring cell keeps its own
+  `scrollWidth` intact, so only the cross-cell comparison catches it.
 
 - Copy needs a real clipboard grant: headless Chrome reports
   `clipboard-write` denied unless granted. puppeteer's

@@ -50,6 +50,34 @@ geometry, the Catalogs/Create dialogs and the 390px layout by
 `bun .verify/drive/servers-geometry.mjs` (evidence
 `.verify/evidence/servers/1*.png`).
 
+### Console defects (`.verify/drive/console-defects.mjs`)
+
+Runs last in `smoke.sh`. At 1920×927 it asserts four Servers findings that
+the console review reported, each of which failed before its fix:
+
+1. The row's copy button is the element under the pointer
+   (`elementFromPoint` at its centre is inside it) and a real click writes
+   the base URL once — a 44px overlay used to swallow the click.
+2. In the Create dialog, `server-form-icon-picker`, `server-form-name` and
+   `server-form-slug` share one top edge within 1px.
+3. `server-form-api-key-location` is the shared Select, not a native
+   `<select>`, and picking `Query` shows it in the trigger.
+4. Every custom-header row is removable, the last one included: the
+   `server-form-headers-remove` control is never disabled and removing the
+   only row leaves zero `server-form-headers-key` inputs.
+
+```bash
+VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… ECHO_BIN=… bun .verify/drive/console-defects.mjs
+```
+
+Evidence: `.verify/evidence/console-defects/12-servers-copy.png`,
+`13-server-form.png`.
+
+Gotchas: the drive registers its own `pickable-echo` STDIO server from
+`ECHO_BIN` and waits for it to report `connected`, so it does not depend
+on which servers an earlier drive left behind. It deletes any stale
+`pickable-echo`/`spare` rows first.
+
 ## Gotchas
 
 - Status is asynchronous: wait for the row text to contain

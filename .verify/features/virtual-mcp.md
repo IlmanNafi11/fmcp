@@ -76,6 +76,32 @@ with 24px insets, the scrim not dismissing the form, the 390px bar/card
 (54px / 101px) and no horizontal scroll. Evidence is under
 `.verify/evidence/virtual-mcp/`.
 
+### Console defects (`.verify/drive/console-defects.mjs`)
+
+Runs last in `smoke.sh`. At 1920×927 it asserts the two Virtual MCP
+findings from the console review:
+
+1. `vmcp-row-icon` draws the layered-nodes tile on every row: an `<svg>`
+   with exactly two `<rect>` children, and no letter monogram `<span>` and
+   no `<img>` — an upstream-derived monogram used to appear instead.
+2. `vmcp-form-add-server` is the shared Select (not a native `<select>`)
+   and picking a server attaches it: `vmcp-form-servers` appears after the
+   selection.
+
+```bash
+VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… ECHO_BIN=… bun .verify/drive/console-defects.mjs
+```
+
+Evidence: `.verify/evidence/console-defects/14-vmcp-form.png`.
+
+Gotchas: the picker offers only servers whose status is `connected`, so
+the drive registers its own `pickable-echo` and waits for the row to say
+`connected` before opening the dialog. After a picker selection the
+Select's presence layer is still dismissing; the drive waits for
+`[role="option"]` to be gone before the next click, and closes the dialog
+through its own `[aria-label="Close"]` control rather than Escape, which
+the closing layer would swallow.
+
 ## Gotchas
 
 - Seeded servers must be `connected` with their full tool snapshot before
