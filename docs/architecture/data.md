@@ -64,3 +64,221 @@ Rollback rehearsal requirement: before the migration merges, run the migration a
 | `google_client_id`, `google_client_secret` | `fmcp.toml` / `FMCP_*` | Client secret is a credential; never logged; absent client id/secret disables Google sign-in and hides the button via provider discovery |
 | `resend_api_key`, `reset_from_email` | `fmcp.toml` / `FMCP_*` | API key is a credential; never logged; missing config means reset requests still answer accepted generically and log a warning, no email is sent |
 | `public_base_url` (existing) | `fmcp.toml` / `FMCP_PUBLIC_BASE_URL` | Required to build Google callback URL and reset link; missing means Google sign-in disabled and reset email is not sent (request still generic) |
+
+## Servers, icons, catalog and endpoint slug registry (2026-12-23)
+
+Owner for every entity below: `fmcp-store` (SQL + transactions); `fmcp-server` handlers validate inputs and call repo methods; no handler writes the tables directly. Existing tables keep their single writer.
+
+### `mcp_servers` (existing, migration `0013_server_icons_and_slug_registry.sql`)
+
+| Field | Type | Null | Rule |
+|---|---|---|---|
+| icon_mime | TEXT | yes | `image/svg+xml`, `image/png` or `image/x-icon` when `icon_bytes` is present; NULL when no icon |
+| icon_sha256 | TEXT | yes | lowercase hex SHA-256 of `icon_bytes`; used for `icon_url?v=…` and `ETag`; NULL iff no icon |
+| icon_bytes | BLOB | yes | raw file bytes, ≤ 65536; excluded from `COLUMNS` so `list`/`get_by_slug` never read icon payloads; NULL when no icon |
+| icon_size | INTEGER | yes | byte length (redundant guard for the 64 KB limit); CHECK `icon_size <= 65536` |
+
+The three icon columns are set together or all NULL (CHECK constraint `(icon_bytes IS NULL) = (icon_mime IS NULL) AND (icon_bytes IS NULL) = (icon_sha256 IS NULL)`). Validation (magic bytes, square, SVG safety) runs in the handler before insert/update; the DB enforces size and all-or-none only. Deleting the server row deletes its icon with it (same row).
+
+### `endpoint_slugs` (new, migration `0013`)
+
+| Field | Type | Null | Rule |
+|---|---|---|---|
+| slug | TEXT PK | no | `[a-z0-9-]{1,40}`; CHECK `slug NOT IN ('sse','messages')` |
+| target_kind | TEXT NOT NULL | no | CHECK `target_kind IN ('server','vmcp')` |
+| target_id | TEXT NOT NULL | no | id of the owning `mcp_servers` or `virtual_mcps` row; UNIQUE `(target_kind, target_id)` |
+| created_at | TEXT NOT NULL | no | UTC RFC 3339 |
+
+No foreign key on `target_id` because the target is polymorphic (same pattern as `virtual_key_grants`); the repo deletes the registry row in the same transaction as the target delete/rename. `mcp_servers.slug` and `virtual_mcps.slug` remain as the display value (denormalized copy); the registry is the lookup authority for `/mcp/{slug}` and for conflict checks.
+
+### Catalog (`CATALOG`, Rust static, unchanged storage)
+
+`CatalogEntry` gains `category: &'static str` (`code|docs|design|issues|search`), `auth_detail: &'static str`, and `endpoint_label: &'static str` (URL, or `command args` for STDIO); `description` doubles as the card blurb. `auth_mode` stays the implemented `AuthMode` (`none|api_key|oauth2_client_credentials|oauth2_code`) — the Straye table's `OAuth`/`API key` wording maps to `auth_detail`, and entries whose mock auth (e.g. GitHub PAT, Exa `x-api-key`, Trello OAuth 2.0) FMCP cannot execute with the current `AuthMode` values keep the closest implemented mode and say so in `auth_detail`. No catalog rows are inserted into `mcp_servers`.
+
+Invariants:
+
+| Invariant | Where enforced |
+|---|---|
+| A slug is owned by at most one server or virtual MCP | `endpoint_slugs.slug` PRIMARY KEY; SQLite unique constraint on `mcp_servers.slug` and `virtual_mcps.slug` remain as a second guard |
+| A target owns at most one slug | `UNIQUE (target_kind, target_id)` in `endpoint_slugs` |
+| Creating/renaming a target claims its slug atomically | `McpServersRepo::insert`/`update*` and `VirtualRepo::create_vmcp`/`update_vmcp` run the row write and `endpoint_slugs` claim in one SQLite transaction; failure rolls back both |
+| Reserved slugs are never assignable | Handler validation (`400 validation_error`) + CHECK constraint in `endpoint_slugs` |
+| Icon is the whitelisted format, square, ≤ 64 KB | Handler validation on create/update; `POST`/`PUT` reject before DB write |
+| Icon bytes never appear in list/get JSON | `McpServerSummary` carries `icon_url: Option<String>` only; `COLUMNS` excludes `icon_bytes` |
+| Icon is served only to an authenticated admin | `GET /api/mcp-servers/{id}/icon` sits inside the admin router with `AuthedAdmin`; SVG responses carry `Content-Security-Policy: default-src 'none'; sandbox` and `X-Content-Type-Options: nosniff` |
+| Servers page is empty on a fresh database | Boot no longer calls `seed_catalog`; no migration inserts rows into `mcp_servers` |
+
+### Consistency
+
+Strong within SQLite transactions. Consequence: a create that loses a slug race gets `409 slug_taken` and leaves no row and no registry entry; an update that renames a slug releases the old slug and claims the new one in the same transaction; deleting a server or virtual MCP releases its slug so the word becomes reusable. `/mcp/{slug}` resolution reads `endpoint_slugs` then the target row; a request racing a rename sees the old slug 403 or the new slug 200, never a third target.
+
+### Migration (expand and contract)
+
+| Step | Ships alone | What it does | Verified by | Rollback |
+|---|---|---|---|---|
+| 1 expand | yes | `0013` adds `icon_mime`, `icon_sha256`, `icon_bytes`, `icon_size` (nullable) to `mcp_servers`; creates `endpoint_slugs`; backfills `server` rows (every `mcp_servers.slug`) then `vmcp` rows (`virtual_mcps.slug` only where the slug is not already registered — a pre-existing cross-table collision leaves that VMCP unregistered and surfaces as a list query the operator must rename before relying on `/mcp/{slug}`). Reserved slugs (`sse`, `messages`) are skipped by the backfill (see the pre-existing data note). | `sqlite3 <db> ".schema endpoint_slugs"`; backfill counts equal `SELECT COUNT(*) FROM mcp_servers` + non-colliding VMCPs; a test that inserting a duplicate slug fails | `DROP TABLE endpoint_slugs; ALTER TABLE mcp_servers DROP COLUMN icon_size, DROP COLUMN icon_bytes, DROP COLUMN icon_sha256, DROP COLUMN icon_mime` (`DROP COLUMN` supported by the bundled SQLite; verify on a DB copy) |
+| 2 application write/read | yes | Repos claim/release slugs in the same transaction; `mount.rs` resolves through the registry; UI uses `base_url`/`icon_url`; boot stops seeding | Handler/route tests: create server then GET `/mcp/{slug}` lists it; VMCP with same slug returns 409; icon upload→GET→ETag; `cargo test -p fmcp-server --test server_slugs` | deploy previous binary; registry is unused and harmless; `mcp_servers.slug`/`virtual_mcps.slug` remain the source for the old resolver |
+| 3 cleanup | after step 2 stable | Remove the legacy `virtual_mcps.slug`-only resolver path and the `seed_catalog` boot call entirely; drop the temporary collision listing | grep for `get_vmcp_by_slug` in `mount.rs` returns nothing; fresh-DB boot test shows 0 rows in `mcp_servers` | re-add the old branch from git |
+
+Pre-existing data notes: a fresh database has zero `mcp_servers` rows after this change. An existing database may hold rows that the old boot seeder inserted (disabled, catalog slugs, no credentials); those are ordinary rows and are removed by the operator through Delete server, or left as-is — the design does not guess which rows an admin edited. A pre-existing slug present in both `mcp_servers` and `virtual_mcps` cannot be resolved by one table; the backfill lists it (`SELECT slug FROM virtual_mcps WHERE slug IN (SELECT slug FROM mcp_servers)`) and `/mcp/{slug}` returns `403` for the unregistered VMCP until an admin renames one of them. Reserved-slug rows (`sse`, `messages`) already present in either table are left out of the registry and cannot be served by slug.
+
+### Configuration secrets
+
+No new secret. `public_base_url` (existing) builds `ServerView.base_url` (`<public_base_url>/mcp/<slug>`, trailing slash trimmed); when it is unset the field is `null` and the UI falls back to the page origin via `resolveBaseUrl`. Icon bytes are not secrets but are admin-only data: never served on a public route, never logged, never in list JSON.
+
+## Virtual MCP lifecycle, view and rule order (2026-12-24)
+
+Owner for every entity below: `fmcp-store` (`VirtualRepo`); `fmcp-server` handlers validate inputs and call repo methods. No handler writes `virtual_mcps` or `virtual_mcp_tools` directly. `endpoint_slugs` stays the single slug authority (ADR-003).
+
+### `virtual_mcps` (existing, migration `0014_virtual_mcp_enabled.sql`)
+
+| Field | Type | Null | Rule |
+|---|---|---|---|
+| enabled | INTEGER NOT NULL DEFAULT 1 | no | CHECK `enabled IN (0, 1)`; `1` = served on the gateway, `0` = listed in console but unreachable. Existing rows backfill to `1` by the column default. Never cleared by delete of a grant or of a slug row. |
+
+All other columns (`id`, `slug`, `name`, `description`, `created_at`, `updated_at`) are unchanged. No new table is required for the view or for attached-server order.
+
+### `virtual_mcp_tools` (existing, read order clarified)
+
+| Field | Type | Null | Rule |
+|---|---|---|---|
+| insertion order | rowid (implicit) | no | Rule rows are inserted in the Create form's attached-server order; `tools_for_vmcp` orders by `rowid` (not `server_id`) so View and the list keep attach order. No position column is added. |
+
+A rule with `mode = 'include'` and `tool_pattern = '*'` means "every fetched tool of this server"; that is how the Create dialog's "nothing checked in a group" state is stored. No rule row means the server contributes no tools (the server is not attached).
+
+Invariants:
+
+| Invariant | Where enforced |
+|---|---|
+| Disabled VMCP keeps row, slug, rules and grants | `enabled` is a column on the row; no code path deletes `endpoint_slugs`, `virtual_mcp_tools` or `virtual_key_grants` on disable |
+| Disabled VMCP is unreachable on `/mcp/{slug}` and absent from `/mcp` union | `mount.rs` checks `vmcp.enabled` in `slug_middleware` (returns the generic 403) and skips disabled VMCPs in `union_rules` |
+| Create/update is atomic across row, slug, rules and `enabled` | `VirtualRepo::create_vmcp` / `update_vmcp` run row + `slug_registry::claim`/`rename` + `set_vmcp_tools` + enabled update in one `BEGIN IMMEDIATE` transaction; any failure rolls back all of it |
+| Exposed count matches the table and the View dialog | `GET /api/virtual-mcp[/{id}]` and `GET /api/virtual-mcp/{id}/view` both call `fmcp-core::grants::visible_tools` for exposed counts; the view lists raw names per server so `included + excluded = tools_total` per server and `sum(included) = tools_exposed` |
+| Empty default | `virtual_mcps` has zero rows after a fresh boot; no migration or boot path inserts one (the same rule as `mcp_servers`) |
+| Tool names unchanged | `visible_tools` keeps `__<vmcp-slug>__<tool>`; a duplicate raw tool name across attached servers resolves to one exposed name, first attached server wins (existing VMCP-wins dedupe) |
+
+### Consistency
+
+Strong within SQLite transactions. Consequence: a failed create leaves neither a `virtual_mcps` row, a `virtual_mcp_tools` row, an `endpoint_slugs` row nor a changed `enabled`; a toggle is one UPDATE and is visible to the next gateway request; a request racing disable sees either a working scope (before commit) or the generic 403 (after commit), never a half-written scope.
+
+### Migration (expand and contract)
+
+| Step | Ships alone | What it does | Verified by | Rollback |
+|---|---|---|---|---|
+| 1 expand | yes | `0014_virtual_mcp_enabled.sql` adds `enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1))` to `virtual_mcps`; existing rows read `1` with no backfill statement | `sqlite3 <db> ".schema virtual_mcps"` shows the column and CHECK; `SELECT COUNT(*) FROM virtual_mcps WHERE enabled = 0` = 0 on an existing DB fixture; a test that inserting `enabled = 2` fails | `ALTER TABLE virtual_mcps DROP COLUMN enabled` (verify SQLite supports DROP COLUMN on a copy before merging); old binary ignores the extra column |
+| 2 application write/read | yes | `VirtualRepo` reads/writes `enabled`; `VirtualMcpView` adds `enabled`, `base_url`, `server_count`, `tools_exposed`, `tools_total`; `POST`/`PUT` accept `enabled` and atomic `tools`; `GET /{id}/view` added; `mount.rs` filters disabled VMCPs; UI rewritten to `specs/virtual-mcp.md` | Store tests: create default enabled, toggle false→true, transactional create with tools, view counts sum; route tests: `/mcp/{disabled-slug}` = 403 generic, `/mcp` union omits disabled VMCP, `PUT {enabled:false}` then `/mcp` and re-enable; `cargo test -p fmcp-server --test virtual_keys_routes` and `ui` tests | Deploy previous binary; `enabled` column is unused and harmless, and old `/mcp/{slug}` serves every VMCP as before |
+| 3 cleanup | after step 2 stable | Remove any legacy `preview-tools` duplication if View covers the page's needs (keep `preview-tools` while the virtual-key grants editor calls it); drop temporary compatibility code | `grep -rn "preview-tools" ui/src/pages/VirtualMcp.tsx` returns nothing; grants editor tests still pass | re-add from git |
+
+Pre-existing data notes: an existing database may hold virtual MCPs created before this change; all read `enabled = 1` and stay reachable on `/mcp/{slug}` and in `/mcp`, unchanged. A pre-existing VMCP whose slug collided with a server (unregistered by `0013` backfill) stays unregistered and unserved until renamed, exactly as `data.md` → Servers notes say. No migration rewrites slugs or rules.
+
+### Configuration secrets
+
+No new secret. `base_url` is derived from existing `public_base_url` (trailing slash trimmed) or null. Rules, tool lists and `enabled` are admin-only data; `GET /api/virtual-mcp/{id}/view` sits inside the admin router with `AuthedAdmin` and never exposes upstream credentials or tool input schemas.
+
+## Virtual keys: preset, owner, rotation lineage and atomic grants (2026-12-24)
+
+Owner for every entity below: `fmcp-store` (`VirtualRepo`, file `virtual_keys.rs`); `fmcp-server` handlers validate inputs and call repo methods. No handler writes `virtual_keys` or `virtual_key_grants` directly. `token_hash` keeps its single writer (`VirtualRepo::create_key` and, new, `VirtualRepo::rotate_key`); `display_id` keeps its UUID-derived, non-secret derivation (migration `0010`, ADR-008).
+
+### `virtual_keys` (existing, migration `0015_virtual_key_preset_owner_rotation.sql`)
+
+| Field | Type | Null | Rule |
+|---|---|---|---|
+| expiry_preset | TEXT, CHECK `IN ('30d', '90d', '1y', 'never')` | yes | The Straye Expires choice that produced `expires_at`; `NULL` on rows created before this change with a custom date. `never` always pairs with `expires_at IS NULL`. Read back as `expiry_preset: null` for legacy rows, and Edit offers "Keep current expiry". |
+| created_by_email | TEXT | yes | Lowercased email of the admin session that created or rotated the key (`AuthedAdmin.email`). `NULL` on legacy rows; the table then reads the spec's `migration · no owner` instead of an invented owner. Personal data, admin-only. |
+| rotation_count | INTEGER NOT NULL DEFAULT 0 | no | Number of times this key's name has been re-minted through Rotate; the replacement carries `old.rotation_count + 1`. |
+| rotated_from_id | TEXT | yes | The key this row replaced. No FK (the old row must survive even if a future hard delete removes it); `NULL` for original keys. |
+
+No column holds the plaintext token, a token tail, a ciphertext of it or any other recoverable form. `token_hash` stays SHA-256 only; `display_id` stays `fmk_…<first 4 of id>`.
+
+### `virtual_key_grants` (existing, unchanged)
+
+Grant rows stay `(key_id, target_kind, target_id, server_id, tool_pattern, mode)` with the extended UNIQUE from `0011`. Create, edit and rotate write them through `VirtualRepo` inside the caller's transaction; the server never emits a second grant-write path.
+
+Invariants:
+
+| Invariant | Where enforced |
+|---|---|
+| No recoverable secret at rest | No column holds plaintext or ciphertext of the token; a store test scans every `virtual_keys` value for the created token and its last 4 characters |
+| A key always has at least one grant | `POST /api/virtual-keys` and `PUT /api/virtual-keys/{id}` reject an empty `grants` with `400 validation_error`; repo `create_key`/`update_key` refuse an empty set before the insert |
+| Create, edit and rotate are atomic | Key row (and its preset, owner, lineage) and grant rows commit in one `BEGIN IMMEDIATE`; a failure leaves neither a key without grants nor grants without a key |
+| Saving never extends a lifetime | `expires_at` is recomputed only when `expiry_preset` differs from the stored value and the key is Active; the same preset keeps the stored absolute timestamp |
+| Rotation is all-or-nothing | The conditional `UPDATE … SET revoked_at` and the replacement insert share one transaction; a failed insert rolls the revoke back, so the old key stays valid |
+| One definition of Active | `status` is computed once in Rust (`revoked_at` set → `revoked`; else `expires_at <= now` → `expired`; else `active`); the UI does not recompute it from raw timestamps |
+| Legacy rows keep working | `expiry_preset` and `created_by_email` are nullable; a legacy row reads `null` and behaves as before; no backfill invents an owner |
+
+### Consistency
+
+Strong within SQLite transactions. Consequences: a create or edit that fails validation writes no key row; a rotate that fails at the insert leaves the old key active with its grants; a grant edit replaces the whole set or none of it; two concurrent rotates produce one `201` and one `409`, never two replacements.
+
+### Migration (expand and contract)
+
+| Step | Ships alone | What it does | Verified by | Rollback |
+|---|---|---|---|---|
+| 1 expand | yes | `0015_virtual_key_preset_owner_rotation.sql` adds `expiry_preset TEXT CHECK (expiry_preset IN ('30d','90d','1y','never'))`, `created_by_email TEXT`, `rotation_count INTEGER NOT NULL DEFAULT 0`, `rotated_from_id TEXT` to `virtual_keys`; existing rows keep `NULL`/`NULL`/`0`/`NULL` | `sqlite3 <db> ".schema virtual_keys"` shows the four columns and the CHECK; a test inserting `expiry_preset = '45d'` fails; a fixture DB with legacy rows lists them with `expiry_preset: null` | `ALTER TABLE virtual_keys DROP COLUMN` for each of the four (verify the deployed SQLite supports it on a DB copy before merging); the previous binary ignores the extra columns |
+| 2 application write/read | yes | `VirtualRepo` gains `create_key_with_grants`, `update_key`, `rotate_key` (all transactional); `VirtualKeyView` adds `status`, `expiry_preset`, `created_by_email`, `rotation_count`, `rotated_from_id`, `grants_summary`; handlers add `GET /{id}`, `GET /{id}/view`, `PUT /{id}`, `POST /{id}/rotate`, drop `GET/PUT /{id}/grants`; UI rewritten to `specs/virtual-keys.md` with the one Create/Edit dialog, View grants, Rotate and the empty default | Store tests: atomic create, empty-grant rejection, preset mapping for the four options, same-preset save keeps `expires_at`, rotate copies grants and revokes old, failed rotate keeps old active, legacy rows read `null` preset; route tests per `contracts.md` §16–22; UI tests for the four expiry labels, one request per create/edit, and no copy control in the row | Deploy the previous binary with the four columns unused; the old routes and UI keep working (they never read the new columns) |
+| 3 cleanup | after step 2 stable | Delete `ui/src/pages/views/GrantsEditor.tsx` and the old create/expiry date input path once the new dialog ships; keep `grantWireToGroups` (used by View grants) | `grep -rn "GrantsEditor" ui/src` returns nothing; grants editor tests replaced by View grants tests | restore from git |
+
+Pre-existing data notes: existing keys have `expiry_preset = NULL`, `created_by_email = NULL`, `rotation_count = 0`, `rotated_from_id = NULL`; they authenticate and are granted exactly as before. Their Edit dialog seeds `Keep current expiry (<date>)` because their absolute `expires_at` came from a date picker that no preset reproduces. Existing grants stay scoped and editable only at target level; their scoped rows are preserved when the target stays checked. No migration rewrites a key, a hash or a grant.
+
+### Configuration secrets
+
+No new secret. `created_by_email` is admin identity data, not a credential; the token is still stored only as a hash; no new key, file or config setting is introduced.
+
+## Events: gateway telemetry, virtual-key snapshot, debug level and 30-day retention (2026-12-25)
+
+`events` is rebuilt by migration `0016_event_telemetry.sql` to carry gateway request telemetry and the frozen virtual-key label (`events` was introduced in `0008_event_log.sql`).
+
+| Column | Type / check | Meaning |
+|---|---|---|
+| `id` | `INTEGER PRIMARY KEY AUTOINCREMENT` | unchanged |
+| `at` | `TEXT NOT NULL` | RFC3339 UTC timestamp, stamped by the repo |
+| `level` | `TEXT NOT NULL CHECK (level IN ('debug','info','warn','error'))` | `debug` added; lifecycle rows keep their values |
+| `kind` | `TEXT NOT NULL DEFAULT 'lifecycle' CHECK (kind IN ('lifecycle','gateway'))` | row family; legacy rows copy as `lifecycle` |
+| `server_id` | `TEXT` | upstream server source (existing; no FK so events survive server deletion) |
+| `vmcp_id` | `TEXT` | virtual MCP source on VMCP-originated rejections; no FK |
+| `endpoint` | `TEXT CHECK (endpoint IN ('server','vmcp','union'))` | arrival route kind of a gateway request; `NULL` on lifecycle |
+| `virtual_key_id` | `TEXT` | authenticated key id on gateway rows; no FK |
+| `virtual_key_display_id` | `TEXT` | frozen `fmk_…xxxx` label at emit time; never token-derived |
+| `duration_ms` | `INTEGER CHECK (duration_ms IS NULL OR duration_ms >= 0)` | server-side handling time of the MCP method |
+| `outcome` | `TEXT CHECK (outcome IN ('ok','error'))` | result family for `Requests today`; `NULL` on lifecycle |
+| `message`, `detail` | `TEXT NOT NULL`, `TEXT` | existing, client-safe text |
+
+Indexes: `idx_events_at (at DESC, id DESC)` (existing order), `idx_events_kind_at (kind, at)`, `idx_events_server (server_id)`, `idx_events_key (virtual_key_id)`.
+
+### Invariants and enforcement
+
+| Invariant | Enforcement |
+|---|---|
+| A row is either `lifecycle` or `gateway`: a gateway row has `outcome`, `duration_ms`, `endpoint`, `virtual_key_id` and `virtual_key_display_id` non-null; a lifecycle row has all five null | store test per append path; SQL check in `list`/summary queries filters `kind = 'gateway'`; migration copies legacy rows with `kind = 'lifecycle'` |
+| One gateway row per authenticated MCP request, plus one per post-auth 403; zero for 401 or host rejection | single emit point in the inbound handler and one in `mount.rs`; route tests count rows after one request, after a 401 and after a 403 |
+| No secret in `events`: no token, hash or token tail | `virtual_key_display_id` is the UUID-derived `display_id` label (`fmk_…` + 4 chars) copied from `virtual_keys.display_id`; store test scans every column value for the token and its tail |
+| A key's mask on an event survives rotate, revoke and delete | snapshot column, no join for display; store/handler test rotates/revokes/deletes a key and asserts the old rows keep the same label and the filter still lists the key |
+| Source precedence is deterministic: `server_id` → `vmcp_id` → `endpoint='union'` → `gateway` | one SQL expression used for list filtering and facet buckets; handler test asserts cell bucket and filter result agree |
+| `Events today` = gateway rows with `at` in `[UTC day start, next day start)`; lifecycle rows excluded | `today_summary(day)` filters `kind = 'gateway'`; store test seeds yesterday/today and lifecycle rows and asserts totals |
+| `p95_ms` is nearest-rank: sort durations ascending, take element at `ceil(0.95 * n)` (1-based), rounded to the nearest integer ms; `NULL` when `n = 0`; `error_rate = errors / total` (0 when `n = 0`) | pure helper in store tested against hand-computed lists; handler test asserts exact DTO |
+| Retention is 30 days by `at`; no row-count cap | `prune_older_than(cutoff)` called at boot and every `PRUNE_EVERY` gateway appends; store test inserts 18k same-day rows + a 31-day-old row and asserts only the old row is deleted; `MAX_EVENTS`/`prune_to_cap` removed |
+| A fresh database has zero events | no seed or backfill; boot/migration test asserts `COUNT(*) = 0` |
+| Dashboard summary agrees with the list endpoints at the same snapshot | handler tests compare `servers.total` with `GET /api/mcp-servers`, `virtual_mcp.total` with `GET /api/virtual-mcp`, `virtual_keys.total` with `GET /api/virtual-keys` on one fixture |
+
+### Consistency
+
+- Gateway rows are written through one bounded queue (`capacity = 1024`) drained by a single writer task that batches inserts in a transaction; a full queue drops the event and increments a counter/log warning. Dropped rows can make `Requests today` a lower bound, never a double count; the response path never awaits the writer.
+- Lifecycle appends keep their existing synchronous path and share the same non-blocking `EventSink` contract; both families land in the same `events` table.
+- Read paths use one snapshot per request (`GET /api/events` computes items + counts in one transaction; `GET /api/dashboard/summary` computes all four groups in one read).
+- `events` stays behind `EventsRepo`; no handler or task issues raw SQL.
+
+### Migration (expand and contract)
+
+| Step | Unit | What ships | Rollback |
+|---|---|---|---|
+| 1 expand | `0016_event_telemetry.sql` | Create `events_new` with the new columns and CHECKs; copy every row with `kind = 'lifecycle'` and null gateway fields; drop the old table; rename; recreate the four indexes. Old binaries keep reading the old column names and inserting lifecycle rows (`kind` defaults); new binaries tolerate legacy rows. Verify on a DB copy that `sqlite_sequence` keeps `max(id)` so ids never repeat. | Down migration recreates the pre-0016 table copying only `id, at, level, server_id, message, detail` (drops `debug` rows created in the window and all gateway rows); verified on a DB copy before merging. |
+| 2 application read/write | store + handlers + telemetry units | Core types, `EventsRepo` new columns/facets/summary/prune, §23 envelope + §24 summary, queue + mount context + inbound emission, Logs/Dashboard UI. Ships in the same binary as the SPA. | Revert to the previous binary on the already-migrated DB: old reads use named columns, old inserts default `kind='lifecycle'`, gateway rows are ignored by old queries. |
+| 3 cleanup | final unit | Remove `MAX_EVENTS`, `prune_to_cap`, the old `ConnectGuide.tsx` override input, the old `CodeBlock` usage where replaced, the seven-argument `resolveBaseUrl` call sites, and the old array-typed events client; keep `server_id` query acceptance as the documented alias for `source=server:<id>` (no compat shim for the envelope shape, SPA-only consumer). | Revert the cleanup commit; data stays compatible both ways. |
+
+### Pre-existing data notes
+
+Existing rows read as `kind = 'lifecycle'` with `endpoint`, `virtual_key_id`, `virtual_key_display_id`, `duration_ms`, `outcome`, `vmcp_id` null and their original levels/ids preserved. Existing virtual keys have a `display_id` (migration `0009`); events emitted before migration 0016 have no key label and those lifecycle rows are not filterable by key. `sqlite_sequence` is preserved by copying ids into the rebuilt AUTOINCREMENT table; verify on a DB copy.
+
+### Configuration secrets
+
+No new secret. `virtual_key_display_id` is a non-secret UUID-derived label, not a credential; no token, hash or tail is added to `events` or to any response. Queue capacity, prune cadence and the 30-day retention constant are code constants, not config settings.

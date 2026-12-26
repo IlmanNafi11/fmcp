@@ -34,6 +34,7 @@ fn invalid() -> FmcpError {
 pub struct AuthenticatedKey {
     pub key_id: String,
     pub name: String,
+    pub display_id: String,
     pub grants: Vec<Grant>,
 }
 
@@ -97,6 +98,7 @@ impl VirtualKeyAuth {
         Ok(AuthenticatedKey {
             key_id: key.id,
             name: key.name,
+            display_id: key.display_id,
             grants,
         })
     }

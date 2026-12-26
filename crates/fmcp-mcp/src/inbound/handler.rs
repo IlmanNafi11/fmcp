@@ -8,7 +8,9 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
+use fmcp_core::events::{EventLevel, EventOutcome, GatewayContext, NewEvent};
 use fmcp_core::grants::{
     ExposedTool, ResolvedGrant, ResolvedVmcpRule, ToolDef as CoreToolDef, ToolSource,
     UpstreamTools, visible_tools,
@@ -21,9 +23,9 @@ use rmcp::service::RequestContext;
 use rmcp::{Peer, RoleServer, ServerHandler};
 use tokio::sync::Mutex;
 
-use super::errormap::client_rpc_error;
+use super::errormap::{client_rpc_error, error_category};
 use super::relay::client_relay_delegate;
-use super::{InboundDeps, ResolvedScope};
+use super::{InboundDeps, ResolvedScope, SlugScopeTarget};
 use crate::connect::{RelayClient, RelaySink, UpstreamConnection};
 use crate::error::UpstreamError;
 use crate::manager::ServerRepo;
@@ -39,6 +41,27 @@ fn request_scope(extensions: &rmcp::model::Extensions) -> Option<ResolvedScope> 
     extensions
         .get::<axum::http::request::Parts>()
         .and_then(|p| p.extensions.get::<ResolvedScope>().cloned())
+}
+
+/// Per-request gateway context stamped by the mount middleware. Streamable
+/// HTTP nests the HTTP `Parts` in the request extensions; bare/SSE
+/// transports either carry the value directly or fall back to the session
+/// context stored on the relay.
+fn request_gateway_context(extensions: &rmcp::model::Extensions) -> Option<GatewayContext> {
+    extensions
+        .get::<axum::http::request::Parts>()
+        .and_then(|p| p.extensions.get::<GatewayContext>().cloned())
+        .or_else(|| extensions.get::<GatewayContext>().cloned())
+}
+
+/// One gateway telemetry row outcome (contracts §25): source override,
+/// severity, outcome and stable message.
+struct GatewayReport {
+    server_id: Option<String>,
+    vmcp_id: Option<String>,
+    level: EventLevel,
+    outcome: EventOutcome,
+    message: String,
 }
 
 /// Shared per-session state: lazy layer-2 upstream sessions, the inbound
@@ -60,6 +83,9 @@ struct SessionRelayInner {
     client_peer: Mutex<Option<Peer<RoleServer>>>,
     /// Resolved scope for this session (set at `initialize`).
     scope: Mutex<Option<super::ResolvedScope>>,
+    /// Gateway context for this session (set by the transport from the
+    /// mount middleware's extension; per-request extensions still win).
+    gateway_context: Mutex<Option<GatewayContext>>,
     /// `sessions_active` counter shared with the SSE transport.
     sessions_active: Option<Arc<std::sync::atomic::AtomicUsize>>,
     /// Ensures the active mark is taken once per relay.
@@ -160,6 +186,7 @@ impl SessionRelay {
                 request_server: Mutex::new(HashMap::new()),
                 client_peer: Mutex::new(None),
                 scope: Mutex::new(None),
+                gateway_context: Mutex::new(None),
                 sessions_active,
                 marked: std::sync::atomic::AtomicBool::new(false),
                 progress_tokens: Mutex::new(HashMap::new()),
@@ -182,6 +209,16 @@ impl SessionRelay {
 
     async fn scope(&self) -> Option<super::ResolvedScope> {
         self.inner.scope.lock().await.clone()
+    }
+
+    /// Store the authenticated gateway context for transports that do not
+    /// stamp per-message HTTP extensions (legacy SSE).
+    pub(crate) async fn set_gateway_context(&self, context: GatewayContext) {
+        *self.inner.gateway_context.lock().await = Some(context);
+    }
+
+    async fn gateway_context(&self) -> Option<GatewayContext> {
+        self.inner.gateway_context.lock().await.clone()
     }
 
     /// Idempotently mark this session active (counter +1).
@@ -376,7 +413,8 @@ where
         };
         let grants: &[ResolvedGrant] = scope.grants();
         let rules: &[ResolvedVmcpRule] = scope.rules();
-        let is_slug = scope.is_slug();
+        let slug_target = scope.slug_target();
+        let is_slug = slug_target.is_some();
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
         // Structured fingerprint: hash every input that shapes the view.
@@ -406,6 +444,17 @@ where
             (r.mode as u8).hash(&mut hasher);
         }
         is_slug.hash(&mut hasher);
+        match slug_target {
+            None => {}
+            Some(SlugScopeTarget::Server(id)) => {
+                2u8.hash(&mut hasher);
+                id.hash(&mut hasher);
+            }
+            Some(SlugScopeTarget::Vmcp(id)) => {
+                3u8.hash(&mut hasher);
+                id.hash(&mut hasher);
+            }
+        }
         let mut ids: Vec<String> = Vec::new();
         for rule in rules {
             if !ids.contains(&rule.server_id) {
@@ -499,12 +548,19 @@ where
             });
         }
         let all = visible_tools(grants, rules, &upstreams);
-        let filtered = if is_slug {
-            all.into_iter()
-                .filter(|t| matches!(t.source, ToolSource::Vmcp(_, _, _)))
-                .collect()
-        } else {
-            all
+        // A slug endpoint serves exactly one target: a server slug keeps
+        // only that server's direct tools, a VMCP slug only that VMCP's
+        // composed tools. `/mcp` (union) serves everything.
+        let filtered = match slug_target {
+            None => all,
+            Some(SlugScopeTarget::Server(server_id)) => all
+                .into_iter()
+                .filter(|t| matches!(&t.source, ToolSource::Server(id, _) if id == server_id))
+                .collect(),
+            Some(SlugScopeTarget::Vmcp(vmcp_id)) => all
+                .into_iter()
+                .filter(|t| matches!(&t.source, ToolSource::Vmcp(id, _, _) if id == vmcp_id))
+                .collect(),
         };
         let shared = Arc::new(filtered);
         // Cache ONLY when nothing changed while the view was being
@@ -553,6 +609,67 @@ where
         self.relay.inner.id.clone()
     }
 
+    /// Per-request scope when present, else the session scope, else the
+    /// static deps scope: the same precedence `visible_for` uses.
+    async fn current_slug_target(
+        &self,
+        extensions: &rmcp::model::Extensions,
+    ) -> Option<SlugScopeTarget> {
+        if let Some(scope) = request_scope(extensions) {
+            return scope.slug_target().cloned();
+        }
+        if let Some(scope) = self.relay.scope().await {
+            return scope.slug_target().cloned();
+        }
+        self.deps.scope.slug_target().cloned()
+    }
+
+    /// Resolve the gateway context for one request: per-request extension
+    /// first, then the session context (legacy SSE), else `None` (bare
+    /// handlers in unit tests emit no gateway rows).
+    async fn gateway_ctx(&self, extensions: &rmcp::model::Extensions) -> Option<GatewayContext> {
+        match request_gateway_context(extensions) {
+            Some(context) => Some(context),
+            None => self.relay.gateway_context().await,
+        }
+    }
+
+    /// Emit one gateway telemetry row (contracts §25) without awaiting:
+    /// the sink is a bounded queue and drops under pressure.
+    fn emit_gateway(&self, base: &GatewayContext, report: GatewayReport, started: Instant) {
+        let context = GatewayContext {
+            endpoint: base.endpoint,
+            server_id: report.server_id,
+            vmcp_id: report.vmcp_id,
+            key_id: base.key_id.clone(),
+            key_display_id: base.key_display_id.clone(),
+        };
+        let elapsed = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+        self.deps.gateway_sink.emit(NewEvent::gateway(
+            &context,
+            report.level,
+            elapsed,
+            report.outcome,
+            report.message,
+        ));
+    }
+
+    /// Report with the request's resolved source carried through unchanged.
+    fn same_source_report(
+        base: &GatewayContext,
+        level: EventLevel,
+        outcome: EventOutcome,
+        message: String,
+    ) -> GatewayReport {
+        GatewayReport {
+            server_id: base.server_id.clone(),
+            vmcp_id: base.vmcp_id.clone(),
+            level,
+            outcome,
+            message,
+        }
+    }
+
     /// Close every layer-2 session (called when the transport ends) and
     /// deregister this session from the manager's session table.
     pub async fn close(&self) {
@@ -573,6 +690,11 @@ where
         request: rmcp::model::InitializeRequestParam,
         context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::InitializeResult, ErrorData> {
+        let started = Instant::now();
+        let gateway = self.gateway_ctx(&context.extensions).await;
+        if let Some(entry) = &gateway {
+            self.relay.set_gateway_context(entry.clone()).await;
+        }
         // Scope was resolved by the mounting middleware (fmcp-server)
         // and carried in the HTTP request parts the transport injected.
         // Without it, the static deps scope applies (tests).
@@ -588,7 +710,20 @@ where
         if context.peer.peer_info().is_none() {
             context.peer.set_peer_info(request);
         }
-        Ok(self.get_info())
+        let result = self.get_info();
+        if let Some(ctx) = &gateway {
+            self.emit_gateway(
+                ctx,
+                Self::same_source_report(
+                    ctx,
+                    EventLevel::Debug,
+                    EventOutcome::Ok,
+                    "initialize".into(),
+                ),
+                started,
+            );
+        }
+        Ok(result)
     }
 
     fn get_info(&self) -> ServerInfo {
@@ -614,14 +749,31 @@ where
         _request: Option<PaginatedRequestParam>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        let started = Instant::now();
+        let gateway = self.gateway_ctx(&context.extensions).await;
         // Per-request scope when the transport carries one (streamable
         // HTTP stamps it per request; SSE/systemd does not) — a
         // long-lived session then tracks handler-side grant changes
         // instead of freezing its initialize-time scope (/ship Medium).
-        let tools: Vec<Tool> = self
-            .visible_for(request_scope(&context.extensions))
-            .await
-            .map_err(|e| client_rpc_error(&e))?
+        let visible = match self.visible_for(request_scope(&context.extensions)).await {
+            Ok(visible) => visible,
+            Err(err) => {
+                if let Some(ctx) = &gateway {
+                    self.emit_gateway(
+                        ctx,
+                        Self::same_source_report(
+                            ctx,
+                            EventLevel::Error,
+                            EventOutcome::Error,
+                            format!("tools/list failed: {}", error_category(&err)),
+                        ),
+                        started,
+                    );
+                }
+                return Err(client_rpc_error(&err));
+            }
+        };
+        let tools: Vec<Tool> = visible
             .iter()
             .map(|t| {
                 let schema: JsonObject = match &t.tool_def.input_schema {
@@ -640,6 +792,18 @@ where
                 }
             })
             .collect();
+        if let Some(ctx) = &gateway {
+            self.emit_gateway(
+                ctx,
+                Self::same_source_report(
+                    ctx,
+                    EventLevel::Debug,
+                    EventOutcome::Ok,
+                    format!("tools/list ({} tools)", tools.len()),
+                ),
+                started,
+            );
+        }
         Ok(ListToolsResult::with_all_items(tools))
     }
 
@@ -648,15 +812,58 @@ where
         request: CallToolRequestParam,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
+        let started = Instant::now();
+        let gateway = self.gateway_ctx(&context.extensions).await;
         let exposed = request.name.as_ref();
-        let visible_tools_list = self
-            .visible_for(request_scope(&context.extensions))
-            .await
-            .map_err(|e| client_rpc_error(&e))?;
+        let visible_tools_list = match self.visible_for(request_scope(&context.extensions)).await {
+            Ok(visible) => visible,
+            Err(err) => {
+                if let Some(ctx) = &gateway {
+                    self.emit_gateway(
+                        ctx,
+                        Self::same_source_report(
+                            ctx,
+                            EventLevel::Error,
+                            EventOutcome::Error,
+                            format!("tools/call failed: {}", error_category(&err)),
+                        ),
+                        started,
+                    );
+                }
+                return Err(client_rpc_error(&err));
+            }
+        };
         let Some(tool) = visible_tools_list
             .iter()
             .find(|t| t.exposed_name == exposed)
         else {
+            if let Some(ctx) = &gateway {
+                let (server_id, vmcp_id, message) =
+                    match self.current_slug_target(&context.extensions).await {
+                        Some(SlugScopeTarget::Vmcp(id)) => {
+                            (None, Some(id), format!("tool excluded by rules: {exposed}"))
+                        }
+                        Some(SlugScopeTarget::Server(id)) => {
+                            (Some(id), None, format!("tool not listed: {exposed}"))
+                        }
+                        None => (
+                            ctx.server_id.clone(),
+                            ctx.vmcp_id.clone(),
+                            format!("tool not listed: {exposed}"),
+                        ),
+                    };
+                self.emit_gateway(
+                    ctx,
+                    GatewayReport {
+                        server_id,
+                        vmcp_id,
+                        level: EventLevel::Warn,
+                        outcome: EventOutcome::Error,
+                        message,
+                    },
+                    started,
+                );
+            }
             return Err(ErrorData::method_not_found::<
                 rmcp::model::CallToolRequestMethod,
             >());
@@ -704,7 +911,38 @@ where
         {
             sink.forget_progress_token(value);
         }
-        let outcome = result.map_err(|e| client_rpc_error(&e))?;
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                if let Some(ctx) = &gateway {
+                    self.emit_gateway(
+                        ctx,
+                        GatewayReport {
+                            server_id: Some(server_id.clone()),
+                            vmcp_id: None,
+                            level: EventLevel::Error,
+                            outcome: EventOutcome::Error,
+                            message: format!("tools/call failed: {}", error_category(&err)),
+                        },
+                        started,
+                    );
+                }
+                return Err(client_rpc_error(&err));
+            }
+        };
+        if let Some(ctx) = &gateway {
+            self.emit_gateway(
+                ctx,
+                GatewayReport {
+                    server_id: Some(server_id.clone()),
+                    vmcp_id: None,
+                    level: EventLevel::Info,
+                    outcome: EventOutcome::Ok,
+                    message: format!("tools/call {exposed} completed"),
+                },
+                started,
+            );
+        }
         let content: Vec<Content> = outcome.content.iter().map(content_from_json).collect();
         Ok(CallToolResult {
             content,
@@ -970,6 +1208,7 @@ mod tests {
             },
             sessions_active: None,
             slug: None,
+            gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
         });
 
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
@@ -1139,6 +1378,7 @@ mod tests {
             },
             sessions_active: None,
             slug: None,
+            gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
         });
 
         let first = handler.visible().await.expect("first visible");
@@ -1282,6 +1522,7 @@ mod tests {
             scope: scoped("srv-1"),
             sessions_active: None,
             slug: None,
+            gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
         });
 
         let first = handler.visible().await.expect("first visible");
@@ -1434,6 +1675,7 @@ mod tests {
             },
             sessions_active: None,
             slug: None,
+            gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
         });
 
         // First call runs on a task: it parks inside the repo get while

@@ -4,9 +4,11 @@ import { DropdownMenu as DropdownMenuPrimitive } from "@animate-ui/react/primiti
 import { cn } from "@/lib/utils";
 
 /**
- * Dropdown menu for per-row actions (Servers table). Items keep the
- * legacy button text; destructive items render red via
- * `text-red-700`, matching the old inline Delete button.
+ * Dropdown menu for per-row actions (Servers table). Geometry follows the
+ * Dropdown Menu component spec (`docs/design/components.md`): 212px wide,
+ * 10px radius, `#0A0A0A` fill over the rows, 32px items with 9px gaps and
+ * a 1px rule between action groups. Destructive items take
+ * `text-destructive` and a `rgba(248,113,113,0.10)` focus fill.
  */
 const DropdownMenu = DropdownMenuPrimitive.Root;
 const DropdownMenuTrigger = DropdownMenuPrimitive.Trigger;
@@ -21,7 +23,7 @@ const DropdownMenuContent = React.forwardRef<
       sideOffset={sideOffset}
       data-slot="dropdown-menu-content"
       className={cn(
-        "z-50 min-w-[8rem] overflow-hidden rounded-md border border-line bg-surface p-1 text-ink shadow-md",
+        "z-50 min-w-[132px] overflow-hidden rounded-[10px] border border-white/10 bg-elevated p-1 text-ink shadow-[0_12px_32px_rgba(0,0,0,0.6)]",
         className,
       )}
       {...props}
@@ -38,7 +40,7 @@ const DropdownMenuItem = React.forwardRef<
     ref={ref}
     data-slot="dropdown-menu-item"
     className={cn(
-      "relative flex min-h-10 cursor-default select-none items-center gap-2 rounded-sm px-2 py-1.5 text-sm outline-none transition-colors focus:bg-black/5 data-[disabled]:pointer-events-none data-[disabled]:opacity-50 [&_svg]:size-4 [&_svg]:shrink-0",
+      "relative flex h-8 cursor-default select-none items-center gap-2.5 rounded-md px-2 text-[13px]/[18px] outline-none transition-colors focus:bg-glass-strong focus:text-ink data-[disabled]:pointer-events-none data-[disabled]:opacity-40 [&_svg]:size-3.5 [&_svg]:shrink-0 [&_svg]:text-muted",
       inset && "pl-8",
       className,
     )}
@@ -54,7 +56,7 @@ const DropdownMenuSeparator = React.forwardRef<
   <DropdownMenuPrimitive.Separator
     ref={ref}
     data-slot="dropdown-menu-separator"
-    className={cn("-mx-1 my-1 h-px bg-line", className)}
+    className={cn("-mx-1 my-1 h-px bg-white/10", className)}
     {...props}
   />
 ));

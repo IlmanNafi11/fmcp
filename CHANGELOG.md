@@ -9,6 +9,117 @@ Release channels and promotion (`dev` → `staging` → `main`) are described in
 tag (`vX.Y.Z`); unreleased work accumulates under **Unreleased**.
 
 ## [Unreleased]
+- **Dashboard page**: `/workspace` is now the Dashboard, out of the app
+  shell's placeholder: a 64px top bar (240×36 search, `Add server`) and
+  four stat cards fed by `GET /api/dashboard/summary` every 10 s — servers
+  (`<healthy> healthy · <degraded> degraded`), virtual MCP tools, keys
+  expiring this week and today's requests (`p95 <ms>ms · <pct>% errors`) —
+  as a 2×2 grid at 390px. The Connect panel lists Claude Code, Cursor,
+  VS Code and Codex configs against `<public_base_url>/mcp`, each copied
+  with its own 26px Copy button and live announcement. The Base URL
+  override input is gone: the endpoint is the configured
+  `public_base_url` or the page origin (ADR-012).
+- **Logs page**: one UTC day of events in a 52px panel with three 224px
+  filter menus (Level, Server, Virtual key; options and counts from the
+  envelope facets, `Reset`/`Apply`, focus trapped), a 240×36 search and a
+  live tail (`N new` chip instead of rows moving under the reader). The
+  five-column table (Time 88, Level 76, Server 150, Message, Virtual key
+  150) shows 48px rows with a 20px level badge, the masked key and the
+  message cause highlighted; 390px swaps in 65px two-line cards. Empty,
+  no-match (`Clear filters`), paused and error states are separate.
+- **Gateway request telemetry**: inbound `/mcp` requests now write one
+  event per request (`debug` for initialize/tools list, `info` for a
+  completed call, `warn`/`error` for rejections and failures) with the
+  endpoint kind, server or virtual MCP, the key's frozen display id and
+  the duration, through a bounded async queue that never blocks a
+  response (ADR-011). `GET /api/events` answers the §23 day envelope
+  (`total`, `filtered_total`, `facets`) and rejects unknown params with
+  the documented codes. Migration `0016` rebuilds `events` for the new
+  columns (legacy rows become `lifecycle`) and the table keeps 30 days.
+- **Virtual Keys page rebuilt to the Straye design**: 64px top bar with
+  title, `<filtered> of <total>` count, 240×36 search and `New key`; a
+  52px panel header (`All virtual keys`, count badge, sort); an eight-column
+  table (Name, Key, Created, Expires, Status, MCP servers, Virtual MCPs,
+  Actions) with 64px rows and 390px cards (175–181px). The Key cell is
+  `fmk_` + 12 bullets + four chars of the UUID `display_id` with no copy
+  control; search matches name and label only. A fresh install starts
+  empty: `No virtual keys yet`, `Create your first key`, no table head.
+- **Virtual Keys atomic create/edit and one-time Created dialog**: Create
+  and Edit share one 560px dialog (name, Expires select with `30 days`,
+  `90 days`, `1 year`, `Never`, separate MCP servers and Virtual MCPs
+  grant blocks with select-all and reach summary) and one request.
+  `POST /api/virtual-keys` now requires `expiry_preset` and a non-empty
+  `grants` list and returns the grant summary; `PUT /api/virtual-keys/{id}`
+  saves name, preset and grants together (a non-Active key returns
+  `409 key_not_active`); `GET /{id}` returns the key and grants;
+  `GET /{id}/view` feeds the read-only View grants dialog. The legacy
+  `GET/PUT /api/virtual-keys/{id}/grants` routes are removed. The 540px
+  Created dialog is the only surface showing the plaintext key (ADR-008),
+  copies it with a `Key copied` live announcement, and blocks Escape/scrim
+  close until copied once.
+- **Virtual Keys Rotate and row menu**: the row menu offers View grants,
+  Rotate `<name>` key (Active keys only), Edit, a rule, and Revoke. Rotate
+  confirms, calls `POST /api/virtual-keys/{id}/rotate` once, immediately
+  revokes the old key (no grace window, ADR-009), and returns a
+  replacement with the same name, absolute expiry and grants; the old row
+  reads `Revoked`, the replacement `rotated 1×`. Migration `0015` adds
+  `expiry_preset`, `created_by_email`, `rotation_count` and
+  `rotated_from_id` (nullable/defaulted so legacy rows keep working) and
+  the row meta reads `<owner> · <rotation note>`.
+- **Virtual MCP page rebuilt to the Straye design**: 64px top bar with
+  title, `N of N` count, 240×36 search and New virtual MCP; a 52px panel
+  header; a five-column table (Name, Endpoint, Tools, Status, Actions)
+  with 64px rows and 390px cards. Each row's Endpoint is the gateway path
+  `<base>/mcp/<slug>`. Tools reads `<exposed> of <total>` from the rules
+  (`0 of 0` and an empty cell when disabled). The row menu offers Update,
+  View, Disable/Enable and Delete: Disable/Enable sends a partial
+  `PUT /api/virtual-mcp/{id}` with only `{"enabled": bool}` and patches
+  the cached row from the response without a refetch or reload.
+  Delete confirms with the endpoint URL named. `GET /api/virtual-mcp` now
+  carries `enabled`, `base_url`, `server_count`, `tools_exposed` and
+  `tools_total`; `POST`/`PUT` accept `enabled` and `tools` atomically in
+  one SQLite transaction.
+- **Virtual MCP Create/Update dialog**: 600px with Name, derived Slug
+  (`/mcp/` prefix and resolved endpoint line), Description counter, attached
+  server rows and one tool group per server with its own filter, tri-state
+  select-all over the whole group, collapsed rows and `<n> selected`
+  count. Nothing checked in a group submits one `*` include rule. `409
+  slug_taken` shows under Slug and keeps the dialog open; the scrim does
+  not dismiss the form.
+- **Virtual MCP View dialog**: read-only 720×558 dialog fed by
+  `GET /api/virtual-mcp/{id}/view`, with the endpoint strip and status dot,
+  one card per attached server in attach order (Included chips, 196px
+  Excluded list), an unavailable-server card with Retry, and Update to
+  open the prefilled form.
+- **Disabled virtual MCPs stop serving**: a disabled endpoint is omitted
+  from the `/mcp` union and its `/mcp/<slug>` answers the same generic
+  `403 forbidden` as an unknown slug, while its slug, rules and grants stay
+  stored for re-enable.
+- **Servers page rebuilt to the Straye design**: 64px top bar with title,
+  `N of N` count, 240×36 search, Catalogs and Add server; a 52px panel
+  header; a five-column table (Name, Base URL, Transport, Status,
+  Actions) with 64px rows, and stacked cards at phone width. Every row's
+  Base URL is the gateway endpoint `https://<public_base_url>/mcp/<slug>`
+  with a copy button — the upstream platform URL is never shown.
+- **Catalogs dialog**: a 1040px picker over eight known platforms, with
+  search across name, category, transport and auth, category pills with
+  live counts, and 4-column cards. Picking one opens Create server
+  prefilled and writes nothing until submit. A fresh install now boots
+  with zero servers: the catalog is a picker, not a seeded default.
+  `GET /api/catalog` gains `category`, `auth_detail` and `endpoint` per
+  entry.
+- **Server icons**: an optional SVG, PNG or ICO up to 64 KB, square,
+  uploaded from the Create/Edit dialog and stored in SQLite. Bytes are
+  served from `GET /api/mcp-servers/{id}/icon` with an ETag and a
+  `sandbox` CSP; list responses carry only a cache-busted `icon_url`.
+  Without an icon a row falls back to the platform's mark, then to a
+  monogram.
+- **One slug namespace; `/mcp/<slug>` routing**: a slug now means one
+  target. `endpoint_slugs` backs a registry over servers and virtual
+  MCPs, so a duplicate across the two is a `409` instead of two records
+  answering the same path; `sse` and `messages` are refused. `/mcp/<slug>`
+  resolves through the registry and serves only that target's tools, and
+  a key without a grant for it gets the same `403` as an unknown slug.
 - **Log in with Google**: an existing admin can sign in from the login
   screen with a Google account whose verified email matches their admin
   record; no admin is created by signing in. Set `FMCP_GOOGLE_CLIENT_ID`

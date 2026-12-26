@@ -47,15 +47,19 @@ grep -q verify-admin@fmcp.test "$EVIDENCE/me.json" \
 # --- Feature: server catalog + registration -------------------------------
 req "$BASE/api/catalog" -o "$EVIDENCE/catalog.json"
 grep -q '"canva"' "$EVIDENCE/catalog.json" \
-  && pass "catalog seeds canva" || fail "catalog seeds canva" "no canva entry"
+  && pass "catalog offers canva" || fail "catalog offers canva" "no canva entry"
+# No boot seeding (docs/architecture plan U4, ADR: the catalog is a picker,
+# not a default): a fresh data dir registers zero servers, and `canva`
+# exists only as a catalog entry until an operator adds it.
 req "$BASE/api/mcp-servers" -o "$EVIDENCE/servers.json"
-grep -q '"slug":"canva"' "$EVIDENCE/servers.json" \
-  && pass "canva seeded into servers" || fail "canva seeded" "$(head -c 200 "$EVIDENCE/servers.json")"
+if grep -q '"slug":"canva"' "$EVIDENCE/servers.json"; then
+  fail "no boot seeding" "canva appeared in a fresh install: $(head -c 200 "$EVIDENCE/servers.json")"
+fi
+pass "fresh install has no servers"
 
-# The seeded canva row points at the real mcp.canva.com; the harness must
-# not touch the real network. Same user path, mock boundary: create a
-# server record of the same shape pointing at the mock provider (like
-# adding the provider from the catalog and editing its URL), then enable it.
+# The catalog entry points at the real mcp.canva.com; the harness must not
+# touch the real network. Same user path, mock boundary: add the entry from
+# the catalog and point it at the mock provider, then enable it.
 CREATE_BODY=$(printf '{"slug":"canva-mock","name":"Canva (mock)","transport":"streamable_http","url":"%s/mcp","args":[],"auth_mode":"oauth2_code","enabled":true}' "$MOCK")
 CODE=$(req -o "$EVIDENCE/server-create.json" -w '%{http_code}' -X POST \
   "$BASE/api/mcp-servers" -H 'Content-Type: application/json' -d "$CREATE_BODY")
@@ -127,10 +131,12 @@ EOF
 fi
 
 # --- Feature: virtual keys --------------------------------------------------
-req -H 'Content-Type: application/json' -d '{"name":"verify-key"}' -X POST "$BASE/api/virtual-keys" \
+req -H 'Content-Type: application/json' \
+  -d "{\"name\":\"verify-key\",\"expiry_preset\":\"never\",\"grants\":[{\"target_kind\":\"server\",\"target_id\":\"$CANVA_ID\",\"mode\":\"all\"}]}" \
+  -X POST "$BASE/api/virtual-keys" \
   | python3 -c 'import json,sys;d=json.load(sys.stdin);d["token"]=d["token"][:4]+"REDACTED";json.dump(d,open(sys.argv[1],"w"))' "$EVIDENCE/vk-create.json"
-python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));assert d["token"].startswith("fmk_")' "$EVIDENCE/vk-create.json" \
-  && pass "virtual key created" || fail "virtual key" "$(head -c 80 "$EVIDENCE/vk-create.json")"
+python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));assert d["token"].startswith("fmk_");assert d["status"]=="active";assert d["grants_summary"]["server_ids"]==["'"$CANVA_ID"'"]' "$EVIDENCE/vk-create.json" \
+  && pass "virtual key created" || fail "virtual key" "$(head -c 120 "$EVIDENCE/vk-create.json")"
 req "$BASE/api/virtual-keys" -o "$EVIDENCE/vk-list.json"
 grep -q '"name":"verify-key"' "$EVIDENCE/vk-list.json" \
   && pass "virtual key listed" || fail "virtual key list" "$(head -c 200 "$EVIDENCE/vk-list.json")"

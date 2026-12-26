@@ -42,6 +42,9 @@ pub struct AppState {
     /// read model behind `GET /api/events` (one shared instance so the
     /// append-prune cadence is process-wide).
     pub events: Arc<fmcp_store::EventsRepo>,
+    /// Gateway telemetry queue: the non-blocking sink handed to inbound
+    /// handlers and the mount middleware (contracts §25, ADR-011).
+    pub telemetry: Arc<crate::telemetry::Telemetry>,
     /// Google OIDC transport (`None` when Google sign-in is unconfigured;
     /// tests inject a mock identity provider through `AppStateBuilder`).
     pub google_client: Option<Arc<dyn crate::handlers::auth_google::GoogleClient>>,
@@ -58,6 +61,11 @@ impl AppState {
     /// Cheap registry handle for handler writes (same pool + crypto).
     pub fn mcp_servers_repo(&self) -> fmcp_store::McpServersRepo {
         fmcp_store::McpServersRepo::new(self.store.pool().clone(), self.crypto.clone())
+    }
+
+    /// Icon bytes/metadata handle (same pool; icons never ride the record).
+    pub fn server_icons_repo(&self) -> fmcp_store::ServerIconRepo {
+        fmcp_store::ServerIconRepo::new(self.store.pool().clone())
     }
 
     /// Shared OAuth flow handle (in-flight code flows per upstream).
@@ -79,6 +87,7 @@ pub struct AppStateBuilder {
     oauth_flow: Option<Arc<fmcp_mcp::auth::OAuthFlow>>,
     virtual_keys: Option<Arc<fmcp_auth::virtual_key::VirtualKeyAuth>>,
     events: Option<Arc<fmcp_store::EventsRepo>>,
+    telemetry: Option<Arc<crate::telemetry::Telemetry>>,
     /// Optional injected Google client (tests); defaults from Config.
     google_client: Option<Arc<dyn crate::handlers::auth_google::GoogleClient>>,
     /// Optional injected reset mailer (tests); defaults from Config.
@@ -144,6 +153,13 @@ impl AppStateBuilder {
 
     pub fn events(mut self, events: Arc<fmcp_store::EventsRepo>) -> Self {
         self.events = Some(events);
+        self
+    }
+
+    /// Inject the gateway telemetry queue (tests use a stalled queue to
+    /// prove emission never blocks the MCP response).
+    pub fn telemetry(mut self, telemetry: Arc<crate::telemetry::Telemetry>) -> Self {
+        self.telemetry = Some(telemetry);
         self
     }
 
@@ -226,6 +242,9 @@ impl AppStateBuilder {
         let events = self
             .events
             .unwrap_or_else(|| Arc::new(fmcp_store::EventsRepo::new(store.pool().clone())));
+        let telemetry = self
+            .telemetry
+            .unwrap_or_else(|| Arc::new(crate::telemetry::Telemetry::new(events.clone())));
         // The Config-derived runtime service is constructed LAZILY:
         // only on the path that actually installs it. Constructing
         // (and discarding) one when a caller-injected custom runtime
@@ -308,6 +327,7 @@ impl AppStateBuilder {
             session_ttl,
             virtual_keys,
             events,
+            telemetry,
             oauth_throttle: Arc::new(
                 crate::handlers::mcp_servers::oauth::OAuthAttemptThrottle::new(),
             ),

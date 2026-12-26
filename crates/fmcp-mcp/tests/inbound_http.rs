@@ -20,7 +20,7 @@ use fmcp_mcp::auth::{InMemoryBackend, OAuthFlow, PendingAuthRegistry};
 use fmcp_mcp::fixture::spawn_echo_http;
 use fmcp_mcp::fixture::test_support;
 use fmcp_mcp::inbound::{
-    InboundDeps, InboundHandler, ResolvedScope, SseInbound, SseInboundDeps,
+    InboundDeps, InboundHandler, ResolvedScope, SlugScopeTarget, SseInbound, SseInboundDeps,
     streamable_service_reaping,
 };
 use fmcp_mcp::manager::{ServerRepo, UpstreamManager};
@@ -118,11 +118,15 @@ async fn fixture() -> Fixture {
         .unwrap();
 
     let vmcp = vrepo
-        .create_vmcp(&NewVmcp {
-            slug: "writing".into(),
-            name: "Writing".into(),
-            description: None,
-        })
+        .create_vmcp(
+            &NewVmcp {
+                slug: "writing".into(),
+                name: "Writing".into(),
+                description: None,
+                enabled: true,
+            },
+            None,
+        )
         .await
         .unwrap();
     vrepo
@@ -181,6 +185,7 @@ fn deps(fx: &Fixture, scope: ResolvedScope) -> InboundDeps<fmcp_store::McpServer
         scope,
         sessions_active: None,
         slug: None,
+        gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
     }
 }
 
@@ -243,6 +248,7 @@ async fn scope_for(fx: &Fixture, slug: Option<&str>) -> ResolvedScope {
             let rules = fx.vrepo.tools_for_vmcp(&vmcp.id).await.unwrap();
             let stamped = core_rules(&vmcp.id, &vmcp.slug, rules);
             ResolvedScope::Slug {
+                target: SlugScopeTarget::Vmcp(vmcp.id.clone()),
                 grants: core_grants(key.grants),
                 rules: stamped,
             }
@@ -498,6 +504,7 @@ async fn sse_endpoint_event_then_message_works() {
             upstreams: fx.manager.clone(),
             scope,
             sessions_active: counter.clone(),
+            gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
         },
         "/mcp",
     );
@@ -588,6 +595,7 @@ async fn owner_binding_roundtrip_and_unbind_cleanup() {
             upstreams: fx.manager.clone(),
             scope,
             sessions_active: counter,
+            gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
         },
         "/mcp",
     );
@@ -622,6 +630,7 @@ async fn sse_disconnect_closes_session() {
             upstreams: fx.manager.clone(),
             scope,
             sessions_active: counter.clone(),
+            gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
         },
         "/mcp",
     );
@@ -712,6 +721,7 @@ async fn tools_list_db_error_fails_closed_not_empty() {
         scope,
         sessions_active: None,
         slug: None,
+        gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
     };
     let d = Arc::new(deps);
     let service = streamable_service_reaping(

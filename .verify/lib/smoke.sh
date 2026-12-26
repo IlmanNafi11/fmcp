@@ -55,6 +55,17 @@ drive auth \
   env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
   BASE="$(cat "$SCRATCH/base")" \
   bun "$ROOT/.verify/drive/auth.mjs"
+# Dashboard and the Logs empty state next, still on the bare install:
+# their zero-value proofs (four 0 stat cards, `0 of 0` events) need the
+# database before anything seeds a server, key or event row.
+drive dashboard \
+  env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
+  BASE="$(cat "$SCRATCH/base")" \
+  bun "$ROOT/.verify/drive/dashboard.mjs"
+drive logs-empty \
+  env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
+  BASE="$(cat "$SCRATCH/base")" LOGS_EMPTY=1 \
+  bun "$ROOT/.verify/drive/logs.mjs"
 
 # Seed what the drives need beyond an empty install: an echo upstream
 # and an api_key server (both through the real admin API).
@@ -65,15 +76,56 @@ api POST /api/mcp-servers \
 api POST /api/mcp-servers \
   '{"slug":"disc-key","name":"Disc","transport":"streamable_http","url":"http://127.0.0.1:9/mcp","enabled":false,"auth_mode":"api_key","auth":{"api_key":{"location":"header","name":"X-Custom-Key","value":"sk-live"},"headers":{"X-Tenant":"t1"}}}' > /dev/null
 
+# Virtual Keys first on the fresh instance: keys are revoked, never
+# deleted, and api.sh creates + revokes its own key, so the empty-state
+# proof needs the zero-key database before any other drive writes one.
+drive virtual-keys \
+  env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
+  BASE="$(cat "$SCRATCH/base")" \
+  bun "$ROOT/.verify/drive/keys-and-mcp.mjs"
 drive api bash "$ROOT/.verify/drive/api.sh"
 drive servers \
   env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
   BASE="$(cat "$SCRATCH/base")" ECHO_BIN="$ROOT/target/debug/fmcp-test-echo-mcp" \
   bun "$ROOT/.verify/drive/servers.mjs"
-drive virtual-keys \
+drive servers-geometry \
   env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
   BASE="$(cat "$SCRATCH/base")" \
-  bun "$ROOT/.verify/drive/keys-and-mcp.mjs"
+  bun "$ROOT/.verify/drive/servers-geometry.mjs"
+drive virtual-keys-geometry \
+  env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
+  BASE="$(cat "$SCRATCH/base")" \
+  bun "$ROOT/.verify/drive/virtual-keys-geometry.mjs"
+drive logs \
+  env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
+  BASE="$(cat "$SCRATCH/base")" \
+  bun "$ROOT/.verify/drive/logs.mjs"
+drive logs-dashboard-geometry \
+  env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
+  BASE="$(cat "$SCRATCH/base")" \
+  bun "$ROOT/.verify/drive/logs-dashboard-geometry.mjs"
+drive virtual-mcp \
+  env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
+  BASE="$(cat "$SCRATCH/base")" ECHO_BIN="$ROOT/target/debug/fmcp-test-echo-mcp" \
+  bun "$ROOT/.verify/drive/virtual-mcp.mjs"
+drive virtual-mcp-geometry \
+  env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
+  BASE="$(cat "$SCRATCH/base")" ECHO_BIN="$ROOT/target/debug/fmcp-test-echo-mcp" \
+  bun "$ROOT/.verify/drive/virtual-mcp-geometry.mjs"
+# Last: it reads the pages the drives above have filled (servers, vmcp rows,
+# keys) and registers its own echo server, so it runs after they seed.
+drive console-defects \
+  env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
+  BASE="$(cat "$SCRATCH/base")" ECHO_BIN="$ROOT/target/debug/fmcp-test-echo-mcp" \
+  bun "$ROOT/.verify/drive/console-defects.mjs"
+# The second console pass: a 50-tool Tools dialog and the vmcp picker's
+# state once every server is attached. It seeds its own servers, so it
+# needs only the echo fixture, and it runs after console-defects so the
+# "every server attached" loop sees a populated registry.
+drive console-round2 \
+  env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
+  BASE="$(cat "$SCRATCH/base")" ECHO_BIN="$ROOT/target/debug/fmcp-test-echo-mcp" \
+  bun "$ROOT/.verify/drive/console-round2.mjs"
 
 keep_evidence 0
 echo "smoke: ok"

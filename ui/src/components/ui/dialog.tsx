@@ -24,7 +24,7 @@ const DialogOverlay = React.forwardRef<
   <DialogPrimitive.Overlay
     ref={ref}
     data-slot="dialog-overlay"
-    className={cn("fixed inset-0 z-50 bg-black/40", className)}
+    className={cn("fixed inset-0 z-50 bg-black/66", className)}
     {...props}
   />
 ));
@@ -32,29 +32,35 @@ DialogOverlay.displayName = "DialogOverlay";
 
 const DialogContent = React.forwardRef<
   React.ComponentRef<typeof DialogPrimitive.Content>,
-  React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content>
->(({ className, children, ...props }, ref) => (
-  <DialogPortal>
-    <DialogOverlay />
-    <DialogPrimitive.Content
-      ref={ref}
-      data-slot="dialog-content"
-      className={cn(
-        "fixed left-1/2 top-1/2 z-50 grid w-full max-w-lg -translate-x-1/2 -translate-y-1/2 gap-4 rounded-lg border border-line bg-surface p-6 shadow-xl focus:outline-none",
-        className,
-      )}
-      {...props}
+  React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content> & { closeFirst?: boolean }
+>(({ className, children, closeFirst = false, ...props }, ref) => {
+  const closeButton = (
+    <DialogPrimitive.Close
+      className="absolute right-4 top-[18px] inline-flex size-7 items-center justify-center rounded-[7px] text-muted transition-colors hover:bg-glass-strong hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      aria-label="Close"
     >
-      {children}
-      <DialogPrimitive.Close
-        className="absolute right-4 top-4 rounded-sm opacity-70 transition-opacity hover:opacity-100 focus:outline-none focus:ring-2 focus:ring-ring"
-        aria-label="Close"
+      <X className="size-4" aria-hidden="true" />
+    </DialogPrimitive.Close>
+  );
+  return (
+    <DialogPortal>
+      <DialogOverlay />
+      <DialogPrimitive.Content
+        ref={ref}
+        data-slot="dialog-content"
+        className={cn(
+          "fixed left-1/2 top-1/2 z-50 grid w-full max-w-lg -translate-x-1/2 -translate-y-1/2 gap-4 rounded-2xl border border-white/10 bg-elevated p-6 text-ink shadow-[0_32px_80px_rgba(0,0,0,0.72)] focus:outline-none",
+          className,
+        )}
+        {...props}
       >
-        <X className="h-4 w-4" />
-      </DialogPrimitive.Close>
-    </DialogPrimitive.Content>
-  </DialogPortal>
-));
+        {closeFirst ? closeButton : null}
+        {children}
+        {closeFirst ? null : closeButton}
+      </DialogPrimitive.Content>
+    </DialogPortal>
+  );
+});
 DialogContent.displayName = "DialogContent";
 
 const DialogHeader = React.forwardRef<
@@ -111,12 +117,29 @@ DialogDescription.displayName = "DialogDescription";
 
 export interface DialogShellProps {
   title: string;
+  /** Optional subtitle under the title (the dialog's own header slot). */
+  subtitle?: React.ReactNode;
   /** Legacy Modal testid: panel renders at `${testId}-panel`, title at `${testId}-title`. */
   testId: string;
   onClose: () => void;
   children?: React.ReactNode;
   /** Width class for the panel; defaults match the widest legacy variant. */
   panelClassName?: string;
+  /**
+   * Header classes. A panel with `p-0` (a dialog that manages its own
+   * padding) must pass its own header padding here, or the title sits
+   * flush against the panel edge under the close control.
+   */
+  headerClassName?: string;
+  /** Type override for the title when the dialog's spec differs from the default. */
+  titleClassName?: string;
+  /** Put the close control before the content in DOM order (tab order starts at close). */
+  closeFirst?: boolean;
+  /**
+   * False for dialogs holding unsaved input: clicking the scrim must not
+   * dismiss them (the spec's Create dialog guard).
+   */
+  dismissOnOutsideClick?: boolean;
 }
 
 /**
@@ -137,7 +160,18 @@ export interface DialogShellProps {
  *   `trapFocusWithin` below, belt-and-braces over Radix's Tab trap
  *   (which happy-dom shows leaking backward out of the panel).
  */
-function DialogShell({ title, testId, onClose, children, panelClassName }: DialogShellProps) {
+function DialogShell({
+  title,
+  subtitle,
+  testId,
+  onClose,
+  children,
+  panelClassName,
+  headerClassName,
+  titleClassName,
+  closeFirst = false,
+  dismissOnOutsideClick = true,
+}: DialogShellProps) {
   const panelRef = React.useRef<HTMLDivElement | null>(null);
   const openerRef = React.useRef<Element | null>(null);
   const restoredRef = React.useRef(false);
@@ -174,9 +208,16 @@ function DialogShell({ title, testId, onClose, children, panelClassName }: Dialo
         className={panelClassName}
         aria-modal="true"
         aria-describedby={undefined}
+        closeFirst={closeFirst}
+        onInteractOutside={
+          dismissOnOutsideClick ? undefined : (event) => event.preventDefault()
+        }
       >
-        <DialogHeader>
-          <DialogTitle data-testid={`${testId}-title`}>{title}</DialogTitle>
+        <DialogHeader className={headerClassName}>
+          <DialogTitle className={titleClassName} data-testid={`${testId}-title`}>
+            {title}
+          </DialogTitle>
+          {subtitle !== undefined ? subtitle : null}
         </DialogHeader>
         {children}
       </DialogContent>

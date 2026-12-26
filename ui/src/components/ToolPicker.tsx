@@ -49,8 +49,8 @@ export interface ToolPickerProps {
 }
 
 /**
- * Checkbox list for one server's tools (Task 7), shared by VmcpForm
- * and GrantsEditor. Search filters by name/title/description;
+ * Checkbox list for one server's tools (Task 7). Search filters by
+ * name/title/description;
  * select-all/clear act on the visible rows only. Stored patterns
  * that are not exact names present in `tools` render as removable
  * chips above the list (D4) so legacy globs round-trip visibly
@@ -108,7 +108,7 @@ export function ToolPicker({
             <span
               key={`${chip.mode}:${chip.pattern}`}
               data-testid={`${testId}-chip-${chip.pattern}`}
-              className="inline-flex items-center gap-1 rounded-full border border-line bg-black/5 px-2 py-0.5 font-mono text-xs"
+              className="inline-flex items-center gap-1 rounded-full border border-line bg-glass px-2 py-0.5 font-mono text-xs"
             >
               <span className="text-muted">{chip.mode === "include" ? "+" : "−"}</span>
               {chip.pattern}
@@ -118,7 +118,7 @@ export function ToolPicker({
                 aria-label={`Remove pattern ${chip.pattern}`}
                 data-testid={`${testId}-chip-remove-${chip.pattern}`}
                 onClick={() => onRemoveChip(chip.pattern, chip.mode)}
-                className="rounded-full p-0.5 hover:bg-black/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 disabled:opacity-50"
+                className="rounded-full p-0.5 hover:bg-glass-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 disabled:opacity-50"
               >
                 <X className="h-3 w-3" />
               </button>
@@ -178,7 +178,7 @@ export function ToolPicker({
                 <li key={tool.name}>
                   <label
                     className={cn(
-                      "flex min-h-10 cursor-pointer items-start gap-2 rounded-md px-2 py-1.5 hover:bg-black/5",
+                      "flex min-h-10 cursor-pointer items-start gap-2 rounded-md px-2 py-1.5 hover:bg-glass",
                       disabled && "cursor-not-allowed opacity-50",
                     )}
                   >

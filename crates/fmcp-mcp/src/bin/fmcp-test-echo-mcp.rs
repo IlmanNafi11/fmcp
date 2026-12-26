@@ -2,8 +2,10 @@
 //!
 //! Built only under `--features test-fixtures` (`[[bin]]` in
 //! `crates/fmcp-mcp/Cargo.toml`). Speaks MCP over stdio with one `echo`
-//! tool: returns the `text` argument verbatim.
+//! tool: returns the `text` argument verbatim. `--tools a,b,c` serves
+//! that fixed tool set instead (the browser drive's multi-tool servers).
 
+use clap::Parser;
 use rmcp::{
     ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -62,8 +64,30 @@ impl rmcp::ServerHandler for Echo {
     }
 }
 
+/// Fixture CLI: `--tools a,b,c` selects a fixed tool set; absent serves `echo`.
+#[derive(Debug, Parser)]
+struct FixtureArgs {
+    /// Comma-separated tool names served instead of the default `echo` tool.
+    #[arg(long, value_delimiter = ',')]
+    tools: Option<Vec<String>>,
+}
+
+/// Tool names from `--tools a,b,c`, when the flag is present.
+fn tools_arg() -> Option<Vec<String>> {
+    FixtureArgs::parse()
+        .tools
+        .map(|names| names.into_iter().filter(|name| !name.is_empty()).collect())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if let Some(names) = tools_arg() {
+        let running = fmcp_mcp::fixture::EchoN::new(names)
+            .serve(rmcp::transport::stdio())
+            .await?;
+        running.waiting().await?;
+        return Ok(());
+    }
     let service = Echo::new();
     let running = service.serve(rmcp::transport::stdio()).await?;
     running.waiting().await?;

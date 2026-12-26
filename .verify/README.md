@@ -19,7 +19,7 @@ real one, not an example.
 ## What a user touches
 
 - **Admin UI** (`/workspace`, React SPA embedded in the binary) — the
-  primary surface: Servers, Virtual MCP, Virtual Keys, Logs.
+  primary surface: Dashboard, Servers, Virtual MCP, Virtual Keys, Logs.
 - **Admin REST API** (`/api/*`, session cookie `fmcp_session`).
 - **MCP inbound endpoint** (`/mcp`, `/mcp/<slug>`, `/mcp/sse`) for key
   holders, plus `fmcp stdio` as the STDIO bridge.
@@ -63,10 +63,11 @@ documented dev fallback) and records pid, address and base URL under
 `target/verify-scratch/`.
 
 **Ready** means: the startup banner `listening on <addr>` appeared on
-stdout *and* `GET /health` answers `{"status":"ok"}`. Migrations, catalog
-seeding and the first admin all happen inside `serve` before it binds,
-so a bound port is already a usable instance; the health probe confirms
-it answers.
+stdout *and* `GET /health` answers `{"status":"ok"}`. Migrations and the
+first admin happen inside `serve` before it binds, so a bound port is
+already a usable instance; the health probe confirms it answers. No
+servers are seeded (a fresh install registers zero; the catalog is a
+picker, `GET /api/catalog` returns its static list).
 
 Teardown: `bash .verify/lib/cleanup.sh` (SIGTERM to the recorded pid,
 bounded wait, SIGKILL only that pid; removes the data dir; keeps
@@ -87,8 +88,9 @@ Redirect-policy harness:
   starts a **mock OAuth provider** (`.verify/helpers/mock_oauth_provider.py`,
   port 18791) and one `fmcp serve` instance (port 18790, overridable via
   `FMCP_VERIFY_PORT` / `FMCP_VERIFY_MOCK_PORT`).
-- Instance config: temp data dir (fresh DB + migrations + catalog seed on
-  every launch — `seed_catalog` runs in boot), `public_base_url =
+- Instance config: temp data dir (fresh DB + migrations on every launch;
+  no servers are seeded — `GET /api/catalog` is the static picker list),
+  `public_base_url =
   http://fmcp-verify.example.com` (non-loopback on purpose: it is what
   makes the redirect probe take the fallback path), `cookie_secure = false`
   (curl, the browser stand-in, refuses Secure cookies over plain HTTP).
@@ -129,10 +131,19 @@ Feature map (drives and the features they prove):
 | Feature | Drive | Command |
 |---|---|---|
 | [servers](features/servers.md) | `.verify/drive/servers.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… ECHO_BIN=… bun .verify/drive/servers.mjs` |
+| [servers geometry](features/servers.md) | `.verify/drive/servers-geometry.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… bun .verify/drive/servers-geometry.mjs` |
+| [virtual-mcp](features/virtual-mcp.md) | `.verify/drive/virtual-mcp.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… ECHO_BIN=… bun .verify/drive/virtual-mcp.mjs` |
+| [virtual-mcp geometry](features/virtual-mcp.md) | `.verify/drive/virtual-mcp-geometry.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… ECHO_BIN=… bun .verify/drive/virtual-mcp-geometry.mjs` |
 | [virtual-keys](features/virtual-keys.md) | `.verify/drive/keys-and-mcp.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… bun .verify/drive/keys-and-mcp.mjs` |
+| [virtual-keys geometry](features/virtual-keys.md) | `.verify/drive/virtual-keys-geometry.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… bun .verify/drive/virtual-keys-geometry.mjs` |
+| [dashboard](features/dashboard.md) | `.verify/drive/dashboard.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… bun .verify/drive/dashboard.mjs` (bare install, before any seed) |
+| [logs](features/logs.md) | `.verify/drive/logs.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… bun .verify/drive/logs.mjs` (empty state: add `LOGS_EMPTY=1` and run before any seed) |
+| [logs + dashboard geometry](features/logs.md) | `.verify/drive/logs-dashboard-geometry.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… bun .verify/drive/logs-dashboard-geometry.mjs` (after the populated logs drive) |
 | [mcp-inbound](features/mcp-inbound.md) | `.verify/drive/api.sh` | `bash .verify/drive/api.sh` |
 | [cli-and-bridge](features/cli-and-bridge.md) | `.verify/drive/api.sh` | `bash .verify/drive/api.sh` |
 | [admin-auth](features/admin-auth.md) | `.verify/drive/auth.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… bun .verify/drive/auth.mjs` (Google path: add `EXPECT_GOOGLE=1` and launch with the three Google keys) |
+| [console defects](features/servers.md) | `.verify/drive/console-defects.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… ECHO_BIN=… bun .verify/drive/console-defects.mjs` (runs last in `smoke.sh`, after the page drives seed their rows) |
+| [console round 2](features/servers.md) | `.verify/drive/console-round2.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… ECHO_BIN=… bun .verify/drive/console-round2.mjs` (last in `smoke.sh`: a 50-tool Tools dialog and the vmcp picker with every server attached) |
 
 `smoke.sh` exports `VERIFY_CHROME`, `VERIFY_PUPPETEER`, `BASE` and
 `ECHO_BIN` itself; `common.sh` discovers Chrome and puppeteer-core
@@ -145,7 +156,7 @@ its reference sequence:
 ```bash
 # login (stores fmcp_session cookie)
 curl -H 'Host: fmcp-verify.example.com' -c jar.txt -d '{"email":"verify-admin@fmcp.test","password":"verify-pass-horse"}' "$BASE/api/login"
-# read catalog + servers (canva row seeded by boot)
+# read catalog + servers (fresh install: catalog has canva, servers is empty)
 curl -H 'Host: ...' -b jar.txt "$BASE/api/catalog"
 # create the mock-pointed oauth2_code server the drive authorizes
 curl -H 'Host: ...' -b jar.txt -d '{"slug":"canva-mock","transport":"streamable_http","url":"'"$MOCK"'/mcp","auth_mode":"oauth2_code","enabled":true}' "$BASE/api/mcp-servers"
@@ -166,8 +177,10 @@ protocol methods. No coordinates, no tab order.
 
 Every drive writes to `.verify/evidence/` (git-ignored, kept forever):
 
-- `servers/*.png`, `keys/*.png` — screenshots of the action and the
-  resulting state (form filled, confirm dialog, post-action page).
+- `servers/*.png`, `keys/*.png`, `virtual-mcp/*.png`, `logs/*.png`,
+  `dashboard/*.png`, `logs-dashboard/*.png`, `auth/*.png` —
+  screenshots of the action and the resulting state (form filled,
+  confirm dialog, post-action page).
 - `smoke-<UTC timestamp>/` per feature-map smoke run: `serve.out`,
   `serve.err` (server log from the run) and `run.txt` (date, commit,
   exit status).
@@ -230,7 +243,135 @@ the instance's data dir and scratch logs, and never touch
 
 A harness that never fails is a rubber stamp. Record:
 
+### Current record (valid for the harness as of 2026-12-26)
+
+- Date: 2026-12-26 (local date of the run; `%cs` compares against it).
+  Re-proven because the 2026-12-25 record was expired: `.verify/` was
+  committed again on 2026-12-26 (`d9dab67`, `bc79034`) after it.
+- Feature: Servers, a 50-tool Tools dialog at 390×844, driven by the
+  stage's new last drive `drive/console-round2.mjs`. It also drives the
+  Virtual MCP picker and tool-group expansion; three mutations were run
+  against it, one per behavior.
+- Command: `bash .verify/lib/smoke.sh` (the feature-map stage of
+  `bash scripts/verify.sh`; the same mutations fail there, and the run
+  that fails rebuilds `ui/dist` + the binary first).
+
+Mutation 1 — `ui/src/pages/views/virtual-mcp/ToolGroup.tsx`, expanded
+branch reverted to the pre-fix cap
+(`const shown = expanded ? visible.slice(0, 8) : …`):
+
+```
+virtual mcp: removed "Wide Tools" and re-attached it; picker back to its placeholder, disabled
+console-round2: DRIVE FAILED: expanded group must show all 50 tools, got 8: {"checkboxes":8,"rows":9,"overflowY":"auto","scrollable":true,"toggle":"Show less"}
+smoke: FAILED (drive 'console-round2' exited 1; see the output above)
+```
+
+Mutation 2 — `ui/src/pages/Servers.tsx`, `min-h-0` dropped from the
+Tools dialog body (`className="flex min-h-0 flex-1 flex-col"` →
+`className="flex flex-1 flex-col"`):
+
+```
+console-round2: DRIVE FAILED: the Tools panel must stay inside the viewport: {"panelH":640,"panelBottom":742,"panelInsideViewport":true,"listBottom":1763,"listBottomInsidePanel":false,"cols":1,…}
+```
+
+Mutation 3 — `ui/src/pages/views/virtual-mcp/VirtualMcpFormDialog.tsx`,
+the picker's `value=""` back to `value={undefined}`:
+
+```
+console-round2: DRIVE FAILED: picker committed its pick (Wide Tools) instead of the placeholder: ""
+```
+
+After restoring all three files (`sha256sum` matches the originals),
+`bash scripts/verify.sh` exits 0: `verify: all stages passed`, evidence
+`smoke-20261226T092935Z` (`console-round2: drive ok`).
+
+The 2026-12-25 record below is kept for its own mutations (the Logs row
+height at 1440); it is no longer the current record.
+
+### Earlier record (2026-12-25)
+
+- Date: 2026-12-25 (local date of the run; `%cs` compares against it)
+- Feature: Logs and Dashboard geometry, filters and the 390px layouts
+  (`drive/logs-dashboard-geometry.mjs`). It runs last of the two page
+  drives, after the populated `drive/logs.mjs`, in `.verify/lib/smoke.sh`.
+- Command: `bash .verify/lib/smoke.sh` (the feature-map stage of
+  `bash scripts/verify.sh`; the same mutation fails there)
+- Mutation: `h-12` -> `h-11` on the desktop log row in
+  `ui/src/pages/views/logs/LogsList.tsx` (the documented 48px row).
+  Re-run on `3df12c4` after the pass's final commit (the earlier
+  record was `eb2c5ae`).
+- Result: exit 1, first failing drive and lines:
+
+```
+logs: drive ok
+logs-dashboard-geometry: DRIVE FAILED: logs row: h 44 != 48 (box {"x":289,"y":253,"w":1118,"h":44})
+doctor: ok (pid 1525150, http://127.0.0.1:44391)
+smoke: evidence in .verify/evidence/smoke-20261225T172144Z
+smoke: FAILED (drive 'logs-dashboard-geometry' exited 1; see the output above)
+cleanup: instance stopped; evidence kept in .verify/evidence
+```
+
+After restoring the file (`sha256sum -c` OK), `bash .verify/lib/smoke.sh`
+exits 0 (`smoke: ok`, evidence `smoke-20261225T172507Z`). Only the row
+height was mutated; the 224px panel, 26px Copy and 65px mobile-row
+assertions in the same drive were not individually mutated.
+
+### Earlier records
+
+- Date: 2026-12-25 — Virtual Keys page geometry, dialogs and 390px card
+  (`drive/virtual-keys-geometry.mjs`), mutation `h-16` -> `h-14` on the
+  key row in `ui/src/pages/views/virtual-keys/VirtualKeysList.tsx`:
+  `virtual-keys-geometry: DRIVE FAILED: row: h 56 != 64`, exit 1
+  (evidence `smoke-20261224T215511Z`); after restoring, `bash
+  .verify/lib/smoke.sh` exited 0 (evidence `smoke-20261224T215311Z`) and
+  `bash scripts/verify.sh` exited 0 the same day.
+- Date: 2026-12-24 (local date of the run; `%cs` compares against it)
+- Feature: Servers page geometry, Catalogs/Create dialogs, 390px cards
+  (`drive/servers-geometry.mjs`). It runs before `drive/logs.mjs` in
+  `.verify/lib/smoke.sh`, so the failing run stopped at
+  servers-geometry; the Logs drive is proven green in the same day's
+  passing run (`.verify/evidence/smoke-20261224T063533Z`, `logs: drive ok`).
+- Command: `bash scripts/verify.sh`
+- Mutation: `w-[240px]` -> `w-[300px]` on the `servers-search` input in
+  `ui/src/pages/Servers.tsx` (the documented 240x36 search box).
+- Result: exit 1, first failing stage and lines:
+
+```
+geometry: top bar 64px, count "3 of 3"
+servers-geometry: DRIVE FAILED: search: w 300 != 240 (box {"x":873,"y":78,"w":300,"h":36})
+doctor: ok (pid …, http://127.0.0.1:…)
+smoke: evidence in .verify/evidence/smoke-20261224T055840Z
+smoke: FAILED (drive 'servers-geometry' exited 1; see the output above)
+cleanup: instance stopped; evidence kept in .verify/evidence
+
+verify: FAILED in stage 'smoke-feature-map' (exit 1)
+```
+
+After restoring the file, `bash scripts/verify.sh` exits 0
+("verify: all stages passed", same day).
+
 - Date: 2026-12-23 (local date of the run; `%cs` compares against it)
+- Feature: Servers page geometry, Catalogs/Create dialogs, 390px cards
+  (`drive/servers-geometry.mjs`).
+- Command: `bash scripts/verify.sh`
+- Mutation: `w-[240px]` -> `w-[300px]` on the `servers-search` input in
+  `ui/src/pages/Servers.tsx` (the documented 240x36 search box).
+- Result: exit 1, first failing stage and lines:
+
+```
+=== verify stage: smoke-feature-map ===
+geometry: top bar 64px, count "3 of 3"
+servers-geometry: DRIVE FAILED: search: w 300 != 240 (box {"x":873,"y":78,"w":300,"h":36})
+doctor: ok (pid …, http://127.0.0.1:…)
+smoke: evidence in .verify/evidence/smoke-20261223T152205Z
+smoke: FAILED (drive 'servers-geometry' exited 1; see the output above)
+cleanup: instance stopped; evidence kept in .verify/evidence
+verify: FAILED in stage 'smoke-feature-map' (exit 1)
+```
+
+After restoring the file, `bash scripts/verify.sh` exits 0
+("verify: all stages passed", same day).
+
 - Feature: admin auth — the reset pages must be reachable without a
   session (`drive/auth.mjs` step 0).
 - Command: `bash scripts/verify.sh`

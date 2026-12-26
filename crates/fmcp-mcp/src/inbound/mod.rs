@@ -16,6 +16,7 @@ pub mod handler;
 pub mod relay;
 pub mod sse;
 
+use fmcp_core::events::{GatewaySink, NoopGatewaySink};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
@@ -30,6 +31,16 @@ use crate::manager::{ServerRepo, UpstreamManager};
 pub use handler::InboundHandler;
 pub use sse::{SessionOwnerKey, SseInbound, SseInboundDeps};
 
+/// Which table a per-slug endpoint resolved to (`endpoint_slugs`
+/// target kind), carrying the target id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlugScopeTarget {
+    /// An MCP server slug: only that server's directly granted tools.
+    Server(String),
+    /// A virtual MCP slug: only that VMCP's composed tools.
+    Vmcp(String),
+}
+
 /// Per-session visibility scope, resolved by the caller
 /// (`fmcp-server`, which owns the store + key auth) at `initialize`
 /// and carried on the session relay for the handler's whole life.
@@ -38,11 +49,10 @@ pub use sse::{SessionOwnerKey, SseInbound, SseInboundDeps};
 ///   its granted VMCP views. `tools/list` is the union of both;
 ///   `rules` covers every granted VMCP.
 /// - `Slug` — one per-slug endpoint (e.g. `/mcp/{slug}`): the same
-///   key grants, but `rules` is narrowed to that VMCP and the
-///   matcher is told (`is_slug`) so VMCP-target grants for OTHER
-///   VMCPs contribute nothing there. The caller guarantees the key
-///   is granted for the slug (it 403s otherwise) — the handler never
-///   re-checks membership.
+///   key grants, but `target` names the one server or VMCP the slug
+///   owns and the matcher keeps only that target's tools. The caller
+///   guarantees the key is granted for the slug (it 403s otherwise) —
+///   the handler never re-checks membership.
 ///
 /// The handler holds a static `deps.scope` fallback (direct-
 /// construction tests); a session-installed scope always wins over
@@ -56,9 +66,11 @@ pub enum ResolvedScope {
         grants: Vec<ResolvedGrant>,
         rules: Vec<ResolvedVmcpRule>,
     },
-    /// Per-slug endpoint: the VMCP's rules narrowed by the key's grants
-    /// for that VMCP. The key is guaranteed granted (caller 403s otherwise).
+    /// Per-slug endpoint: exactly one target. A VMCP carries its rules;
+    /// a server target carries none (its tools come from direct grants).
+    /// The key is guaranteed granted for the slug (caller 403s otherwise).
     Slug {
+        target: SlugScopeTarget,
         grants: Vec<ResolvedGrant>,
         rules: Vec<ResolvedVmcpRule>,
     },
@@ -79,8 +91,12 @@ impl ResolvedScope {
         }
     }
 
-    pub fn is_slug(&self) -> bool {
-        matches!(self, ResolvedScope::Slug { .. })
+    /// The target a per-slug scope narrows to, `None` for the union.
+    pub fn slug_target(&self) -> Option<&SlugScopeTarget> {
+        match self {
+            ResolvedScope::Union { .. } => None,
+            ResolvedScope::Slug { target, .. } => Some(target),
+        }
     }
 }
 
@@ -92,6 +108,16 @@ pub struct InboundDeps<R: ServerRepo> {
     pub scope: ResolvedScope,
     pub sessions_active: Option<Arc<AtomicUsize>>,
     pub slug: Option<String>,
+    pub gateway_sink: Arc<dyn GatewaySink>,
+}
+
+impl<R: ServerRepo> InboundDeps<R> {
+    /// Dependencies with a no-op telemetry sink (tests and embedders that
+    /// do not record gateway events).
+    pub fn with_noop_sink(mut self) -> Self {
+        self.gateway_sink = Arc::new(NoopGatewaySink);
+        self
+    }
 }
 
 impl<R: ServerRepo> Clone for InboundDeps<R> {
@@ -103,6 +129,7 @@ impl<R: ServerRepo> Clone for InboundDeps<R> {
             scope: self.scope.clone(),
             sessions_active: self.sessions_active.clone(),
             slug: self.slug.clone(),
+            gateway_sink: self.gateway_sink.clone(),
         }
     }
 }

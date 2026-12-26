@@ -4,18 +4,19 @@ import { cva, type VariantProps } from "class-variance-authority";
 import { cn } from "@/lib/utils";
 
 /**
- * Inline banner matching the legacy alert strings
- * (`rounded-md bg-red-50 px-3 py-2 text-sm text-red-700`,
- * `bg-emerald-50 … text-emerald-800`, `bg-amber-50 … text-amber-800`).
+ * Inline banner on the console surface. Each variant is a tinted
+ * translucent fill plus the matching role colour, so a banner reads as a
+ * layer over the page instead of a solid block: destructive `#F87171`,
+ * success `#4ADE80`, warning `#FBBF24`, default the plain glass fill.
  * Renders `role="alert"` by default like the hand-rolled banners did.
  */
-const alertVariants = cva("relative w-full rounded-md px-3 py-2 text-sm", {
+const alertVariants = cva("relative w-full rounded-md border px-3 py-2 text-sm", {
   variants: {
     variant: {
-      default: "bg-black/5 text-ink",
-      destructive: "bg-red-50 text-red-700",
-      success: "bg-emerald-50 text-emerald-800",
-      warning: "bg-amber-50 text-amber-800",
+      default: "border-line bg-glass text-ink",
+      destructive: "border-destructive/30 bg-destructive/10 text-destructive",
+      success: "border-success/30 bg-success/10 text-success",
+      warning: "border-warning/30 bg-warning/10 text-warning",
     },
   },
   defaultVariants: {

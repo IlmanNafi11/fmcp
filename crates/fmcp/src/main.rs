@@ -131,6 +131,7 @@ async fn serve(config_path: Option<&std::path::Path>) -> Result<(), FmcpError> {
     .await
     .map_err(|e| FmcpError::Internal(format!("http server failed: {e}")))?;
     shutdown_ct.cancel();
+    state.telemetry.shutdown().await;
     tracing::info!("server stopped");
     Ok(())
 }

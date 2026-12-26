@@ -318,24 +318,16 @@ async fn stack() -> (tempfile::TempDir, Serve, String, String) {
         &cookie,
         "POST",
         "/api/virtual-keys",
-        Some(json!({ "name": "bridge-test" })),
-    );
-    assert_eq!(status, 201, "create key: {key}");
-    let token = key["token"].as_str().expect("token").to_owned();
-    let key_id = key["id"].as_str().expect("key id").to_owned();
-
-    let (status, _) = api_json(
-        &serve.addr,
-        &cookie,
-        "PUT",
-        &format!("/api/virtual-keys/{key_id}/grants"),
         Some(json!({
+            "name": "bridge-test",
+            "expiry_preset": "never",
             "grants": [
                 { "target_kind": "server", "target_id": server_id, "mode": "all" }
             ]
         })),
     );
-    assert_eq!(status, 200, "set grants");
+    assert_eq!(status, 201, "create key: {key}");
+    let token = key["token"].as_str().expect("token").to_owned();
 
     // Give the supervisor a moment to cache the upstream tools; the bridge
     // tests poll tools/list below until non-empty, so no fixed sleep.

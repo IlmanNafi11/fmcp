@@ -1,29 +1,257 @@
-//! Event log (plan 04 task 4 / T26): append/list/filter with retention.
+//! Event log (plan 04 task 4 / T26, ADR-011): lifecycle + gateway rows.
 //!
 //! The supervisor (in `fmcp-mcp`) emits lifecycle events through the
-//! [`fmcp_core::events::EventSink`] trait; this repo is the production sink.
-//! Retention keeps the newest [`MAX_EVENTS`] rows: pruned at boot
-//! (`prune_to_cap`, called from `fmcp_server::boot`) and every
-//! [`PRUNE_EVERY`] appends through this repo instance.
+//! [`fmcp_core::events::EventSink`] trait; authenticated gateway requests
+//! emit gateway rows through the `GatewaySink` queue (`append_gateway_batch`). Both row
+//! families share the `events` table (migration 0016) and the 30-day age
+//! retention: pruned at boot (`prune_older_than`, called from
+//! `fmcp_server::boot`) and every [`PRUNE_EVERY`] appends through this repo
+//! instance. There is no row-count cap.
+//!
+//! Read paths (`list`, `today_summary`) follow the UTC-day window and the
+//! source precedence from contracts §23/§24: `server_id` → `vmcp_id` →
+//! `endpoint='union'` → `gateway`; one SQL expression is used for both the
+//! filter and the facet buckets so cell and filter never disagree.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fmcp_core::error::FmcpError;
-use fmcp_core::events::{Event, EventLevel, EventSink, NewEvent};
-use sqlx::SqlitePool;
+use fmcp_core::events::{EndpointKind, Event, EventLevel, EventOutcome, EventSink, NewEvent};
+use serde::{Deserialize, Serialize};
+use sqlx::{Row, SqlitePool};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
-/// Retention cap: only the newest this many rows survive a prune.
-pub const MAX_EVENTS: u32 = 10_000;
-/// Append cadence between opportunistic prunes.
+/// Days a row is kept before age pruning deletes it.
+pub const RETENTION_DAYS: i64 = 30;
+/// Append cadence between opportunistic age prunes.
 pub const PRUNE_EVERY: u64 = 1_000;
 
+/// One SQL expression naming a row's source bucket; the filter and every
+/// source facet query use this EXACT text (precedence per contracts §23).
+const SOURCE_BUCKET: &str = "CASE WHEN server_id IS NOT NULL THEN 'server:' || server_id \
+     WHEN vmcp_id IS NOT NULL THEN 'vmcp:' || vmcp_id \
+     WHEN endpoint = 'union' THEN 'union' \
+     ELSE 'gateway' END";
+
+/// Source filter axis value: one bucket of the `events` source precedence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EventSource {
+    Server(String),
+    Vmcp(String),
+    Union,
+    Gateway,
+}
+
+impl EventSource {
+    /// Bucket string as stored in the facet list and compared in SQL.
+    pub fn bucket(&self) -> String {
+        match self {
+            EventSource::Server(id) => format!("server:{id}"),
+            EventSource::Vmcp(id) => format!("vmcp:{id}"),
+            EventSource::Union => "union".to_owned(),
+            EventSource::Gateway => "gateway".to_owned(),
+        }
+    }
+
+    /// Parse `server:<id>`, `vmcp:<id>`, `union` or `gateway`; an empty id
+    /// after the colon is invalid.
+    pub fn parse(raw: &str) -> Option<Self> {
+        if raw == "union" {
+            return Some(EventSource::Union);
+        }
+        if raw == "gateway" {
+            return Some(EventSource::Gateway);
+        }
+        if let Some(id) = raw.strip_prefix("server:") {
+            return (!id.is_empty()).then(|| EventSource::Server(id.to_owned()));
+        }
+        if let Some(id) = raw.strip_prefix("vmcp:") {
+            return (!id.is_empty()).then(|| EventSource::Vmcp(id.to_owned()));
+        }
+        None
+    }
+}
+
+/// Query for one UTC day of events (contracts §23).
+#[derive(Debug, Clone)]
+pub struct EventFilter {
+    /// `YYYY-MM-DD` UTC day.
+    pub day: String,
+    /// Row cap (1..=1000; the handler clamps and rejects 0).
+    pub limit: u32,
+    pub level: Option<EventLevel>,
+    pub source: Option<EventSource>,
+    pub virtual_key_id: Option<String>,
+}
+
+/// Counts per level for the Level filter menu; all four keys always present.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct LevelFacets {
+    pub debug: i64,
+    pub info: i64,
+    pub warn: i64,
+    pub error: i64,
+}
+
+impl LevelFacets {
+    fn add(&mut self, level: EventLevel, count: i64) {
+        match level {
+            EventLevel::Debug => self.debug += count,
+            EventLevel::Info => self.info += count,
+            EventLevel::Warn => self.warn += count,
+            EventLevel::Error => self.error += count,
+        }
+    }
+}
+
+/// One source option with its cross-filtered count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceFacet {
+    pub source: String,
+    pub count: i64,
+}
+
+/// One virtual-key option with its frozen label snapshot and count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualKeyFacet {
+    pub id: String,
+    pub display_id: String,
+    pub count: i64,
+}
+
+/// Cross-filtered filter-menu counts for one day (contracts §23).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventFacets {
+    pub level: LevelFacets,
+    pub source: Vec<SourceFacet>,
+    pub virtual_key: Vec<VirtualKeyFacet>,
+}
+
+/// `GET /api/events` envelope: rows, totals and facets for one UTC day.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventList {
+    pub day: String,
+    pub total: i64,
+    pub filtered_total: i64,
+    pub items: Vec<Event>,
+    pub facets: EventFacets,
+}
+
+/// Today's gateway request metrics for the Dashboard `Requests today` card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TodaySummary {
+    /// Gateway rows in the day; lifecycle rows never count.
+    pub total: i64,
+    /// Nearest-rank p95 of `duration_ms`, rounded to the nearest integer ms;
+    /// `None` when `total = 0`.
+    pub p95_ms: Option<i64>,
+    /// Gateway rows with `outcome = 'error'`.
+    pub errors: i64,
+}
+
+/// Validate a `YYYY-MM-DD` day and return its UTC half-open window
+/// `[start, end)` as RFC3339 strings comparable with `events.at`.
+pub fn day_bounds(day: &str) -> Result<(String, String), FmcpError> {
+    let invalid = || FmcpError::Config(format!("invalid event day: {day}"));
+    if day.len() != 10 {
+        return Err(invalid());
+    }
+    let format = time::format_description::parse("[year]-[month]-[day]")
+        .map_err(|_| FmcpError::Internal("day format parse failed".into()))?;
+    let parsed = time::Date::parse(day, &format).map_err(|_| invalid())?;
+    let next = parsed
+        .checked_add(time::Duration::days(1))
+        .ok_or_else(invalid)?;
+    let end = next
+        .format(&format)
+        .map_err(|_| FmcpError::Internal("day format render failed".into()))?;
+    Ok((format!("{day}T00:00:00Z"), format!("{end}T00:00:00Z")))
+}
+
+/// UTC day of the current instant as `YYYY-MM-DD`.
+pub fn current_utc_day() -> String {
+    let now = OffsetDateTime::now_utc();
+    format!(
+        "{:04}-{:02}-{:02}",
+        now.year(),
+        u8::from(now.month()),
+        now.day()
+    )
+}
+
+/// Retention cutoff: RFC3339 timestamp `RETENTION_DAYS` before now; rows
+/// older than this are deleted by [`EventsRepo::prune_older_than`].
+pub fn retention_cutoff_rfc3339() -> String {
+    (OffsetDateTime::now_utc() - time::Duration::days(RETENTION_DAYS))
+        .format(&Rfc3339)
+        .unwrap_or_default()
+}
+
+/// Nearest-rank p95: sort ascending, take the 1-based element at
+/// `ceil(0.95 * n)`. `None` for an empty list.
+pub fn nearest_rank_p95(durations: &mut [i64]) -> Option<i64> {
+    if durations.is_empty() {
+        return None;
+    }
+    durations.sort_unstable();
+    let n = durations.len();
+    let rank = (95 * n).div_ceil(100).max(1);
+    Some(durations[rank - 1])
+}
+
+fn event_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Event, FmcpError> {
+    let level: String = row.try_get("level").map_err(FmcpError::Database)?;
+    let kind: String = row.try_get("kind").map_err(FmcpError::Database)?;
+    let endpoint: Option<String> = row.try_get("endpoint").map_err(FmcpError::Database)?;
+    let outcome: Option<String> = row.try_get("outcome").map_err(FmcpError::Database)?;
+    Ok(Event {
+        id: row.try_get("id").map_err(FmcpError::Database)?,
+        at: row.try_get("at").map_err(FmcpError::Database)?,
+        level: level
+            .parse()
+            .map_err(|_| FmcpError::Storage(format!("event row has unknown level: {level}")))?,
+        kind: kind
+            .parse()
+            .map_err(|_| FmcpError::Storage(format!("event row has unknown kind: {kind}")))?,
+        server_id: row.try_get("server_id").map_err(FmcpError::Database)?,
+        vmcp_id: row.try_get("vmcp_id").map_err(FmcpError::Database)?,
+        endpoint: endpoint
+            .map(|e| {
+                e.parse::<EndpointKind>()
+                    .map_err(|_| FmcpError::Storage(format!("event row has unknown endpoint: {e}")))
+            })
+            .transpose()?,
+        virtual_key_id: row.try_get("virtual_key_id").map_err(FmcpError::Database)?,
+        virtual_key_display_id: row
+            .try_get("virtual_key_display_id")
+            .map_err(FmcpError::Database)?,
+        duration_ms: row.try_get("duration_ms").map_err(FmcpError::Database)?,
+        outcome: outcome
+            .map(|o| {
+                o.parse::<EventOutcome>()
+                    .map_err(|_| FmcpError::Storage(format!("event row has unknown outcome: {o}")))
+            })
+            .transpose()?,
+        message: row.try_get("message").map_err(FmcpError::Database)?,
+        detail: row.try_get("detail").map_err(FmcpError::Database)?,
+    })
+}
+
+const INSERT_EVENT_SQL: &str = "INSERT INTO events \
+    (at, level, kind, server_id, vmcp_id, endpoint, virtual_key_id, \
+     virtual_key_display_id, duration_ms, outcome, message, detail) \
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+
 /// SQLite-backed event log. Cheap to clone (pool + shared counter), so the
-/// manager sink, the `/api/events` handler, and boot pruning can share
-/// one instance — the append counter must be shared for the cadence prune
-/// to actually fire every [`PRUNE_EVERY`] appends process-wide.
+/// manager sink, the telemetry writer, the `/api/events` handler, and boot
+/// pruning can share one instance — the append counter must be shared for
+/// the cadence prune to actually fire every [`PRUNE_EVERY`] appends
+/// process-wide.
 #[derive(Debug, Clone)]
 pub struct EventsRepo {
     pool: SqlitePool,
@@ -43,76 +271,317 @@ impl EventsRepo {
         &self.pool
     }
 
-    /// Insert one event, stamping `at` now; returns the stored row.
-    /// Prunes to [`MAX_EVENTS`] every [`PRUNE_EVERY`] appends.
-    pub async fn append(&self, event: &NewEvent) -> Result<Event, FmcpError> {
-        let at = crate::now_rfc3339()?;
-        let id = sqlx::query(
-            "INSERT INTO events (at, level, server_id, message, detail) VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind(&at)
-        .bind(event.level.as_str())
-        .bind(&event.server_id)
-        .bind(&event.message)
-        .bind(&event.detail)
-        .execute(&self.pool)
-        .await
-        .map(|r| r.last_insert_rowid())
-        .map_err(FmcpError::Database)?;
+    async fn maybe_prune(&self) {
         if self.appends.fetch_add(1, Ordering::Relaxed) + 1 >= PRUNE_EVERY {
             self.appends.store(0, Ordering::Relaxed);
             // Best-effort: a failed prune must never fail the append that
             // triggered it; boot pruning retries.
-            if let Err(e) = self.prune_to_cap().await {
+            if let Err(e) = self.prune_older_than(&retention_cutoff_rfc3339()).await {
                 tracing::warn!(error = %e, "event log prune failed");
             }
         }
+    }
+
+    /// Insert one event, stamping `at` now; returns the stored row.
+    /// Prunes rows older than the retention window every [`PRUNE_EVERY`]
+    /// appends.
+    pub async fn append(&self, event: &NewEvent) -> Result<Event, FmcpError> {
+        let at = crate::now_rfc3339()?;
+        let id = sqlx::query(INSERT_EVENT_SQL)
+            .bind(&at)
+            .bind(event.level.as_str())
+            .bind(event.kind.as_str())
+            .bind(&event.server_id)
+            .bind(&event.vmcp_id)
+            .bind(event.endpoint.map(|e| e.as_str()))
+            .bind(&event.virtual_key_id)
+            .bind(&event.virtual_key_display_id)
+            .bind(event.duration_ms)
+            .bind(event.outcome.map(|o| o.as_str()))
+            .bind(&event.message)
+            .bind(&event.detail)
+            .execute(&self.pool)
+            .await
+            .map(|r| r.last_insert_rowid())
+            .map_err(FmcpError::Database)?;
+        self.maybe_prune().await;
         Ok(Event {
             id,
             at,
             level: event.level,
+            kind: event.kind,
             server_id: event.server_id.clone(),
+            vmcp_id: event.vmcp_id.clone(),
+            endpoint: event.endpoint,
+            virtual_key_id: event.virtual_key_id.clone(),
+            virtual_key_display_id: event.virtual_key_display_id.clone(),
+            duration_ms: event.duration_ms,
+            outcome: event.outcome,
             message: event.message.clone(),
             detail: event.detail.clone(),
         })
     }
 
-    /// Newest-first list with optional server/level filters.
-    pub async fn list(
-        &self,
-        limit: u32,
-        server_id: Option<&str>,
-        level: Option<EventLevel>,
-    ) -> Result<Vec<Event>, FmcpError> {
+    /// Insert a batch of gateway rows in one transaction; returns the
+    /// number of rows written. Rows share one timestamp (the batch tick).
+    pub async fn append_gateway_batch(&self, events: &[NewEvent]) -> Result<usize, FmcpError> {
+        if events.is_empty() {
+            return Ok(0);
+        }
+        let at = crate::now_rfc3339()?;
+        let mut tx = self.pool.begin().await.map_err(FmcpError::Database)?;
+        for event in events {
+            sqlx::query(INSERT_EVENT_SQL)
+                .bind(&at)
+                .bind(event.level.as_str())
+                .bind(event.kind.as_str())
+                .bind(&event.server_id)
+                .bind(&event.vmcp_id)
+                .bind(event.endpoint.map(|e| e.as_str()))
+                .bind(&event.virtual_key_id)
+                .bind(&event.virtual_key_display_id)
+                .bind(event.duration_ms)
+                .bind(event.outcome.map(|o| o.as_str()))
+                .bind(&event.message)
+                .bind(&event.detail)
+                .execute(&mut *tx)
+                .await
+                .map_err(FmcpError::Database)?;
+        }
+        tx.commit().await.map_err(FmcpError::Database)?;
+        let written = events.len();
+        self.appends.fetch_add(written as u64, Ordering::Relaxed);
+        if self.appends.load(Ordering::Relaxed) >= PRUNE_EVERY {
+            self.appends.store(0, Ordering::Relaxed);
+            if let Err(e) = self.prune_older_than(&retention_cutoff_rfc3339()).await {
+                tracing::warn!(error = %e, "event log prune failed");
+            }
+        }
+        Ok(written)
+    }
+
+    /// One UTC day of events: newest-first items, exact totals and
+    /// cross-filtered facet counts (contracts §23). All queries run in one
+    /// transaction so totals and facets share a snapshot.
+    pub async fn list(&self, filter: &EventFilter) -> Result<EventList, FmcpError> {
+        let (start, end) = day_bounds(&filter.day)?;
+        let level = filter.level.map(|l| l.as_str());
+        let source = filter.source.as_ref().map(EventSource::bucket);
+        let key = filter.virtual_key_id.as_deref();
+        let mut tx = self.pool.begin().await.map_err(FmcpError::Database)?;
+
+        let items_sql = format!(
+            "SELECT id, at, level, kind, server_id, vmcp_id, endpoint, \
+                    virtual_key_id, virtual_key_display_id, duration_ms, outcome, \
+                    message, detail \
+             FROM events \
+             WHERE at >= ?1 AND at < ?2 \
+               AND (?3 IS NULL OR level = ?3) \
+               AND (?4 IS NULL OR ({SOURCE_BUCKET}) = ?4) \
+               AND (?5 IS NULL OR virtual_key_id = ?5) \
+             ORDER BY at DESC, id DESC LIMIT ?6"
+        );
+        let items = sqlx::query(&items_sql)
+            .bind(&start)
+            .bind(&end)
+            .bind(level)
+            .bind(source.as_deref())
+            .bind(key)
+            .bind(i64::from(filter.limit))
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(FmcpError::Database)?
+            .iter()
+            .map(event_from_row)
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let counts_sql = format!(
+            "SELECT COUNT(*) AS total, \
+                    COALESCE(SUM(CASE WHEN (?3 IS NULL OR level = ?3) \
+                                       AND (?4 IS NULL OR ({SOURCE_BUCKET}) = ?4) \
+                                       AND (?5 IS NULL OR virtual_key_id = ?5) \
+                                      THEN 1 ELSE 0 END), 0) AS filtered \
+             FROM events WHERE at >= ?1 AND at < ?2"
+        );
+        let counts = sqlx::query(&counts_sql)
+            .bind(&start)
+            .bind(&end)
+            .bind(level)
+            .bind(source.as_deref())
+            .bind(key)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(FmcpError::Database)?;
+        let total: i64 = counts.try_get("total").map_err(FmcpError::Database)?;
+        let filtered_total: i64 = counts.try_get("filtered").map_err(FmcpError::Database)?;
+
+        // Level facet: ignores the level filter, respects source + key.
+        let level_sql = format!(
+            "SELECT level, COUNT(*) AS count FROM events \
+             WHERE at >= ?1 AND at < ?2 \
+               AND (?3 IS NULL OR ({SOURCE_BUCKET}) = ?3) \
+               AND (?4 IS NULL OR virtual_key_id = ?4) \
+             GROUP BY level"
+        );
+        let mut levels = LevelFacets::default();
+        for row in sqlx::query(&level_sql)
+            .bind(&start)
+            .bind(&end)
+            .bind(source.as_deref())
+            .bind(key)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(FmcpError::Database)?
+        {
+            let level_text: String = row.try_get("level").map_err(FmcpError::Database)?;
+            let level: EventLevel = level_text.parse().map_err(|_| {
+                FmcpError::Storage(format!("event row has unknown level: {level_text}"))
+            })?;
+            let count: i64 = row.try_get("count").map_err(FmcpError::Database)?;
+            levels.add(level, count);
+        }
+
+        // Source facet: options are every source present in the day; counts
+        // ignore the source filter but respect level + key.
+        let source_options_sql = format!(
+            "SELECT DISTINCT ({SOURCE_BUCKET}) AS source FROM events \
+             WHERE at >= ?1 AND at < ?2"
+        );
+        let source_counts_sql = format!(
+            "SELECT ({SOURCE_BUCKET}) AS source, COUNT(*) AS count FROM events \
+             WHERE at >= ?1 AND at < ?2 \
+               AND (?3 IS NULL OR level = ?3) \
+               AND (?4 IS NULL OR virtual_key_id = ?4) \
+             GROUP BY ({SOURCE_BUCKET})"
+        );
+        let mut source_buckets: BTreeMap<String, i64> = BTreeMap::new();
+        for row in sqlx::query(&source_options_sql)
+            .bind(&start)
+            .bind(&end)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(FmcpError::Database)?
+        {
+            let bucket: String = row.try_get("source").map_err(FmcpError::Database)?;
+            source_buckets.insert(bucket, 0);
+        }
+        for row in sqlx::query(&source_counts_sql)
+            .bind(&start)
+            .bind(&end)
+            .bind(level)
+            .bind(key)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(FmcpError::Database)?
+        {
+            let bucket: String = row.try_get("source").map_err(FmcpError::Database)?;
+            let count: i64 = row.try_get("count").map_err(FmcpError::Database)?;
+            source_buckets.insert(bucket, count);
+        }
+        let source_facets: Vec<SourceFacet> = source_buckets
+            .into_iter()
+            .map(|(source, count)| SourceFacet { source, count })
+            .collect();
+
+        // Virtual-key facet: options are every key id present in the day
+        // with the newest row's display snapshot; counts ignore the key
+        // filter but respect level + source.
+        let key_options_sql = "SELECT virtual_key_id, virtual_key_display_id FROM events \
+             WHERE at >= ?1 AND at < ?2 AND virtual_key_id IS NOT NULL \
+             ORDER BY at ASC, id ASC";
+        let key_counts_sql = format!(
+            "SELECT virtual_key_id, COUNT(*) AS count FROM events \
+             WHERE at >= ?1 AND at < ?2 AND virtual_key_id IS NOT NULL \
+               AND (?3 IS NULL OR level = ?3) \
+               AND (?4 IS NULL OR ({SOURCE_BUCKET}) = ?4) \
+             GROUP BY virtual_key_id"
+        );
+        let mut key_labels: BTreeMap<String, String> = BTreeMap::new();
+        for row in sqlx::query(key_options_sql)
+            .bind(&start)
+            .bind(&end)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(FmcpError::Database)?
+        {
+            let id: String = row.try_get("virtual_key_id").map_err(FmcpError::Database)?;
+            let label: Option<String> = row
+                .try_get("virtual_key_display_id")
+                .map_err(FmcpError::Database)?;
+            if let Some(label) = label {
+                key_labels.insert(id, label);
+            }
+        }
+        let mut key_counts: BTreeMap<String, i64> = BTreeMap::new();
+        for row in sqlx::query(&key_counts_sql)
+            .bind(&start)
+            .bind(&end)
+            .bind(level)
+            .bind(source.as_deref())
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(FmcpError::Database)?
+        {
+            let id: String = row.try_get("virtual_key_id").map_err(FmcpError::Database)?;
+            let count: i64 = row.try_get("count").map_err(FmcpError::Database)?;
+            key_counts.insert(id, count);
+        }
+        let virtual_keys: Vec<VirtualKeyFacet> = key_labels
+            .into_iter()
+            .map(|(id, display_id)| {
+                let count = key_counts.get(&id).copied().unwrap_or(0);
+                VirtualKeyFacet {
+                    id,
+                    display_id,
+                    count,
+                }
+            })
+            .collect();
+
+        tx.commit().await.map_err(FmcpError::Database)?;
+        Ok(EventList {
+            day: filter.day.clone(),
+            total,
+            filtered_total,
+            items,
+            facets: EventFacets {
+                level: levels,
+                source: source_facets,
+                virtual_key: virtual_keys,
+            },
+        })
+    }
+
+    /// Gateway request metrics for one UTC day (contracts §24). Lifecycle
+    /// rows are excluded; p95 is nearest-rank over the day's durations.
+    pub async fn today_summary(&self, day: &str) -> Result<TodaySummary, FmcpError> {
+        let (start, end) = day_bounds(day)?;
         let rows = sqlx::query(
-            "SELECT id, at, level, server_id, message, detail FROM events \
-             WHERE (?1 IS NULL OR server_id = ?1) \
-               AND (?2 IS NULL OR level = ?2) \
-             ORDER BY at DESC, id DESC LIMIT ?3",
+            "SELECT duration_ms, outcome FROM events \
+             WHERE kind = 'gateway' AND at >= ?1 AND at < ?2",
         )
-        .bind(server_id)
-        .bind(level.map(|l| l.as_str()))
-        .bind(i64::from(limit))
+        .bind(&start)
+        .bind(&end)
         .fetch_all(&self.pool)
         .await
         .map_err(FmcpError::Database)?;
-        rows.into_iter()
-            .map(|row| {
-                use sqlx::Row;
-                Ok(Event {
-                    id: row.try_get("id").map_err(FmcpError::Database)?,
-                    at: row.try_get("at").map_err(FmcpError::Database)?,
-                    level: row
-                        .try_get::<String, _>("level")
-                        .map_err(FmcpError::Database)?
-                        .parse()
-                        .map_err(|_| FmcpError::Storage("event row has unknown level".into()))?,
-                    server_id: row.try_get("server_id").map_err(FmcpError::Database)?,
-                    message: row.try_get("message").map_err(FmcpError::Database)?,
-                    detail: row.try_get("detail").map_err(FmcpError::Database)?,
-                })
-            })
-            .collect()
+        let mut durations: Vec<i64> = Vec::with_capacity(rows.len());
+        let mut errors = 0i64;
+        for row in &rows {
+            let duration: Option<i64> = row.try_get("duration_ms").map_err(FmcpError::Database)?;
+            if let Some(d) = duration {
+                durations.push(d);
+            }
+            let outcome: Option<String> = row.try_get("outcome").map_err(FmcpError::Database)?;
+            if outcome.as_deref() == Some("error") {
+                errors += 1;
+            }
+        }
+        Ok(TodaySummary {
+            total: rows.len() as i64,
+            p95_ms: nearest_rank_p95(&mut durations),
+            errors,
+        })
     }
 
     /// Total rows currently stored.
@@ -123,17 +592,14 @@ impl EventsRepo {
             .map_err(FmcpError::Database)
     }
 
-    /// Delete every row older than the newest [`MAX_EVENTS`]; returns the
-    /// number of rows removed. Id monotonicity makes the boundary exact.
-    pub async fn prune_to_cap(&self) -> Result<u64, FmcpError> {
-        let result = sqlx::query(
-            "DELETE FROM events WHERE id NOT IN \
-             (SELECT id FROM events ORDER BY id DESC LIMIT ?)",
-        )
-        .bind(i64::from(MAX_EVENTS))
-        .execute(&self.pool)
-        .await
-        .map_err(FmcpError::Database)?;
+    /// Delete every row with `at < cutoff` (RFC3339 UTC string); returns the
+    /// number of rows removed. Age retention has no row-count cap.
+    pub async fn prune_older_than(&self, cutoff: &str) -> Result<u64, FmcpError> {
+        let result = sqlx::query("DELETE FROM events WHERE at < ?")
+            .bind(cutoff)
+            .execute(&self.pool)
+            .await
+            .map_err(FmcpError::Database)?;
         Ok(result.rows_affected())
     }
 }
@@ -152,7 +618,7 @@ impl EventSink for EventsRepo {
 
 #[cfg(test)]
 mod tests {
-    use fmcp_core::events::{EventLevel, NewEvent};
+    use fmcp_core::events::{EventKind, EventLevel, EventOutcome, GatewayContext, NewEvent};
 
     use super::*;
 
@@ -165,12 +631,102 @@ mod tests {
     }
 
     fn ev(level: EventLevel, server: Option<&str>, message: &str) -> NewEvent {
-        NewEvent {
-            level,
-            server_id: server.map(str::to_owned),
-            message: message.to_owned(),
-            detail: None,
+        NewEvent::lifecycle(level, server.map(str::to_owned), message.to_owned(), None)
+    }
+
+    /// Seed one row with explicit columns (tests control `at` directly).
+    struct Seed<'a> {
+        at: &'a str,
+        level: &'a str,
+        kind: &'a str,
+        server: Option<&'a str>,
+        vmcp: Option<&'a str>,
+        endpoint: Option<&'a str>,
+        key: Option<(&'a str, &'a str)>,
+        duration: Option<i64>,
+        outcome: Option<&'a str>,
+        message: &'a str,
+    }
+
+    impl<'a> Seed<'a> {
+        fn lifecycle(
+            at: &'a str,
+            level: &'a str,
+            server: Option<&'a str>,
+            message: &'a str,
+        ) -> Self {
+            Self {
+                at,
+                level,
+                kind: "lifecycle",
+                server,
+                vmcp: None,
+                endpoint: None,
+                key: None,
+                duration: None,
+                outcome: None,
+                message,
+            }
         }
+
+        fn gateway(
+            at: &'a str,
+            level: &'a str,
+            key: (&'a str, &'a str),
+            duration: i64,
+            outcome: &'a str,
+            message: &'a str,
+        ) -> Self {
+            Self {
+                at,
+                level,
+                kind: "gateway",
+                server: None,
+                vmcp: None,
+                endpoint: None,
+                key: Some(key),
+                duration: Some(duration),
+                outcome: Some(outcome),
+                message,
+            }
+        }
+
+        fn server(mut self, id: &'a str) -> Self {
+            self.server = Some(id);
+            self
+        }
+
+        fn vmcp(mut self, id: &'a str) -> Self {
+            self.vmcp = Some(id);
+            self
+        }
+
+        fn endpoint(mut self, endpoint: &'a str) -> Self {
+            self.endpoint = Some(endpoint);
+            self
+        }
+    }
+
+    async fn seed(repo: &EventsRepo, row: Seed<'_>) {
+        sqlx::query(
+            "INSERT INTO events (at, level, kind, server_id, vmcp_id, endpoint, \
+             virtual_key_id, virtual_key_display_id, duration_ms, outcome, message) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(row.at)
+        .bind(row.level)
+        .bind(row.kind)
+        .bind(row.server)
+        .bind(row.vmcp)
+        .bind(row.endpoint)
+        .bind(row.key.map(|k| k.0))
+        .bind(row.key.map(|k| k.1))
+        .bind(row.duration)
+        .bind(row.outcome)
+        .bind(row.message)
+        .execute(repo.pool())
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -185,88 +741,757 @@ mod tests {
             .unwrap();
         assert!(first.id > 0);
         assert!(!first.at.is_empty(), "append stamps `at`");
-        let rows = repo.list(100, None, None).await.unwrap();
-        let messages: Vec<&str> = rows.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(first.kind, EventKind::Lifecycle);
+        assert!(first.endpoint.is_none());
+        assert!(first.virtual_key_id.is_none());
+        let list = repo
+            .list(&EventFilter {
+                day: current_utc_day(),
+                limit: 100,
+                level: None,
+                source: None,
+                virtual_key_id: None,
+            })
+            .await
+            .unwrap();
+        let messages: Vec<&str> = list.items.iter().map(|e| e.message.as_str()).collect();
         assert_eq!(messages, ["two", "one"], "newest first");
-        assert_eq!(rows[1].server_id.as_deref(), Some("srv-a"));
+        assert_eq!(list.items[1].server_id.as_deref(), Some("srv-a"));
+        assert_eq!(list.total, 2);
+        assert_eq!(list.filtered_total, 2);
+        assert!(list.items.iter().all(|e| e.kind == EventKind::Lifecycle));
+        assert!(list.items.iter().all(|e| e.outcome.is_none()));
+        let limited = repo
+            .list(&EventFilter {
+                day: current_utc_day(),
+                limit: 1,
+                level: None,
+                source: None,
+                virtual_key_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(limited.items.len(), 1);
+        assert_eq!(limited.items[0].message, "two");
+        assert_eq!(limited.filtered_total, 2, "filtered_total ignores limit");
     }
 
     #[tokio::test]
-    async fn list_filters_by_server_and_level() {
+    async fn gateway_rows_roundtrip_all_fields() {
         let (_d, repo) = open_repo().await;
-        repo.append(&ev(EventLevel::Info, Some("srv-a"), "a-info"))
+        let ctx = GatewayContext {
+            endpoint: EndpointKind::Vmcp,
+            server_id: Some("srv-canva".into()),
+            vmcp_id: Some("vmcp-design".into()),
+            key_id: "key-1".into(),
+            key_display_id: "fmk_…4f2a".into(),
+        };
+        let event = NewEvent::gateway(
+            &ctx,
+            EventLevel::Info,
+            312,
+            EventOutcome::Error,
+            "tools/call failed: upstream unavailable",
+        );
+        repo.append_gateway_batch(std::slice::from_ref(&event))
             .await
             .unwrap();
-        repo.append(&ev(EventLevel::Warn, Some("srv-a"), "a-warn"))
+        let list = repo
+            .list(&EventFilter {
+                day: current_utc_day(),
+                limit: 100,
+                level: None,
+                source: None,
+                virtual_key_id: None,
+            })
             .await
             .unwrap();
-        repo.append(&ev(EventLevel::Error, Some("srv-b"), "b-error"))
-            .await
-            .unwrap();
-        repo.append(&ev(EventLevel::Info, None, "global"))
-            .await
-            .unwrap();
+        assert_eq!(list.items.len(), 1);
+        let row = &list.items[0];
+        assert_eq!(row.kind, EventKind::Gateway);
+        assert_eq!(row.level, EventLevel::Info);
+        assert_eq!(row.server_id.as_deref(), Some("srv-canva"));
+        assert_eq!(row.vmcp_id.as_deref(), Some("vmcp-design"));
+        assert_eq!(row.endpoint, Some(EndpointKind::Vmcp));
+        assert_eq!(row.virtual_key_id.as_deref(), Some("key-1"));
+        assert_eq!(row.virtual_key_display_id.as_deref(), Some("fmk_…4f2a"));
+        assert_eq!(row.duration_ms, Some(312));
+        assert_eq!(row.outcome, Some(EventOutcome::Error));
+        assert_eq!(row.message, "tools/call failed: upstream unavailable");
+        assert_eq!(row.detail, None);
 
-        let by_server = repo.list(100, Some("srv-a"), None).await.unwrap();
-        assert_eq!(by_server.len(), 2);
-        assert!(
-            by_server
-                .iter()
-                .all(|e| e.server_id.as_deref() == Some("srv-a"))
+        let lifecycle = repo
+            .append(&ev(EventLevel::Info, None, "connected"))
+            .await
+            .unwrap();
+        let json = serde_json::to_value(&lifecycle).unwrap();
+        assert_eq!(json["kind"], "lifecycle");
+        for field in [
+            "vmcp_id",
+            "endpoint",
+            "virtual_key_id",
+            "virtual_key_display_id",
+            "duration_ms",
+            "outcome",
+        ] {
+            assert_eq!(json[field], serde_json::Value::Null, "{field} must be null");
+        }
+    }
+
+    #[tokio::test]
+    async fn list_envelope_facets_and_filters() {
+        let (_d, repo) = open_repo().await;
+        // Day = 2026-12-25. Mix: 2 keys, 3 servers, 1 vmcp, 1 union, 1 gateway,
+        // one lifecycle row, plus a row on the previous and next day.
+        let day = "2026-12-25";
+        let at = |h: u32| format!("2026-12-25T{h:02}:00:00Z");
+        seed(
+            &repo,
+            Seed::gateway(&at(1), "info", ("key-1", "fmk_…aaaa"), 10, "ok", "canva-1")
+                .server("srv-canva")
+                .endpoint("vmcp"),
+        )
+        .await;
+        seed(
+            &repo,
+            Seed::gateway(&at(2), "info", ("key-1", "fmk_…aaaa"), 20, "ok", "canva-2")
+                .server("srv-canva")
+                .endpoint("vmcp"),
+        )
+        .await;
+        seed(
+            &repo,
+            Seed::gateway(
+                &at(3),
+                "warn",
+                ("key-2", "fmk_…bbbb"),
+                30,
+                "error",
+                "notion-warn",
+            )
+            .server("srv-notion")
+            .endpoint("vmcp"),
+        )
+        .await;
+        seed(
+            &repo,
+            Seed::gateway(
+                &at(4),
+                "error",
+                ("key-1", "fmk_…aaaa"),
+                40,
+                "error",
+                "design-error",
+            )
+            .vmcp("vmcp-design")
+            .endpoint("vmcp"),
+        )
+        .await;
+        seed(
+            &repo,
+            Seed::gateway(
+                &at(5),
+                "debug",
+                ("key-2", "fmk_…bbbb"),
+                5,
+                "ok",
+                "union-debug",
+            )
+            .endpoint("union"),
+        )
+        .await;
+        seed(
+            &repo,
+            Seed::lifecycle(&at(6), "info", Some("srv-linear"), "linear-lifecycle"),
+        )
+        .await;
+        seed(
+            &repo,
+            Seed::gateway(
+                &at(7),
+                "error",
+                ("key-1", "fmk_…cccc"),
+                50,
+                "error",
+                "canva-newest",
+            )
+            .server("srv-canva")
+            .endpoint("vmcp"),
+        )
+        .await;
+        // Yesterday and tomorrow must stay out of the window.
+        seed(
+            &repo,
+            Seed::gateway(
+                "2026-12-24T23:59:59Z",
+                "info",
+                ("key-1", "fmk_…aaaa"),
+                1,
+                "ok",
+                "yesterday",
+            )
+            .server("srv-canva")
+            .endpoint("vmcp"),
+        )
+        .await;
+        seed(
+            &repo,
+            Seed::gateway(
+                "2026-12-26T00:00:00Z",
+                "info",
+                ("key-1", "fmk_…aaaa"),
+                1,
+                "ok",
+                "tomorrow",
+            )
+            .server("srv-canva")
+            .endpoint("vmcp"),
+        )
+        .await;
+
+        let all = repo
+            .list(&EventFilter {
+                day: day.into(),
+                limit: 100,
+                level: None,
+                source: None,
+                virtual_key_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(all.day, day);
+        assert_eq!(all.total, 7);
+        assert_eq!(all.filtered_total, 7);
+        assert_eq!(all.items.len(), 7);
+        assert_eq!(all.items[0].message, "canva-newest", "newest first");
+        assert_eq!(all.items[6].message, "canva-1");
+        assert_eq!(all.facets.level.debug, 1);
+        assert_eq!(all.facets.level.info, 3);
+        assert_eq!(all.facets.level.warn, 1);
+        assert_eq!(all.facets.level.error, 2);
+        let sources: Vec<(&str, i64)> = all
+            .facets
+            .source
+            .iter()
+            .map(|f| (f.source.as_str(), f.count))
+            .collect();
+        assert_eq!(
+            sources,
+            vec![
+                ("server:srv-canva", 3),
+                ("server:srv-linear", 1),
+                ("server:srv-notion", 1),
+                ("union", 1),
+                ("vmcp:vmcp-design", 1),
+            ]
+        );
+        let keys: Vec<(&str, &str, i64)> = all
+            .facets
+            .virtual_key
+            .iter()
+            .map(|f| (f.id.as_str(), f.display_id.as_str(), f.count))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![("key-1", "fmk_…cccc", 4), ("key-2", "fmk_…bbbb", 2),],
+            "newest row's snapshot for the key id; lifecycle rows without a key are not options"
         );
 
-        let by_level = repo.list(100, None, Some(EventLevel::Info)).await.unwrap();
-        let msgs: Vec<&str> = by_level.iter().map(|e| e.message.as_str()).collect();
-        assert_eq!(msgs, ["global", "a-info"]);
-
-        let both = repo
-            .list(100, Some("srv-a"), Some(EventLevel::Warn))
+        // level=error: two rows; level facet ignores the level filter, source
+        // and key facets respect it.
+        let errors = repo
+            .list(&EventFilter {
+                day: day.into(),
+                limit: 100,
+                level: Some(EventLevel::Error),
+                source: None,
+                virtual_key_id: None,
+            })
             .await
             .unwrap();
-        assert_eq!(both.len(), 1);
-        assert_eq!(both[0].message, "a-warn");
+        assert_eq!(errors.filtered_total, 2);
+        assert_eq!(errors.total, 7);
+        assert_eq!(
+            errors
+                .items
+                .iter()
+                .map(|e| e.message.as_str())
+                .collect::<Vec<_>>(),
+            vec!["canva-newest", "design-error"]
+        );
+        assert_eq!(
+            errors.facets.level.error, 2,
+            "level facet ignores level filter"
+        );
+        assert_eq!(errors.facets.level.info, 3);
+        let error_sources: Vec<(&str, i64)> = errors
+            .facets
+            .source
+            .iter()
+            .map(|f| (f.source.as_str(), f.count))
+            .collect();
+        assert_eq!(
+            error_sources,
+            vec![
+                ("server:srv-canva", 1),
+                ("server:srv-linear", 0),
+                ("server:srv-notion", 0),
+                ("union", 0),
+                ("vmcp:vmcp-design", 1),
+            ],
+            "options stay listed at 0 when level leaves none"
+        );
+        assert_eq!(
+            errors
+                .facets
+                .virtual_key
+                .iter()
+                .map(|f| (f.id.as_str(), f.count))
+                .collect::<Vec<_>>(),
+            vec![("key-1", 2), ("key-2", 0)]
+        );
 
-        let limited = repo.list(2, None, None).await.unwrap();
-        assert_eq!(limited.len(), 2);
-        assert_eq!(limited[0].message, "global");
+        // source=server:srv-canva + level=error + key key-1: filtered to 1 row;
+        // cross-filter rules per contract.
+        let cross = repo
+            .list(&EventFilter {
+                day: day.into(),
+                limit: 100,
+                level: Some(EventLevel::Error),
+                source: Some(EventSource::Server("srv-canva".into())),
+                virtual_key_id: Some("key-1".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(cross.filtered_total, 1);
+        assert_eq!(cross.items[0].message, "canva-newest");
+        assert_eq!(
+            cross.facets.level.error, 1,
+            "level ignores level, respects source+key"
+        );
+        assert_eq!(cross.facets.level.info, 2);
+        let key_facets: Vec<(&str, i64)> = cross
+            .facets
+            .virtual_key
+            .iter()
+            .map(|f| (f.id.as_str(), f.count))
+            .collect();
+        // key facet ignores key filter, respects level+source: key-1 has 1
+        // error on srv-canva; key-2 has none on error+srv-canva.
+        assert_eq!(key_facets, vec![("key-1", 1), ("key-2", 0)]);
+
+        // union and gateway buckets filter correctly.
+        let union = repo
+            .list(&EventFilter {
+                day: day.into(),
+                limit: 100,
+                level: None,
+                source: Some(EventSource::Union),
+                virtual_key_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(union.filtered_total, 1);
+        assert_eq!(union.items[0].message, "union-debug");
+        let vmcp = repo
+            .list(&EventFilter {
+                day: day.into(),
+                limit: 100,
+                level: None,
+                source: Some(EventSource::Vmcp("vmcp-design".into())),
+                virtual_key_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(vmcp.filtered_total, 1);
+        let gateway = repo
+            .list(&EventFilter {
+                day: day.into(),
+                limit: 100,
+                level: None,
+                source: Some(EventSource::Gateway),
+                virtual_key_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            gateway.filtered_total, 0,
+            "no keyless gateway rows in this day"
+        );
+
+        // A key filter with no matching rows keeps options at 0.
+        let none = repo
+            .list(&EventFilter {
+                day: day.into(),
+                limit: 100,
+                level: None,
+                source: Some(EventSource::Union),
+                virtual_key_id: Some("key-1".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(none.filtered_total, 0);
+        let level_sum = none.facets.level.debug
+            + none.facets.level.info
+            + none.facets.level.warn
+            + none.facets.level.error;
+        assert_eq!(level_sum, 0, "sum equals filtered_total on the level axis");
     }
 
     #[tokio::test]
-    async fn level_serializes_lowercase() {
+    async fn list_with_no_rows_is_zero_envelope() {
         let (_d, repo) = open_repo().await;
-        let e = repo.append(&ev(EventLevel::Warn, None, "m")).await.unwrap();
-        let json = serde_json::to_value(&e).unwrap();
-        assert_eq!(json["level"], "warn");
-        assert_eq!(json["server_id"], serde_json::Value::Null);
-        assert_eq!(json["detail"], serde_json::Value::Null);
+        let empty = repo
+            .list(&EventFilter {
+                day: "2026-12-25".into(),
+                limit: 100,
+                level: None,
+                source: None,
+                virtual_key_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(empty.total, 0);
+        assert_eq!(empty.filtered_total, 0);
+        assert!(empty.items.is_empty());
+        assert!(empty.facets.source.is_empty());
+        assert!(empty.facets.virtual_key.is_empty());
+        assert_eq!(
+            empty.facets.level,
+            LevelFacets {
+                debug: 0,
+                info: 0,
+                warn: 0,
+                error: 0
+            }
+        );
     }
 
     #[tokio::test]
-    async fn prune_keeps_newest_max_events() {
+    async fn day_bounds_validate_and_span_utc_day() {
+        assert_eq!(
+            day_bounds("2026-12-25").unwrap(),
+            (
+                "2026-12-25T00:00:00Z".to_owned(),
+                "2026-12-26T00:00:00Z".to_owned()
+            )
+        );
+        assert_eq!(
+            day_bounds("2026-12-31").unwrap(),
+            (
+                "2026-12-31T00:00:00Z".to_owned(),
+                "2027-01-01T00:00:00Z".to_owned()
+            )
+        );
+        for bad in [
+            "2026-13-01",
+            "2026-02-30",
+            "25-12-2026",
+            "2026-1-2",
+            "",
+            "2026-12-25T00:00:00Z",
+        ] {
+            assert!(day_bounds(bad).is_err(), "must reject {bad}");
+        }
+    }
+
+    #[test]
+    fn nearest_rank_p95_hand_lists() {
+        assert_eq!(nearest_rank_p95(&mut []), None);
+        assert_eq!(nearest_rank_p95(&mut [42]), Some(42));
+        assert_eq!(nearest_rank_p95(&mut [10, 20, 30, 40]), Some(40));
+        let mut ten: Vec<i64> = (1..=10).collect();
+        assert_eq!(nearest_rank_p95(&mut ten), Some(10), "ceil(0.95*10)=10");
+        let mut twenty: Vec<i64> = (1..=20).collect();
+        assert_eq!(nearest_rank_p95(&mut twenty), Some(19), "ceil(0.95*20)=19");
+        let mut unsorted = vec![50, 10, 40, 20, 30];
+        assert_eq!(
+            nearest_rank_p95(&mut unsorted),
+            Some(50),
+            "sorts before ranking"
+        );
+    }
+
+    #[tokio::test]
+    async fn today_summary_excludes_lifecycle_and_other_days() {
         let (_d, repo) = open_repo().await;
-        // Bulk-insert MAX_EVENTS + 5 rows directly (bypasses the append
-        // counter), then run the boot-time prune.
-        let extra = MAX_EVENTS as usize + 5;
-        for i in 0..extra {
-            repo.append(&ev(EventLevel::Info, None, &format!("m{i}")))
+        // Empty day: zeros and null p95.
+        let empty = repo.today_summary("2026-12-25").await.unwrap();
+        assert_eq!(
+            empty,
+            TodaySummary {
+                total: 0,
+                p95_ms: None,
+                errors: 0
+            }
+        );
+
+        let day = "2026-12-25";
+        // 20 gateway rows with durations 1..=20 (nearest-rank p95 = 19) and
+        // 2 errors; plus a lifecycle row and a yesterday + tomorrow row.
+        for i in 1..=20 {
+            let at = format!("2026-12-25T{:02}:{:02}:00Z", i / 2, (i % 60));
+            let outcome = if i <= 2 { "error" } else { "ok" };
+            seed(
+                &repo,
+                Seed::gateway(&at, "info", ("k", "fmk_…dddd"), i, outcome, "m")
+                    .server("srv-a")
+                    .endpoint("server"),
+            )
+            .await;
+        }
+        seed(
+            &repo,
+            Seed::lifecycle("2026-12-25T12:00:00Z", "info", Some("srv-a"), "lifecycle"),
+        )
+        .await;
+        seed(
+            &repo,
+            Seed::gateway(
+                "2026-12-24T12:00:00Z",
+                "error",
+                ("k", "fmk_…dddd"),
+                999,
+                "error",
+                "yesterday",
+            )
+            .server("srv-a")
+            .endpoint("server"),
+        )
+        .await;
+        seed(
+            &repo,
+            Seed::gateway(
+                "2026-12-26T00:00:00Z",
+                "error",
+                ("k", "fmk_…dddd"),
+                999,
+                "error",
+                "tomorrow",
+            )
+            .server("srv-a")
+            .endpoint("server"),
+        )
+        .await;
+
+        let summary = repo.today_summary(day).await.unwrap();
+        assert_eq!(summary.total, 20, "lifecycle and other days excluded");
+        assert_eq!(summary.errors, 2);
+        assert_eq!(summary.p95_ms, Some(19));
+    }
+
+    #[tokio::test]
+    async fn prune_older_than_deletes_only_the_old_row_among_18k() {
+        let (_d, repo) = open_repo().await;
+        let mut tx = repo.pool().begin().await.unwrap();
+        for i in 0..18_000 {
+            sqlx::query(
+                "INSERT INTO events (at, level, kind, server_id, endpoint, virtual_key_id, \
+                 virtual_key_display_id, duration_ms, outcome, message) \
+                 VALUES ('2026-12-25T12:00:00Z', 'info', 'gateway', 'srv-a', 'server', \
+                 'k', 'fmk_…dddd', 10, 'ok', ?)",
+            )
+            .bind(format!("same-day-{i}"))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        seed(
+            &repo,
+            Seed::lifecycle("2026-11-24T00:00:00Z", "info", None, "old"),
+        )
+        .await;
+        assert_eq!(repo.count().await.unwrap(), 18_001);
+
+        // now = 2026-12-25; cutoff = now - 30d, so the 31-day-old row goes
+        // and every same-day row survives (no row-count cap).
+        let removed = repo
+            .prune_older_than(&retention_cutoff_rfc3339_for_tests(30))
+            .await
+            .unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(repo.count().await.unwrap(), 18_000);
+        let old: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE message = 'old'")
+            .fetch_one(repo.pool())
+            .await
+            .unwrap();
+        assert_eq!(old, 0);
+    }
+
+    /// Fixed-clock cutoff helper so the prune test does not depend on the
+    /// wall clock: 2026-12-25T12:00:00Z minus `days`.
+    fn retention_cutoff_rfc3339_for_tests(days: i64) -> String {
+        let now = time::PrimitiveDateTime::parse(
+            "2026-12-25T12:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap()
+        .assume_utc();
+        (now - time::Duration::days(days))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn migration_0016_preserves_rows_ids_and_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("pre-0016.db");
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=rwc", db.display()))
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!("../migrations/0008_event_log.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (id, at, level, server, message) in [
+            (3, "2026-12-01T00:00:00Z", "info", Some("srv-a"), "first"),
+            (7, "2026-12-02T00:00:00Z", "warn", None, "second"),
+            (11, "2026-12-03T00:00:00Z", "error", Some("srv-b"), "third"),
+        ] {
+            sqlx::query(
+                "INSERT INTO events (id, at, level, server_id, message, detail) \
+                 VALUES (?, ?, ?, ?, ?, NULL)",
+            )
+            .bind(id)
+            .bind(at)
+            .bind(level)
+            .bind(server)
+            .bind(message)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::raw_sql(include_str!("../migrations/0016_event_telemetry.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        type LegacyRow = (i64, String, String, Option<String>, Option<String>);
+        let rows: Vec<LegacyRow> =
+            sqlx::query_as("SELECT id, level, kind, server_id, endpoint FROM events ORDER BY id")
+                .fetch_all(&pool)
                 .await
                 .unwrap();
+        assert_eq!(rows.len(), 3, "every legacy row copied");
+        assert_eq!(
+            rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+            vec![3, 7, 11],
+            "ids preserved"
+        );
+        assert!(rows.iter().all(|r| r.2 == "lifecycle"));
+        assert!(rows.iter().all(|r| r.4.is_none()));
+        assert_eq!(rows[0].3.as_deref(), Some("srv-a"));
+        let seq: i64 = sqlx::query_scalar("SELECT seq FROM sqlite_sequence WHERE name = 'events'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            seq, 11,
+            "sqlite_sequence stays at max(id) so ids never repeat"
+        );
+
+        // A new insert after migration continues past the old max id and
+        // defaults to lifecycle.
+        let new_id = sqlx::query(
+            "INSERT INTO events (at, level, message) \
+             VALUES ('2026-12-04T00:00:00Z', 'debug', 'after')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        assert_eq!(new_id, 12);
+        let kind: String = sqlx::query_scalar("SELECT kind FROM events WHERE id = 12")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(kind, "lifecycle", "kind defaults to lifecycle");
+
+        // The rebuilt CHECK accepts debug and rejects unknown levels.
+        let bad_level = sqlx::query(
+            "INSERT INTO events (at, level, message) VALUES ('2026-12-04T00:00:00Z', 'trace', 'x')",
+        )
+        .execute(&pool)
+        .await;
+        assert!(bad_level.is_err(), "level CHECK rejects trace");
+        let bad_kind = sqlx::query(
+            "INSERT INTO events (at, level, kind, message) \
+             VALUES ('2026-12-04T00:00:00Z', 'info', 'metrics', 'x')",
+        )
+        .execute(&pool)
+        .await;
+        assert!(bad_kind.is_err(), "kind CHECK rejects metrics");
+        let bad_outcome = sqlx::query(
+            "INSERT INTO events (at, level, kind, outcome, message) \
+             VALUES ('2026-12-04T00:00:00Z', 'info', 'gateway', 'partial', 'x')",
+        )
+        .execute(&pool)
+        .await;
+        assert!(bad_outcome.is_err(), "outcome CHECK rejects partial");
+        let bad_duration = sqlx::query(
+            "INSERT INTO events (at, level, kind, duration_ms, message) \
+             VALUES ('2026-12-04T00:00:00Z', 'info', 'gateway', -1, 'x')",
+        )
+        .execute(&pool)
+        .await;
+        assert!(bad_duration.is_err(), "duration CHECK rejects negative");
+    }
+
+    #[tokio::test]
+    async fn old_named_column_select_and_insert_still_work() {
+        let (_d, repo) = open_repo().await;
+        // Old binary's named-column INSERT (pre-0016 columns only).
+        sqlx::query(
+            "INSERT INTO events (at, level, server_id, message, detail) \
+             VALUES ('2026-12-25T00:00:00Z', 'info', 'srv-old', 'old-binary', NULL)",
+        )
+        .execute(repo.pool())
+        .await
+        .unwrap();
+        // Old binary's named-column SELECT.
+        type OldSelectRow = (i64, String, String, Option<String>, String, Option<String>);
+        let rows: Vec<OldSelectRow> = sqlx::query_as(
+            "SELECT id, at, level, server_id, message, detail FROM events \
+             ORDER BY at DESC, id DESC LIMIT 10",
+        )
+        .fetch_all(repo.pool())
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].4, "old-binary");
+        assert_eq!(rows[0].2, "info");
+        // The new binary reads the same row as a lifecycle row with nulls.
+        let list = repo
+            .list(&EventFilter {
+                day: "2026-12-25".into(),
+                limit: 100,
+                level: None,
+                source: None,
+                virtual_key_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(list.items[0].kind, EventKind::Lifecycle);
+        assert_eq!(list.items[0].server_id.as_deref(), Some("srv-old"));
+        assert!(list.items[0].outcome.is_none());
+    }
+
+    #[tokio::test]
+    async fn source_parse_rejects_malformed_values() {
+        assert_eq!(
+            EventSource::parse("server:srv-1").unwrap().bucket(),
+            "server:srv-1"
+        );
+        assert_eq!(
+            EventSource::parse("vmcp:vmcp-1").unwrap().bucket(),
+            "vmcp:vmcp-1"
+        );
+        assert_eq!(EventSource::parse("union").unwrap().bucket(), "union");
+        assert_eq!(EventSource::parse("gateway").unwrap().bucket(), "gateway");
+        for bad in ["server:", "vmcp:", "srv-1", "", "server", "UNION", "key:1"] {
+            assert!(EventSource::parse(bad).is_none(), "must reject {bad}");
         }
-        // The append counter prunes every PRUNE_EVERY appends, so the table
-        // may already be at the cap; pruning again must be a no-op then.
-        repo.prune_to_cap().await.unwrap();
-        assert_eq!(repo.count().await.unwrap(), MAX_EVENTS as i64);
-        let rows = repo.list(1, None, None).await.unwrap();
-        assert_eq!(
-            rows[0].message,
-            format!("m{}", extra - 1),
-            "newest survives"
-        );
-        let all = repo.list(MAX_EVENTS + 1, None, None).await.unwrap();
-        assert_eq!(
-            all.last().unwrap().message,
-            format!("m{}", extra - MAX_EVENTS as usize),
-            "oldest surviving row is the one at the cap boundary"
-        );
     }
 }

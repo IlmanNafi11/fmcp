@@ -10,7 +10,10 @@
 
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
+use crate::slug_registry::TargetKind;
 use fmcp_core::error::FmcpError;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
@@ -19,6 +22,7 @@ pub struct Vmcp {
     pub slug: String,
     pub name: String,
     pub description: Option<String>,
+    pub enabled: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -46,6 +50,90 @@ pub struct NewKey {
     pub expires_at: Option<String>,
 }
 
+/// Key input for the atomic create (`create_key_with_grants`): the key row
+/// (preset, owner) and its non-empty grant set share one transaction.
+#[derive(Debug, Clone)]
+pub struct NewKeyWithGrants {
+    pub name: String,
+    pub expiry_preset: Option<String>,
+    pub expires_at: Option<String>,
+    pub created_by_email: Option<String>,
+    pub grants: Vec<Grant>,
+}
+
+/// Key input for the atomic edit (`update_key`). Absent (`None`) fields keep
+/// the stored value; `grants` present is a full replacement and must be
+/// non-empty; `expires_at` is applied only when `expiry_preset` differs from
+/// the stored preset.
+#[derive(Debug, Clone, Default)]
+pub struct UpdateKey {
+    pub name: Option<String>,
+    pub expiry_preset: Option<String>,
+    pub expires_at: Option<String>,
+    pub grants: Option<Vec<Grant>>,
+}
+
+/// Server-computed key status (ADR/data: one definition for table, menu and
+/// auth path): `revoked` beats `expired`, which beats `active`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyStatus {
+    Active,
+    Expired,
+    Revoked,
+}
+
+/// Distinct granted targets of one key, plus the number of stored rows that
+/// carry a `server_id` scope or a `tool_pattern`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantsSummary {
+    pub server_ids: Vec<String>,
+    pub vmcp_ids: Vec<String>,
+    pub scoped_rows: i64,
+}
+
+impl GrantsSummary {
+    /// Summarize stored grant rows or a validated request grant list:
+    /// distinct target ids in first-seen order; `scoped_rows` counts rows
+    /// carrying a tool pattern or a `server_id` scope other than a server
+    /// target's own id (D2 stores every server grant scoped to itself).
+    pub fn from_grants(grants: &[Grant]) -> Self {
+        let mut summary = Self::default();
+        for grant in grants {
+            let (kind, target_id) = grant.target.to_wire();
+            summary.add_row(
+                kind,
+                target_id,
+                grant.server_id.as_deref().unwrap_or(""),
+                grant.tool_pattern.as_deref().unwrap_or(""),
+            );
+        }
+        summary
+    }
+
+    pub(crate) fn add_row(&mut self, kind: &str, target_id: &str, server_id: &str, pattern: &str) {
+        let bucket = if kind == "server" {
+            &mut self.server_ids
+        } else {
+            &mut self.vmcp_ids
+        };
+        if !bucket.iter().any(|id| id == target_id) {
+            bucket.push(target_id.to_owned());
+        }
+        let scoped = !pattern.is_empty() || (!server_id.is_empty() && server_id != target_id);
+        if scoped {
+            self.scoped_rows += 1;
+        }
+    }
+}
+
+/// One list row: the key plus its grant summary (computed from stored rows).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyWithSummary {
+    pub key: VirtualKey,
+    pub summary: GrantsSummary,
+}
+
 /// Virtual key row (`virtual_keys`); token plaintext is never a field here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
 pub struct VirtualKey {
@@ -56,6 +144,30 @@ pub struct VirtualKey {
     pub expires_at: Option<String>,
     pub revoked_at: Option<String>,
     pub last_used_at: Option<String>,
+    /// Straye Expires choice that produced `expires_at`; `None` on legacy
+    /// rows created before migration 0015 with a custom date.
+    pub expiry_preset: Option<String>,
+    pub created_by_email: Option<String>,
+    pub rotation_count: i64,
+    pub rotated_from_id: Option<String>,
+}
+
+impl VirtualKey {
+    /// Server-computed status at `now`: revoked beats expired beats active.
+    pub fn status_at(&self, now: OffsetDateTime) -> KeyStatus {
+        if self.revoked_at.is_some() {
+            return KeyStatus::Revoked;
+        }
+        if let Some(expires_at) = &self.expires_at {
+            let expired = OffsetDateTime::parse(expires_at, &Rfc3339)
+                .map(|t| t <= now)
+                .unwrap_or(true);
+            if expired {
+                return KeyStatus::Expired;
+            }
+        }
+        KeyStatus::Active
+    }
 }
 
 /// Grant target kind (`virtual_key_grants.target_kind`). The target id is
@@ -94,6 +206,7 @@ pub struct NewVmcp {
     pub slug: String,
     pub name: String,
     pub description: Option<String>,
+    pub enabled: bool,
 }
 
 /// Repo over the four virtual tables. Tokens are hashed, never sealed, so
@@ -103,7 +216,8 @@ pub struct VirtualRepo {
 }
 
 pub(crate) const KEY_COLUMNS: &str = "SELECT id, name, display_id, created_at, expires_at, \
-     revoked_at, last_used_at FROM virtual_keys";
+     revoked_at, last_used_at, expiry_preset, created_by_email, rotation_count, rotated_from_id \
+     FROM virtual_keys";
 
 impl RuleMode {
     fn to_wire(self) -> &'static str {
@@ -196,45 +310,101 @@ impl VirtualRepo {
 
     // --- Virtual MCP ---
 
-    pub async fn create_vmcp(&self, input: &NewVmcp) -> Result<Vmcp, FmcpError> {
+    /// Create a virtual MCP. The row, its `endpoint_slugs` claim, the
+    /// optional rule set and `enabled` land in one `BEGIN IMMEDIATE`
+    /// transaction: a slug conflict or a failed rule write leaves no row
+    /// in any of the three tables.
+    pub async fn create_vmcp(
+        &self,
+        input: &NewVmcp,
+        rules: Option<&[VmcpToolRule]>,
+    ) -> Result<Vmcp, FmcpError> {
         let vmcp = Vmcp {
             id: uuid::Uuid::new_v4().to_string(),
             slug: input.slug.clone(),
             name: input.name.clone(),
             description: input.description.clone(),
+            enabled: input.enabled,
             created_at: now_rfc3339()?,
             updated_at: now_rfc3339()?,
         };
+        // Row, slug claim and rules in one transaction: a slug owned by
+        // an MCP server or another virtual MCP conflicts and leaves no row.
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(FmcpError::Database)?;
         sqlx::query(
-            "INSERT INTO virtual_mcps (id, slug, name, description, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO virtual_mcps (id, slug, name, description, enabled, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&vmcp.id)
         .bind(&vmcp.slug)
         .bind(&vmcp.name)
         .bind(&vmcp.description)
+        .bind(i64::from(vmcp.enabled))
         .bind(&vmcp.created_at)
         .bind(&vmcp.updated_at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_db_error)?;
+        crate::slug_registry::claim(&mut tx, &vmcp.slug, TargetKind::Vmcp, &vmcp.id).await?;
+        if let Some(rules) = rules {
+            replace_vmcp_rules(&mut tx, &vmcp.id, rules).await?;
+        }
+        tx.commit().await.map_err(FmcpError::Database)?;
         Ok(vmcp)
     }
 
-    pub async fn update_vmcp(&self, vmcp: &Vmcp) -> Result<(), FmcpError> {
+    /// Update a virtual MCP: row, slug rename and optional full rule
+    /// replacement share one `BEGIN IMMEDIATE` transaction.
+    pub async fn update_vmcp(
+        &self,
+        vmcp: &Vmcp,
+        rules: Option<&[VmcpToolRule]>,
+    ) -> Result<(), FmcpError> {
         let updated_at = now_rfc3339()?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(FmcpError::Database)?;
         let res = sqlx::query(
-            "UPDATE virtual_mcps SET slug = ?, name = ?, description = ?, updated_at = ? \
+            "UPDATE virtual_mcps SET slug = ?, name = ?, description = ?, enabled = ?, updated_at = ? \
              WHERE id = ?",
         )
         .bind(&vmcp.slug)
         .bind(&vmcp.name)
         .bind(&vmcp.description)
+        .bind(i64::from(vmcp.enabled))
         .bind(&updated_at)
         .bind(&vmcp.id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_db_error)?;
+        if res.rows_affected() == 0 {
+            return Err(FmcpError::NotFound("virtual mcp not found".into()));
+        }
+        crate::slug_registry::rename(&mut tx, &vmcp.slug, TargetKind::Vmcp, &vmcp.id).await?;
+        if let Some(rules) = rules {
+            replace_vmcp_rules(&mut tx, &vmcp.id, rules).await?;
+        }
+        tx.commit().await.map_err(FmcpError::Database)?;
+        Ok(())
+    }
+
+    /// Flip only `enabled` on the VMCP row; slug registry, rules and key
+    /// grants are never touched.
+    pub async fn set_vmcp_enabled(&self, id: &str, enabled: bool) -> Result<(), FmcpError> {
+        let updated_at = now_rfc3339()?;
+        let res = sqlx::query("UPDATE virtual_mcps SET enabled = ?, updated_at = ? WHERE id = ?")
+            .bind(i64::from(enabled))
+            .bind(&updated_at)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_db_error)?;
         if res.rows_affected() == 0 {
             return Err(FmcpError::NotFound("virtual mcp not found".into()));
         }
@@ -243,7 +413,7 @@ impl VirtualRepo {
 
     pub async fn get_vmcp(&self, id: &str) -> Result<Option<Vmcp>, FmcpError> {
         sqlx::query_as(
-            "SELECT id, slug, name, description, created_at, updated_at \
+            "SELECT id, slug, name, description, enabled, created_at, updated_at \
              FROM virtual_mcps WHERE id = ?",
         )
         .bind(id)
@@ -254,7 +424,7 @@ impl VirtualRepo {
 
     pub async fn get_vmcp_by_slug(&self, slug: &str) -> Result<Option<Vmcp>, FmcpError> {
         sqlx::query_as(
-            "SELECT id, slug, name, description, created_at, updated_at \
+            "SELECT id, slug, name, description, enabled, created_at, updated_at \
              FROM virtual_mcps WHERE slug = ?",
         )
         .bind(slug)
@@ -265,12 +435,36 @@ impl VirtualRepo {
 
     pub async fn list_vmcps(&self) -> Result<Vec<Vmcp>, FmcpError> {
         sqlx::query_as(
-            "SELECT id, slug, name, description, created_at, updated_at \
+            "SELECT id, slug, name, description, enabled, created_at, updated_at \
              FROM virtual_mcps ORDER BY created_at",
         )
         .fetch_all(&self.pool)
         .await
         .map_err(FmcpError::Database)
+    }
+
+    /// All VMCP rules in one query, grouped by VMCP id in insertion
+    /// (rowid) order, so the list endpoint never issues an N+1.
+    pub async fn list_vmcp_rules(
+        &self,
+    ) -> Result<std::collections::HashMap<String, Vec<VmcpToolRule>>, FmcpError> {
+        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT vmcp_id, server_id, tool_pattern, mode FROM virtual_mcp_tools \
+             ORDER BY rowid",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(FmcpError::Database)?;
+        let mut out: std::collections::HashMap<String, Vec<VmcpToolRule>> =
+            std::collections::HashMap::new();
+        for (vmcp_id, server_id, tool_pattern, mode) in rows {
+            out.entry(vmcp_id).or_default().push(VmcpToolRule {
+                server_id,
+                tool_pattern,
+                mode: RuleMode::from_wire(&mode)?,
+            });
+        }
+        Ok(out)
     }
 
     /// Replace the rule set of a VMCP atomically; unknown vmcp → NotFound.
@@ -295,25 +489,7 @@ impl VirtualRepo {
         if exists.is_none() {
             return Err(FmcpError::NotFound("virtual mcp not found".into()));
         }
-        sqlx::query("DELETE FROM virtual_mcp_tools WHERE vmcp_id = ?")
-            .bind(vmcp_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(FmcpError::Database)?;
-        for rule in rules {
-            sqlx::query(
-                "INSERT INTO virtual_mcp_tools \
-                 (id, vmcp_id, server_id, tool_pattern, mode) VALUES (?, ?, ?, ?, ?)",
-            )
-            .bind(uuid::Uuid::new_v4().to_string())
-            .bind(vmcp_id)
-            .bind(&rule.server_id)
-            .bind(&rule.tool_pattern)
-            .bind(rule.mode_to_wire())
-            .execute(&mut *tx)
-            .await
-            .map_err(map_db_error)?;
-        }
+        replace_vmcp_rules(&mut tx, vmcp_id, rules).await?;
         tx.commit().await.map_err(FmcpError::Database)?;
         Ok(())
     }
@@ -325,7 +501,7 @@ impl VirtualRepo {
         }
         let rows: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT server_id, tool_pattern, mode FROM virtual_mcp_tools \
-             WHERE vmcp_id = ? ORDER BY server_id, tool_pattern, mode",
+             WHERE vmcp_id = ? ORDER BY rowid",
         )
         .bind(vmcp_id)
         .fetch_all(&self.pool)
@@ -343,16 +519,52 @@ impl VirtualRepo {
     }
 
     pub async fn delete_vmcp(&self, id: &str) -> Result<(), FmcpError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(FmcpError::Database)?;
         let res = sqlx::query("DELETE FROM virtual_mcps WHERE id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(map_db_error)?;
         if res.rows_affected() == 0 {
             return Err(FmcpError::NotFound("virtual mcp not found".into()));
         }
+        crate::slug_registry::release(&mut tx, TargetKind::Vmcp, id).await?;
+        tx.commit().await.map_err(FmcpError::Database)?;
         Ok(())
     }
+}
+
+/// Replace the rule rows of `vmcp_id` inside the caller's transaction:
+/// delete the old set, then insert in list order (rowid = attach order).
+async fn replace_vmcp_rules(
+    conn: &mut sqlx::SqliteConnection,
+    vmcp_id: &str,
+    rules: &[VmcpToolRule],
+) -> Result<(), FmcpError> {
+    sqlx::query("DELETE FROM virtual_mcp_tools WHERE vmcp_id = ?")
+        .bind(vmcp_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(FmcpError::Database)?;
+    for rule in rules {
+        sqlx::query(
+            "INSERT INTO virtual_mcp_tools \
+             (id, vmcp_id, server_id, tool_pattern, mode) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(vmcp_id)
+        .bind(&rule.server_id)
+        .bind(&rule.tool_pattern)
+        .bind(rule.mode_to_wire())
+        .execute(&mut *conn)
+        .await
+        .map_err(map_db_error)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -417,19 +629,27 @@ mod tests {
     async fn vmcp_crud_roundtrip() {
         let (_d, repo) = open_repo().await;
         let a = repo
-            .create_vmcp(&NewVmcp {
-                slug: "writing".into(),
-                name: "Writing stack".into(),
-                description: Some("docs + notes".into()),
-            })
+            .create_vmcp(
+                &NewVmcp {
+                    slug: "writing".into(),
+                    name: "Writing stack".into(),
+                    description: Some("docs + notes".into()),
+                    enabled: true,
+                },
+                None,
+            )
             .await
             .unwrap();
         let b = repo
-            .create_vmcp(&NewVmcp {
-                slug: "coding".into(),
-                name: "Coding stack".into(),
-                description: None,
-            })
+            .create_vmcp(
+                &NewVmcp {
+                    slug: "coding".into(),
+                    name: "Coding stack".into(),
+                    description: None,
+                    enabled: true,
+                },
+                None,
+            )
             .await
             .unwrap();
         assert_ne!(a.id, b.id);
@@ -445,19 +665,27 @@ mod tests {
     #[tokio::test]
     async fn vmcp_slug_duplicate_conflicts() {
         let (_d, repo) = open_repo().await;
-        repo.create_vmcp(&NewVmcp {
-            slug: "writing".into(),
-            name: "one".into(),
-            description: None,
-        })
+        repo.create_vmcp(
+            &NewVmcp {
+                slug: "writing".into(),
+                name: "one".into(),
+                description: None,
+                enabled: true,
+            },
+            None,
+        )
         .await
         .unwrap();
         let err = repo
-            .create_vmcp(&NewVmcp {
-                slug: "writing".into(),
-                name: "two".into(),
-                description: None,
-            })
+            .create_vmcp(
+                &NewVmcp {
+                    slug: "writing".into(),
+                    name: "two".into(),
+                    description: None,
+                    enabled: true,
+                },
+                None,
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, fmcp_core::error::FmcpError::Conflict(_)));
@@ -470,11 +698,15 @@ mod tests {
         insert_server(&servers, "srv-1", "echo").await;
         insert_server(&servers, "srv-2", "notion").await;
         let vmcp = repo
-            .create_vmcp(&NewVmcp {
-                slug: "writing".into(),
-                name: "Writing".into(),
-                description: None,
-            })
+            .create_vmcp(
+                &NewVmcp {
+                    slug: "writing".into(),
+                    name: "Writing".into(),
+                    description: None,
+                    enabled: true,
+                },
+                None,
+            )
             .await
             .unwrap();
 
@@ -522,11 +754,15 @@ mod tests {
         let servers = mcp_servers(&repo).await;
         insert_server(&servers, "srv-1", "echo").await;
         let vmcp = repo
-            .create_vmcp(&NewVmcp {
-                slug: "writing".into(),
-                name: "Writing".into(),
-                description: None,
-            })
+            .create_vmcp(
+                &NewVmcp {
+                    slug: "writing".into(),
+                    name: "Writing".into(),
+                    description: None,
+                    enabled: true,
+                },
+                None,
+            )
             .await
             .unwrap();
         repo.set_vmcp_tools(
@@ -542,6 +778,220 @@ mod tests {
 
         servers.delete("srv-1").await.unwrap();
         assert_eq!(vmcp_tool_rows(&repo, &vmcp.id).await, 0);
+    }
+
+    /// Migration 0014 upgrade path: a pre-0014 database migrated forward
+    /// reads `enabled = 1` for every existing row, and the CHECK rejects
+    /// any value outside 0/1.
+    #[tokio::test]
+    async fn migration_0014_defaults_existing_rows_to_enabled_and_rejects_other_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.db");
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=rwc", db.display()))
+            .await
+            .unwrap();
+        for sql in [
+            include_str!("../migrations/0001_init.sql"),
+            include_str!("../migrations/0002_session_indexes.sql"),
+            include_str!("../migrations/0003_mcp_servers.sql"),
+            include_str!("../migrations/0004_oauth_credentials.sql"),
+            include_str!("../migrations/0005_catalog.sql"),
+            include_str!("../migrations/0006_virtual_mcp.sql"),
+            include_str!("../migrations/0007_virtual_keys.sql"),
+            include_str!("../migrations/0008_event_log.sql"),
+            include_str!("../migrations/0009_virtual_key_display_id.sql"),
+            include_str!("../migrations/0010_virtual_key_display_id_backfill.sql"),
+            include_str!("../migrations/0011_grant_server_scope.sql"),
+            include_str!("../migrations/0012_password_reset_tokens.sql"),
+        ] {
+            sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO virtual_mcps (id, slug, name, description, created_at, updated_at) \
+             VALUES ('vmcp-1', 'design', 'Design', NULL, '2026-01-01T00:00:00Z', \
+             '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!("../migrations/0014_virtual_mcp_enabled.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let enabled: i64 =
+            sqlx::query_scalar("SELECT enabled FROM virtual_mcps WHERE id = 'vmcp-1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(enabled, 1, "existing rows read enabled = 1 after 0014");
+        let bad = sqlx::query("UPDATE virtual_mcps SET enabled = 2 WHERE id = 'vmcp-1'")
+            .execute(&pool)
+            .await;
+        assert!(bad.is_err(), "enabled CHECK must reject 2");
+
+        let (_d2, repo2) = open_repo().await;
+        let fresh = repo2
+            .create_vmcp(
+                &NewVmcp {
+                    slug: "fresh".into(),
+                    name: "Fresh".into(),
+                    description: None,
+                    enabled: true,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(fresh.enabled, "fresh creates default enabled");
+    }
+
+    /// Create writes row, slug claim and rules in one transaction: a
+    /// failed rule write (unknown server FK) leaves zero rows in all three
+    /// tables; success persists all of them, rules read back in insertion
+    /// order.
+    #[tokio::test]
+    async fn create_vmcp_is_atomic_with_rules_and_keeps_insertion_order() {
+        let (_d, repo) = open_repo().await;
+        let servers = mcp_servers(&repo).await;
+        insert_server(&servers, "srv-b", "b").await;
+        insert_server(&servers, "srv-a", "a").await;
+
+        let rules = [
+            VmcpToolRule {
+                server_id: "srv-b".into(),
+                tool_pattern: "zeta".into(),
+                mode: RuleMode::Include,
+            },
+            VmcpToolRule {
+                server_id: "srv-a".into(),
+                tool_pattern: "*".into(),
+                mode: RuleMode::Include,
+            },
+        ];
+        let vmcp = repo
+            .create_vmcp(
+                &NewVmcp {
+                    slug: "design".into(),
+                    name: "Design".into(),
+                    description: None,
+                    enabled: true,
+                },
+                Some(&rules),
+            )
+            .await
+            .unwrap();
+        assert_eq!(repo.tools_for_vmcp(&vmcp.id).await.unwrap(), rules);
+        let listed = repo.list_vmcp_rules().await.unwrap();
+        assert_eq!(listed.get(&vmcp.id), Some(&rules.to_vec()));
+        assert_eq!(vmcp_tool_rows(&repo, &vmcp.id).await, 2);
+
+        // A multi-rule create where the second rule's server is missing
+        // must roll back the row, the slug claim and the first rule.
+        let bad = [
+            rules[0].clone(),
+            VmcpToolRule {
+                server_id: "missing".into(),
+                tool_pattern: "*".into(),
+                mode: RuleMode::Include,
+            },
+        ];
+        let err = repo
+            .create_vmcp(
+                &NewVmcp {
+                    slug: "broken".into(),
+                    name: "Broken".into(),
+                    description: None,
+                    enabled: true,
+                },
+                Some(&bad),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FmcpError::Database(_)), "got {err:?}");
+        let vmcps: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM virtual_mcps")
+            .fetch_one(repo.pool())
+            .await
+            .unwrap();
+        assert_eq!(vmcps, 1, "failed create leaves no VMCP row");
+        let slug: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM endpoint_slugs WHERE slug = 'broken'")
+                .fetch_one(repo.pool())
+                .await
+                .unwrap();
+        assert_eq!(slug, 0, "failed create leaves no endpoint_slugs row");
+        let total_rules: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM virtual_mcp_tools")
+            .fetch_one(repo.pool())
+            .await
+            .unwrap();
+        assert_eq!(total_rules, 2, "failed create leaves no extra rule rows");
+    }
+
+    /// `set_vmcp_enabled` flips only the row; the slug claim, rules and
+    /// key grants survive, and a disabled VMCP still resolves by slug.
+    #[tokio::test]
+    async fn set_vmcp_enabled_flips_only_the_row() {
+        let (_d, repo) = open_repo().await;
+        let servers = mcp_servers(&repo).await;
+        insert_server(&servers, "srv-1", "echo").await;
+        let vmcp = repo
+            .create_vmcp(
+                &NewVmcp {
+                    slug: "design".into(),
+                    name: "Design".into(),
+                    description: None,
+                    enabled: true,
+                },
+                Some(&[VmcpToolRule {
+                    server_id: "srv-1".into(),
+                    tool_pattern: "*".into(),
+                    mode: RuleMode::Include,
+                }]),
+            )
+            .await
+            .unwrap();
+        let (key, _token) = repo
+            .create_key(&NewKey {
+                name: "k".into(),
+                expires_at: None,
+            })
+            .await
+            .unwrap();
+        repo.set_grants(
+            &key.id,
+            &[Grant {
+                target: GrantTarget::Vmcp(vmcp.id.clone()),
+                server_id: None,
+                tool_pattern: None,
+                mode: GrantMode::All,
+            }],
+        )
+        .await
+        .unwrap();
+
+        repo.set_vmcp_enabled(&vmcp.id, false).await.unwrap();
+        assert!(!repo.get_vmcp(&vmcp.id).await.unwrap().unwrap().enabled);
+        assert!(
+            !repo
+                .get_vmcp_by_slug("design")
+                .await
+                .unwrap()
+                .unwrap()
+                .enabled
+        );
+        let slug_owner: String = sqlx::query_scalar(
+            "SELECT target_id FROM endpoint_slugs WHERE slug = 'design' AND target_kind = 'vmcp'",
+        )
+        .fetch_one(repo.pool())
+        .await
+        .unwrap();
+        assert_eq!(slug_owner, vmcp.id);
+        assert_eq!(vmcp_tool_rows(&repo, &vmcp.id).await, 1);
+        assert_eq!(repo.grants_for_key(&key.id).await.unwrap().len(), 1);
+
+        repo.set_vmcp_enabled(&vmcp.id, true).await.unwrap();
+        assert!(repo.get_vmcp(&vmcp.id).await.unwrap().unwrap().enabled);
+        let missing = repo.set_vmcp_enabled("nope", false).await.unwrap_err();
+        assert!(matches!(missing, FmcpError::NotFound(_)), "got {missing:?}");
     }
 
     #[tokio::test]
@@ -880,6 +1330,15 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
+        for sql in [
+            include_str!("../migrations/0011_grant_server_scope.sql"),
+            include_str!("../migrations/0012_password_reset_tokens.sql"),
+            include_str!("../migrations/0013_server_icons_and_slug_registry.sql"),
+            include_str!("../migrations/0014_virtual_mcp_enabled.sql"),
+            include_str!("../migrations/0015_virtual_key_preset_owner_rotation.sql"),
+        ] {
+            sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+        }
         let repo = VirtualRepo::new(pool);
         let keys = repo.list_keys().await.unwrap();
         assert_eq!(keys.len(), 2, "existing rows survive migration");
@@ -1069,5 +1528,558 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    fn all_grant() -> Grant {
+        Grant {
+            target: GrantTarget::Server("srv-1".into()),
+            server_id: Some("srv-1".into()),
+            tool_pattern: None,
+            mode: GrantMode::All,
+        }
+    }
+
+    /// Migration 0015 upgrade path: a pre-0015 database with a legacy key
+    /// and grant migrated forward reads null preset, null owner, zero
+    /// rotation count and null lineage, keeps authenticating, and the CHECK
+    /// rejects any preset outside the four allowed values.
+    #[tokio::test]
+    async fn migration_0015_legacy_rows_read_null_preset_and_check_rejects_bad_preset() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.db");
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=rwc", db.display()))
+            .await
+            .unwrap();
+        for sql in [
+            include_str!("../migrations/0001_init.sql"),
+            include_str!("../migrations/0002_session_indexes.sql"),
+            include_str!("../migrations/0003_mcp_servers.sql"),
+            include_str!("../migrations/0004_oauth_credentials.sql"),
+            include_str!("../migrations/0005_catalog.sql"),
+            include_str!("../migrations/0006_virtual_mcp.sql"),
+            include_str!("../migrations/0007_virtual_keys.sql"),
+            include_str!("../migrations/0008_event_log.sql"),
+            include_str!("../migrations/0009_virtual_key_display_id.sql"),
+            include_str!("../migrations/0010_virtual_key_display_id_backfill.sql"),
+            include_str!("../migrations/0011_grant_server_scope.sql"),
+            include_str!("../migrations/0012_password_reset_tokens.sql"),
+            include_str!("../migrations/0013_server_icons_and_slug_registry.sql"),
+            include_str!("../migrations/0014_virtual_mcp_enabled.sql"),
+        ] {
+            sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+        }
+        let legacy_id = "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d";
+        sqlx::query(
+            "INSERT INTO virtual_keys \
+             (id, name, token_hash, display_id, created_at, expires_at) \
+             VALUES (?, 'legacy', 'hash-1', 'fmk_…9b1d', '2026-01-01T00:00:00Z', \
+             '2027-01-01T00:00:00Z')",
+        )
+        .bind(legacy_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO virtual_key_grants \
+             (id, key_id, target_kind, target_id, server_id, tool_pattern, mode) \
+             VALUES ('g-1', ?, 'server', 'srv-1', 'srv-1', '', 'all')",
+        )
+        .bind(legacy_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../migrations/0015_virtual_key_preset_owner_rotation.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let repo = VirtualRepo::new(pool.clone());
+        let key = repo
+            .get_key(legacy_id)
+            .await
+            .unwrap()
+            .expect("row readable");
+        assert_eq!(key.expiry_preset, None);
+        assert_eq!(key.created_by_email, None);
+        assert_eq!(key.rotation_count, 0);
+        assert_eq!(key.rotated_from_id, None);
+        assert_eq!(key.status_at(OffsetDateTime::now_utc()), KeyStatus::Active);
+        assert_eq!(repo.grants_for_key(legacy_id).await.unwrap().len(), 1);
+
+        let bad = sqlx::query("UPDATE virtual_keys SET expiry_preset = '45d' WHERE id = ?")
+            .bind(legacy_id)
+            .execute(&pool)
+            .await;
+        assert!(
+            bad.is_err(),
+            "CHECK must reject preset outside the four values"
+        );
+        let ok = sqlx::query("UPDATE virtual_keys SET expiry_preset = '90d' WHERE id = ?")
+            .bind(legacy_id)
+            .execute(&pool)
+            .await;
+        assert!(ok.is_ok(), "allowed preset is accepted");
+    }
+
+    #[tokio::test]
+    async fn create_key_with_grants_writes_both_tables_and_refuses_empty() {
+        let (_d, repo) = open_repo().await;
+        let input = NewKeyWithGrants {
+            name: "design ops".into(),
+            expiry_preset: Some("90d".into()),
+            expires_at: Some("2027-03-24T09:00:00Z".into()),
+            created_by_email: Some("alan@example.com".into()),
+            grants: vec![
+                all_grant(),
+                Grant {
+                    target: GrantTarget::Vmcp("vmcp-1".into()),
+                    server_id: None,
+                    tool_pattern: None,
+                    mode: GrantMode::All,
+                },
+            ],
+        };
+        let (key, token) = repo.create_key_with_grants(&input).await.unwrap();
+        assert!(token.starts_with("fmk_"));
+        assert_eq!(key.expiry_preset.as_deref(), Some("90d"));
+        assert_eq!(key.created_by_email.as_deref(), Some("alan@example.com"));
+        assert_eq!(key.rotation_count, 0);
+        assert_eq!(key.rotated_from_id, None);
+        assert_eq!(key.expires_at.as_deref(), Some("2027-03-24T09:00:00Z"));
+        let stored = repo.grants_for_key(&key.id).await.unwrap();
+        assert_eq!(stored.len(), 2);
+
+        // The token is never stored, only its hash.
+        let row = repo.get_key(&key.id).await.unwrap().unwrap();
+        assert_eq!(row, key);
+        let token_hash: String =
+            sqlx::query_scalar("SELECT token_hash FROM virtual_keys WHERE id = ?")
+                .bind(&key.id)
+                .fetch_one(repo.pool())
+                .await
+                .unwrap();
+        assert_eq!(token_hash, sha256_hex(&token));
+
+        // Empty grants refused before any write.
+        let empty = NewKeyWithGrants {
+            name: "empty".into(),
+            expiry_preset: Some("never".into()),
+            expires_at: None,
+            created_by_email: None,
+            grants: vec![],
+        };
+        let err = repo.create_key_with_grants(&empty).await.unwrap_err();
+        assert!(matches!(err, FmcpError::Conflict(_)), "got {err:?}");
+        assert_eq!(repo.list_keys().await.unwrap().len(), 1);
+    }
+
+    /// A forced grant-insert failure rolls the key row back: no key without
+    /// grants, no grants without a key.
+    #[tokio::test]
+    async fn create_key_with_grants_rolls_back_on_grant_failure() {
+        let (_d, repo) = open_repo().await;
+        let before = repo.list_keys().await.unwrap().len();
+        let dup = all_grant();
+        let input = NewKeyWithGrants {
+            name: "broken".into(),
+            expiry_preset: Some("30d".into()),
+            expires_at: Some("2026-12-31T00:00:00Z".into()),
+            created_by_email: Some("a@b.c".into()),
+            grants: vec![dup.clone(), dup],
+        };
+        let err = repo.create_key_with_grants(&input).await.unwrap_err();
+        assert!(matches!(err, FmcpError::Conflict(_)), "got {err:?}");
+        assert_eq!(repo.list_keys().await.unwrap().len(), before);
+        let grants: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM virtual_key_grants")
+            .fetch_one(repo.pool())
+            .await
+            .unwrap();
+        let keys: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM virtual_keys")
+            .fetch_one(repo.pool())
+            .await
+            .unwrap();
+        assert_eq!((keys, grants), (0, 0));
+    }
+
+    /// Saving the same preset never moves `expires_at`; changing the preset
+    /// on an Active key recomputes it; a change on a non-Active key is
+    /// `KeyNotActive`, while an identical body is a no-op success.
+    #[tokio::test]
+    async fn update_key_keeps_expiry_for_same_preset_and_refuses_inactive_change() {
+        let (_d, repo) = open_repo().await;
+        let original_expiry = "2099-03-24T09:00:00Z";
+        let (key, _token) = repo
+            .create_key_with_grants(&NewKeyWithGrants {
+                name: "design ops".into(),
+                expiry_preset: Some("90d".into()),
+                expires_at: Some(original_expiry.into()),
+                created_by_email: Some("a@b.c".into()),
+                grants: vec![all_grant()],
+            })
+            .await
+            .unwrap();
+
+        // Same preset, new name, new grants: expiry kept byte-identical.
+        let new_grant = Grant {
+            target: GrantTarget::Vmcp("vmcp-1".into()),
+            server_id: None,
+            tool_pattern: None,
+            mode: GrantMode::All,
+        };
+        let updated = repo
+            .update_key(
+                &key.id,
+                &UpdateKey {
+                    name: Some("design ops (laptop)".into()),
+                    expiry_preset: Some("90d".into()),
+                    expires_at: Some("2099-02-01T00:00:00Z".into()),
+                    grants: Some(vec![new_grant.clone()]),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.expires_at.as_deref(), Some(original_expiry));
+        assert_eq!(updated.name, "design ops (laptop)");
+        assert_eq!(updated.expiry_preset.as_deref(), Some("90d"));
+        assert_eq!(repo.grants_for_key(&key.id).await.unwrap(), vec![new_grant]);
+
+        // Different preset on an Active key recomputes from the sent value.
+        let updated = repo
+            .update_key(
+                &key.id,
+                &UpdateKey {
+                    name: None,
+                    expiry_preset: Some("1y".into()),
+                    expires_at: Some("2098-01-01T00:00:00Z".into()),
+                    grants: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.expiry_preset.as_deref(), Some("1y"));
+        assert_eq!(updated.expires_at.as_deref(), Some("2098-01-01T00:00:00Z"));
+
+        // Non-Active key: a real change is refused, an identical body is not.
+        repo.revoke_key(&key.id).await.unwrap();
+        let err = repo
+            .update_key(
+                &key.id,
+                &UpdateKey {
+                    name: Some("renamed".into()),
+                    ..UpdateKey::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FmcpError::KeyNotActive), "got {err:?}");
+        let noop = repo
+            .update_key(
+                &key.id,
+                &UpdateKey {
+                    name: Some("design ops (laptop)".into()),
+                    expiry_preset: Some("1y".into()),
+                    expires_at: None,
+                    grants: Some(vec![Grant {
+                        target: GrantTarget::Vmcp("vmcp-1".into()),
+                        server_id: None,
+                        tool_pattern: None,
+                        mode: GrantMode::All,
+                    }]),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(noop.name, "design ops (laptop)");
+        assert!(noop.revoked_at.is_some());
+    }
+
+    /// Expired key: changing it returns `KeyNotActive`; expired beats active.
+    #[tokio::test]
+    async fn update_expired_key_is_conflict() {
+        let (_d, repo) = open_repo().await;
+        let (key, _token) = repo
+            .create_key_with_grants(&NewKeyWithGrants {
+                name: "old".into(),
+                expiry_preset: Some("30d".into()),
+                expires_at: Some("2000-01-01T00:00:00Z".into()),
+                created_by_email: None,
+                grants: vec![all_grant()],
+            })
+            .await
+            .unwrap();
+        assert_eq!(key.status_at(OffsetDateTime::now_utc()), KeyStatus::Expired);
+        let err = repo
+            .update_key(
+                &key.id,
+                &UpdateKey {
+                    expiry_preset: Some("1y".into()),
+                    expires_at: Some("2098-01-01T00:00:00Z".into()),
+                    ..UpdateKey::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FmcpError::KeyNotActive), "got {err:?}");
+        let still = repo.get_key(&key.id).await.unwrap().unwrap();
+        assert_eq!(still.expiry_preset.as_deref(), Some("30d"));
+        assert_eq!(still.expires_at.as_deref(), Some("2000-01-01T00:00:00Z"));
+    }
+
+    /// Rotate revokes the old key and mints a replacement with the same name,
+    /// preset, absolute expiry and grant rows in one transaction; a second
+    /// rotate is `KeyNotActive`.
+    #[tokio::test]
+    async fn rotate_key_mints_replacement_copies_grants_and_revokes_old() {
+        let (_d, repo) = open_repo().await;
+        let scoped = Grant {
+            target: GrantTarget::Vmcp("vmcp-1".into()),
+            server_id: Some("srv-1".into()),
+            tool_pattern: Some("search_*".into()),
+            mode: GrantMode::Include,
+        };
+        let (old, old_token) = repo
+            .create_key_with_grants(&NewKeyWithGrants {
+                name: "design ops".into(),
+                expiry_preset: Some("90d".into()),
+                expires_at: Some("2099-03-10T08:00:00Z".into()),
+                created_by_email: Some("alan@example.com".into()),
+                grants: vec![all_grant(), scoped.clone()],
+            })
+            .await
+            .unwrap();
+
+        let (replacement, new_token) = repo
+            .rotate_key(&old.id, Some("rotator@example.com"))
+            .await
+            .unwrap();
+        assert_ne!(replacement.id, old.id);
+        assert_ne!(new_token, old_token);
+        assert_eq!(replacement.name, old.name);
+        assert_eq!(replacement.expiry_preset, old.expiry_preset);
+        assert_eq!(replacement.expires_at, old.expires_at);
+        assert_eq!(replacement.rotation_count, 1);
+        assert_eq!(
+            replacement.rotated_from_id.as_deref(),
+            Some(old.id.as_str())
+        );
+        assert_eq!(
+            replacement.created_by_email.as_deref(),
+            Some("rotator@example.com")
+        );
+        assert_eq!(
+            replacement.status_at(OffsetDateTime::now_utc()),
+            KeyStatus::Active
+        );
+
+        let old_after = repo.get_key(&old.id).await.unwrap().unwrap();
+        assert!(old_after.revoked_at.is_some());
+        assert_eq!(old_after.rotated_from_id, None);
+        assert_eq!(
+            old_after.status_at(OffsetDateTime::now_utc()),
+            KeyStatus::Revoked
+        );
+        let replacement_grants = repo.grants_for_key(&replacement.id).await.unwrap();
+        assert_eq!(replacement_grants.len(), 2);
+        assert!(replacement_grants.contains(&scoped));
+
+        // The replacement token authenticates; the old one no longer resolves.
+        let found = repo
+            .get_key_by_token_hash(&sha256_hex(&new_token))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.id, replacement.id);
+        let old_hash_found = repo
+            .get_key_by_token_hash(&sha256_hex(&old_token))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(old_hash_found.revoked_at.is_some());
+
+        // A second rotate on the old key is `KeyNotActive`; nothing new lands.
+        let err = repo
+            .rotate_key(&old.id, Some("rotator@example.com"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FmcpError::KeyNotActive), "got {err:?}");
+        assert_eq!(repo.list_keys().await.unwrap().len(), 2);
+
+        // Unknown id is NotFound.
+        let err = repo.rotate_key("missing", None).await.unwrap_err();
+        assert!(matches!(err, FmcpError::NotFound(_)), "got {err:?}");
+    }
+
+    /// A failed replacement insert rolls the revoke back: the old key stays
+    /// active and no replacement row exists.
+    #[tokio::test]
+    async fn rotate_key_failure_leaves_old_key_active() {
+        let (_d, repo) = open_repo().await;
+        let (old, _token) = repo
+            .create_key_with_grants(&NewKeyWithGrants {
+                name: "design ops".into(),
+                expiry_preset: Some("never".into()),
+                expires_at: None,
+                created_by_email: None,
+                grants: vec![all_grant()],
+            })
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER fail_rotate BEFORE INSERT ON virtual_keys \
+             WHEN NEW.rotated_from_id IS NOT NULL \
+             BEGIN SELECT RAISE(ABORT, 'forced rotate failure'); END",
+        )
+        .execute(repo.pool())
+        .await
+        .unwrap();
+        let err = repo.rotate_key(&old.id, None).await.unwrap_err();
+        assert!(
+            matches!(err, FmcpError::Database(_) | FmcpError::Storage(_)),
+            "got {err:?}"
+        );
+        let old_after = repo.get_key(&old.id).await.unwrap().unwrap();
+        assert!(old_after.revoked_at.is_none(), "old key must stay active");
+        assert_eq!(repo.list_keys().await.unwrap().len(), 1);
+    }
+
+    /// Two racing rotates yield exactly one revoked old key and one
+    /// replacement; the loser gets `KeyNotActive`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn racing_rotates_produce_one_replacement() {
+        let (_d, repo) = open_repo().await;
+        let (old, _token) = repo
+            .create_key_with_grants(&NewKeyWithGrants {
+                name: "race".into(),
+                expiry_preset: Some("never".into()),
+                expires_at: None,
+                created_by_email: None,
+                grants: vec![all_grant()],
+            })
+            .await
+            .unwrap();
+        let repo = std::sync::Arc::new(repo);
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let repo = repo.clone();
+            let barrier = barrier.clone();
+            let id = old.id.clone();
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                repo.rotate_key(&id, Some("racer@example.com")).await
+            }));
+        }
+        let mut ok = 0;
+        let mut conflict = 0;
+        for handle in handles {
+            match handle.await.unwrap() {
+                Ok((replacement, _token)) => {
+                    assert_eq!(
+                        replacement.rotated_from_id.as_deref(),
+                        Some(old.id.as_str())
+                    );
+                    ok += 1;
+                }
+                Err(FmcpError::KeyNotActive) => conflict += 1,
+                Err(other) => panic!("unexpected rotate error: {other:?}"),
+            }
+        }
+        assert_eq!((ok, conflict), (1, 1), "exactly one rotate wins");
+        let keys = repo.list_keys().await.unwrap();
+        assert_eq!(keys.len(), 2);
+        let revoked = keys
+            .iter()
+            .filter(|k| k.status_at(OffsetDateTime::now_utc()) == KeyStatus::Revoked)
+            .count();
+        assert_eq!(revoked, 1);
+    }
+
+    /// The list summary carries distinct target ids and counts only rows
+    /// with a real scope or tool pattern; no per-key queries.
+    #[tokio::test]
+    async fn list_keys_with_summary_returns_distinct_ids_and_scoped_rows() {
+        let (_d, repo) = open_repo().await;
+        let (with_grants, _token) = repo
+            .create_key_with_grants(&NewKeyWithGrants {
+                name: "with grants".into(),
+                expiry_preset: Some("never".into()),
+                expires_at: None,
+                created_by_email: Some("a@b.c".into()),
+                grants: vec![
+                    all_grant(),
+                    // Duplicate target, different mode row: still one id.
+                    Grant {
+                        target: GrantTarget::Server("srv-1".into()),
+                        server_id: Some("srv-1".into()),
+                        tool_pattern: Some("get_*".into()),
+                        mode: GrantMode::Include,
+                    },
+                    Grant {
+                        target: GrantTarget::Vmcp("vmcp-1".into()),
+                        server_id: None,
+                        tool_pattern: None,
+                        mode: GrantMode::All,
+                    },
+                    Grant {
+                        target: GrantTarget::Vmcp("vmcp-1".into()),
+                        server_id: None,
+                        tool_pattern: Some("secret_*".into()),
+                        mode: GrantMode::Exclude,
+                    },
+                    Grant {
+                        target: GrantTarget::Vmcp("vmcp-2".into()),
+                        server_id: Some("srv-2".into()),
+                        tool_pattern: None,
+                        mode: GrantMode::All,
+                    },
+                ],
+            })
+            .await
+            .unwrap();
+        let (no_grants, _token) = repo
+            .create_key(&NewKey {
+                name: "legacy".into(),
+                expires_at: None,
+            })
+            .await
+            .unwrap();
+
+        let rows = repo.list_keys_with_summary().await.unwrap();
+        assert_eq!(rows.len(), 2);
+        let a = rows.iter().find(|r| r.key.id == with_grants.id).unwrap();
+        assert_eq!(a.summary.server_ids, vec!["srv-1".to_string()]);
+        assert_eq!(
+            a.summary.vmcp_ids,
+            vec!["vmcp-1".to_string(), "vmcp-2".to_string()]
+        );
+        // scoped rows: srv-1 include pattern, vmcp-1 exclude pattern,
+        // vmcp-2 server-scoped row. Plain all rows (incl. server-target
+        // server_id == target_id) are not scoped.
+        assert_eq!(a.summary.scoped_rows, 3);
+        let b = rows.iter().find(|r| r.key.id == no_grants.id).unwrap();
+        assert_eq!(b.summary, GrantsSummary::default());
+    }
+
+    /// Status boundary: a revoked key reads revoked even when expired; an
+    /// expired key reads expired; an expiry at exactly `now` is expired.
+    #[tokio::test]
+    async fn status_is_revoked_beats_expired_beats_active() {
+        let (_d, repo) = open_repo().await;
+        let (mut key, _token) = repo
+            .create_key(&NewKey {
+                name: "k".into(),
+                expires_at: None,
+            })
+            .await
+            .unwrap();
+        let now = OffsetDateTime::now_utc();
+        assert_eq!(key.status_at(now), KeyStatus::Active);
+        key.expires_at = Some(now.format(&Rfc3339).unwrap());
+        assert_eq!(key.status_at(now), KeyStatus::Expired, "<= now is expired");
+        key.revoked_at = Some("2026-01-01T00:00:00Z".into());
+        assert_eq!(key.status_at(now), KeyStatus::Revoked);
+        key.expires_at = Some("2099-01-01T00:00:00Z".into());
+        assert_eq!(key.status_at(now), KeyStatus::Revoked);
     }
 }

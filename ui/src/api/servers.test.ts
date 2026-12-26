@@ -26,6 +26,9 @@ const catalogApiKey: CatalogEntry = {
   command: null,
   args: [],
   auth_mode: "api_key",
+  category: "docs",
+  auth_detail: "API key · header CONTEXT7_API_KEY",
+  endpoint: "https://mcp.context7.com/mcp",
   doc_url: "https://example.com/context7",
   verified_at: "2026-12-09T00:00:00Z",
   configured: false,
@@ -40,6 +43,9 @@ const catalogStdio: CatalogEntry = {
   command: "npx",
   args: ["-y", "shadcn@latest", "mcp"],
   auth_mode: "none",
+  category: "code",
+  auth_detail: "None · no login on the default registry",
+  endpoint: "npx -y shadcn@latest mcp",
   doc_url: "https://example.com/shadcn",
   verified_at: "2026-12-09T00:00:00Z",
   configured: true,
@@ -66,6 +72,8 @@ function form(overrides: Partial<FormState> = {}): FormState {
     oauthTokenUrl: "",
     headers: [],
     enabled: true,
+    icon: null,
+    iconRemoved: false,
     ...overrides,
   };
 }

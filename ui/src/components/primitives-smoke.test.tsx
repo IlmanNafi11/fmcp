@@ -199,4 +199,33 @@ describe("Select smoke", () => {
     await settle(80);
     expect(seen).toEqual(["b"]);
   });
+
+  test("an option re-rendered after the selection moved shows no check mark", async () => {
+    const { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } =
+      await import("./ui/select.tsx");
+    // Controlled-empty picker re-rendering its options (the Add-server
+    // picker's shape): the previously checked option must drop its tick.
+    const picker = (picked: string) => (
+      <Select value={picked}>
+        <SelectTrigger data-testid="sel-trigger">
+          <SelectValue placeholder="Pick" />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value="a" data-testid="sel-a">Alpha</SelectItem>
+          {picked === "b" ? null : <SelectItem value="b" data-testid="sel-b">Beta</SelectItem>}
+        </SelectContent>
+      </Select>
+    );
+    await render(mounted, picker("b"));
+    await settle();
+    byTestId("sel-trigger")!.click();
+    await settle(80);
+    await render(mounted, picker(""));
+    await settle(80);
+    byTestId("sel-trigger")!.click();
+    await settle(80);
+    const beta = byTestId("sel-b");
+    expect(beta?.getAttribute("data-state")).toBe("unchecked");
+    expect(beta?.querySelector("svg")).toBeNull();
+  });
 });

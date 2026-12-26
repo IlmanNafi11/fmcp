@@ -7,6 +7,7 @@ pub mod embed;
 pub mod handlers;
 pub mod middleware;
 pub mod state;
+pub mod telemetry;
 
 use axum::Router;
 
@@ -64,6 +65,10 @@ pub fn router(state: AppState) -> Router {
             axum::routing::get(handlers::mcp_servers::tools),
         )
         .route(
+            "/api/mcp-servers/{id}/icon",
+            axum::routing::get(handlers::mcp_servers::icon),
+        )
+        .route(
             "/api/mcp-servers/{id}/oauth/authorize",
             axum::routing::post(handlers::mcp_servers::oauth_authorize),
         )
@@ -82,17 +87,26 @@ pub fn router(state: AppState) -> Router {
         .route("/api/catalog", axum::routing::get(handlers::catalog::list))
         .route("/api/events", axum::routing::get(handlers::events::list))
         .route(
+            "/api/dashboard/summary",
+            axum::routing::get(handlers::dashboard::summary),
+        )
+        .route(
             "/api/virtual-keys",
             axum::routing::get(handlers::virtual_keys::list).post(handlers::virtual_keys::create),
         )
         .route(
             "/api/virtual-keys/{id}",
-            axum::routing::delete(handlers::virtual_keys::revoke),
+            axum::routing::get(handlers::virtual_keys::get)
+                .put(handlers::virtual_keys::update)
+                .delete(handlers::virtual_keys::revoke),
         )
         .route(
-            "/api/virtual-keys/{id}/grants",
-            axum::routing::get(handlers::virtual_keys::get_grants)
-                .put(handlers::virtual_keys::set_grants),
+            "/api/virtual-keys/{id}/view",
+            axum::routing::get(handlers::virtual_keys::view),
+        )
+        .route(
+            "/api/virtual-keys/{id}/rotate",
+            axum::routing::post(handlers::virtual_keys::rotate),
         )
         .route(
             "/api/virtual-mcp",
@@ -100,11 +114,17 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/virtual-mcp/{id}",
-            axum::routing::put(handlers::virtual_mcp::update).delete(handlers::virtual_mcp::delete),
+            axum::routing::get(handlers::virtual_mcp::get)
+                .put(handlers::virtual_mcp::update)
+                .delete(handlers::virtual_mcp::delete),
         )
         .route(
             "/api/virtual-mcp/{id}/tools",
             axum::routing::put(handlers::virtual_mcp::set_tools),
+        )
+        .route(
+            "/api/virtual-mcp/{id}/view",
+            axum::routing::get(handlers::virtual_mcp::view_detail),
         )
         .route(
             "/api/virtual-mcp/{id}/preview-tools",

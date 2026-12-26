@@ -72,3 +72,295 @@ Example response: `{"status":"password_updated"}`
 ## Breaking change rule and check
 
 Producers never remove/rename a response field or change a code's meaning; adding a new code is a documented additive change. The SPA `api()` client already ignores unknown response fields and branches on `error.code` (`ui/src/api/client.ts`). A contract check in the implementation PR should run the handler tests for these operations plus `ui` type checks; no schema-diff tool exists in the repo, so the executable contract is the Rust handler tests listed in `plan.md`. One real past change classified: adding `public_base_url` to `GET /api/me` was additive (old UI ignored it) — not breaking.
+
+## Servers page, catalog, icons and inbound endpoint operations (2026-12-23)
+
+New operations are additive on the existing admin router (`crates/fmcp-server/src/lib.rs`) and the existing inbound mount (`crates/fmcp-server/src/handlers/mount.rs`). Error shape stays `{"error":{"code","message"}}` (`ApiError`). Consumers: the FMCP SPA (servers/admin pages), virtual-key MCP clients (Claude Code, Cursor, VS Code, Codex, or any MCP client). No third-party API consumer exists. Consumers ignore unknown fields; producers never reuse a field name with a new meaning.
+
+### 6. `GET /api/catalog`
+
+- **Intent:** render the Catalogs dialog and prefill Create server from one static, authoritative catalog served by the backend.
+- **Input:** none (admin session). Optional query `category` filters server-side; the UI may filter client-side instead.
+- **Output:** `200` JSON array; each entry is `{ slug, name, description, blurb, category, transport, url, command, args, auth_mode, auth_detail, endpoint, doc_url, verified_at, configured }`. `category` ∈ `code | docs | design | issues | search`; `auth_detail` is the display string describing the implemented auth mode (e.g. `OAuth 2.1 · per user`, `API key · header CONTEXT7_API_KEY`, `None`), never a value; `endpoint` is the display line (URL, or `command args` for STDIO); `configured` is true when the slug is currently owned in `endpoint_slugs` (server or VMCP). No secrets.
+- **Failures:** `500 config_error` if the static catalog failed to initialize (should not happen); caller shows the dialog error with retry. `401 invalid_credentials` when the session is missing.
+- **Idempotency:** safe GET. **Timeout/retry:** local SQLite lookup per entry, < 50 ms; the SPA caches for the page lifetime and refetches after create/delete.
+- **Volume:** one call per Catalogs open; 8 entries today.
+
+Example request: `GET /api/catalog`
+Example response: `[{"slug":"canva","name":"Canva","description":"Design tools: create, edit, and export Canva designs.","blurb":"Design tools: create, edit, and export Canva designs.","category":"design","transport":"streamable_http","url":"https://mcp.canva.com/mcp","command":null,"args":[],"auth_mode":"oauth2_code","auth_detail":"OAuth 2.1 · per user","endpoint":"https://mcp.canva.com/mcp","doc_url":"https://www.canva.dev/docs/apps/mcp","verified_at":"2026-12-09T00:00:00Z","configured":false}]`
+
+### 7. `GET /api/mcp-servers` and `GET /api/mcp-servers/{id}`
+
+- **Intent:** list or read servers for the Straye Servers screen with gateway Base URL, icon reference and live status.
+- **Input:** admin session; `{id}` path for one row.
+- **Output:** unchanged `ServerView` fields plus `base_url: string | null` (gateway endpoint `<public_base_url>/mcp/<slug>` when `public_base_url` is configured, else null) and `icon_url: string | null` (`<APP_BASENAME>/api/mcp-servers/<id>/icon?v=<sha256-12>` when an icon exists, else null). `auth` remains a secret-free summary. The list never carries icon bytes.
+- **Failures:** `401 invalid_credentials`; `404 not_found` for unknown id; `500 storage_error` on DB failure (caller shows load error with retry).
+- **Idempotency:** safe GET. **Timeout/retry:** local, < 50 ms for the 5-row list; SPA polls every 5 s.
+- **Volume:** one list poll per open Servers page per 5 s; one get per edit open.
+
+Example request: `GET /api/mcp-servers`
+Example response: `[{"id":"6f0f6f2e-…","slug":"canva","name":"Canva","transport":"streamable_http","url":"https://mcp.canva.com/mcp","command":null,"args":[],"env_keys":[],"auth_mode":"oauth2_code","auth":{"auth_mode":"oauth2_code","has_api_key":false,"api_key_location":null,"api_key_header":null,"has_oauth_client_secret":false,"oauth_client_id":null,"header_names":[]},"enabled":true,"created_at":"2026-12-23T09:00:00Z","updated_at":"2026-12-23T09:00:00Z","verified_at":null,"status":{"status":"connected","tools":24,"since":"2026-12-23T09:00:10Z"},"base_url":"https://beta-fmcp.acitya.tech/mcp/canva","icon_url":null}]`
+
+### 8. `POST /api/mcp-servers` and `PUT /api/mcp-servers/{id}` (also `PUT /api/mcp-servers/by-slug/{slug}`)
+
+- **Intent:** create or edit an MCP server, including its optional icon, and atomically claim its public endpoint slug.
+- **Input:** existing `ServerInput` fields plus `icon?: { mime: "image/svg+xml" | "image/png" | "image/x-icon", data_base64: string } | null`. On create: absent or null = no icon; on update: absent = keep stored icon, `null` = clear icon, object = replace. `slug` `[a-z0-9-]`, 1–40, no leading/trailing dash, no double hyphen, not in reserved set `{sse, messages}`, and not owned by any MCP server or virtual MCP. `icon` decoded bytes ≤ 65536, magic bytes match `mime`, and dimensions square (SVG: square `width`/`height` or square `viewBox`, no `<!DOCTYPE`, no `<script>`, no `on*` attribute, no `foreignObject`, no external `href`/`xlink:href`).
+- **Output:** `201` on create / `200` on update with the `ServerView` of §7 including `base_url` and `icon_url`. `PUT by-slug` resolves the current server by its current slug and applies the same body semantics.
+- **Failures:** `400 validation_error` with field in the message (`slug`, `name`, `url`, `command`, `auth`, `icon`) for bad syntax, reserved slug (`slug: reserved endpoint segment`), oversized/non-square/non-whitelisted icon (`icon: must be a square SVG, PNG or ICO up to 64 KB`); `409 slug_taken` `{"error":{"code":"slug_taken","message":"`<slug>` is already used by another server."}}` when the slug is owned by an MCP server or a virtual MCP; `404 not_found` for unknown id/slug on update; `500 saved_not_applied` when the DB write succeeded but supervisor notify failed (caller asks retry/restart); `500 storage_error`. Caller shows the message under the slug or icon field, keeps the dialog open.
+- **Idempotency:** create is not idempotent (a retry after a lost response returns `409 slug_taken`; caller treats it as already created if the row matches). Update is idempotent for the same body; the slug claim and record write are in one SQLite transaction so a failed write claims nothing.
+- **Timeout/retry:** < 100 ms local (SQLite transaction); no automatic retry; caller lets the admin re-submit.
+- **Volume:** low; admin edits, a handful per hour.
+
+Example request: `POST /api/mcp-servers`
+```json
+{"slug":"canva","name":"Canva","transport":"streamable_http","url":"https://mcp.canva.com/mcp","auth_mode":"oauth2_code","auth":{"oauth2":{"client_id":"","client_secret":null,"scopes":[],"authorize_url":null,"token_url":null}},"enabled":true,"icon":{"mime":"image/png","data_base64":"iVBORw0KGgo…"}}
+```
+Example response (201): `{"id":"6f0f6f2e-…","slug":"canva","name":"Canva","transport":"streamable_http","url":"https://mcp.canva.com/mcp","enabled":true,"status":{"status":"connecting"},"base_url":"https://beta-fmcp.acitya.tech/mcp/canva","icon_url":"/workspace/api/mcp-servers/6f0f6f2e-…/icon?v=9f2c1a7b3e40"}`
+
+### 9. `GET /api/mcp-servers/{id}/icon`
+
+- **Intent:** serve the uploaded icon bytes to the authenticated console only.
+- **Input:** admin session; `{id}` path; optional `v` cache-buster ignored server-side.
+- **Output:** `200` with the stored bytes, `Content-Type` equal to the stored mime, `ETag: "<sha256>"`, `Cache-Control: private, max-age=31536000, immutable`, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy: default-src 'none'; sandbox` so an SVG cannot run script in the console origin. `304` with matching `If-None-Match`.
+- **Failures:** `401 invalid_credentials`; `404 not_found` when the server does not exist or has no icon (caller falls back to platform mark/monogram); `500 storage_error`.
+- **Idempotency:** safe GET, immutable per sha. **Timeout/retry:** local, < 10 ms for ≤ 64 KB; browser caches by ETag.
+- **Volume:** one fetch per visible server row with an icon after a cache miss; ≤ 64 KB each.
+
+Example request: `GET /api/mcp-servers/6f0f6f2e-…/icon`
+Example response: `200`, `Content-Type: image/png`, body = PNG bytes.
+
+### 10. `ANY /mcp` and `ANY /mcp/{slug}` (public inbound gateway)
+
+- **Intent:** expose every granted MCP server and virtual MCP through one union endpoint (`/mcp`), or exactly one by its slug (`/mcp/{slug}`), with the same virtual-key authentication for all upstream transports.
+- **Input:** `Authorization: Bearer fmk_…` virtual key; MCP JSON-RPC over Streamable HTTP (`POST /mcp`, `POST /mcp/{slug}`) or legacy SSE (`GET /mcp/sse`, `POST /mcp/messages`, `GET /mcp/{slug}/sse`, `POST /mcp/{slug}/messages`); optional `Mcp-Session-Id` header on follow-up requests.
+- **Routing:** host must pass the DNS-rebinding allowlist; key must authenticate; `/mcp` resolves the union of every direct server grant and every granted virtual MCP's rules; `/mcp/{slug}` resolves `slug` through `endpoint_slugs`, then requires a direct `GrantTarget::Server(id)` grant for a server target or a `GrantTarget::Vmcp(id)` grant for a virtual MCP target; a slug in the reserved set cannot exist; target kind selects tool filtering (server: only that server's direct tools; VMCP: only that VMCP's composed tools). Upstream `transport` (`streamable_http`, `sse`, `stdio`) is irrelevant to the public URL: any upstream server is reachable at `/mcp/{slug}` over Streamable HTTP or legacy SSE.
+- **Output:** MCP protocol response from the matched tools; a request to `/mcp/{slug}` sees only tools that belong to that target; `tools/list` on `/mcp` returns the union.
+- **Failures:** `403 forbidden` (generic) when the host is not allowed, the slug is unknown/ungranted, or the key lacks the target grant — the response never distinguishes "missing" from "ungranted"; `401 invalid_api_key` when the key is missing/invalid/revoked/expired; `403 forbidden` when a session id belongs to another key. Caller fixes the URL or key; no retry on 401/403.
+- **Idempotency:** `initialize` and `tools/list` are safe; `tools/call` follows the advertised tool's semantics and may not be idempotent. Session id is bound to the key that created it.
+- **Timeout/retry:** auth + slug resolution local, < 10 ms; upstream call bounded by the existing per-call policy; client retry only for transport errors.
+- **Volume:** every MCP client request; at most one registry lookup per request.
+
+Example request: `POST /mcp/canva` with `Authorization: Bearer fmk_live_…` and `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+Example response: `200` with `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"__canva__list_designs",…}]}}`; the same request with a key lacking the Canva grant returns `403 {"error":{"code":"forbidden","message":"Forbidden."}}`.
+
+### 11. `POST /api/virtual-mcp` and `PUT /api/virtual-mcp/{id}`
+
+- **Intent:** create or edit a virtual MCP while honouring the shared slug namespace and reserved words.
+- **Input:** existing `VmcpInput` (`slug`, `name`, `description`); `slug` must pass `is_valid_slug`, not be in `{sse, messages}`, and not be owned by any virtual MCP or MCP server.
+- **Output:** `201`/`200` with the existing `VmcpView`; the slug claim is written in the same SQLite transaction as the row.
+- **Failures:** `400 validation_error` for malformed or reserved slug; `409 slug_taken` when an MCP server or another virtual MCP owns the slug; `404 not_found` for unknown id; `500 storage_error`. Caller shows the message under the slug field.
+- **Idempotency:** create is not idempotent (retry → `409 slug_taken`); update is idempotent for the same body; failed writes claim nothing.
+- **Timeout/retry:** < 50 ms local; no automatic retry.
+- **Volume:** low; admin edits.
+
+Example request: `POST /api/virtual-mcp` with `{"slug":"design","name":"Design","description":"Design tools"}`
+Example response (201): `{"id":"0a1b…","slug":"design","name":"Design","description":"Design tools","created_at":"2026-12-23T09:10:00Z","updated_at":"2026-12-23T09:10:00Z","tools":[]}`; reusing `canva` returns `409 {"error":{"code":"slug_taken","message":"`canva` is already used by another server."}}`.
+
+## Virtual MCP page, view and lifecycle operations (2026-12-24)
+
+Additive on the same admin router (`crates/fmcp-server/src/lib.rs`). Error shape unchanged (`ApiError`). Consumers: the FMCP SPA (`ui/`) and virtual-key MCP clients. Existing `preview-tools` stays for the virtual-key grants editor. `VmcpView` gains fields only; `enabled`, `base_url`, `server_count`, `tools_exposed`, `tools_total` are additive and old callers ignore them.
+
+### 12. `GET /api/virtual-mcp` and `GET /api/virtual-mcp/{id}`
+
+- **Intent:** list or read virtual MCPs for the Straye Virtual MCP screen with endpoint URL, enabled state, attached-server count and tool counts.
+- **Input:** admin session; optional `{id}` path for one row.
+- **Output:** `VmcpView` (existing `id`, `slug`, `name`, `description`, `created_at`, `updated_at`, `tools`) plus `enabled: boolean`, `base_url: string | null` (`<public_base_url>/mcp/<slug>` when `public_base_url` is configured, else null), `server_count: integer` (distinct `server_id` in rules; `0` when none), `tools_exposed: integer` (distinct exposed tool names admitted by the VMCP rules across attached servers with a cached snapshot; `0` when disabled), `tools_total: integer` (sum of the attached servers' cached snapshot tool counts; `0` when disabled or snapshot absent). `tools` keeps insertion order of the attached servers; `tools` entries are unchanged.
+- **Failures:** `401 invalid_credentials`; `404 not_found` for unknown id; `500 storage_error` (caller shows load error with retry).
+- **Idempotency:** safe GET. **Timeout/retry:** local, < 100 ms for 50 rows; SPA polls the list every 5 s while the page is open.
+- **Volume:** one list poll per open Virtual MCP page per 5 s; one get per row menu open.
+
+Example request: `GET /api/virtual-mcp`
+Example response: `[{"id":"0a1b…","slug":"design","name":"Design and docs","description":"Docs and design tools","created_at":"2026-12-23T09:10:00Z","updated_at":"2026-12-23T09:10:00Z","enabled":true,"base_url":"https://beta-fmcp.acitya.tech/mcp/design","server_count":2,"tools_exposed":41,"tools_total":55,"tools":[{"server_id":"6f0f…","tool_pattern":"*","mode":"include"},{"server_id":"7a1c…","tool_pattern":"*","mode":"include"}]}]`
+
+### 13. `POST /api/virtual-mcp` and `PUT /api/virtual-mcp/{id}` (with atomic rules and partial enable/disable)
+
+- **Intent:** create or edit a virtual MCP, claim/release its slug, save its attached-server rules and enable state in one transaction; or flip `enabled` alone.
+- **Input:** `VmcpInput` = `slug?`, `name?`, `description?`, `enabled?: boolean` (default `true` on create; absent keeps stored value on update), `tools?: [{ server_id, tool_pattern, mode: "include" | "exclude" }]` (present = replace the full rule set in the order listed; absent = keep existing rules; `[]` = remove all rules). `slug` passes `is_valid_slug`, is not in `{sse, messages}`, and is not owned by any virtual MCP or MCP server. `tools` entries must reference existing `mcp_servers` rows and have a valid `Pattern` (`*` is the "every fetched tool" include). A partial toggle sends exactly `{ "enabled": boolean }`.
+- **Output:** `201` on create / `200` on update with the `VmcpView` of §12. The row write, slug claim/rename, rule replacement and `enabled` update commit in one SQLite transaction; a failure rolls all of them back.
+- **Failures:** `400 validation_error` with field in message (`slug`, `name` missing or blank, `description` > 200 chars, `enabled`, `tools`, `server_id`, `tool_pattern`, `mode`; reserved slug `slug: reserved endpoint segment`); `409 slug_taken` `{"error":{"code":"slug_taken","message":"`<slug>` is already used by another server."}}` when owned by either target kind; `404 not_found` for unknown id on update; `500 storage_error`. Caller shows `slug_taken` under the Slug field and `validation_error` under the matching field, keeps the dialog open; a toggle failure restores the previous row state and announces it.
+- **Idempotency:** create is not idempotent (retry → `409 slug_taken`; caller treats matching row as created); update is idempotent for the same body; `{enabled: b}` is idempotent for the same `b`; a failed write leaves no partial state (slug, row, rules all unchanged).
+- **Timeout/retry:** < 100 ms local (one SQLite transaction); no automatic retry; the toggle re-reads the row on failure.
+- **Volume:** low; admin edits and row toggles (handful per hour).
+
+Example request (create): `POST /api/virtual-mcp` with `{"slug":"design","name":"Design and docs","description":"Docs and design tools","enabled":true,"tools":[{"server_id":"6f0f…","tool_pattern":"*","mode":"include"},{"server_id":"7a1c…","tool_pattern":"*","mode":"include"}]}`
+Example response (201): `{"id":"0a1b…","slug":"design","name":"Design and docs","description":"Docs and design tools","created_at":"2026-12-24T09:10:00Z","updated_at":"2026-12-24T09:10:00Z","enabled":true,"base_url":"https://beta-fmcp.acitya.tech/mcp/design","server_count":2,"tools_exposed":41,"tools_total":55,"tools":[…]}`.
+Example request (disable): `PUT /api/virtual-mcp/0a1b…` with `{"enabled":false}`
+Example response (200): `{"id":"0a1b…","slug":"design","name":"Design and docs","enabled":false,"tools_exposed":0,"tools_total":0,…}`. Reusing `canva` returns `409 {"error":{"code":"slug_taken","message":"`canva` is already used by another server."}}`.
+
+### 14. `GET /api/virtual-mcp/{id}/view` (read-only per-server breakdown)
+
+- **Intent:** feed the Straye View dialog: one card per attached server with the tools included and excluded by the VMCP rules, without re-running the matcher in the browser.
+- **Input:** admin session; `{id}` path.
+- **Output:** `{ vmcp: VmcpView, servers: [{ server_id, server_slug, server_name, status: "ready" | "unavailable", tools_total: integer, included: [raw tool names], excluded: [raw tool names] }] }`. One entry per distinct attached server in attach order. `included` and `excluded` are the upstream's raw tool names, sorted by name; `included.length + excluded.length = tools_total` for `ready` servers; `unavailable` servers carry `included: []`, `excluded: []`, `tools_total: 0` and keep `status: "unavailable"` so the card renders with a retry hint. The sum of `included` across `ready` servers equals §12 `tools_exposed`; every card's `tools_total` sums to §12 `tools_total`.
+- **Failures:** `401 invalid_credentials`; `404 not_found` for unknown virtual MCP (caller closes View and shows the list error); `500 storage_error`. A server with no cached snapshot is a `200` with `status: "unavailable"`, not a 500.
+- **Idempotency:** safe GET; never writes. **Timeout/retry:** local, < 100 ms for 12 attached servers; the View dialog retries only on explicit user action.
+- **Volume:** one GET per View open or per card "Retry".
+
+Example request: `GET /api/virtual-mcp/0a1b…/view`
+Example response: `{"vmcp":{"id":"0a1b…","slug":"design","name":"Design and docs","enabled":true,"base_url":"https://beta-fmcp.acitya.tech/mcp/design","server_count":2,"tools_exposed":41,"tools_total":55,"tools":[…]},"servers":[{"server_id":"6f0f…","server_slug":"canva","server_name":"Canva","status":"ready","tools_total":24,"included":["list_designs","…14 names"],"excluded":["delete_design","…10 names"]},{"server_id":"7a1c…","server_slug":"notion","server_name":"Notion","status":"ready","tools_total":31,"included":["search_pages","…27 names"],"excluded":["archive_page","…4 names"]}]}`
+
+### 15. `ANY /mcp` and `ANY /mcp/{slug}` — disabled virtual MCP amendment to §10
+
+- **Intent:** make a disabled virtual MCP unreachable on the public gateway while keeping its slug and grants.
+- **Input:** unchanged from §10. Additionally, `/mcp/{slug}` resolving to a `vmcp` target whose `virtual_mcps.enabled = false` is treated as unavailable; `/mcp` skips granted virtual MCPs with `enabled = false` when composing the union.
+- **Output:** `/mcp` lists only tools from granted enabled virtual MCPs and granted enabled servers; a disabled VMCP contributes zero tools but does not fail the union. `/mcp/{slug}` for a disabled VMCP returns the same generic body as unknown/ungranted.
+- **Failures:** `403 forbidden` `{"error":{"code":"forbidden","message":"Forbidden."}}` for a disabled VMCP on `/mcp/{slug}`, indistinguishable from unknown slug, ungranted key or disabled server; `401 invalid_api_key` unchanged; a disabled VMCP never returns `404`. Re-enabling restores `/mcp/{slug}` and union membership on the next request without re-granting.
+- **Idempotency / Timeout / Volume:** unchanged from §10; one `get_vmcp` row read already performed during resolution now also checks `enabled`.
+
+Example request: `POST /mcp/design` with `Authorization: Bearer fmk_live_…` and `{"jsonrpc":"2.0","id":1,"method":"tools/list"}` while `design` is disabled
+Example response: `403 {"error":{"code":"forbidden","message":"Forbidden."}}`. After `PUT /api/virtual-mcp/0a1b…` with `{"enabled":true}`, the same request returns `200` with the VMCP's composed tools in `result.tools`.
+
+## Virtual Keys page, create/edit, rotate and view operations (2026-12-24)
+
+Additive on the same admin router (`crates/fmcp-server/src/lib.rs`), except the one breaking change called out in §17 (create now requires grants and an expiry preset) and the removal of `GET/PUT /api/virtual-keys/{id}/grants` (§22). Error shape unchanged (`ApiError`). Consumers: the FMCP SPA (`ui/src/pages/VirtualKeys.tsx`), the `.verify` drives (`.verify/drive/keys-and-mcp.mjs`) and the route/acceptance tests. There is no third-party consumer. Consumers ignore unknown response fields; producers never reuse a field name with a new meaning. `VirtualKeyView` gains fields only; `display_id` keeps its UUID-derived, non-secret meaning (ADR-008).
+
+### 16. `GET /api/virtual-keys`
+
+- **Intent:** render the Straye Virtual Keys table: name with meta, mask, created, expires, status, the two grant summaries and the row menu, from one list call.
+- **Input:** admin session, no parameters.
+- **Output:** `200` JSON array of `VirtualKeyView`: existing `id`, `name`, `display_id`, `created_at`, `expires_at`, `revoked_at`, `last_used_at` plus `status: "active" | "expired" | "revoked"` (computed server-side, one definition for table and menu: `revoked` when `revoked_at` is set, else `expired` when `expires_at <= now`, else `active`), `expiry_preset: "30d" | "90d" | "1y" | "never" | null` (`null` for a pre-`0015` custom expiry), `created_by_email: string | null`, `rotation_count: integer`, `rotated_from_id: string | null`, and `grants_summary: { server_ids: string[], vmcp_ids: string[], scoped_rows: integer }` (distinct targets; `scoped_rows` counts stored grants with a `server_id` scope or a `tool_pattern`). The response never carries a token, a token tail or any hash.
+- **Failures:** `401 invalid_credentials`; `500 storage_error` (caller shows the load error with retry).
+- **Idempotency:** safe GET. **Timeout/retry:** local SQLite, < 50 ms for 200 rows; the SPA polls every 5 s while the page is open.
+- **Volume:** one poll per open Virtual Keys page per 5 s.
+
+Example request: `GET /api/virtual-keys`
+Example response: `[{"id":"4d9a…","name":"Design ops","display_id":"fmk_…4f2a","created_at":"2026-12-10T08:00:00Z","expires_at":"2027-03-10T08:00:00Z","revoked_at":null,"last_used_at":"2026-12-24T07:12:00Z","status":"active","expiry_preset":"90d","created_by_email":"alan@example.com","rotation_count":0,"rotated_from_id":null,"grants_summary":{"server_ids":["6f0f…"],"vmcp_ids":["0a1b…"],"scoped_rows":0}}]`
+
+### 17. `POST /api/virtual-keys` (atomic key + expiry preset + grants)
+
+- **Intent:** create a usable key in one request, the way the Straye Create dialog collects it: name, how long it lives, and what it may reach.
+- **Input:** JSON `{ "name": string, "expiry_preset": "30d" | "90d" | "1y" | "never", "grants": [{ "target_kind": "server" | "vmcp", "target_id": string, "server_id"?: string, "tool_pattern"?: string, "mode": "all" | "include" | "exclude" }] }`. `name` trimmed, 1–60 chars. `expiry_preset` maps to `expires_at = now + 30 days | 90 days | 1 year` (UTC, computed server-side) or `null` for `never`. `grants` must hold at least one valid entry and is validated exactly as §22's old `PUT .../grants` validated it (target exists, server target scopes only to itself, VMCP scope is a member server, `mode` and `tool_pattern` valid). The owner email is taken from the session (`AuthedAdmin.email`), never from the body.
+- **Output:** `201` `{ …VirtualKeyView, "token": "fmk_…" }` with `Cache-Control: no-store`. The key row, its `expiry_preset`, its owner and every grant row are written in one `BEGIN IMMEDIATE` transaction.
+- **Failures:** `400 validation_error` with the field in the message (`name`, `expiry_preset`, `grants` empty or invalid, `target_id` unknown server/virtual mcp, `server_id` scope, `mode`, `tool_pattern`); `401 invalid_credentials`; `500 storage_error` with no key row and no grant rows written. Caller shows the message under the matching field and keeps the dialog open.
+- **Idempotency:** not idempotent; a retry after a lost response creates a second key. The UI disables `Create key` while the request is in flight and never retries automatically. **Timeout/retry:** < 100 ms local, one transaction.
+- **Volume:** low; admin creates, a handful per hour.
+
+Example request: `POST /api/virtual-keys` with `{"name":"Design ops","expiry_preset":"90d","grants":[{"target_kind":"server","target_id":"6f0f…","server_id":"6f0f…","mode":"all"},{"target_kind":"vmcp","target_id":"0a1b…","mode":"all"}]}`
+Example response (201): `{"id":"4d9a…","name":"Design ops","display_id":"fmk_…4f2a","created_at":"2026-12-24T09:00:00Z","expires_at":"2027-03-24T09:00:00Z","revoked_at":null,"last_used_at":null,"status":"active","expiry_preset":"90d","created_by_email":"alan@example.com","rotation_count":0,"rotated_from_id":null,"grants_summary":{"server_ids":["6f0f…"],"vmcp_ids":["0a1b…"],"scoped_rows":0},"token":"fmk_…"}`. The same body with `"grants":[]` returns `400 {"error":{"code":"validation_error","message":"validation error: grants: at least one server or virtual mcp"}}` and writes nothing.
+
+### 18. `GET /api/virtual-keys/{id}` (detail with the stored grant rows)
+
+- **Intent:** seed the Edit dialog with what is actually stored (name, preset, owner, expiry) and hand the stored grant rows to the read-only View grants dialog, replacing `GET .../grants`.
+- **Input:** admin session; `{id}` path.
+- **Output:** `200` `{ "key": VirtualKeyView, "grants": StoredGrant[] }`. `StoredGrant` keeps the existing read-back shape (`target: { "Server": id } | { "Vmcp": id }`, optional `server_id`, `tool_pattern: string | null`, `mode`), so the UI mapper `grantWireToGroups` reads it unchanged.
+- **Failures:** `401 invalid_credentials`; `404 not_found` for an unknown id (caller closes the dialog and shows the list error); `500 storage_error`.
+- **Idempotency:** safe GET. **Timeout/retry:** local, < 50 ms.
+- **Volume:** one per Edit or View grants open.
+
+Example request: `GET /api/virtual-keys/4d9a…`
+Example response: `{"key":{"id":"4d9a…","name":"Design ops","status":"active","expiry_preset":"90d","rotation_count":0,"…":""},"grants":[{"target":{"Server":"6f0f…"},"server_id":"6f0f…","tool_pattern":null,"mode":"all"},{"target":{"Vmcp":"0a1b…"},"tool_pattern":"search_*","mode":"include"}]}`
+
+### 19. `GET /api/virtual-keys/{id}/view` (read-only View grants)
+
+- **Intent:** answer the menu's View grants with names and reach, never with a write, and never with a token.
+- **Input:** admin session; `{id}` path.
+- **Output:** `200` `{ "key": VirtualKeyView, "servers": [{ "id", "name", "slug", "enabled": boolean, "tools": { "all": boolean, "include": [string], "exclude": [string] } }], "vmcps": [{ "id", "name", "slug", "enabled": boolean, "tools": { … } }] }`. One entry per distinct granted target in first-seen grant order; `tools.all = true` when the target carries a pattern-less `all` grant and both lists are empty. Names and slugs resolve through `fmcp-store`; a target row that no longer exists is reported as `name: null`, `slug: null`, `enabled: false` and kept, so a stale grant is visible instead of silently vanishing.
+- **Failures:** `401 invalid_credentials`; `404 not_found`; `500 storage_error`.
+- **Idempotency:** safe GET, never writes. **Timeout/retry:** local, < 100 ms for 50 targets.
+- **Volume:** one per View grants open.
+
+Example request: `GET /api/virtual-keys/4d9a…/view`
+Example response: `{"key":{"id":"4d9a…","name":"Design ops","status":"active"},"servers":[{"id":"6f0f…","name":"Canva","slug":"canva","enabled":true,"tools":{"all":true,"include":[],"exclude":[]}}],"vmcps":[{"id":"0a1b…","name":"Design and docs","slug":"design","enabled":true,"tools":{"all":false,"include":["search_*"],"exclude":[]}}]}`
+
+### 20. `PUT /api/virtual-keys/{id}` (atomic edit)
+
+- **Intent:** edit name, expiry preset and grants of one key from the same dialog that created it.
+- **Input:** JSON with any of `name`, `expiry_preset`, `grants` (full replacement of the stored set when present, at least one entry). Absent field = keep stored value. `expires_at` is recomputed only when the key is Active **and** `expiry_preset` differs from the stored preset; re-sending the stored preset keeps the existing absolute `expires_at` (a save never extends a lifetime). The server replaces the grant rows with the sent set; the UI keeps the stored rows of a target that stays checked (see `ADR-010`).
+- **Output:** `200` `VirtualKeyView` (no token). Row update and grant replacement commit in one transaction.
+- **Failures:** `400 validation_error` (`name`, `expiry_preset`, `grants` invalid or empty); `404 not_found`; `409 key_not_active` `{"error":{"code":"key_not_active","message":"This key is expired or revoked; its expiry and grants cannot be edited."}}` when `name`/`expiry_preset`/`grants` would change on a non-Active key (the caller keeps the dialog open and offers Create or Rotate); `401`; `500 storage_error` with nothing changed.
+- **Idempotency:** idempotent for the same body. **Timeout/retry:** < 100 ms local.
+- **Volume:** low; admin edits.
+
+Example request: `PUT /api/virtual-keys/4d9a…` with `{"name":"Design ops (laptop)","expiry_preset":"1y","grants":[{"target_kind":"server","target_id":"6f0f…","server_id":"6f0f…","mode":"all"}]}`
+Example response (200): `{"id":"4d9a…","name":"Design ops (laptop)","expires_at":"2027-12-24T09:00:00Z","expiry_preset":"1y","status":"active","grants_summary":{"server_ids":["6f0f…"],"vmcp_ids":[],"scoped_rows":0},"…":""}`
+
+### 21. `POST /api/virtual-keys/{id}/rotate` (replacement, old key revoked immediately)
+
+- **Intent:** replace a live credential in one action: mint a key with the same name, expiry and grants, then revoke the old one at once (ADR-009).
+- **Input:** admin session; `{id}` path; empty body. The key must be `active`.
+- **Processing:** one `BEGIN IMMEDIATE` transaction: conditional `UPDATE virtual_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)` (one winner under concurrency, otherwise `409`); insert the replacement with the same `name`, `expiry_preset` and absolute `expires_at` (never → `NULL`), `created_by_email = session email`, `rotation_count = old + 1`, `rotated_from_id = old.id`, a fresh `generate_virtual_key()` token and its SHA-256 hash; copy every `virtual_key_grants` row of the old key to the replacement.
+- **Output:** `201` `{ …VirtualKeyView, "token": "fmk_…" }` with `Cache-Control: no-store`. The old row stays listed as `revoked`; its `rotated_from_id` stays `null` and the replacement points back through `rotated_from_id`.
+- **Failures:** `404 not_found`; `409 key_not_active` when the key is revoked or expired; `401 invalid_credentials`; `500 storage_error` with the old key still active (rollback). Caller shows the message and keeps the row unchanged.
+- **Idempotency:** not idempotent; a retry rotates the replacement again. The UI never retries automatically and asks for confirmation before the first call. **Timeout/retry:** < 100 ms local, one transaction.
+- **Volume:** low; admin rotates a leaked or lost key.
+
+Example request: `POST /api/virtual-keys/4d9a…/rotate`
+Example response (201): `{"id":"8b21…","name":"Design ops","display_id":"fmk_…8b21","expires_at":"2027-03-10T08:00:00Z","expiry_preset":"90d","status":"active","rotation_count":1,"rotated_from_id":"4d9a…","grants_summary":{"server_ids":["6f0f…"],"vmcp_ids":["0a1b…"],"scoped_rows":1},"token":"fmk_…"}`. A second call on `4d9a…` returns `409 {"error":{"code":"key_not_active","message":"This key is expired or revoked; its expiry and grants cannot be edited."}}`.
+
+### 22. `DELETE /api/virtual-keys/{id}` (unchanged) and the removed grants routes
+
+- **Intent:** revoke in place, keeping the row for audit, as today.
+- **Input / Output / Failures:** unchanged: `204` on success, `404 not_found` for an unknown id, `401 invalid_credentials`, `500 storage_error`. Revoking an already revoked key is `204` and keeps the first `revoked_at` (idempotent).
+- **Removed:** `GET /api/virtual-keys/{id}/grants` and `PUT /api/virtual-keys/{id}/grants` are superseded by §18 (read) and §20 (write). This is a breaking removal for the SPA, the `.verify` drives and the route tests, which are updated in the same implementation change; no third-party consumer exists (the admin router is session-guarded and only the SPA calls it).
+- **Breaking-change classification:** `POST /api/virtual-keys` gaining required `expiry_preset` and `grants` is breaking (old bodies are rejected); `GET /api/virtual-keys` gaining fields is additive; removing the grants routes is breaking for the same SPA-only consumer set. Both are accepted because the producer and consumer ship in one binary.
+
+## Dashboard, Logs and gateway telemetry operations (2026-12-25)
+
+### 23. `GET /api/events` (Logs list, totals, facets and gateway fields)
+
+- **Intent:** feed the Straye Logs screen in one call: newest-first rows for one UTC day, exact totals and cross-filtered facet counts for the three filter menus. Zero rows is a normal `200` envelope, never an error or a populated table.
+- **Input:** admin session. Query: `limit` (default 100, clamped to 1..1000; `0` or non-numeric → 400), `level` (`debug|info|warn|error`), `source` (`server:<id>`, `vmcp:<id>`, `union`, `gateway`), `virtual_key_id` (key id string), `day` (optional `YYYY-MM-DD`, default the current UTC day). Legacy `server_id=<id>` is accepted and equals `source=server:<id>`; when both `source` and `server_id` are given and disagree → `400 invalid_filter`. Unknown query params are ignored.
+- **Output (200):**
+  `{ "day": "2026-12-25", "total": 10, "filtered_total": 10, "items": [EventView], "facets": { "level": {"debug":0,"info":4,"warn":2,"error":4}, "source": [{"source":"server:<id>","count":3}], "virtual_key": [{"id":"<key id>","display_id":"fmk_…4f2a","count":5}] } }`
+  - `EventView`: `{ id, at, level, kind, server_id, vmcp_id, endpoint, virtual_key_id, virtual_key_display_id, duration_ms, outcome, message, detail }`; `level` ∈ `debug|info|warn|error`, `kind` ∈ `lifecycle|gateway`, `endpoint` ∈ `server|vmcp|union|null`, `outcome` ∈ `ok|error|null`.
+  - `items`: rows of `day` matching every active filter, newest first (`at DESC, id DESC`), capped at `limit`. `filtered_total`: count of rows matching every active filter in `day` (before `limit`). `total`: count of rows in `day` with no filters.
+  - `facets.level`: all four keys always present (0 when none), each counting rows in `day` matching `source`, `virtual_key_id` and `day` (ignores the level filter).
+  - `facets.source`: the option set is every source present in `day` (all rows, any filter); each count is rows in `day` matching `level`, `virtual_key_id` (ignores the source filter). Source bucket precedence: `server:<id>` when `server_id` non-null; else `vmcp:<id>` when `vmcp_id` non-null; else `union` when `endpoint='union'`; else `gateway`.
+  - `facets.virtual_key`: options are every distinct `virtual_key_id` present in `day` (rows with a key), with its `display_id` (the newest row's snapshot for that id); counts match `level`, `source` (ignores the key filter). Rows without a key are not an option (`All keys` covers them).
+  - The label is `virtual_key_display_id` only; no token, hash or tail appears anywhere in the response.
+  - Client-side search is not a server filter: the SPA narrows `items` by message text, and the top-bar count reads `<shown> of <filtered_total>`.
+- **Failures:** `400 invalid_level` (`level must be one of: debug, info, warn, error.`), `400 invalid_limit`, `400 invalid_day` (`day must be YYYY-MM-DD.`), `400 invalid_source` (`source must be server:<id>, vmcp:<id>, union or gateway.`), `400 invalid_filter`, `401 unauthorized`, `500 storage_error`.
+- **Idempotency:** safe, read-only `GET`; polling is idempotent.
+- **Timeout and retry:** local SQLite; target < 50 ms for a 20k-row day and 1000-row limit. SPA polls every 10 s (5 s while Live is on); a timeout leaves the last rows and retries on the next tick.
+- **Volume:** one poll per open Logs tab; four aggregate queries per poll (items, totals, three facet queries) covered by `idx_events_kind_at` / `idx_events_at`.
+- **Example request:** `GET /api/events?level=error&limit=100`
+- **Example response:** `{"day":"2026-12-25","total":10,"filtered_total":2,"items":[{"id":42,"at":"2026-12-25T14:02:31Z","level":"error","kind":"gateway","server_id":"srv-canva","vmcp_id":null,"endpoint":"union","virtual_key_id":"key-1","virtual_key_display_id":"fmk_…4f2a","duration_ms":312,"outcome":"error","message":"tools/call failed: upstream returned 502","detail":null}],"facets":{"level":{"debug":0,"info":4,"warn":2,"error":2},"source":[{"source":"server:srv-canva","count":0},{"source":"server:srv-notion","count":2}],"virtual_key":[{"id":"key-1","display_id":"fmk_…4f2a","count":2}]}}`
+
+### 24. `GET /api/dashboard/summary` (four stat cards)
+
+- **Intent:** fill the Straye Dashboard stat cards from live registry state and today's gateway telemetry without the browser loading every row or summing paginated events.
+- **Input:** admin session; no parameters.
+- **Output (200):**
+  `{ "servers": {"total":12,"healthy":10,"degraded":2}, "virtual_mcp": {"total":3,"tools":27,"upstreams":5}, "virtual_keys": {"total":4,"expiring_this_week":1}, "requests_today": {"total":18402,"p95_ms":38,"errors":4,"error_rate":0.0002} }`
+  - `servers`: `total` = rows in `mcp_servers`; `healthy` = rows whose supervisor status is `Connected`; `degraded = total - healthy` (includes disabled, connecting, reconnecting, needs_reauth and failed).
+  - `virtual_mcp`: `total` = rows in `virtual_mcps`; `tools` = sum of exposed tools across enabled virtual MCPs from cached tool snapshots (disabled contribute 0); `upstreams` = number of distinct MCP servers attached by rules of enabled virtual MCPs.
+  - `virtual_keys`: `total` = rows in `virtual_keys` (all statuses); `expiring_this_week` = Active keys with `now < expires_at <= now + 7 days` (keys with `expires_at = NULL` never count).
+  - `requests_today`: gateway rows (`kind = 'gateway'`) with `at` in the current UTC day: `total` = count; `p95_ms` = nearest-rank p95 of `duration_ms` rounded to the nearest integer ms (`null` when `total = 0`); `errors` = `outcome = 'error'`; `error_rate` = `errors / total` (0 when `total = 0`). Lifecycle rows never count.
+  - Server `p95_ms` is `null` when there are no requests. UI formats: value `18,402` (locale comma), meta `p95 38ms · 0.02% errors` (`p95 — · 0.00% errors` when null).
+- **Failures:** `401 unauthorized`, `500 storage_error`.
+- **Idempotency:** safe, read-only `GET`.
+- **Timeout and retry:** local SQLite + in-memory supervisor maps; target < 100 ms. SPA polls every 10 s; a failed poll keeps the last values and shows an inline retry on the next tick.
+- **Volume:** one poll per open Dashboard tab; no per-request write.
+- **Example request:** `GET /api/dashboard/summary`
+- **Example response (empty install):** `{"servers":{"total":0,"healthy":0,"degraded":0},"virtual_mcp":{"total":0,"tools":0,"upstreams":0},"virtual_keys":{"total":0,"expiring_this_week":0},"requests_today":{"total":0,"p95_ms":null,"errors":0,"error_rate":0}}`
+
+### 25. `ANY /mcp` and `ANY /mcp/{slug}` — gateway telemetry amendment to §10 and §15
+
+- **Intent:** record one gateway request event per authenticated MCP request so the Logs VIRTUAL KEY column and the Dashboard `Requests today` card read real, key-attributed traffic. Status codes, headers, bodies and transports are unchanged.
+- **Recorded:** for every authenticated `initialize`, `tools/list` and `tools/call` handled on `/mcp` (union) or `/mcp/{slug}` (server or virtual MCP) — streamable or legacy SSE — exactly one row with `kind = 'gateway'`, `virtual_key_id`, `virtual_key_display_id` (the key's `display_id` snapshot), `endpoint` (`server|vmcp|union`), target ids (`server_id` for the server that served the call or the endpoint; `vmcp_id` for a VMCP-originated path/rejection), `duration_ms` measured around the method body, `outcome` (`ok`/`error`), `level`, and `message`:
+  | Method / result | Level | Outcome | Message |
+  |---|---|---|---|
+  | `initialize` ok | debug | ok | `initialize` |
+  | `tools/list` ok (n tools) | debug | ok | `tools/list (<n> tools)` |
+  | `tools/call` ok | info | ok | `tools/call <exposed-name> completed` |
+  | `tools/list` / `tools/call` fails upstream (`client_rpc_error`) | error | error | `tools/list failed: <category>` / `tools/call failed: <category>` where category is the stable `UpstreamError` class (`upstream unavailable`, `upstream authorization required`, `upstream protocol error`, `upstream configuration error`) — never raw upstream text |
+  | `tools/call` name not visible on `/mcp` or `/mcp/{server}` | warn | error | `tool not listed: <requested-name>` |
+  | `tools/call` name not visible on `/mcp/{vmcp}` and the VMCP's rules excluded or don't include it | warn | error | `tool excluded by rules: <requested-name>` with `vmcp_id` = the VMCP |
+  | post-auth `403 forbidden` (slug unknown, ungranted, disabled VMCP) | warn | error | `request rejected: forbidden`, `server_id`/`vmcp_id` as resolved if any |
+- **Not recorded:** `401 invalid_api_key` (no trusted key identity), host-not-allowed rejections, and aborted/disconnected SSE reads. `405`/`404` transport errors are not MCP requests.
+- **Delivery:** emission uses the bounded queue (`try_send`, capacity 1024) and is never awaited by the request path; a full queue drops the event, increments a counter and logs a warning. A failed write never changes the MCP response.
+- **Failures added:** none on the wire; the only observable effect under pressure is a dropped telemetry row.
+- **Idempotency:** one request produces one row; MCP retries produce their own rows.
+- **Timeout and retry:** emission adds no await on the response; the writer retries the batch on the next tick after a SQLite error.
+- **Volume:** one row per MCP request; at 20k requests/day ~16 MB/day of rows before retention pruning.
+- **Example:** a `tools/call` `__design__list_designs` through `/mcp/design` served by server `srv-canva` returns 200 and writes `{"kind":"gateway","level":"info","server_id":"srv-canva","vmcp_id":null,"endpoint":"vmcp","virtual_key_id":"key-1","virtual_key_display_id":"fmk_…4f2a","duration_ms":41,"outcome":"ok","message":"tools/call __design__list_designs completed"}`; the next `GET /api/events` for the day returns it and `facets.virtual_key` counts it under `key-1`.
+
+### 26. `GET /api/me` and the client origin rule (UI-only amendment; no wire change)
+
+- **Intent:** make `public_base_url` the sole deployment origin authority in the client and remove the base URL override from the UI.
+- **Input:** admin session, unchanged (`GET /api/me`). The response keeps `{ "email": ..., "public_base_url": string | null }`; no override field exists or is added.
+- **Output / client rule:** the SPA resolves the origin once as `trimEnd(public_base_url ?? window.location.origin)`; there is no input, query parameter, localStorage key or function argument that can override it. Every endpoint cell, OAuth callback preview and Connect panel snippet uses that resolved origin.
+- **Connect configuration contract:** the Dashboard Connect panel renders exactly four blocks with these shapes against `<base>` = resolved origin: Claude Code (`shell`, `claude mcp add --transport http 'fmcp' '<base>/mcp' --header "Authorization: Bearer fmk_<your-virtual-key>"`), Cursor (`~/.cursor/mcp.json`, JSON `mcpServers.fmcp` with `url` + `headers.Authorization`), VS Code (`.vscode/mcp.json`, JSON `servers.fmcp` with `type: "http"`, `url`, `headers.Authorization`), Codex (`~/.codex/config.toml`, TOML `[mcp_servers.fmcp]` with `url` and `bearer_token_env_var = "FMCP_TOKEN"` plus the two export comment lines). The placeholder `fmk_<your-virtual-key>` is part of the copied text; no real token is ever inserted.
+- **Failures:** unchanged (`401` when unauthenticated); clipboard write failure shows `Copy failed` without altering the code text or layout width.
+- **Idempotency / timeout / volume:** unchanged; one `/api/me` read per session as today.
+- **Breaking-change classification:** `GET /api/events` changing from a bare array to the envelope in §23 is breaking for its only consumer, the bundled SPA, and ships in the same binary; `level` values are additive (`debug`); §24 is additive; §25 and §26 change no wire shape; removing the `override` argument from `resolveBaseUrl` is internal UI cleanup covered by the typecheck and the call-site grep.

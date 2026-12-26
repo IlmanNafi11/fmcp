@@ -17,6 +17,9 @@ use fmcp_mcp::types::{
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
+use crate::server_icons::IconChange;
+use crate::slug_registry::TargetKind;
+
 /// A record stripped of every secret value. `env` collapses to key *names* and
 /// `auth_config` to an [`AuthSummary`]. Safe to serialize to clients.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,9 +259,20 @@ impl McpServersRepo {
         Ok(migrated)
     }
 
-    /// Insert a new record. Slug syntax is validated up front; slug uniqueness
-    /// comes from the DB unique index and maps to [`FmcpError::Conflict`].
+    /// Insert a new record without an icon.
     pub async fn insert(&self, rec: &McpServerRecord) -> Result<(), FmcpError> {
+        self.insert_with_icon(rec, IconChange::Keep).await
+    }
+
+    /// Insert a new record. Slug syntax is validated up front; the row, its
+    /// `endpoint_slugs` claim and the optional `icon` land in one
+    /// transaction, so a slug owned by any server or virtual MCP is
+    /// [`FmcpError::Conflict`] and leaves nothing behind.
+    pub async fn insert_with_icon(
+        &self,
+        rec: &McpServerRecord,
+        icon: IconChange<'_>,
+    ) -> Result<(), FmcpError> {
         if !is_valid_slug(&rec.slug) {
             return Err(FmcpError::Storage(format!("invalid slug: {}", rec.slug)));
         }
@@ -266,6 +280,11 @@ impl McpServersRepo {
         let env_enc = self.seal_json_ctx(&rec.env, &Self::env_context(&rec.id))?;
         let args_json = serde_json::to_string(&rec.args)
             .map_err(|e| FmcpError::Internal(format!("args serialization failed: {e}")))?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(FmcpError::Database)?;
         sqlx::query(
             "INSERT INTO mcp_servers (id, slug, name, transport, url, command, args_json, \
              env_enc, auth_mode, auth_config_enc, enabled, created_at, updated_at, verified_at) \
@@ -285,14 +304,18 @@ impl McpServersRepo {
         .bind(&rec.created_at)
         .bind(&rec.updated_at)
         .bind(&rec.verified_at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_db_error)?;
+        crate::slug_registry::claim(&mut tx, &rec.slug, TargetKind::Server, &rec.id).await?;
+        crate::server_icons::write(&mut tx, &rec.id, icon).await?;
+        tx.commit().await.map_err(FmcpError::Database)?;
         Ok(())
     }
 
-    /// Overwrite an existing record by `id`; unknown id → [`FmcpError::NotFound`].
-    /// A slug change that collides surfaces as [`FmcpError::Conflict`].
+    /// Overwrite an existing record by `id` without touching its icon;
+    /// unknown id → [`FmcpError::NotFound`]. A slug change that collides
+    /// surfaces as [`FmcpError::Conflict`].
     pub async fn update(&self, rec: &McpServerRecord) -> Result<(), FmcpError> {
         self.update_with_expected_auth(rec, &rec.auth_config).await
     }
@@ -304,6 +327,18 @@ impl McpServersRepo {
         &self,
         rec: &McpServerRecord,
         expected_auth: &AuthConfig,
+    ) -> Result<(), FmcpError> {
+        self.update_with_expected_auth_and_icon(rec, expected_auth, IconChange::Keep)
+            .await
+    }
+
+    /// [`Self::update_with_expected_auth`] that also writes `icon` in the
+    /// same transaction as the row and its slug claim.
+    pub async fn update_with_expected_auth_and_icon(
+        &self,
+        rec: &McpServerRecord,
+        expected_auth: &AuthConfig,
+        icon: IconChange<'_>,
     ) -> Result<(), FmcpError> {
         if !is_valid_slug(&rec.slug) {
             return Err(FmcpError::Storage(format!("invalid slug: {}", rec.slug)));
@@ -328,6 +363,13 @@ impl McpServersRepo {
         let env_enc = self.seal_json_ctx(&rec.env, &Self::env_context(&rec.id))?;
         let args_json = serde_json::to_string(&rec.args)
             .map_err(|e| FmcpError::Internal(format!("args serialization failed: {e}")))?;
+        // Row write and slug claim share one transaction: a rename onto a
+        // taken slug rolls both back, keeping the previous slug live.
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(FmcpError::Database)?;
         let result = sqlx::query(
             "UPDATE mcp_servers SET slug = ?, name = ?, transport = ?, url = ?, command = ?, \
              args_json = ?, env_enc = ?, auth_mode = ?, auth_config_enc = ?, enabled = ?, \
@@ -347,10 +389,13 @@ impl McpServersRepo {
         .bind(&rec.verified_at)
         .bind(&rec.id)
         .bind(current_auth_enc)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_db_error)?;
         if result.rows_affected() == 0 {
+            // Release the write lock before the read below; nothing was
+            // written, so no slug may be claimed either.
+            tx.rollback().await.map_err(FmcpError::Database)?;
             let exists: bool =
                 sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mcp_servers WHERE id = ?)")
                     .bind(&rec.id)
@@ -365,15 +410,27 @@ impl McpServersRepo {
             }
             return Err(FmcpError::NotFound(format!("mcp server {}", rec.id)));
         }
+        crate::slug_registry::rename(&mut tx, &rec.slug, TargetKind::Server, &rec.id).await?;
+        crate::server_icons::write(&mut tx, &rec.id, icon).await?;
+        tx.commit().await.map_err(FmcpError::Database)?;
         Ok(())
     }
 
     pub async fn delete(&self, id: &str) -> Result<(), FmcpError> {
-        sqlx::query("DELETE FROM mcp_servers WHERE id = ?")
-            .bind(id)
-            .execute(&self.pool)
+        // The registry row goes with the target so the word becomes
+        // reusable in the same transaction.
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(FmcpError::Database)?;
+        sqlx::query("DELETE FROM mcp_servers WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(FmcpError::Database)?;
+        crate::slug_registry::release(&mut tx, TargetKind::Server, id).await?;
+        tx.commit().await.map_err(FmcpError::Database)?;
         Ok(())
     }
 
