@@ -25,7 +25,6 @@ import {
   VmcpTable,
   VirtualMcpEmpty,
   vmcpEndpoint,
-  type ServerMark,
   type VmcpRowHandlers,
 } from "./views/virtual-mcp/VirtualMcpList";
 import { VirtualMcpViewDialog } from "./views/virtual-mcp/VirtualMcpViewDialog";
@@ -87,14 +86,6 @@ export function VirtualMcp() {
     () => resolveBaseUrl(me.data ?? { public_base_url: null }, window.location.origin),
     [me.data],
   );
-
-  const marks = useMemo<Record<string, ServerMark>>(() => {
-    const map: Record<string, ServerMark> = {};
-    for (const server of servers ?? []) {
-      map[server.id] = { slug: server.slug, name: server.name, iconUrl: server.icon_url };
-    }
-    return map;
-  }, [servers]);
 
   const serverOptions = (servers ?? []).map((server) => ({
     id: server.id,
@@ -283,7 +274,6 @@ export function VirtualMcp() {
               <div className="hidden sm:block">
                 <VmcpTable
                   vmcps={shown}
-                  marks={marks}
                   origin={origin}
                   handlers={handlers}
                   pending={pending}
@@ -294,7 +284,6 @@ export function VirtualMcp() {
                   <VmcpCard
                     key={vmcp.id}
                     vmcp={vmcp}
-                    marks={marks}
                     origin={origin}
                     handlers={handlers}
                     pending={pending}

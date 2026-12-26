@@ -473,6 +473,8 @@ export function Servers() {
           title={`Tools — ${toolsFor.name}`}
           testId="server-tools-modal"
           onClose={() => setToolsFor(null)}
+          panelClassName="flex h-auto max-h-[min(640px,calc(100dvh-32px))] w-full max-w-[min(920px,calc(100vw-32px))] flex-col gap-0 overflow-hidden"
+          headerClassName="shrink-0"
         >
           {toolsQuery.isPending ? (
             <p className="text-sm text-muted" data-testid="server-tools-loading">
@@ -485,20 +487,36 @@ export function Servers() {
               ).
             </Alert>
           ) : (
-            <div>
-              <p className="mb-2 text-xs text-faint" data-testid="server-tools-meta">
+            // `min-h-0 flex-1` is what makes the list scroll: without it the
+            // body grows to its content, the panel's max-height clips it, and
+            // the tools past the fold are unreachable.
+            <div
+              className="flex min-h-0 flex-1 flex-col"
+              data-testid="server-tools-body"
+            >
+              <p className="mb-2 shrink-0 text-xs text-faint" data-testid="server-tools-meta">
                 Fetched {toolsQuery.data.fetched_at}
                 {toolsQuery.data.stale ? " · stale (served from cache)" : ""}
+                {" · "}
+                {toolsQuery.data.tools.length} tools
               </p>
-              <ul className="space-y-1 text-sm" data-testid="server-tools-list">
+              {/* A server can report 50+ tools: the grid spends the width
+                  (1 column on phones, 2 from sm, 3 from xl) and the list
+                  owns the scroll inside the capped panel. */}
+              <ul
+                className="grid min-h-0 flex-1 grid-cols-1 content-start gap-1.5 overflow-y-auto overscroll-contain pr-1 sm:grid-cols-2 xl:grid-cols-3"
+                data-testid="server-tools-list"
+              >
                 {toolsQuery.data.tools.map((tool) => (
                   <li
                     key={tool.name}
-                    className="rounded-md border border-line bg-glass px-2 py-1 font-mono text-xs"
+                    className="rounded-md border border-line bg-glass px-2 py-1 text-xs"
                   >
-                    {tool.name}
+                    <p className="font-mono text-ink">{tool.name}</p>
                     {tool.description ? (
-                      <span className="ml-2 font-sans text-faint">{tool.description}</span>
+                      <p className="mt-0.5 line-clamp-2 font-sans text-[11px]/[15px] text-faint">
+                        {tool.description}
+                      </p>
                     ) : null}
                   </li>
                 ))}

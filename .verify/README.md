@@ -142,6 +142,8 @@ Feature map (drives and the features they prove):
 | [mcp-inbound](features/mcp-inbound.md) | `.verify/drive/api.sh` | `bash .verify/drive/api.sh` |
 | [cli-and-bridge](features/cli-and-bridge.md) | `.verify/drive/api.sh` | `bash .verify/drive/api.sh` |
 | [admin-auth](features/admin-auth.md) | `.verify/drive/auth.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… bun .verify/drive/auth.mjs` (Google path: add `EXPECT_GOOGLE=1` and launch with the three Google keys) |
+| [console defects](features/servers.md) | `.verify/drive/console-defects.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… ECHO_BIN=… bun .verify/drive/console-defects.mjs` (runs last in `smoke.sh`, after the page drives seed their rows) |
+| [console round 2](features/servers.md) | `.verify/drive/console-round2.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… ECHO_BIN=… bun .verify/drive/console-round2.mjs` (last in `smoke.sh`: a 50-tool Tools dialog and the vmcp picker with every server attached) |
 
 `smoke.sh` exports `VERIFY_CHROME`, `VERIFY_PUPPETEER`, `BASE` and
 `ECHO_BIN` itself; `common.sh` discovers Chrome and puppeteer-core
@@ -241,7 +243,52 @@ the instance's data dir and scratch logs, and never touch
 
 A harness that never fails is a rubber stamp. Record:
 
-### Current record (valid for the harness as of 2026-12-25)
+### Current record (valid for the harness as of 2026-12-26)
+
+- Date: 2026-12-26 (local date of the run; `%cs` compares against it).
+  Re-proven because the 2026-12-25 record was expired: `.verify/` was
+  committed again on 2026-12-26 (`d9dab67`, `bc79034`) after it.
+- Feature: Servers, a 50-tool Tools dialog at 390×844, driven by the
+  stage's new last drive `drive/console-round2.mjs`. It also drives the
+  Virtual MCP picker and tool-group expansion; three mutations were run
+  against it, one per behavior.
+- Command: `bash .verify/lib/smoke.sh` (the feature-map stage of
+  `bash scripts/verify.sh`; the same mutations fail there, and the run
+  that fails rebuilds `ui/dist` + the binary first).
+
+Mutation 1 — `ui/src/pages/views/virtual-mcp/ToolGroup.tsx`, expanded
+branch reverted to the pre-fix cap
+(`const shown = expanded ? visible.slice(0, 8) : …`):
+
+```
+virtual mcp: removed "Wide Tools" and re-attached it; picker back to its placeholder, disabled
+console-round2: DRIVE FAILED: expanded group must show all 50 tools, got 8: {"checkboxes":8,"rows":9,"overflowY":"auto","scrollable":true,"toggle":"Show less"}
+smoke: FAILED (drive 'console-round2' exited 1; see the output above)
+```
+
+Mutation 2 — `ui/src/pages/Servers.tsx`, `min-h-0` dropped from the
+Tools dialog body (`className="flex min-h-0 flex-1 flex-col"` →
+`className="flex flex-1 flex-col"`):
+
+```
+console-round2: DRIVE FAILED: the Tools panel must stay inside the viewport: {"panelH":640,"panelBottom":742,"panelInsideViewport":true,"listBottom":1763,"listBottomInsidePanel":false,"cols":1,…}
+```
+
+Mutation 3 — `ui/src/pages/views/virtual-mcp/VirtualMcpFormDialog.tsx`,
+the picker's `value=""` back to `value={undefined}`:
+
+```
+console-round2: DRIVE FAILED: picker committed its pick (Wide Tools) instead of the placeholder: ""
+```
+
+After restoring all three files (`sha256sum` matches the originals),
+`bash scripts/verify.sh` exits 0: `verify: all stages passed`, evidence
+`smoke-20261226T092935Z` (`console-round2: drive ok`).
+
+The 2026-12-25 record below is kept for its own mutations (the Logs row
+height at 1440); it is no longer the current record.
+
+### Earlier record (2026-12-25)
 
 - Date: 2026-12-25 (local date of the run; `%cs` compares against it)
 - Feature: Logs and Dashboard geometry, filters and the 390px layouts

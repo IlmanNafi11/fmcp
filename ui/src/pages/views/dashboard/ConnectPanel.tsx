@@ -59,9 +59,13 @@ export function ConnectPanel() {
         </span>
       </div>
 
+      {/* `min-h-0` on the grid as well as on the scroller: a grid's
+          automatic minimum size is its content, so without it the 2×2
+          tracks stay 264px tall and `overflow-hidden` on the panel cuts
+          the bottom row instead of the blocks shrinking. */}
       <div className="min-h-0 flex-1 overflow-y-auto p-2.5 md:overflow-hidden md:p-3.5">
         <div
-          className="grid grid-cols-1 gap-2.5 md:grid-cols-2 md:grid-rows-2 md:gap-3.5"
+          className="grid min-h-0 grid-cols-1 gap-2.5 md:h-full md:grid-cols-2 md:grid-rows-2 md:gap-3.5"
           data-testid="dashboard-connect-grid"
         >
           {configs.map((config) => (

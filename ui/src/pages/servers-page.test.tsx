@@ -110,6 +110,22 @@ function stubFetch(options: StubOptions): void {
       if (me === "pending") return new Promise(() => {});
       return { status: 200, ok: true, text: async () => JSON.stringify(me) };
     }
+    if (url.endsWith("/tools")) {
+      return {
+        status: 200,
+        ok: true,
+        text: async () =>
+          JSON.stringify({
+            server_id: "srv-1",
+            tools: Array.from({ length: 50 }, (_, index) => ({
+              name: `tool_${index}`,
+              description: `What tool ${index} does, in a sentence long enough to wrap.`,
+            })),
+            fetched_at: "2026-12-20T00:00:00Z",
+            stale: false,
+          }),
+      };
+    }
     if (url.startsWith("/api/mcp-servers")) {
       return { status: 200, ok: true, text: async () => JSON.stringify(options.servers) };
     }
@@ -254,6 +270,66 @@ describe("Servers page rows", () => {
     expect(await waitFor(() => byTestId("server-actions-legacy-id") !== null)).toBe(true);
     expect(byTestId("server-actions-legacy-id")?.getAttribute("aria-label")).toBe(
       "Actions for Legacy",
+    );
+  });
+
+  test("Tools dialog lists every tool of a 50-tool server in one scrollable grid", async () => {
+    await mountPage({
+      servers: [serverView({ id: "srv-1", status: { status: "connected", tools: 50, since: "x" } })],
+    });
+    expect(await waitFor(() => byTestId("server-actions-srv-1") !== null)).toBe(true);
+    // Radix menus open on pointerdown, not click (primitives-smoke pattern).
+    const trigger = byTestId("server-actions-srv-1")!;
+    await act(async () => {
+      trigger.click();
+      trigger.dispatchEvent(
+        new window.PointerEvent("pointerdown", {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 1,
+          pointerType: "mouse",
+          button: 0,
+        }),
+      );
+    });
+    await settle(80);
+    const tools = byTestId("server-tools")!;
+    await act(async () => {
+      tools.dispatchEvent(
+        new window.PointerEvent("pointerdown", {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 1,
+          pointerType: "mouse",
+          button: 0,
+        }),
+      );
+      tools.dispatchEvent(
+        new window.PointerEvent("pointerup", {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 1,
+          pointerType: "mouse",
+          button: 0,
+        }),
+      );
+      tools.click();
+    });
+    await settle(80);
+
+    expect(await waitFor(() => byTestId("server-tools-list") !== null)).toBe(true);
+    // Every tool renders; the dialog caps its height and the list scrolls,
+    // instead of stacking 50 rows past the viewport.
+    const list = byTestId("server-tools-list")!;
+    expect(list.querySelectorAll("li").length).toBe(50);
+    expect(list.className).toContain("overflow-y-auto");
+    expect(list.className).toContain("sm:grid-cols-2");
+    // The scroll has to happen inside a body that can shrink under the
+    // panel's cap; a body sized to its content just clips the tail.
+    expect(byTestId("server-tools-body")?.className).toContain("min-h-0");
+    expect(list.className).toContain("flex-1");
+    expect(byTestId("server-tools-modal-panel")?.className).toContain(
+      "max-h-[min(640px,calc(100dvh-32px))]",
     );
   });
 

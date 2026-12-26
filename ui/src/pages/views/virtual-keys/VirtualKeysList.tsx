@@ -12,6 +12,7 @@ import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { ActionsMenu } from "./ActionsMenu";
+import { chipFit } from "./chips";
 
 /**
  * Virtual Keys list (`design-project/docs/design/specs/virtual-keys.md`):
@@ -121,30 +122,45 @@ function KeyTile() {
   );
 }
 
+/**
+ * Grant chips (`specs/virtual-keys.md` → MCP servers / Virtual MCPs cells,
+ * drawn from Straye `Virtual Keys / Desktop`): 20px chips at a 4px gap,
+ * as many as the cell holds, then a dashed `+<n>` for the rest. A cell
+ * too narrow for even one whole label keeps that label and clips it, so
+ * the row stays one line and never reaches into the next column.
+ *
+ * A chip keeps its label on one line — the design's chip has no ellipsis,
+ * and a half-cut "GitH…" reads as a different name.
+ */
 function GrantChips({
   ids,
   targets,
   className,
+  width,
 }: {
   ids: string[];
   targets: Map<string, string>;
   className?: string;
+  /** Cell width in px, the budget for whole chips. */
+  width: number;
 }) {
   if (ids.length === 0) {
     return <span className="text-[11px]/[16px] text-faint">None</span>;
   }
-  const shown = ids.slice(0, 2);
-  const extra = ids.length - shown.length;
+  const labels = ids.map((id) => targets.get(id) ?? "Removed");
+  const { shown, extra } = chipFit(labels, width);
   return (
-    <span className={cn("flex min-w-0 items-center gap-1 overflow-hidden", className)}>
-      {shown.map((id) => {
-        const label = targets.get(id) ?? "Removed";
+    <span
+      className={cn("flex min-w-0 items-center gap-1 overflow-hidden", className)}
+      data-testid="virtual-key-grant-chips"
+    >
+      {shown.map((label) => {
         return (
           <span
-            key={id}
+            key={label}
             title={label}
             data-testid="virtual-key-grant-chip"
-            className="flex h-5 min-w-0 items-center truncate rounded-[5px] border border-white/[0.08] bg-white/[0.03] px-1.5 text-[10px]/[14px] text-label"
+            className="flex h-5 shrink-0 items-center whitespace-nowrap rounded-[5px] border border-white/[0.08] bg-white/[0.03] px-1.5 text-[10px]/[14px] text-label"
           >
             {label}
           </span>
@@ -244,14 +260,16 @@ function KeyRow({
         <GrantChips
           ids={row.grants_summary.server_ids}
           targets={servers}
-          className="max-w-[132px]"
+          className="w-[132px]"
+          width={132}
         />
       </td>
       <td className="w-[150px] py-0" data-testid="virtual-key-row-vmcps">
         <GrantChips
           ids={row.grants_summary.vmcp_ids}
           targets={vmcps}
-          className="max-w-[150px]"
+          className="w-[150px]"
+          width={150}
         />
       </td>
       <td className="w-[72px] py-0 pr-5 text-right">
@@ -444,11 +462,21 @@ export function VirtualKeyCard({
       <div className="flex flex-col gap-1.5 pt-2.5">
         <div className="flex min-w-0 items-center gap-1.5">
           <span className={label}>MCP servers</span>
-          <GrantChips ids={row.grants_summary.server_ids} targets={serverMap} className="min-w-0 flex-1" />
+          <GrantChips
+            ids={row.grants_summary.server_ids}
+            targets={serverMap}
+            className="min-w-0 flex-1"
+            width={120}
+          />
         </div>
         <div className="flex min-w-0 items-center gap-1.5">
           <span className={label}>Virtual MCPs</span>
-          <GrantChips ids={row.grants_summary.vmcp_ids} targets={vmcpMap} className="min-w-0 flex-1" />
+          <GrantChips
+            ids={row.grants_summary.vmcp_ids}
+            targets={vmcpMap}
+            className="min-w-0 flex-1"
+            width={132}
+          />
         </div>
       </div>
     </div>

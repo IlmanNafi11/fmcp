@@ -7,6 +7,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
 import type { VirtualKeyView } from "../api/virtual";
+import { chipFit } from "./views/virtual-keys/chips";
 import type { VirtualKeyRowHandlers } from "./views/virtual-keys/VirtualKeysList";
 import {
   act,
@@ -189,6 +190,39 @@ const FOUR = [
     grants_summary: { server_ids: ["srv-c"], vmcp_ids: [], scoped_rows: 0 },
   }),
 ];
+
+describe("chipFit", () => {
+  // Budgets from the 132px MCP-servers cell of `specs/virtual-keys.md`.
+  // Widths are measured in Chrome: Shadcn-UI 62, GitHub 47, Canva 41,
+  // `+1` 25 (14px padding around a 5.33px advance per character).
+  test("shows every chip when the row fits", () => {
+    expect(chipFit(["Canva", "Notion"], 132)).toEqual({ shown: ["Canva", "Notion"], extra: 0 });
+    // Three short names need 136px (41 + 46 + 41 and two gaps), so the
+    // cell keeps two and the badge counts the third.
+    expect(chipFit(["Canva", "Notion", "Slack"], 132)).toEqual({
+      shown: ["Canva", "Notion"],
+      extra: 1,
+    });
+  });
+
+  test("counts the rest when whole chips no longer fit", () => {
+    // Shadcn-UI (62) + GitHub (47) + the +1 badge (25) and two gaps is
+    // 146px, so one label shows and the badge carries the other two —
+    // the row the console renders for a key with three servers.
+    expect(chipFit(["Shadcn-UI", "GitHub", "Notion"], 132)).toEqual({
+      shown: ["Shadcn-UI"],
+      extra: 2,
+    });
+  });
+
+  test("always keeps one chip rather than a bare overflow badge", () => {
+    expect(chipFit(["Design and docs"], 60)).toEqual({ shown: ["Design and docs"], extra: 0 });
+    expect(chipFit(["Design and docs", "Notion"], 60)).toEqual({
+      shown: ["Design and docs"],
+      extra: 1,
+    });
+  });
+});
 
 describe("VirtualKeysList", () => {
   test("empty list renders the spec empty state and no table head", async () => {

@@ -112,6 +112,20 @@ drive virtual-mcp-geometry \
   env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
   BASE="$(cat "$SCRATCH/base")" ECHO_BIN="$ROOT/target/debug/fmcp-test-echo-mcp" \
   bun "$ROOT/.verify/drive/virtual-mcp-geometry.mjs"
+# Last: it reads the pages the drives above have filled (servers, vmcp rows,
+# keys) and registers its own echo server, so it runs after they seed.
+drive console-defects \
+  env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
+  BASE="$(cat "$SCRATCH/base")" ECHO_BIN="$ROOT/target/debug/fmcp-test-echo-mcp" \
+  bun "$ROOT/.verify/drive/console-defects.mjs"
+# The second console pass: a 50-tool Tools dialog and the vmcp picker's
+# state once every server is attached. It seeds its own servers, so it
+# needs only the echo fixture, and it runs after console-defects so the
+# "every server attached" loop sees a populated registry.
+drive console-round2 \
+  env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
+  BASE="$(cat "$SCRATCH/base")" ECHO_BIN="$ROOT/target/debug/fmcp-test-echo-mcp" \
+  bun "$ROOT/.verify/drive/console-round2.mjs"
 
 keep_evidence 0
 echo "smoke: ok"

@@ -117,7 +117,23 @@ Assertions in `drive/api.sh`: login 200 + cookie; wrong password 401;
 login 200 and `/api/me` identity; neither drive asserts wrong-host 403
 (the helper doctor covers the Host guard on `/api/catalog`).
 
+### Console defects (`.verify/drive/console-defects.mjs`)
+
+Runs last in `smoke.sh`, signed out first. It asserts the login-logo
+finding from the console review: `auth-logo` is a 48px tile that holds an
+`<svg>` with at least one `<rect>`, i.e. the same outlined mark the
+sidebar brand draws — not a raster logo.
+
+```bash
+VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… bun .verify/drive/console-defects.mjs
+```
+
+Evidence: `.verify/evidence/console-defects/10-login-logo.png`.
+
 ## Gotchas
+- The login mark must be the same `<svg>` the sidebar brand renders; a
+  passing screenshot with a different mark is not the assertion — the
+  drive counts `rect` children and the 48px tile.
 - The reset pages are public by design; if `ui/src/api/client.ts`'s
   `loginBounceUrl` stops exempting `/workspace/reset-password*`, the
   unauthenticated visitor is bounced to login and the drive's first

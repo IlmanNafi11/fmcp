@@ -5,6 +5,13 @@ import { isExactToolName } from "../../../api/virtual";
 import { useServerTools } from "../../../api/servers";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { ServerIcon } from "../servers/ServerIcon";
 import { ToolGroup } from "./ToolGroup";
 import { cn } from "@/lib/utils";
@@ -238,15 +245,6 @@ function AttachedServerGroup({
   );
 }
 
-/** Native picker option carrying its server's tool count. */
-function ServerPickerOption({ server }: { server: VmcpServerOption }) {
-  return (
-    <option value={server.id}>
-      {server.name} — {server.toolCount ?? 0} tools
-    </option>
-  );
-}
-
 export function VirtualMcpFormDialog({
   mode,
   initial,
@@ -475,22 +473,38 @@ export function VirtualMcpFormDialog({
             </ul>
           )}
           <div className="mt-2 flex items-center gap-2">
-            <select
-              data-testid="vmcp-form-add-server"
-              aria-label="Add another server"
+            {/* Shared `Select` (Radix), not a native `<select>`: the picker
+                is a one-shot action, so it stays controlled-empty and the
+                chosen server appears as an attached row above.
+                It must be CONTROLLED at `""`, never `undefined`: an
+                uncontrolled Radix Select commits its chosen item, keeps it
+                rendered inside the (unmounted) content fragment, and
+                reports that item as selected — with every server attached
+                the next option then painted its check mark. */}
+            <Select
               value=""
               disabled={pending || unattached.length === 0}
-              onChange={(e) => {
-                attachServer(e.target.value);
-                e.currentTarget.value = "";
-              }}
-              className="console-quiet h-8 rounded-md px-2 text-xs text-label outline-none focus-visible:ring-2 focus-visible:ring-ring/40 disabled:opacity-40"
+              onValueChange={(serverId) => attachServer(serverId)}
             >
-              <option value="">+ Add another server</option>
-              {unattached.map((server) => (
-                <ServerPickerOption key={server.id} server={server} />
-              ))}
-            </select>
+              <SelectTrigger
+                data-testid="vmcp-form-add-server"
+                aria-label="Add another server"
+                className="h-8 min-h-8 w-auto gap-1.5 px-2 text-xs"
+              >
+                <SelectValue placeholder="+ Add another server" />
+              </SelectTrigger>
+              <SelectContent align="start">
+                {unattached.map((server) => (
+                  <SelectItem
+                    key={server.id}
+                    value={server.id}
+                    data-testid={`vmcp-form-add-server-${server.id}`}
+                  >
+                    {server.name} — {server.toolCount ?? 0} tools
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </div>
         </div>
 
