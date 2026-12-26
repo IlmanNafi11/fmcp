@@ -142,6 +142,7 @@ Feature map (drives and the features they prove):
 | [mcp-inbound](features/mcp-inbound.md) | `.verify/drive/api.sh` | `bash .verify/drive/api.sh` |
 | [cli-and-bridge](features/cli-and-bridge.md) | `.verify/drive/api.sh` | `bash .verify/drive/api.sh` |
 | [admin-auth](features/admin-auth.md) | `.verify/drive/auth.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… bun .verify/drive/auth.mjs` (Google path: add `EXPECT_GOOGLE=1` and launch with the three Google keys) |
+| [console defects](features/servers.md) | `.verify/drive/console-defects.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… ECHO_BIN=… bun .verify/drive/console-defects.mjs` (runs last in `smoke.sh`, after the page drives seed their rows) |
 
 `smoke.sh` exports `VERIFY_CHROME`, `VERIFY_PUPPETEER`, `BASE` and
 `ECHO_BIN` itself; `common.sh` discovers Chrome and puppeteer-core

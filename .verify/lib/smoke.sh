@@ -112,6 +112,12 @@ drive virtual-mcp-geometry \
   env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
   BASE="$(cat "$SCRATCH/base")" ECHO_BIN="$ROOT/target/debug/fmcp-test-echo-mcp" \
   bun "$ROOT/.verify/drive/virtual-mcp-geometry.mjs"
+# Last: it reads the pages the drives above have filled (servers, vmcp rows,
+# keys) and registers its own echo server, so it runs after they seed.
+drive console-defects \
+  env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
+  BASE="$(cat "$SCRATCH/base")" ECHO_BIN="$ROOT/target/debug/fmcp-test-echo-mcp" \
+  bun "$ROOT/.verify/drive/console-defects.mjs"
 
 keep_evidence 0
 echo "smoke: ok"

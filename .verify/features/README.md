@@ -21,6 +21,7 @@ narrowing the map.
 | MCP inbound endpoint | MCP protocol | `drive/api.sh` | [mcp-inbound.md](mcp-inbound.md) |
 | CLI and STDIO bridge | CLI + protocol | `drive/api.sh` | [cli-and-bridge.md](cli-and-bridge.md) |
 | Admin auth (login, Google, reset) | UI + REST | `drive/auth.mjs` | [admin-auth.md](admin-auth.md) |
+| Console defects (cross-page, 1920×927) | UI | `drive/console-defects.mjs` | [dashboard.md](dashboard.md), [servers.md](servers.md), [virtual-mcp.md](virtual-mcp.md), [virtual-keys.md](virtual-keys.md), [admin-auth.md](admin-auth.md) |
 
 Driven by the redirect-policy smoke (`.verify/helpers/smoke.sh`, see
 [../README.md](../README.md)) rather than a drive here:
