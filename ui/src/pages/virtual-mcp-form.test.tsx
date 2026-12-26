@@ -303,6 +303,68 @@ describe("Virtual MCP Create/Update dialog", () => {
     expect(byTestId("vmcp-form-summary")?.textContent).toBe("5 of 5 selected");
   });
 
+  test("the add-server picker stays selectable after every server is attached and one is removed", async () => {
+    await mountPage({ vmcps: [] });
+    await click("vmcps-empty-add");
+    expect(await waitFor(() => byTestId("vmcp-form-name") !== null)).toBe(true);
+
+    await pickServer("srv-canva");
+    await pickServer("srv-notion");
+    expect(await waitFor(() => byTestId("vmcp-attached-srv-notion") !== null)).toBe(true);
+
+    // Every server attached: the trigger keeps its placeholder and is disabled.
+    const trigger = byTestId("vmcp-form-add-server")!;
+    expect((trigger as HTMLButtonElement).disabled).toBe(true);
+    expect(trigger.textContent).toContain("+ Add another server");
+
+    // Remove one: the picker re-enables with no item marked checked, so the
+    // removed server can be attached again.
+    await click("vmcp-attached-remove-srv-canva");
+    expect(await waitFor(() => byTestId("vmcp-attached-srv-canva") === null)).toBe(true);
+    expect((byTestId("vmcp-form-add-server") as HTMLButtonElement).disabled).toBe(false);
+    await act(async () => {
+      byTestId("vmcp-form-add-server")!.click();
+    });
+    await settle(80);
+    expect(byTestId("vmcp-form-add-server-srv-canva")).not.toBeNull();
+    expect(byTestId("vmcp-form-add-server-srv-notion")).toBeNull();
+    expect(document.querySelector('[data-slot="select-item"][data-state="checked"]')).toBeNull();
+
+    await pickServer("srv-canva");
+    expect(await waitFor(() => byTestId("vmcp-attached-srv-canva") !== null)).toBe(true);
+  });
+
+  test("expanding a tool group shows every row the `Show <n> more` label counts", async () => {
+    await mountPage({ vmcps: [] });
+    await click("vmcps-empty-add");
+    expect(await waitFor(() => byTestId("vmcp-form-name") !== null)).toBe(true);
+    // Twelve tools: 3 collapsed + a `Show 9 more` label. Dynamic import
+    // because ToolGroup pulls the Radix Checkbox, which reads DOM globals
+    // at module load — the same harness rule as the page under test.
+    const { ToolGroup } = await import("./views/virtual-mcp/ToolGroup.tsx");
+    await render(
+      mounted,
+      <ToolGroup
+        serverId="srv-big"
+        serverName="Big"
+        serverSlug="big"
+        tools={Array.from({ length: 12 }, (_, index) => ({ name: `tool_${index}` }))}
+        loading={false}
+        error={false}
+        selected={[]}
+        disabled={false}
+        onChange={() => {}}
+      />,
+    );
+    await settle(40);
+    const bigRows = () =>
+      document.querySelectorAll('[data-testid="vmcp-tool-group-srv-big"] li label').length;
+    expect(bigRows()).toBe(3);
+    expect(byTestId("vmcp-group-show-more-srv-big")?.textContent).toBe("Show 9 more");
+    await click("vmcp-group-show-more-srv-big");
+    expect(bigRows()).toBe(12);
+  });
+
   test("nothing checked in a group submits one `*` include rule for it", async () => {
     const calls = await mountPage({ vmcps: [] });
     await click("vmcps-empty-add");

@@ -10,7 +10,10 @@ import { cn } from "@/lib/utils";
  * Tool rules, `components.md` → Tool row): head (18px mark, name,
  * `<n> tools`), a 26px filter with a tri-state select-all checkbox and a
  * `<n> selected` count on the right, and 28px checkbox rows capped at 3
- * collapsed / 8 expanded with `Show <n> more`. The filter matches tool
+ * collapsed with `Show <n> more`; expanded shows the whole filtered list
+ * in a scroll area, so `Show <n> more` never promises rows it hides
+ * (spec → Tool rules → Collapsed list: the group owns the scroll, not a
+ * second cap). The filter matches tool
  * names only; select-all acts on the WHOLE group, including rows hidden
  * by the filter (spec → Tool rules → Select-all checkbox).
  *
@@ -21,7 +24,6 @@ import { cn } from "@/lib/utils";
  */
 
 const COLLAPSED_ROWS = 3;
-const EXPANDED_CAP = 8;
 
 export function ToolGroup({
   serverId,
@@ -72,7 +74,7 @@ export function ToolGroup({
     onChange(next);
   }
 
-  const shown = expanded ? visible.slice(0, EXPANDED_CAP) : visible.slice(0, COLLAPSED_ROWS);
+  const shown = expanded ? visible : visible.slice(0, COLLAPSED_ROWS);
   const hidden = visible.length - shown.length;
 
   return (
@@ -141,7 +143,14 @@ export function ToolGroup({
               ) : null}
             </p>
           ) : (
-            <ul className="flex flex-col" role="group" aria-label={`${serverName} tool list`}>
+            <ul
+              className={cn(
+                "flex flex-col",
+                expanded && "max-h-[176px] overflow-y-auto overscroll-contain",
+              )}
+              role="group"
+              aria-label={`${serverName} tool list`}
+            >
               {shown.map((tool) => {
                 const checked = selectedSet.has(tool.name);
                 return (

@@ -475,9 +475,14 @@ export function VirtualMcpFormDialog({
           <div className="mt-2 flex items-center gap-2">
             {/* Shared `Select` (Radix), not a native `<select>`: the picker
                 is a one-shot action, so it stays controlled-empty and the
-                chosen server appears as an attached row above. */}
+                chosen server appears as an attached row above.
+                It must be CONTROLLED at `""`, never `undefined`: an
+                uncontrolled Radix Select commits its chosen item, keeps it
+                rendered inside the (unmounted) content fragment, and
+                reports that item as selected — with every server attached
+                the next option then painted its check mark. */}
             <Select
-              value={undefined}
+              value=""
               disabled={pending || unattached.length === 0}
               onValueChange={(serverId) => attachServer(serverId)}
             >
