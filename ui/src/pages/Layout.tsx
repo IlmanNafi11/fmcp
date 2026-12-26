@@ -18,7 +18,7 @@ import {
   SheetTitle,
   SheetTrigger,
 } from "@/components/ui/sheet";
-import logoUrl from "@/assets/logo.webp";
+import { LogoMark } from "@/components/AuthChrome";
 import { cn } from "@/lib/utils";
 
 const NAV_ITEMS = [
@@ -79,12 +79,12 @@ function Nav({ onNavigate }: { onNavigate?: () => void }) {
 function Brand() {
   return (
     <div className="flex items-center gap-2.5 px-3">
-      <img
-        src={logoUrl}
-        alt=""
+      <span
         aria-hidden="true"
-        className="size-8 rounded-lg border border-line object-cover"
-      />
+        className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-line bg-white/[0.05]"
+      >
+        <LogoMark size={16} />
+      </span>
       <p className="text-base font-semibold tracking-tight text-ink">FMCP</p>
     </div>
   );

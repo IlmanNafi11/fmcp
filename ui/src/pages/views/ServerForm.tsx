@@ -16,6 +16,13 @@ import { IconPicker } from "./servers/IconPicker";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { cn } from "@/lib/utils";
 
 /**
@@ -56,9 +63,9 @@ function Field({
   const errorId = useId();
   const invalid = error !== undefined;
   return (
-    <Label className="block">
+    <Label className="flex flex-col gap-1.5">
       <span className="text-[11px]/[16px] font-medium text-label">{label}</span>
-      <div className="mt-1">{children({ errorId: invalid ? errorId : undefined, invalid })}</div>
+      <div>{children({ errorId: invalid ? errorId : undefined, invalid })}</div>
       {invalid ? (
         <p id={errorId} className={FIELD_ERROR} role="alert">
           Error: {error}
@@ -70,7 +77,13 @@ function Field({
   );
 }
 
-/** Key/value rows: 28px inputs in a 2px-padded quiet row. */
+/**
+ * Key/value rows: 28px inputs in a 2px-padded quiet row. Every row is
+ * removable, the last one included — a blank row is already dropped on
+ * submit, so the remove control only exists to clear a planned row away
+ * before that; disabling it on the last row left a typed-but-unwanted
+ * row (an invalid name, say) with no way out.
+ */
 function KvEditor({
   testId,
   rows,
@@ -90,6 +103,7 @@ function KvEditor({
 }) {
   const update = (index: number, patch: Partial<KvRow>) =>
     onChange(rows.map((row, i) => (i === index ? { ...row, ...patch } : row)));
+  const hasBlankRow = rows.some((row) => row.key.trim().length === 0);
   return (
     <div className="space-y-2">
       {rows.map((row, i) => (
@@ -119,22 +133,24 @@ function KvEditor({
             type="button"
             data-testid={`${testId}-remove`}
             aria-label="Remove row"
-            disabled={rows.length === 1}
             onClick={() => onChange(rows.filter((_, index) => index !== i))}
-            className="flex size-6 shrink-0 items-center justify-center rounded-md text-faint hover:bg-glass-strong hover:text-ink disabled:pointer-events-none disabled:opacity-40"
+            className="flex size-6 shrink-0 items-center justify-center rounded-md text-faint hover:bg-glass-strong hover:text-ink"
           >
             ×
           </button>
         </div>
       ))}
-      <button
-        type="button"
-        data-testid={`${testId}-add`}
-        onClick={() => onChange([...rows, { key: "", value: "" }])}
-        className="text-[11px]/[16px] font-medium text-muted hover:text-ink"
-      >
-        {addLabel}
-      </button>
+      {/* One empty row at a time is enough to type into. */}
+      {hasBlankRow ? null : (
+        <button
+          type="button"
+          data-testid={`${testId}-add`}
+          onClick={() => onChange([...rows, { key: "", value: "" }])}
+          className="text-[11px]/[16px] font-medium text-muted hover:text-ink"
+        >
+          {addLabel}
+        </button>
+      )}
     </div>
   );
 }
@@ -482,7 +498,10 @@ export function ServerForm({
     >
       {/* Row 1: Icon / Name / Slug — the icon costs no height. */}
       <div className="grid grid-cols-[40px_1fr_1fr] items-start gap-3">
-        <div className="pt-[18px]">
+        {/* No extra top offset: Icon, Name and Slug share the field's 6px
+            label→control rhythm (`specs/servers.md` → Icon), so the tile's
+            top edge sits on the inputs' top edge. */}
+        <div>
           <IconPicker
             value={form.icon}
             disabled={pending}
@@ -692,17 +711,25 @@ export function ServerForm({
               <div className="grid grid-cols-[140px_1fr] gap-3">
                 <Field label="Location">
                   {() => (
-                    <select
-                      data-testid="server-form-api-key-location"
+                    <Select
                       value={form.apiKeyLocation}
-                      onChange={(e) =>
-                        set("apiKeyLocation", e.target.value as FormState["apiKeyLocation"])
+                      disabled={pending}
+                      onValueChange={(value) =>
+                        set("apiKeyLocation", value as FormState["apiKeyLocation"])
                       }
-                      className="h-10 w-full rounded-lg border border-line bg-glass px-2 text-[13px] text-ink outline-none focus:ring-2 focus:ring-ring/40"
                     >
-                      <option value="header">Header</option>
-                      <option value="query">Query</option>
-                    </select>
+                      <SelectTrigger data-testid="server-form-api-key-location">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="header" data-testid="server-form-api-key-location-header">
+                          Header
+                        </SelectItem>
+                        <SelectItem value="query" data-testid="server-form-api-key-location-query">
+                          Query
+                        </SelectItem>
+                      </SelectContent>
+                    </Select>
                   )}
                 </Field>
                 <Field label="Header / query name">

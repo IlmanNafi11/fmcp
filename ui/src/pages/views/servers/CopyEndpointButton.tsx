@@ -8,7 +8,9 @@ import { cn } from "@/lib/utils";
  * on a table row (radius 6, quiet fill, hairline), 28×28 on a mobile card.
  * The glyph swaps to a check for 1600ms and the result is announced in a
  * polite live region, not by colour alone; a failed copy says so instead
- * of pretending. The button keeps a 44px hit box without moving the glyph.
+ * of pretending. Below `md` the button grows a 44px touch hit box around
+ * the glyph; that box belongs to the button's own padding (`before:`), so
+ * it never paints over the button and swallows its clicks.
  */
 export function CopyEndpointButton({
   endpoint,
@@ -42,7 +44,7 @@ export function CopyEndpointButton({
         aria-label={`Copy ${name} base URL`}
         title={state === "failed" ? "Copy failed" : `Copy ${endpoint}`}
         className={cn(
-          "inline-flex items-center justify-center rounded-md border border-line bg-glass text-muted transition-colors hover:bg-glass-strong hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-surface",
+          "relative inline-flex items-center justify-center rounded-md border border-line bg-glass text-muted transition-colors before:absolute before:left-1/2 before:top-1/2 before:size-11 before:-translate-x-1/2 before:-translate-y-1/2 before:content-[''] hover:bg-glass-strong hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-surface md:before:hidden",
           state === "failed" && "text-destructive",
         )}
         style={{ width: size, height: size }}
@@ -53,8 +55,6 @@ export function CopyEndpointButton({
           <Copy className="size-3" aria-hidden="true" />
         )}
       </button>
-      {/* 44px touch target: grows the hit area, not the glyph. */}
-      <span className="absolute inset-0 m-auto size-11" aria-hidden="true" />
       <span className="sr-only" role="status" aria-live="polite">
         {state === "copied"
           ? `${name} base URL copied`

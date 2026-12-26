@@ -36,12 +36,12 @@ export function IconPicker({
   }
 
   return (
-    <div className="flex flex-col gap-1">
-      <span className="text-[11px] font-medium text-faint">Icon</span>
+    <div className="flex flex-col gap-1.5">
+      <span className="text-[11px]/[16px] font-medium text-label">Icon</span>
       <div className="flex items-center gap-2">
         <label
           htmlFor={inputId}
-          className="relative flex size-10 cursor-pointer items-center justify-center overflow-hidden rounded-lg border border-dashed border-white/18 bg-transparent text-faint transition-colors hover:border-white/30 hover:text-label focus-within:ring-2 focus-within:ring-ring focus-within:ring-offset-2 focus-within:ring-offset-surface"
+          className="relative flex size-10 cursor-pointer items-center justify-center overflow-hidden rounded-[10px] border border-dashed border-white/18 bg-white/[0.03] text-label transition-colors hover:border-white/30 focus-within:ring-2 focus-within:ring-ring focus-within:ring-offset-2 focus-within:ring-offset-surface"
           data-testid="server-form-icon-picker"
           title={value === null ? "Choose an icon" : value.name}
         >

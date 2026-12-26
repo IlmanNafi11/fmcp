@@ -15,7 +15,7 @@
 import { mkdirSync } from "node:fs";
 import {
   launch, newPage, login, shot, assertNoPageErrors, clickTestId, fillTestId,
-  waitTestId,
+  waitTestId, selectOption,
 } from "../lib/browser.mjs";
 
 const base = process.env.BASE;
@@ -168,8 +168,13 @@ try {
     throw new Error(`endpoint line: ${endpointLine}`);
   }
 
-  await page.select('[data-testid="vmcp-form-add-server"]', booksId);
-  await page.select('[data-testid="vmcp-form-add-server"]', notesId);
+  // The add-server picker is the shared Select (Role=combobox trigger,
+  // [role="option"] list), not a native <select>: pick by label, and wait
+  // out the closing presence layer before the next pointer event.
+  await selectOption(page, "vmcp-form-add-server", "Books");
+  await page.waitForFunction(() => document.querySelector('[role="option"]') === null, { timeout: 5000 });
+  await selectOption(page, "vmcp-form-add-server", "Notes");
+  await page.waitForFunction(() => document.querySelector('[role="option"]') === null, { timeout: 5000 });
   await waitFor(() => {
     const totals = [...document.querySelectorAll('[data-testid="vmcp-group-total"]')].map((e) => e.textContent);
     const groups = document.querySelectorAll('[data-testid^="vmcp-tool-group-"]').length;

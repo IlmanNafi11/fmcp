@@ -1,18 +1,10 @@
-import { Info, Network, Plus, SlidersHorizontal } from "lucide-react";
+import { Info, Plus, SlidersHorizontal } from "lucide-react";
 import type { VmcpView } from "../../../api/virtual";
 import { CopyEndpointButton } from "../servers/CopyEndpointButton";
 import { shortEndpoint } from "../servers/display";
-import { ServerIcon } from "../servers/ServerIcon";
 import { ActionsMenu } from "./ActionsMenu";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-
-/** Minimal upstream server mark for a single-server endpoint's tile. */
-export interface ServerMark {
-  slug: string;
-  name: string;
-  iconUrl: string | null;
-}
 
 export interface VmcpRowHandlers {
   onUpdate: (vmcp: VmcpView) => void;
@@ -41,50 +33,37 @@ function toolCountLabel(vmcp: Pick<VmcpView, "tools_exposed" | "tools_total">): 
 }
 
 /**
- * The 28px (desktop) / 32px (card) tile before a row's name: the upstream
- * platform's mark when the endpoint has one attached server, else the
- * layered-nodes glyph on a neutral tile. Disabled cards mute the glyph.
+ * The 28px (desktop) / 32px (card) tile before a row's name: the
+ * layered-nodes glyph on a neutral tile (`specs/virtual-mcp.md` → Name,
+ * `components.md` → stacked endpoint card), drawn from Straye
+ * `Virtual MCP / Desktop` (two stacked rounded cards, 15px at 28px tile).
+ * An endpoint has no icon of its own, so it never borrows an upstream's
+ * mark — a letter monogram there reads as a different product. Disabled
+ * rows mute the glyph.
  */
-function VmcpTile({
-  vmcp,
-  marks,
-  size,
-}: {
-  vmcp: VmcpView;
-  marks: Record<string, ServerMark>;
-  size: 28 | 32;
-}) {
-  const ruleServerIds = [...new Set(vmcp.tools.map((rule) => rule.server_id))];
-  const onlyServerId = ruleServerIds.length === 1 ? ruleServerIds[0] : null;
-  const mark = onlyServerId !== null ? marks[onlyServerId] : undefined;
-  if (vmcp.server_count === 1 && mark !== undefined) {
-    return (
-      <ServerIcon
-        name={mark.name}
-        slug={mark.slug}
-        iconUrl={mark.iconUrl}
-        size={size}
-        testId="vmcp-row-icon"
-      />
-    );
-  }
+function VmcpTile({ vmcp, size }: { vmcp: VmcpView; size: 28 | 32 }) {
+  const glyph = size === 32 ? 16 : 15;
   return (
     <span
       aria-hidden="true"
       data-testid="vmcp-row-icon"
       className={cn(
-        "flex shrink-0 items-center justify-center rounded-lg bg-white/5",
+        "flex shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/[0.05]",
         size === 32 ? "size-8" : "size-7 rounded-[7px]",
       )}
     >
-      <Network
-        className={cn(
-          size === 32 ? "size-4" : "size-3.5",
-          vmcp.enabled ? "text-label" : "text-faint",
-        )}
-        strokeWidth={1.75}
-        aria-hidden="true"
-      />
+      <svg
+        width={glyph}
+        height={glyph}
+        viewBox="0 0 16 16"
+        fill="none"
+        className={vmcp.enabled ? "text-label" : "text-faint"}
+      >
+        <rect x="2" y="2.5" width="12" height="4.5" rx="1.4" stroke="currentColor" strokeWidth="1.3" />
+        <rect x="2" y="9" width="12" height="4.5" rx="1.4" stroke="currentColor" strokeWidth="1.3" />
+        <circle cx="4.6" cy="4.75" r="0.9" fill="currentColor" />
+        <circle cx="4.6" cy="11.25" r="0.9" fill="currentColor" />
+      </svg>
     </span>
   );
 }
@@ -111,13 +90,11 @@ export function VmcpStatus({ vmcp }: { vmcp: Pick<VmcpView, "enabled"> }) {
 /** Desktop row: 64px tall, 20px inline padding, hairline between rows. */
 export function VmcpRow({
   vmcp,
-  marks,
   origin,
   handlers,
   pending,
 }: {
   vmcp: VmcpView;
-  marks: Record<string, ServerMark>;
   origin: string;
   handlers: VmcpRowHandlers;
   pending: boolean;
@@ -134,7 +111,7 @@ export function VmcpRow({
     >
       <td className="px-5 py-0">
         <div className="flex items-center gap-3">
-          <VmcpTile vmcp={vmcp} marks={marks} size={28} />
+          <VmcpTile vmcp={vmcp} size={28} />
           <div className="min-w-0">
             <p
               className="truncate text-sm/[20px] font-medium text-ink"
@@ -193,13 +170,11 @@ export function VmcpRow({
  */
 export function VmcpTable({
   vmcps,
-  marks,
   origin,
   handlers,
   pending,
 }: {
   vmcps: VmcpView[];
-  marks: Record<string, ServerMark>;
   origin: string;
   handlers: VmcpRowHandlers;
   pending: boolean;
@@ -252,7 +227,6 @@ export function VmcpTable({
           <VmcpRow
             key={vmcp.id}
             vmcp={vmcp}
-            marks={marks}
             origin={origin}
             handlers={handlers}
             pending={pending}
@@ -271,13 +245,11 @@ export function VmcpTable({
  */
 export function VmcpCard({
   vmcp,
-  marks,
   origin,
   handlers,
   pending,
 }: {
   vmcp: VmcpView;
-  marks: Record<string, ServerMark>;
   origin: string;
   handlers: VmcpRowHandlers;
   pending: boolean;
@@ -296,7 +268,7 @@ export function VmcpCard({
       data-enabled={vmcp.enabled ? "true" : "false"}
     >
       <div className="flex items-start gap-3">
-        <VmcpTile vmcp={vmcp} marks={marks} size={32} />
+        <VmcpTile vmcp={vmcp} size={32} />
         <div className="min-w-0 flex-1">
           <p
             className="truncate text-sm/[20px] font-medium text-ink"

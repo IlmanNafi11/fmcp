@@ -235,12 +235,20 @@ async function mountPage(options: Parameters<typeof stubFetch>[0]): Promise<Call
   return calls;
 }
 
+/** Open the shared (Radix) picker and choose one server's item. */
 async function pickServer(serverId: string): Promise<void> {
-  const select = byTestId("vmcp-form-add-server") as HTMLSelectElement;
+  const select = byTestId("vmcp-form-add-server");
   expect(select).not.toBeNull();
+  // The picker is the shared Select's trigger, never a native control.
+  expect(select!.tagName).not.toBe("SELECT");
   await act(async () => {
-    select.value = serverId;
-    select.dispatchEvent(new window.Event("change", { bubbles: true }));
+    select!.click();
+  });
+  await settle(80);
+  const item = byTestId(`vmcp-form-add-server-${serverId}`);
+  expect(item).not.toBeNull();
+  await act(async () => {
+    item!.click();
   });
   await settle(80);
 }
