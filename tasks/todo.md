@@ -119,7 +119,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Depends on:** U3
 
-- [ ] U7: `virtual/` module split (vmcp, keys, rules)
+- [x] U7: `virtual/` module split (vmcp, keys, rules)
 
   **Audit:** N12
 

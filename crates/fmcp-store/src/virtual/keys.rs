@@ -1,10 +1,6 @@
-//! Virtual-key repo implementation, split out of `super::virtual`.
-//!
-//! `VirtualRepo` stays the single public type (re-exported through
-//! `fmcp_store::r#virtual`); this submodule only holds its virtual-key
-//! method impl block so the VMCP half and the key half can evolve
-//! independently without breaking external `fmcp_store::VirtualRepo`
-//! imports.
+//! Virtual-key half of [`VirtualRepo`]: the `virtual_keys` row (token
+//! minted here, only its hash stored) and the `virtual_key_grants` set,
+//! created, edited and rotated atomically. The VMCP half is `vmcp.rs`.
 
 use std::collections::HashMap;
 
@@ -18,47 +14,7 @@ use crate::r#virtual::{
     NewKeyWithGrants, UpdateKey, VirtualKey, VirtualRepo, map_db_error, now_rfc3339,
 };
 
-/// Insert one grant row for `key_id` on `conn` (the caller owns the tx).
-async fn insert_grant(
-    conn: &mut SqliteConnection,
-    key_id: &str,
-    grant: &Grant,
-) -> Result<(), FmcpError> {
-    let (kind, target_id) = grant.target.to_wire();
-    sqlx::query(
-        "INSERT INTO virtual_key_grants \
-         (id, key_id, target_kind, target_id, server_id, tool_pattern, mode) \
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(uuid::Uuid::new_v4().to_string())
-    .bind(key_id)
-    .bind(kind)
-    .bind(target_id)
-    .bind(grant.server_id.as_deref().unwrap_or(""))
-    .bind(grant.tool_pattern.as_deref().unwrap_or(""))
-    .bind(grant.mode_to_wire())
-    .execute(&mut *conn)
-    .await
-    .map_err(map_db_error)?;
-    Ok(())
-}
-
-/// Replace every grant row of `key_id` on `conn` with `grants`.
-async fn replace_grants(
-    conn: &mut SqliteConnection,
-    key_id: &str,
-    grants: &[Grant],
-) -> Result<(), FmcpError> {
-    sqlx::query("DELETE FROM virtual_key_grants WHERE key_id = ?")
-        .bind(key_id)
-        .execute(&mut *conn)
-        .await
-        .map_err(FmcpError::Database)?;
-    for grant in grants {
-        insert_grant(conn, key_id, grant).await?;
-    }
-    Ok(())
-}
+use super::rules::{insert_grant, replace_grants};
 
 /// A fresh key row (id, display label, timestamps, lineage, token). The token
 /// is returned exactly once; only its SHA-256 hash is persisted.
