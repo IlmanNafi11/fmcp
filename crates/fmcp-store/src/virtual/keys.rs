@@ -9,9 +9,10 @@ use fmcp_core::error::FmcpError;
 use sqlx::SqliteConnection;
 use time::OffsetDateTime;
 
+use crate::map_db_error;
 use crate::r#virtual::{
     Grant, GrantMode, GrantTarget, GrantsSummary, KEY_COLUMNS, KeyStatus, KeyWithSummary, NewKey,
-    NewKeyWithGrants, UpdateKey, VirtualKey, VirtualRepo, map_db_error,
+    NewKeyWithGrants, UpdateKey, VirtualKey, VirtualRepo,
 };
 
 use super::rules::{insert_grants, replace_grants};

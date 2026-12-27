@@ -17,6 +17,7 @@ use fmcp_mcp::types::{
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
+use crate::map_db_error;
 use crate::server_icons::IconChange;
 use crate::slug_registry::TargetKind;
 
@@ -137,15 +138,6 @@ fn auth_mode_to_wire(a: AuthMode) -> Result<String, FmcpError> {
             }
         })
         .ok_or_else(|| FmcpError::Internal("auth mode serialization failed".into()))
-}
-
-fn map_db_error(e: sqlx::Error) -> FmcpError {
-    if let sqlx::Error::Database(db) = &e
-        && db.is_unique_violation()
-    {
-        return FmcpError::Conflict(db.to_string());
-    }
-    FmcpError::Database(e)
 }
 
 impl McpServersRepo {

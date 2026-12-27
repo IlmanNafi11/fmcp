@@ -294,14 +294,5 @@ impl Grant {
     }
 }
 
-pub(crate) fn map_db_error(e: sqlx::Error) -> FmcpError {
-    if let sqlx::Error::Database(db) = &e
-        && db.is_unique_violation()
-    {
-        return FmcpError::Conflict(db.to_string());
-    }
-    FmcpError::Database(e)
-}
-
 #[cfg(test)]
 mod tests;

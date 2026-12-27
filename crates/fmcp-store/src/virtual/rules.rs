@@ -5,7 +5,8 @@
 use fmcp_core::error::FmcpError;
 use sqlx::SqliteConnection;
 
-use crate::r#virtual::{Grant, VmcpToolRule, map_db_error};
+use crate::map_db_error;
+use crate::r#virtual::{Grant, VmcpToolRule};
 
 /// Rows per multi-row INSERT. 7 columns per grant row and 5 per rule row,
 /// so 4000 keeps every chunk well under SQLite's bind-variable floor (999

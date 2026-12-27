@@ -483,7 +483,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
 ## Phase 6: Duplication sweep
 
-- [ ] U29: One `map_db_error` in `fmcp-store`
+- [x] U29: One `map_db_error` in `fmcp-store`
 
   **Audit:** DR1
 
@@ -496,6 +496,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `crates/fmcp-store/src/mcp_servers.rs`, `crates/fmcp-store/src/virtual/vmcp.rs`
 
   **Depends on:** U28
+
+  **Result:** `mcp_servers.rs` and `virtual/mod.rs` copies deleted; `mcp_servers.rs`, `virtual/keys.rs`, `virtual/rules.rs` and `virtual/vmcp.rs` import `crate::map_db_error`. `rg -c 'fn map_db_error' crates/fmcp-store/src` = 1 (`lib.rs`); `cargo clippy -p fmcp-store --all-targets -- -D warnings` clean; `cargo test -p fmcp-store` 88/88.
 
 - [ ] U30: Handler error helpers live once
 

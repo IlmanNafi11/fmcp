@@ -6,9 +6,8 @@ use sqlx::SqlitePool;
 
 use super::rules::replace_rules;
 
-use crate::r#virtual::{
-    NewVmcp, RuleMode, TargetKind, VirtualRepo, Vmcp, VmcpToolRule, map_db_error,
-};
+use crate::map_db_error;
+use crate::r#virtual::{NewVmcp, RuleMode, TargetKind, VirtualRepo, Vmcp, VmcpToolRule};
 use fmcp_core::error::FmcpError;
 
 impl VirtualRepo {
