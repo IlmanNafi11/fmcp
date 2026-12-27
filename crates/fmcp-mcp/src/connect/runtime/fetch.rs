@@ -90,9 +90,6 @@ impl FetchError {
     pub fn permanent(msg: impl Into<String>) -> Self {
         FetchError::Permanent(msg.into())
     }
-    pub fn is_transient(&self) -> bool {
-        matches!(self, FetchError::Transient(_))
-    }
 }
 
 /// Injectable download source. Tests serve in-test archives; production

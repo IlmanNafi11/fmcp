@@ -2215,18 +2215,10 @@ impl RuntimeService {
             .await
     }
 
-    pub async fn resolve_command_scoped(
-        &self,
-        command: &str,
-        server_id: Option<&str>,
-    ) -> Result<ResolvedCommand, crate::error::UpstreamError> {
-        self.resolve_command_scoped_in(command, &self.effective_path_dirs(), server_id, None)
-            .await
-    }
-
-    /// [`resolve_command_scoped`] with cancellation threaded into the
-    /// managed install: cancelling the connect stops waiting on the
-    /// download instead of holding out the full fetch timeout.
+    /// [`resolve_command`](Self::resolve_command) with cancellation
+    /// threaded into the managed install: cancelling the connect stops
+    /// waiting on the download instead of holding out the full fetch
+    /// timeout.
     pub async fn resolve_command_scoped_ct(
         &self,
         command: &str,
