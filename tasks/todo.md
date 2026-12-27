@@ -703,7 +703,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Result:** `finish_install` is 91 lines with `publish_swap`, `restrict_installed_tree`, `rollback_swap` and `inject_test_link(&pending, PlantPhase)` extracted; the two `#[cfg(test)]` plants go through the one hook. `install_cancelled()` is the one spelling of the cancel error; `cancel_or(&ct, f)` owns the sole `match &ct` select and `with_staging_cleanup(staging, r)` cleans the staging tree on every error path (permit acquire, fetch, spawn_blocking, checksum mismatch). `rg -c 'runtime install cancelled'` = 1; `rg -n 'match &ct'` = 1 (inside `cancel_or`); clippy `-p fmcp-mcp --all-targets -- -D warnings` clean; `cargo test -p fmcp-mcp connect::runtime` 152/152 (incl. rollback and cancel tests).
 
-- [ ] U42: One `cached_launcher_verdict`
+- [x] U42: One `cached_launcher_verdict`
 
   **Audit:** DR11
 
@@ -716,6 +716,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `crates/fmcp-mcp/src/connect/runtime/mod.rs`
 
   **Depends on:** U41
+
+  **Result:** `enum CacheVerdict { Hit, Healable, Refused(String) }` and `cached_launcher_verdict(&self, rt, command) -> Option<CacheVerdict>` (`None` = no digest-verified cache candidate or stale `uv` shims, so callers fall through) live in `connect/runtime/mod.rs`. Both `check_command_in` and `resolve_command_scoped_in` now match on that one verdict, so the duplicated `is_installed_for(..) && (rt.id != "uv" || python_shims_current(..))` predicate and the duplicated healable in-tree-symlink test are gone. `rg -n 'is_installed_for'` leaves only the `is_installed` wrapper (any-launcher semantics used by `ensure_runtime_inner`), the helper, and two test assertions. clippy `-p fmcp-mcp --all-targets -- -D warnings` clean; `cargo test -p fmcp-mcp connect::runtime` 152/152.
 
 **Checkpoint:** `bash scripts/verify.sh`.
 

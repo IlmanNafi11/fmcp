@@ -534,6 +534,17 @@ enum RootTrust {
     Refused(String),
 }
 
+/// Verdict for one launcher about to be resolved from the managed cache
+/// (DR11): one place decides whether the cached tree is a hit, a
+/// healable in-tree symlink, or refused, so probe and resolve cannot
+/// disagree.
+#[derive(Debug, PartialEq, Eq)]
+enum CacheVerdict {
+    Hit,
+    Healable,
+    Refused(String),
+}
+
 /// Effective uid from `/proc/self/status` (Linux), avoiding an
 /// `unsafe` libc call. PLATFORM LIMITATION: `None` where `/proc` is
 /// unavailable (non-Linux hosts) — the owner check is then skipped
@@ -1403,6 +1414,42 @@ impl RuntimeService {
         self.is_installed_for(rt, arch, libc, None)
     }
 
+    /// One cache-hit trust gate for a launcher, shared by the probe and
+    /// resolve fast paths (DR11). `Hit`: the digest-verified marker,
+    /// current shims and the F1 trust chain all pass. `Healable`: an
+    /// upstream Node-shaped in-tree symlink that the locked ensure
+    /// materializes on first connect. `Refused(reason)`: anything else
+    /// that must not be spawned (planted link, loose modes, foreign
+    /// owner).
+    /// `None` means no digest-verified cache entry is a candidate (or the
+    /// `uv` shims are stale), so the caller falls through to its
+    /// download / ensure path.
+    fn cached_launcher_verdict(
+        &self,
+        rt: &'static ManagedRuntime,
+        command: &str,
+    ) -> Option<CacheVerdict> {
+        let arch = self.arch?;
+        let install_dir = self.install_dir(rt, arch, self.libc);
+        if !self.is_installed_for(rt, arch, self.libc, Some(command))
+            || (rt.id == "uv" && !python_shims_current(&install_dir))
+        {
+            return None;
+        }
+        match self.chain_trust_verdict(rt, arch, self.libc, Some(command)) {
+            RootTrust::Refused(reason) => {
+                if in_tree_symlink_target(&install_dir, &install_dir.join("bin").join(command))
+                    .is_some()
+                {
+                    Some(CacheVerdict::Healable)
+                } else {
+                    Some(CacheVerdict::Refused(reason))
+                }
+            }
+            RootTrust::Trusted | RootTrust::NotInstalled => Some(CacheVerdict::Hit),
+        }
+    }
+
     /// Trust verdict for a cached install about to be trusted:
     /// `Refused(reason)` when any component of the chain (root,
     /// flavor, id, version, `bin`, launcher, `.ok`) fails the F1
@@ -2067,44 +2114,38 @@ impl RuntimeService {
         };
 
         // A cached install is honored even when fetching is disabled.
-        // Same predicate as resolve: digest-verified marker plus an
+        // Same verdict as resolve: digest-verified marker plus an
         // executable launcher, so probe and spawn never disagree.
         // The F1 trust gate runs HERE too: the cache-hit branch is
         // the path that leads to exec, and it must never bless a
         // group/other-writable, symlinked, or foreign-owned chain
         // (root through launcher and `.ok` marker).
-        if let Some(arch) = self.arch
-            && self.is_installed_for(rt, arch, self.libc, Some(command))
-            && (rt.id != "uv" || python_shims_current(&self.install_dir(rt, arch, self.libc)))
-        {
-            if matches!(
-                self.chain_trust_verdict(rt, arch, self.libc, Some(command)),
-                RootTrust::Refused(_)
-            ) {
+        match self.cached_launcher_verdict(rt, command) {
+            Some(CacheVerdict::Hit) => {
+                return CommandStatus {
+                    status: CommandAvailability::Managed,
+                    detail: format!("managed {} {} cached and ready", rt.id, rt.version),
+                };
+            }
+            Some(CacheVerdict::Healable) => {
                 // Healable in-tree symlink (upstream Node shape on a
                 // pre-upgrade cache): resolve falls through to the
                 // locked ensure and materializes it on first
                 // connect — report the refresh like stale shims
                 // below, not an untrusted cache the operator must
                 // delete by hand.
-                let install_dir = self.install_dir(rt, arch, self.libc);
-                if in_tree_symlink_target(&install_dir, &install_dir.join("bin").join(command))
-                    .is_some()
-                {
-                    return missing(format!(
-                        "`{command}` not on PATH; managed {} {} cache needs a launcher refresh on first connect",
-                        rt.id, rt.version
-                    ));
-                }
+                return missing(format!(
+                    "`{command}` not on PATH; managed {} {} cache needs a launcher refresh on first connect",
+                    rt.id, rt.version
+                ));
+            }
+            Some(CacheVerdict::Refused(_)) => {
                 return missing(format!(
                     "`{command}` not on PATH; managed {} {} cache is not trusted (cache root permissions/ownership)",
                     rt.id, rt.version
                 ));
             }
-            return CommandStatus {
-                status: CommandAvailability::Managed,
-                detail: format!("managed {} {} cached and ready", rt.id, rt.version),
-            };
+            None => {}
         }
 
         let Some(arch) = self.arch else {
@@ -2277,28 +2318,8 @@ impl RuntimeService {
         // chain (root through launcher and `.ok` marker) refuses
         // here and parks as Config instead of spawning planted
         // binaries under a trusted root.
-        if let Some(arch) = self.arch
-            && self.is_installed_for(rt, arch, self.libc, Some(command))
-            && (rt.id != "uv" || python_shims_current(&self.install_dir(rt, arch, self.libc)))
-        {
-            let verdict = self.chain_trust_verdict(rt, arch, self.libc, Some(command));
-            // A healable in-tree symlink launcher (upstream Node
-            // `npm`/`npx`/`corepack` shape) must not park: fall
-            // through to the locked ensure below, whose backfill
-            // materializes it as a plain copy and re-validates.
-            // Any other refusal (planted link, loose modes, foreign
-            // owner) parks immediately.
-            let install_dir = self.install_dir(rt, arch, self.libc);
-            let healable = matches!(verdict, RootTrust::Refused(_))
-                && in_tree_symlink_target(&install_dir, &install_dir.join("bin").join(command))
-                    .is_some();
-            if !healable {
-                if let RootTrust::Refused(reason) = verdict {
-                    return Err(config(format!(
-                        "command '{command}' not on PATH; managed {} {} cache refused: {reason}",
-                        rt.id, rt.version
-                    )));
-                }
+        match self.cached_launcher_verdict(rt, command) {
+            Some(CacheVerdict::Hit) => {
                 let Some(bin_dir) = self.cache_dir(rt) else {
                     return Err(config(format!(
                         "command '{command}' not on PATH; managed {} {} cache is unavailable (no cache root)",
@@ -2311,6 +2332,17 @@ impl RuntimeService {
                     bin_dir: bin_dir.join("bin"),
                 });
             }
+            Some(CacheVerdict::Refused(reason)) => {
+                return Err(config(format!(
+                    "command '{command}' not on PATH; managed {} {} cache refused: {reason}",
+                    rt.id, rt.version
+                )));
+            }
+            // A healable in-tree symlink launcher (upstream Node
+            // `npm`/`npx`/`corepack` shape) must not park: fall
+            // through to the locked ensure below, whose backfill
+            // materializes it as a plain copy and re-validates.
+            Some(CacheVerdict::Healable) | None => {}
         }
 
         let Some(arch) = self.arch else {
