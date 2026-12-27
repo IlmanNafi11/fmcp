@@ -327,7 +327,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Result:** `EmptyState` carries the 64px tile, hint slot, 20/8/24/16 spacers and the 390px anatomy (plus the centred margins layout Servers and Virtual MCP use); the Logs, Servers, Virtual MCP and Virtual Keys empty states are moved onto it. `PageHeader` draws the five console top bars with each page's root and title class verbatim. `SearchField` owns the icon and glass input for the five page headers and the catalog dialog, with per-page leading preserved (`leadingClassName`). Each slice was captured at 1440×900 and 390×844 and diffed pixel-for-pixel against its predecessor (evidence `.verify/evidence/audit-u19/`): 0 changed pixels on shared states and matching class-token sets; the Dashboard body diff is the ephemeral instance port in the Connect panel, header region 0 changed px. Existing page tests pass unchanged. U19 is the last unit before U20.
 
-- [ ] U20: `FetchError::is_transient`, `resolve_command_scoped`, `ensure_runtime` gone
+- [x] U20: `FetchError::is_transient`, `resolve_command_scoped`, `ensure_runtime` gone
 
   **Audit:** D2, D3, O3
 
@@ -340,6 +340,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `crates/fmcp-mcp/src/connect/runtime/{mod,fetch}.rs`
 
   **Depends on:** U19
+
+  **Result:** `FetchError::is_transient` and `RuntimeService::resolve_command_scoped` are deleted (slice 1, 700cbf4); `ensure_runtime` and the test-only `ensure_runtime_scoped` wrapper are deleted (slice 2) after moving all 33 call sites to `ensure_runtime_scoped_ct`, and the three comments naming `ensure_runtime` now name the live entry point. `rg -n 'fn ensure_runtime\b|fn resolve_command_scoped\b|FetchError::is_transient' crates` returns nothing; `cargo clippy -p fmcp-mcp --all-targets -- -D warnings` clean; `cargo test -p fmcp-mcp` pass (239+77+11+1+9+35+6).
 
 **Checkpoint:** `bash scripts/verify.sh`.
 

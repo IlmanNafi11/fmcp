@@ -822,7 +822,7 @@ fn normalize_test_root(root: &Path) {
 }
 
 /// Tighten the runtime root and flavor dir to `0700` on every
-/// `ensure_runtime` entry — including cache hits and pre-seeded
+/// `ensure_runtime_scoped_ct` entry — including cache hits and pre-seeded
 /// caches — after the world-writable refusal above. Best-effort:
 /// `restrict_dir_0700` ignores failures (read-only pre-seeded caches
 /// still resolve; the refusal gate is what protects trust).
@@ -1613,31 +1613,12 @@ impl RuntimeService {
     /// Serialized per runtime: concurrent first-connects for the same
     /// runtime trigger exactly one download; waiters re-check the cache
     /// after acquiring the lock. Distinct runtimes proceed in parallel.
-    pub async fn ensure_runtime(
-        &self,
-        rt: &'static ManagedRuntime,
-        arch: Arch,
-        libc: Libc,
-    ) -> Result<PathBuf, InstallError> {
-        self.ensure_runtime_scoped(rt, arch, libc, None).await
-    }
-
-    pub async fn ensure_runtime_scoped(
-        &self,
-        rt: &'static ManagedRuntime,
-        arch: Arch,
-        libc: Libc,
-        server_id: Option<&str>,
-    ) -> Result<PathBuf, InstallError> {
-        self.ensure_runtime_scoped_ct(rt, arch, libc, server_id, None)
-            .await
-    }
-
-    /// [`ensure_runtime_scoped`] with cancellation: when `ct` fires,
-    /// the caller stops waiting immediately (the in-flight fetch task
-    /// is dropped; the per-runtime lock is released) instead of
-    /// blocking out the whole download timeout. A cancelled install
-    /// maps to `Transient` so the supervisor backs off and retries.
+    ///
+    /// When `ct` fires, the caller stops waiting immediately (the
+    /// in-flight fetch task is dropped; the per-runtime lock is
+    /// released) instead of blocking out the whole download timeout.
+    /// A cancelled install maps to `Transient` so the supervisor backs
+    /// off and retries.
     pub async fn ensure_runtime_scoped_ct(
         &self,
         rt: &'static ManagedRuntime,
@@ -3263,7 +3244,7 @@ mod tests {
         chmod_mode(&root2, 0o775);
         let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
         let err = svc2
-            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .ensure_runtime_scoped_ct(rt, Arch::X86_64, Libc::Musl, None, None)
             .await
             .unwrap_err();
         assert!(
@@ -3491,7 +3472,7 @@ mod tests {
         // Heal path: locked ensure (downloads disabled — a refetch
         // must not be the mechanism) materializes the launchers.
         let got = svc
-            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .ensure_runtime_scoped_ct(rt, Arch::X86_64, Libc::Musl, None, None)
             .await
             .expect("locked ensure must heal in-tree symlinked launchers");
         assert_eq!(got, install);
@@ -3546,7 +3527,7 @@ mod tests {
         );
         normalize_test_root(&root);
         let got = svc
-            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .ensure_runtime_scoped_ct(rt, Arch::X86_64, Libc::Musl, None, None)
             .await
             .expect("backfill must heal a planted bunx symlink");
         assert_eq!(got, install);
@@ -3665,7 +3646,7 @@ mod tests {
     async fn resolve_fast_path_heals_in_tree_symlink_without_prior_ensure() {
         // Ship #5 test gap: the healable fallthrough in the resolve
         // fast path (bricked pre-fix cache -> locked ensure -> heal)
-        // was unpinned — the heal test above calls ensure_runtime
+        // was unpinned — the heal test above calls ensure_runtime_scoped_ct
         // first, so deleting the fallthrough branch left it green
         // while real second-connect resolves parked Config forever.
         // Seed the bricked cache and resolve DIRECTLY.
@@ -3838,7 +3819,7 @@ mod tests {
         chmod_mode(&flavor, 0o775);
         let rt = catalog().iter().find(|r| r.id == "node").unwrap();
         let err = svc
-            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .ensure_runtime_scoped_ct(rt, Arch::X86_64, Libc::Musl, None, None)
             .await
             .unwrap_err();
         assert!(
@@ -3902,7 +3883,7 @@ mod tests {
         svc.set_expected_sha256_for_test(digest_hex(&body));
         let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
         let install = svc
-            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .ensure_runtime_scoped_ct(rt, Arch::X86_64, Libc::Musl, None, None)
             .await
             .unwrap();
         // Simulate a pre-upgrade cache: shims deleted after install.
@@ -3915,7 +3896,7 @@ mod tests {
             "setup: shims removed"
         );
         let got = svc
-            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .ensure_runtime_scoped_ct(rt, Arch::X86_64, Libc::Musl, None, None)
             .await
             .unwrap();
         assert_eq!(got, install);
@@ -3947,7 +3928,7 @@ mod tests {
         svc.set_expected_sha256_for_test(digest_hex(&body));
         let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
         let install = svc
-            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .ensure_runtime_scoped_ct(rt, Arch::X86_64, Libc::Musl, None, None)
             .await
             .unwrap();
         // `bin` becomes a symlink to the REAL bin content moved
@@ -3967,7 +3948,9 @@ mod tests {
         std::fs::remove_file(moved.join("python3")).unwrap();
         std::fs::remove_file(moved.join("python")).unwrap();
         std::os::unix::fs::symlink(&moved, &real_bin).unwrap();
-        let got = svc.ensure_runtime(rt, Arch::X86_64, Libc::Musl).await;
+        let got = svc
+            .ensure_runtime_scoped_ct(rt, Arch::X86_64, Libc::Musl, None, None)
+            .await;
         match got {
             Err(InstallError::Permanent(_)) => {}
             other => panic!("symlinked bin must refuse Permanent pre-backfill, got {other:?}"),
@@ -3997,7 +3980,7 @@ mod tests {
         svc.set_expected_sha256_for_test(digest_hex(&body));
         let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
         let install = svc
-            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .ensure_runtime_scoped_ct(rt, Arch::X86_64, Libc::Musl, None, None)
             .await
             .unwrap();
         // Simulate a pre-upgrade cache: shims carry the old
@@ -4051,7 +4034,7 @@ mod tests {
         svc.set_expected_sha256_for_test(digest_hex(&body));
         let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
         let install = svc
-            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .ensure_runtime_scoped_ct(rt, Arch::X86_64, Libc::Musl, None, None)
             .await
             .unwrap();
         const STALE_SHIM: &str =
@@ -4105,7 +4088,7 @@ mod tests {
         svc_on.set_expected_sha256_for_test(digest_hex(&body));
         let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
         let install = svc_on
-            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .ensure_runtime_scoped_ct(rt, Arch::X86_64, Libc::Musl, None, None)
             .await
             .unwrap();
         const STALE_SHIM: &str =
@@ -4212,7 +4195,9 @@ mod tests {
         // Flavor must pass the new pre-harden trust gate (0775-umask
         // hosts seed it loose); trust refusal has its own test.
         chmod_mode(flavor, 0o700);
-        let result = svc.ensure_runtime(rt, Arch::X86_64, Libc::Musl).await;
+        let result = svc
+            .ensure_runtime_scoped_ct(rt, Arch::X86_64, Libc::Musl, None, None)
+            .await;
         assert!(result.is_ok(), "ensure succeeds after sweep: {result:?}");
         assert!(
             !stale.exists(),
@@ -4239,7 +4224,9 @@ mod tests {
         let svc = service_in(dir.path(), true, Arch::X86_64, Libc::Musl).with_fetcher(fetcher);
         svc.set_expected_sha256_for_test(digest_hex(&body).to_uppercase());
         let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
-        let result = svc.ensure_runtime(rt, Arch::X86_64, Libc::Musl).await;
+        let result = svc
+            .ensure_runtime_scoped_ct(rt, Arch::X86_64, Libc::Musl, None, None)
+            .await;
         assert!(
             result.is_ok(),
             "uppercase expected digest must verify: {result:?}"
@@ -4266,7 +4253,7 @@ mod tests {
         std::fs::write(install.join("bin").join("uv"), b"prior-good").unwrap();
         write_ok_marker(&install.join(".ok"), &"0".repeat(64));
         let err = svc
-            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .ensure_runtime_scoped_ct(rt, Arch::X86_64, Libc::Musl, None, None)
             .await
             .unwrap_err();
         assert!(matches!(err, InstallError::Permanent(_)), "{err:?}");
@@ -4357,7 +4344,10 @@ mod tests {
         let node = catalog().iter().find(|r| r.id == "node").unwrap();
         let a = {
             let s = svc.clone();
-            tokio::spawn(async move { s.ensure_runtime(uv, Arch::X86_64, Libc::Musl).await })
+            tokio::spawn(async move {
+                s.ensure_runtime_scoped_ct(uv, Arch::X86_64, Libc::Musl, None, None)
+                    .await
+            })
         };
         tokio::time::sleep(Duration::from_millis(100)).await;
         let b_started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4366,7 +4356,8 @@ mod tests {
             let flag = b_started.clone();
             tokio::spawn(async move {
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                s.ensure_runtime(node, Arch::X86_64, Libc::Musl).await
+                s.ensure_runtime_scoped_ct(node, Arch::X86_64, Libc::Musl, None, None)
+                    .await
             })
         };
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -4450,7 +4441,7 @@ mod tests {
         // longer count as installed either).
         write_ok_marker(&install.join(".ok"), &"0".repeat(64));
         let err = svc
-            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .ensure_runtime_scoped_ct(rt, Arch::X86_64, Libc::Musl, None, None)
             .await
             .unwrap_err();
         assert!(
@@ -4584,7 +4575,9 @@ mod tests {
             let svc = service_in(&root, true, Arch::X86_64, Libc::Musl).with_fetcher(fetcher);
             svc.set_expected_sha256_for_test(digest_hex(&body));
             let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
-            let result = svc.ensure_runtime(rt, Arch::X86_64, Libc::Musl).await;
+            let result = svc
+                .ensure_runtime_scoped_ct(rt, Arch::X86_64, Libc::Musl, None, None)
+                .await;
             let mode = std::fs::metadata(&root).unwrap().permissions().mode();
             assert_eq!(
                 mode & 0o777,
@@ -4610,7 +4603,7 @@ mod tests {
         svc.set_expected_sha256_for_test(digest_hex(&body));
         let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
         let first = svc
-            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .ensure_runtime_scoped_ct(rt, Arch::X86_64, Libc::Musl, None, None)
             .await
             .unwrap();
         assert!(first.join("bin").join("uv").is_file());
@@ -4618,7 +4611,7 @@ mod tests {
         // to 2) replaces the tree atomically.
         write_ok_marker(&first.join(".ok"), &"f".repeat(64));
         let second = svc
-            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .ensure_runtime_scoped_ct(rt, Arch::X86_64, Libc::Musl, None, None)
             .await
             .unwrap();
         assert_eq!(first, second);
@@ -4852,7 +4845,7 @@ mod tests {
         svc.set_expected_sha256_for_test(digest_hex(&body));
         let rt = catalog().iter().find(|r| r.id == "bun").unwrap();
         let install = svc
-            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .ensure_runtime_scoped_ct(rt, Arch::X86_64, Libc::Musl, None, None)
             .await
             .unwrap();
         // Simulate the pre-upgrade cache: synthesized bunx deleted.
@@ -4895,7 +4888,7 @@ mod tests {
         svc.set_expected_sha256_for_test(digest_hex(&body));
         let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
         let err = svc
-            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .ensure_runtime_scoped_ct(rt, Arch::X86_64, Libc::Musl, None, None)
             .await
             .unwrap_err();
         assert!(matches!(err, InstallError::Permanent(_)), "{err:?}");
@@ -4925,7 +4918,7 @@ mod tests {
         svc.set_expected_sha256_for_test(digest_hex(&body));
         let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
         let install = svc
-            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .ensure_runtime_scoped_ct(rt, Arch::X86_64, Libc::Musl, None, None)
             .await
             .unwrap();
         let mode = std::fs::metadata(install.join(".ok"))
@@ -5007,7 +5000,7 @@ mod tests {
         write_ok_marker(&stranded.join(".ok"), digest);
         assert!(!install.exists());
         let got = svc
-            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .ensure_runtime_scoped_ct(rt, Arch::X86_64, Libc::Musl, None, None)
             .await
             .unwrap();
         assert_eq!(got, install);
@@ -5044,7 +5037,10 @@ mod tests {
         let svc = std::sync::Arc::new(svc);
         let waiter = {
             let svc = svc.clone();
-            tokio::spawn(async move { svc.ensure_runtime(rt, Arch::X86_64, Libc::Musl).await })
+            tokio::spawn(async move {
+                svc.ensure_runtime_scoped_ct(rt, Arch::X86_64, Libc::Musl, None, None)
+                    .await
+            })
         };
         // While the peer holds the lock, the waiter must neither
         // complete nor steal the rollback (trash stays stranded).
@@ -5173,7 +5169,9 @@ mod tests {
         // fetcher that fails so ensure stops, but the sweep (which
         // runs before fetch) must already have happened.
         let svc = svc.with_fetcher(std::sync::Arc::new(FailingFetcher));
-        let _ = svc.ensure_runtime(rt, Arch::X86_64, Libc::Musl).await;
+        let _ = svc
+            .ensure_runtime_scoped_ct(rt, Arch::X86_64, Libc::Musl, None, None)
+            .await;
         assert!(!stale.exists(), "stale trash swept on entry");
     }
 
@@ -5366,7 +5364,7 @@ mod tests {
         svc.set_expected_sha256_for_test(digest_hex(&body));
         let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
         let err = svc
-            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .ensure_runtime_scoped_ct(rt, Arch::X86_64, Libc::Musl, None, None)
             .await
             .unwrap_err();
         assert!(
@@ -5679,7 +5677,7 @@ mod tests {
         svc.set_expected_sha256_for_test(digest_hex(&body));
         let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
         let install = svc
-            .ensure_runtime(rt, Arch::X86_64, Libc::Musl)
+            .ensure_runtime_scoped_ct(rt, Arch::X86_64, Libc::Musl, None, None)
             .await
             .unwrap();
         const STALE_SHIM: &str =

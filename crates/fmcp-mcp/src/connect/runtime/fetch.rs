@@ -190,7 +190,7 @@ impl reqwest::dns::Resolve for GlobalOnlyResolver {
 
 /// Fetcher for host-only services: downloads are disabled there, so
 /// this never builds a TLS client it would never use. Any call is a
-/// permanent refusal (the `enabled` gate in `ensure_runtime` fires
+/// permanent refusal (the `enabled` gate in `ensure_runtime_scoped_ct` fires
 /// first in production flows).
 #[derive(Debug, Clone, Default)]
 pub struct DisabledFetcher;
@@ -1386,15 +1386,19 @@ mod tests {
         svc.set_expected_sha256_for_test(sha256_hex(&body));
         let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
         let (a, b) = tokio::join!(
-            svc.ensure_runtime(
+            svc.ensure_runtime_scoped_ct(
                 rt,
                 crate::connect::runtime::Arch::X86_64,
-                crate::connect::runtime::Libc::Musl
+                crate::connect::runtime::Libc::Musl,
+                None,
+                None
             ),
-            svc.ensure_runtime(
+            svc.ensure_runtime_scoped_ct(
                 rt,
                 crate::connect::runtime::Arch::X86_64,
-                crate::connect::runtime::Libc::Musl
+                crate::connect::runtime::Libc::Musl,
+                None,
+                None
             ),
         );
         assert!(a.is_ok() && b.is_ok(), "{a:?} {b:?}");
@@ -1437,11 +1441,12 @@ mod tests {
         .with_event_sink(Arc::new(sink.clone()));
         svc.set_expected_sha256_for_test(sha256_hex(&body));
         let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
-        svc.ensure_runtime_scoped(
+        svc.ensure_runtime_scoped_ct(
             rt,
             crate::connect::runtime::Arch::X86_64,
             crate::connect::runtime::Libc::Musl,
             Some("srv-1"),
+            None,
         )
         .await
         .unwrap();
@@ -1486,10 +1491,11 @@ mod tests {
         let svc = svc.with_event_sink(Arc::new(sink.clone()));
         let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
         assert!(
-            svc.ensure_runtime_scoped(
+            svc.ensure_runtime_scoped_ct(
                 rt,
                 crate::connect::runtime::Arch::X86_64,
                 crate::connect::runtime::Libc::Musl,
+                None,
                 None
             )
             .await
@@ -1516,10 +1522,12 @@ mod tests {
         let (svc, _) = fake_service_serving(dir.path(), b"not the pinned archive");
         let rt = catalog().iter().find(|r| r.id == "uv").unwrap();
         assert!(
-            svc.ensure_runtime(
+            svc.ensure_runtime_scoped_ct(
                 rt,
                 crate::connect::runtime::Arch::X86_64,
-                crate::connect::runtime::Libc::Musl
+                crate::connect::runtime::Libc::Musl,
+                None,
+                None
             )
             .await
             .is_err()
