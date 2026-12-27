@@ -431,7 +431,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
 **Checkpoint:** `bash scripts/verify.sh`.
 
-- [ ] U26: `app_meta` table and accessors dropped
+- [x] U26: `app_meta` table and accessors dropped
 
   **Audit:** D12
 
@@ -444,6 +444,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `crates/fmcp-store/src/lib.rs`, `crates/fmcp-store/src/virtual.rs`, `crates/fmcp-store/migrations/0017_drop_app_meta.sql`
 
   **Depends on:** U25
+
+  **Result:** `Store::get_meta`/`set_meta` deleted; `meta_roundtrip` deleted with them; the concurrency test now hammers `insert_admin` and asserts `count_admins() == 160`; the `set_grants` concurrent-writer test now writes `events` rows instead of `app_meta`. Migration `0017_drop_app_meta.sql` drops the table. `migration_0017_drops_app_meta_and_keeps_every_other_row` applies 0001-0016 through a filtered `Migrator`, seeds rows in `app_meta`, `admin_users`, `sessions`, `virtual_keys` and `events`, then boots `Store::open` and asserts only `app_meta` left the table list and every seeded row survived. `rg -n 'app_meta|get_meta|set_meta' crates --type rust` matches only that test; `cargo test -p fmcp-store` 87/87; `cargo clippy -p fmcp-store --all-targets -- -D warnings` clean.
 
 - [ ] U27: Test-only store APIs gated; `redacted_all`/`Store::now_rfc3339`/wrapper gone
 

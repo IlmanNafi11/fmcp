@@ -221,11 +221,10 @@ async fn set_grants_survives_concurrent_writer_commits() {
                     _ = tokio::time::sleep(std::time::Duration::from_millis(1)) => {}
                 }
                 let _ = sqlx::query(
-                    "INSERT INTO app_meta (key, value) VALUES (?, ?) \
-                     ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                    "INSERT INTO events (at, level, message) \
+                     VALUES ('2026-01-01T00:00:00Z', 'info', ?)",
                 )
                 .bind(format!("hammer-{i}"))
-                .bind("1")
                 .execute(&pool)
                 .await;
                 i += 1;
