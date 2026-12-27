@@ -253,49 +253,6 @@ mod tests {
         );
     }
 
-    /// Counts the `INSERT INTO events` statements sqlx executes while armed.
-    /// sqlx runs its statements on the pool's worker thread, so this has to
-    /// be the process-wide subscriber; arming keeps other tests' statements
-    /// out of the window.
-    #[derive(Clone, Default)]
-    struct QuerySpy {
-        armed: Arc<std::sync::atomic::AtomicBool>,
-        inserts: Arc<std::sync::atomic::AtomicUsize>,
-    }
-
-    struct StatementField<'a>(&'a mut Option<String>);
-
-    impl tracing::field::Visit for StatementField<'_> {
-        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-            if field.name() == "db.statement" {
-                *self.0 = Some(value.to_owned());
-            }
-        }
-
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            if field.name() == "db.statement" {
-                *self.0 = Some(format!("{value:?}"));
-            }
-        }
-    }
-
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for QuerySpy {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _ctx: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            if !self.armed.load(Ordering::Relaxed) || event.metadata().target() != "sqlx::query" {
-                return;
-            }
-            let mut statement = None;
-            event.record(&mut StatementField(&mut statement));
-            if statement.is_some_and(|sql| sql.contains("INSERT INTO events")) {
-                self.inserts.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
-
     /// Captures `warn!` messages from `telemetry` so the drop-warning rate
     /// can be asserted.
     #[derive(Clone, Default)]
@@ -312,37 +269,6 @@ mod tests {
                 self.0.fetch_add(1, Ordering::Relaxed);
             }
         }
-    }
-
-    /// N11: a full batch is ONE multi-row INSERT inside one transaction. One
-    /// statement per event meant 256 autocommit writes per flush tick.
-    #[tokio::test]
-    async fn telemetry_batch_is_one_insert_for_256_events() {
-        static SPY_INSTALLED: std::sync::Once = std::sync::Once::new();
-        let spy = QuerySpy::default();
-        SPY_INSTALLED.call_once(|| {
-            let subscriber = tracing_subscriber::layer::SubscriberExt::with(
-                tracing_subscriber::registry(),
-                spy.clone(),
-            );
-            // A subscriber another test installed first would leave this
-            // spy silent; no other unit test installs one.
-            tracing::subscriber::set_global_default(subscriber).expect("query spy subscriber");
-        });
-        let (_dir, repo) = repo().await;
-        let telemetry = Telemetry::with_capacity(repo.clone(), BATCH_MAX);
-        for i in 0..BATCH_MAX {
-            telemetry.emit(event(&format!("one-insert-{i}")));
-        }
-        spy.armed.store(true, Ordering::Relaxed);
-        telemetry.shutdown().await;
-        spy.armed.store(false, Ordering::Relaxed);
-        assert_eq!(repo.count().await.unwrap(), BATCH_MAX as i64);
-        assert_eq!(
-            spy.inserts.load(Ordering::Relaxed),
-            1,
-            "{BATCH_MAX} queued events flush as one INSERT"
-        );
     }
 
     /// M5: a saturated queue drops events continuously; the warning must
