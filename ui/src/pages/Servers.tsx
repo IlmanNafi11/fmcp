@@ -36,6 +36,7 @@ import {
 } from "./views/servers/ServerList";
 import { Alert } from "@/components/ui/alert";
 import { DialogShell } from "@/components/ui/dialog";
+import { PageHeader } from "@/components/PageHeader";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -269,68 +270,66 @@ export function Servers() {
 
   return (
     <div className="flex h-[calc(100vh-4rem)] flex-col">
-      <header className="flex h-16 shrink-0 items-center justify-between gap-3 border-b border-line px-4 md:px-8">
-        <div className="flex min-w-0 items-baseline gap-2.5">
-          <h1 className="text-xl/[28px] font-semibold tracking-[-0.3px] text-ink">Servers</h1>
-          <span className="text-[13px]/[18px] text-faint" data-testid="servers-count">
-            {query.trim().length > 0 ? `${shown.length} of ${total}` : `${total} of ${total}`}
-          </span>
+      <PageHeader
+        className="flex h-16 shrink-0 items-center justify-between gap-3 border-b border-line px-4 md:px-8"
+        title="Servers"
+        titleClassName="text-xl/[28px] font-semibold tracking-[-0.3px] text-ink"
+        count={query.trim().length > 0 ? `${shown.length} of ${total}` : `${total} of ${total}`}
+        countTestId="servers-count"
+      >
+        <div className="relative hidden sm:block">
+          <Search
+            className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-faint"
+            aria-hidden="true"
+          />
+          <input
+            type="search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            data-testid="servers-search"
+            aria-label="Search servers"
+            placeholder="Search servers"
+            className="h-9 w-[240px] rounded-lg border border-line bg-glass pl-9 pr-3 text-[13px] text-ink placeholder:text-faint focus-visible:border-white/24 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+          />
         </div>
-        <div className="flex items-center gap-2 sm:gap-3">
-          <div className="relative hidden sm:block">
-            <Search
-              className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-faint"
-              aria-hidden="true"
-            />
-            <input
-              type="search"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              data-testid="servers-search"
-              aria-label="Search servers"
-              placeholder="Search servers"
-              className="h-9 w-[240px] rounded-lg border border-line bg-glass pl-9 pr-3 text-[13px] text-ink placeholder:text-faint focus-visible:border-white/24 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
-            />
-          </div>
-          <button
-            type="button"
-            data-testid="servers-add-from-catalog"
-            onClick={() => setCatalogOpen(true)}
-            className="console-quiet hidden h-9 items-center gap-2 rounded-lg px-3 text-[13px] font-medium text-label transition-colors hover:text-ink sm:inline-flex"
-          >
-            <Grid2x2 className="size-3.5 text-muted" aria-hidden="true" />
-            Catalogs
-          </button>
-          <button
-            type="button"
-            data-testid="servers-add"
-            onClick={() => openCreate()}
-            className="console-glass hidden h-9 items-center gap-1.5 rounded-lg px-3 text-[13px] font-medium text-ink transition-colors hover:[background-image:linear-gradient(180deg,rgb(255_255_255/0.16)_0%,rgb(255_255_255/0.07)_100%)] sm:inline-flex"
-          >
-            <Plus className="size-3" aria-hidden="true" />
-            Add server
-          </button>
-          <button
-            type="button"
-            data-testid="servers-add-mobile"
-            aria-label="Add server"
-            onClick={() => openCreate()}
-            className="console-glass inline-flex h-11 items-center gap-1.5 rounded-[10px] px-3 text-[13px] font-medium text-ink sm:hidden"
-          >
-            <Plus className="size-3" aria-hidden="true" />
-            Add
-          </button>
-          <button
-            type="button"
-            data-testid="servers-catalogs-mobile"
-            aria-label="Catalogs"
-            onClick={() => setCatalogOpen(true)}
-            className="inline-flex size-11 items-center justify-center rounded-[10px] border border-line bg-glass-strong text-ink sm:hidden"
-          >
-            <Grid2x2 className="size-4" aria-hidden="true" />
-          </button>
-        </div>
-      </header>
+        <button
+          type="button"
+          data-testid="servers-add-from-catalog"
+          onClick={() => setCatalogOpen(true)}
+          className="console-quiet hidden h-9 items-center gap-2 rounded-lg px-3 text-[13px] font-medium text-label transition-colors hover:text-ink sm:inline-flex"
+        >
+          <Grid2x2 className="size-3.5 text-muted" aria-hidden="true" />
+          Catalogs
+        </button>
+        <button
+          type="button"
+          data-testid="servers-add"
+          onClick={() => openCreate()}
+          className="console-glass hidden h-9 items-center gap-1.5 rounded-lg px-3 text-[13px] font-medium text-ink transition-colors hover:[background-image:linear-gradient(180deg,rgb(255_255_255/0.16)_0%,rgb(255_255_255/0.07)_100%)] sm:inline-flex"
+        >
+          <Plus className="size-3" aria-hidden="true" />
+          Add server
+        </button>
+        <button
+          type="button"
+          data-testid="servers-add-mobile"
+          aria-label="Add server"
+          onClick={() => openCreate()}
+          className="console-glass inline-flex h-11 items-center gap-1.5 rounded-[10px] px-3 text-[13px] font-medium text-ink sm:hidden"
+        >
+          <Plus className="size-3" aria-hidden="true" />
+          Add
+        </button>
+        <button
+          type="button"
+          data-testid="servers-catalogs-mobile"
+          aria-label="Catalogs"
+          onClick={() => setCatalogOpen(true)}
+          className="inline-flex size-11 items-center justify-center rounded-[10px] border border-line bg-glass-strong text-ink sm:hidden"
+        >
+          <Grid2x2 className="size-4" aria-hidden="true" />
+        </button>
+      </PageHeader>
 
       <div className="flex min-h-0 flex-1 flex-col gap-3 px-4 py-3.5 sm:px-8 sm:py-8">
         {reauthOk && (
