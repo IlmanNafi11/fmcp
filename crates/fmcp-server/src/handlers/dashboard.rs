@@ -21,6 +21,7 @@ use fmcp_store::events::{TodaySummary, current_utc_day};
 use fmcp_store::r#virtual::KeyStatus;
 
 use crate::api_error::ApiError;
+use crate::handlers::mcp_servers::effective_status;
 use crate::handlers::virtual_mcp::{ServerMap, breakdown};
 use crate::middleware::AuthedAdmin;
 use crate::state::AppState;
@@ -71,11 +72,7 @@ pub async fn summary(
     let records = state.mcp_servers_repo().list().await?;
     let mut healthy = 0usize;
     for rec in &records {
-        let status = state.upstreams.status(&rec.id).unwrap_or(if rec.enabled {
-            ServerStatus::Connecting
-        } else {
-            ServerStatus::Disabled
-        });
+        let status = effective_status(&state, rec);
         if matches!(status, ServerStatus::Connected { .. }) {
             healthy += 1;
         }

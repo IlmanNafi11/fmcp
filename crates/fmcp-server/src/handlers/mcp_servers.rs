@@ -198,6 +198,21 @@ fn icon_url(id: &str, icon: Option<&IconMeta>) -> Option<String> {
     ))
 }
 
+/// Effective status for a record: the manager's live status, or the
+/// enabled→Connecting / disabled→Disabled fallback when no supervisor
+/// holds it (DR7). The list, get, create, update, disconnect and
+/// dashboard paths all go through this one definition.
+pub(crate) fn effective_status(
+    state: &AppState,
+    rec: &McpServerRecord,
+) -> fmcp_mcp::types::ServerStatus {
+    state.upstreams.status(&rec.id).unwrap_or(if rec.enabled {
+        fmcp_mcp::types::ServerStatus::Connecting
+    } else {
+        fmcp_mcp::types::ServerStatus::Disabled
+    })
+}
+
 fn server_view(
     state: &AppState,
     rec: &McpServerRecord,
@@ -402,11 +417,7 @@ pub async fn list(
             server_view_with_dirs(
                 &state,
                 rec,
-                state.upstreams.status(&rec.id).unwrap_or(if rec.enabled {
-                    fmcp_mcp::types::ServerStatus::Connecting
-                } else {
-                    fmcp_mcp::types::ServerStatus::Disabled
-                }),
+                effective_status(&state, rec),
                 &dirs,
                 icons.get(&rec.id),
             )
@@ -425,11 +436,7 @@ pub async fn get(
         .get(&id)
         .await?
         .ok_or_else(|| ApiError::from(FmcpError::NotFound(format!("mcp server {id}"))))?;
-    let status = state.upstreams.status(&id).unwrap_or(if rec.enabled {
-        fmcp_mcp::types::ServerStatus::Connecting
-    } else {
-        fmcp_mcp::types::ServerStatus::Disabled
-    });
+    let status = effective_status(&state, &rec);
     let icons = state.server_icons_repo().meta_all().await?;
     Ok(Json(server_view(&state, &rec, status, icons.get(&id))))
 }
@@ -510,10 +517,7 @@ pub async fn create(
         Json(server_view(
             &state,
             &stored,
-            state
-                .upstreams
-                .status(&id)
-                .unwrap_or(fmcp_mcp::types::ServerStatus::Connecting),
+            effective_status(&state, &stored),
             meta.as_ref(),
         )),
     )
@@ -625,11 +629,7 @@ pub async fn update(
     Ok(Json(server_view(
         &state,
         &stored,
-        state.upstreams.status(&id).unwrap_or(if stored.enabled {
-            fmcp_mcp::types::ServerStatus::Connecting
-        } else {
-            fmcp_mcp::types::ServerStatus::Disabled
-        }),
+        effective_status(&state, &stored),
         meta.as_ref(),
     )))
 }
@@ -764,11 +764,7 @@ pub async fn disconnect(
         .get(&id)
         .await?
         .ok_or_else(|| FmcpError::Internal("record vanished after disconnect".into()))?;
-    let status = state.upstreams.status(&id).unwrap_or(if stored.enabled {
-        fmcp_mcp::types::ServerStatus::Connecting
-    } else {
-        fmcp_mcp::types::ServerStatus::Disabled
-    });
+    let status = effective_status(&state, &stored);
     let meta = icon_meta(&state, &id).await?;
     Ok(Json(server_view(&state, &stored, status, meta.as_ref())))
 }
@@ -813,7 +809,9 @@ pub async fn test_connection(
         status = state.upstreams.status(&id);
     }
     let tools_count = state.upstreams.tools(&id).map(|s| s.tools.len());
-    let status = status.unwrap_or(fmcp_mcp::types::ServerStatus::Connecting);
+    // `rec.enabled` is true here (checked above), so the helper only
+    // supplies `Connecting` when the poll saw no published status.
+    let status = status.unwrap_or_else(|| effective_status(&state, &rec));
     let tools = tools_count.unwrap_or(match &status {
         fmcp_mcp::types::ServerStatus::Connected { tools, .. } => *tools,
         _ => 0,

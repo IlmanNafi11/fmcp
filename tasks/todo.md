@@ -551,7 +551,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
 **Checkpoint:** `bash scripts/verify.sh`.
 
-- [ ] U33: One `effective_status` fallback
+- [x] U33: One `effective_status` fallback
 
   **Audit:** DR7
 
@@ -564,6 +564,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `crates/fmcp-server/src/handlers/mcp_servers.rs`, `crates/fmcp-server/src/handlers/dashboard.rs`
 
   **Depends on:** U32
+
+  **Result:** `effective_status(state, rec)` in `mcp_servers.rs` is the one definition of the live-status / enabled→Connecting / disabled→Disabled fallback; the list, get, create, update, disconnect and dashboard summary sites call it (and `test_connection`'s poll fallback, where `rec.enabled` is checked true). Create now reports `disabled` for a disabled server instead of always `connecting`. `rg 'ServerStatus::Connecting' crates/fmcp-server/src/handlers` = 1 (inside the helper); clippy `-p fmcp-server --all-targets -- -D warnings` clean; `mcp_servers_routes` 30/30; `dashboard_routes` 5/5; `bash scripts/verify.sh` all stages passed after U32.
 
 - [ ] U34: `serve` opens state through `open_state`
 
