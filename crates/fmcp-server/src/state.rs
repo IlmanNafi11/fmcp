@@ -33,7 +33,8 @@ pub struct AppState {
     pub upstreams: Arc<UpstreamManager<fmcp_store::McpServersRepo>>,
     pub throttle: Arc<LoginThrottle>,
     /// OAuth2 flows for upstream servers (authorize/callback handlers).
-    pub oauth_flow: std::sync::Arc<fmcp_mcp::auth::OAuthFlow>,
+    /// Private: every caller goes through `oauth_flow()`.
+    oauth_flow: std::sync::Arc<fmcp_mcp::auth::OAuthFlow>,
     /// Lifetime of sessions created by this instance; also the cookie `Max-Age`.
     pub session_ttl: Duration,
     /// Virtual key authentication (MCP inbound extractor).

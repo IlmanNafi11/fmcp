@@ -413,7 +413,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Result:** `is_limited` is now `#[cfg(test)]` in `crates/fmcp-server/src/handlers/mcp_servers/oauth.rs` (all 9 uses are in the file's own test module). `SessionsActive` is a new `fmcp-mcp` type: a counter (`Arc<AtomicUsize>`) only with `test-fixtures`, a zero-sized placeholder otherwise, proven by a compile-time assertion. `InboundDeps.sessions_active`, `SseInboundDeps.sessions_active` and `SessionRelay::new`'s counter parameter use it; `mark_active`, `mark_inactive`, the `marked` flag, the `SessionRelayInner.sessions_active` field and their three call sites are `#[cfg(feature = "test-fixtures")]`. `inbound_router` builds its own counter and `new_sessions_active` is gone; `tests/inbound_http.rs` uses `SessionsActive::new()` and `.load()`. The cfg lives only in `fmcp-mcp` because `cargo test --workspace` enables `fmcp-mcp/test-fixtures` through dev-dependencies while `fmcp-server`'s own feature stays off. `cargo clippy --workspace --all-targets -- -D warnings` and `cargo clippy -p fmcp --release -- -D warnings` are clean; `cargo test -p fmcp-mcp --test inbound_http` 9/9, `cargo test -p fmcp-server --test oauth_routes` 30/30, `cargo test -p fmcp-mcp --lib inbound` 12/12.
 
-- [ ] U25: `AppState.oauth_flow` one accessor
+- [x] U25: `AppState.oauth_flow` one accessor
 
   **Audit:** D11
 
@@ -426,6 +426,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `crates/fmcp-server/src/state.rs` + its 22 call sites
 
   **Depends on:** U24
+
+  **Result:** `AppState.oauth_flow` is a private field; the public accessor `oauth_flow()` is the only path. No caller accessed the field directly, so no call site changed. `rg -n 'state\.oauth_flow\b[^(]' crates` returns nothing; `cargo clippy -p fmcp-server --all-targets -- -D warnings` clean; `cargo test -p fmcp-server` pass.
 
 **Checkpoint:** `bash scripts/verify.sh`.
 
