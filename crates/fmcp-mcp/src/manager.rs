@@ -54,6 +54,23 @@ pub trait ServerRepo: Send + Sync + 'static {
         &self,
         id: &str,
     ) -> impl Future<Output = Result<Option<McpServerRecord>, FmcpError>> + Send;
+    /// Full records for `ids`, keyed by id, in one round trip where the
+    /// backend can (default: one `get` per id). An unknown id is simply
+    /// absent from the map.
+    fn get_many(
+        &self,
+        ids: &[String],
+    ) -> impl Future<Output = Result<HashMap<String, McpServerRecord>, FmcpError>> + Send {
+        async move {
+            let mut out = HashMap::with_capacity(ids.len());
+            for id in ids {
+                if let Some(rec) = self.get(id).await? {
+                    out.insert(id.clone(), rec);
+                }
+            }
+            Ok(out)
+        }
+    }
     /// All enabled servers (boot set for [`UpstreamManager::start_all`]).
     fn enabled(&self) -> impl Future<Output = Result<Vec<McpServerRecord>, FmcpError>> + Send;
     /// Decrypt the secrets for a record (api key value + custom headers).
@@ -382,8 +399,16 @@ impl<R: ServerRepo> UpstreamManager<R> {
             }
         };
         for rec in servers {
-            if let Err(e) = self.spawn_supervisor(&rec, ct.clone()).await {
-                tracing::error!(server_id = %rec.id, error = %e, "supervisor spawn failed");
+            let server_id = rec.id.clone();
+            let secrets = match self.repo.secrets(&rec).await {
+                Ok(secrets) => secrets,
+                Err(e) => {
+                    tracing::error!(server_id = %server_id, error = %e, "supervisor spawn failed");
+                    continue;
+                }
+            };
+            if let Err(e) = self.spawn_supervisor_with(rec, secrets, ct.clone()).await {
+                tracing::error!(server_id = %server_id, error = %e, "supervisor spawn failed");
             }
         }
     }
@@ -395,15 +420,15 @@ impl<R: ServerRepo> UpstreamManager<R> {
             .ok_or_else(|| FmcpError::NotFound(format!("mcp server {server_id}")))
     }
 
-    /// Full record for the inbound handler (slug needed for exposed
-    /// names): `Ok(None)` is an unknown server, `Err(..)` is a DB
-    /// failure the caller MUST surface (never silently degrade to
-    /// "unknown").
-    pub async fn record_result(
+    /// Full records for the inbound handler (slug needed for exposed
+    /// names), one read for the whole set: an unknown id is absent from
+    /// the map, `Err(..)` is a DB failure the caller MUST surface (never
+    /// silently degrade to "unknown").
+    pub async fn record_results(
         &self,
-        server_id: &str,
-    ) -> Result<Option<McpServerRecord>, FmcpError> {
-        self.repo.get(server_id).await
+        ids: &[String],
+    ) -> Result<HashMap<String, McpServerRecord>, FmcpError> {
+        self.repo.get_many(ids).await
     }
 
     /// Forget every layer-2 session registered under `inbound_id`
@@ -426,23 +451,22 @@ impl<R: ServerRepo> UpstreamManager<R> {
         }
     }
 
-    async fn spawn_supervisor(
+    /// Spawn the supervisor for a record the caller already read (and
+    /// whose secrets it already decrypted): boot and every registry
+    /// change cost one record read, not two.
+    async fn spawn_supervisor_with(
         &self,
-        rec: &McpServerRecord,
+        fresh: McpServerRecord,
+        secrets: AuthSecrets,
         ct: CancellationToken,
     ) -> Result<(), FmcpError> {
-        let fresh = match self.repo.get(&rec.id).await? {
-            Some(r) => r,
-            None => return Err(FmcpError::NotFound(format!("mcp server {}", rec.id))),
-        };
         self.refresh_view_stamp(&fresh);
         if !fresh.enabled {
             return Ok(());
         }
         // All fallible preparation happens BEFORE the handle is inserted:
-        // a failed secrets/client build must not leave an orphan
-        // `ServerHandle` with no supervisor behind it.
-        let secrets = self.repo.secrets(&fresh).await?;
+        // a failed client build must not leave an orphan `ServerHandle`
+        // with no supervisor behind it.
         let client = self.client_for_static(&fresh, &secrets)?;
         let snapshots = self.snapshots.clone();
         let tool_versions = self.tool_versions.clone();
@@ -565,7 +589,9 @@ impl<R: ServerRepo> UpstreamManager<R> {
             old.ct.cancel();
         }
         self.close_sessions(server_id).await;
-        self.spawn_supervisor(&rec, self.root_ct.clone()).await
+        let secrets = self.repo.secrets(&rec).await?;
+        self.spawn_supervisor_with(rec, secrets, self.root_ct.clone())
+            .await
     }
 
     /// Ask the live supervisor for `server_id` to reconnect and wait

@@ -506,17 +506,19 @@ where
                 return Ok(view.clone());
             }
         }
-        // Slow path (cache miss only): read each record — a DB error
-        // propagates instead of silently degrading to an empty/-32601
-        // view; an unknown server (`Ok(None)`) contributes nothing —
-        // and clone snapshots only here.
+        // Slow path (cache miss only): read every record in ONE query — a
+        // DB error propagates instead of silently degrading to an
+        // empty/-32601 view; an unknown server contributes nothing — and
+        // clone snapshots only here.
+        let records = self
+            .deps
+            .upstreams
+            .record_results(&ids)
+            .await
+            .map_err(|e| UpstreamError::Unavailable(e.to_string()))?;
         let mut upstreams: Vec<UpstreamTools> = Vec::new();
         for id in &ids {
-            let rec = match self.deps.upstreams.record_result(id).await {
-                Ok(Some(rec)) => rec,
-                Ok(None) => continue,
-                Err(e) => return Err(UpstreamError::Unavailable(e.to_string())),
-            };
+            let Some(rec) = records.get(id) else { continue };
             let status = self.deps.upstreams.status(id);
             if !rec.enabled
                 || matches!(
@@ -542,8 +544,8 @@ where
                 None => Vec::new(),
             };
             upstreams.push(UpstreamTools {
-                server_id: rec.id,
-                slug: rec.slug,
+                server_id: rec.id.clone(),
+                slug: rec.slug.clone(),
                 tools,
             });
         }
@@ -1555,6 +1557,125 @@ mod tests {
         );
         handler.close().await;
         ct.cancel();
+    }
+
+    /// Two-record repo that counts record reads by shape: `batches` is
+    /// one `get_many` call, `gets` one per-id `get`. A union scope over
+    /// two servers must cost ONE batch on a cold `visible()`, never two
+    /// per-id reads (N6).
+    struct BatchedRepo {
+        recs: std::sync::Arc<std::collections::BTreeMap<String, McpServerRecord>>,
+        gets: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        batches: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::manager::ServerRepo for BatchedRepo {
+        async fn get(
+            &self,
+            id: &str,
+        ) -> Result<Option<McpServerRecord>, fmcp_core::error::FmcpError> {
+            self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.recs.get(id).cloned())
+        }
+
+        async fn get_many(
+            &self,
+            ids: &[String],
+        ) -> Result<std::collections::HashMap<String, McpServerRecord>, fmcp_core::error::FmcpError>
+        {
+            self.batches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(ids
+                .iter()
+                .filter_map(|id| self.recs.get(id).map(|r| (id.clone(), r.clone())))
+                .collect())
+        }
+
+        async fn enabled(&self) -> Result<Vec<McpServerRecord>, fmcp_core::error::FmcpError> {
+            Ok(self.recs.values().cloned().collect())
+        }
+
+        async fn secrets(
+            &self,
+            _rec: &McpServerRecord,
+        ) -> Result<crate::connect::AuthSecrets, fmcp_core::error::FmcpError> {
+            Ok(crate::connect::AuthSecrets::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn union_scope_reads_records_in_one_batch() {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mk_rec = |id: &str| McpServerRecord {
+            id: id.into(),
+            slug: id.into(),
+            name: id.into(),
+            transport: crate::types::Transport::StreamableHttp,
+            url: Some("http://127.0.0.1:1/mcp".into()),
+            command: None,
+            args: vec![],
+            env: BTreeMap::new(),
+            auth_mode: crate::types::AuthMode::None,
+            auth_config: crate::types::AuthConfig::default(),
+            enabled: true,
+            created_at: "2026-12-09T00:00:00Z".into(),
+            updated_at: "2026-12-09T00:00:00Z".into(),
+            verified_at: None,
+        };
+        let recs: BTreeMap<String, McpServerRecord> = ["srv-1", "srv-2"]
+            .into_iter()
+            .map(|id| (id.to_string(), mk_rec(id)))
+            .collect();
+        let gets = Arc::new(AtomicUsize::new(0));
+        let batches = Arc::new(AtomicUsize::new(0));
+        let manager = Arc::new(test_support::upstream_manager(
+            BatchedRepo {
+                recs: Arc::new(recs),
+                gets: gets.clone(),
+                batches: batches.clone(),
+            },
+            Arc::new(fmcp_core::crypto::Crypto::from_raw_key([5u8; 32])),
+            Arc::new(test_support::oauth_flow(
+                crate::auth::InMemoryBackend::default(),
+                crate::auth::PendingAuthRegistry::new(),
+                None,
+            )),
+        ));
+        let grants = ["srv-1", "srv-2"]
+            .into_iter()
+            .map(|id| super::super::ResolvedGrant {
+                target: fmcp_core::grants::GrantTarget::Server(id.into()),
+                server_id: None,
+                tool_pattern: None,
+                mode: fmcp_core::grants::GrantMode::All,
+            })
+            .collect();
+        let handler = InboundHandler::new(super::super::InboundDeps {
+            upstreams: manager,
+            grants: vec![],
+            vmcp_rules: vec![],
+            scope: super::super::ResolvedScope::Union {
+                grants,
+                rules: Vec::new(),
+            },
+            sessions_active: None,
+            slug: None,
+            gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
+        });
+        handler.visible().await.expect("cold visible");
+        assert_eq!(
+            batches.load(Ordering::SeqCst),
+            1,
+            "a two-server union must read records in one batch"
+        );
+        assert_eq!(
+            gets.load(Ordering::SeqCst),
+            0,
+            "the slow path must not fall back to per-id reads"
+        );
+        handler.close().await;
     }
 
     /// Repo that parks inside `get()` when armed — the test then bumps

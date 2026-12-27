@@ -798,10 +798,10 @@ impl ServerRepo for FailingRepo {
 }
 
 #[tokio::test]
-async fn record_result_propagates_db_error() {
+async fn record_results_propagates_db_error() {
     let mgr = test_support::upstream_manager(FailingRepo, crypto(), oauth());
     let err = mgr
-        .record_result("srv-1")
+        .record_results(&["srv-1".into()])
         .await
         .expect_err("DB failure must propagate, not degrade to unknown");
     assert!(
@@ -811,8 +811,81 @@ async fn record_result_propagates_db_error() {
 
     // And the healthy path distinguishes known vs unknown.
     let mgr = manager_with(record("http://127.0.0.1:1/mcp".into())).await;
-    assert!(mgr.record_result("srv-1").await.unwrap().is_some());
-    assert!(mgr.record_result("nope").await.unwrap().is_none());
+    let got = mgr
+        .record_results(&["srv-1".into(), "nope".into()])
+        .await
+        .unwrap();
+    assert!(got.contains_key("srv-1"));
+    assert!(!got.contains_key("nope"));
+}
+
+/// Boot must cost ONE record read for the whole enabled set and one
+/// secrets read per server (N7): the supervisor used to re-read the
+/// record it was just handed, making `start_all` 1 + 2N.
+#[tokio::test]
+async fn start_all_reads_records_once_and_secrets_per_server() {
+    #[derive(Default)]
+    struct Counters {
+        gets: AtomicUsize,
+        enabled: AtomicUsize,
+        secrets: AtomicUsize,
+    }
+
+    struct CountingBootRepo {
+        recs: Vec<McpServerRecord>,
+        counters: Arc<Counters>,
+    }
+
+    impl ServerRepo for CountingBootRepo {
+        async fn get(
+            &self,
+            id: &str,
+        ) -> Result<Option<McpServerRecord>, fmcp_core::error::FmcpError> {
+            self.counters.gets.fetch_add(1, Ordering::SeqCst);
+            Ok(self.recs.iter().find(|r| r.id == id).cloned())
+        }
+
+        async fn enabled(&self) -> Result<Vec<McpServerRecord>, fmcp_core::error::FmcpError> {
+            self.counters.enabled.fetch_add(1, Ordering::SeqCst);
+            Ok(self.recs.clone())
+        }
+
+        async fn secrets(
+            &self,
+            _rec: &McpServerRecord,
+        ) -> Result<fmcp_mcp::connect::AuthSecrets, fmcp_core::error::FmcpError> {
+            self.counters.secrets.fetch_add(1, Ordering::SeqCst);
+            Ok(fmcp_mcp::connect::AuthSecrets::default())
+        }
+    }
+
+    let mut first = record("http://127.0.0.1:1/mcp".into());
+    let mut second = first.clone();
+    second.id = "srv-2".into();
+    second.slug = "echo2".into();
+    first.enabled = true;
+    let counters = Arc::new(Counters::default());
+    let mgr = test_support::upstream_manager(
+        CountingBootRepo {
+            recs: vec![first, second],
+            counters: counters.clone(),
+        },
+        crypto(),
+        oauth(),
+    );
+    mgr.start_all(CancellationToken::new()).await;
+
+    assert_eq!(counters.enabled.load(Ordering::SeqCst), 1, "one boot query");
+    assert_eq!(
+        counters.gets.load(Ordering::SeqCst),
+        0,
+        "the spawn must use the record it was handed, not re-read it"
+    );
+    assert_eq!(
+        counters.secrets.load(Ordering::SeqCst),
+        2,
+        "one secrets read per server"
+    );
 }
 
 #[tokio::test]

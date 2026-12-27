@@ -442,6 +442,37 @@ impl McpServersRepo {
         row.map(|r| self.row_to_record(&r)).transpose()
     }
 
+    /// Records for `ids`, keyed by id, one `IN (...)` query (chunked so a
+    /// large union key cannot exceed SQLite's bind-variable limit).
+    /// Unknown ids are absent from the map.
+    pub async fn get_many(
+        &self,
+        ids: &[String],
+    ) -> Result<std::collections::HashMap<String, McpServerRecord>, FmcpError> {
+        /// Conservative bind-variable budget (SQLite's floor is 999).
+        const CHUNK: usize = 500;
+        let mut out = std::collections::HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(CHUNK) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!("SELECT {COLUMNS} FROM mcp_servers WHERE id IN ({placeholders})");
+            let mut query = sqlx::query_as::<_, Row>(&sql);
+            for id in chunk {
+                query = query.bind(id);
+            }
+            let rows = query
+                .fetch_all(&self.pool)
+                .await
+                .map_err(FmcpError::Database)?;
+            for row in &rows {
+                let rec = self.row_to_record(row)?;
+                out.insert(rec.id.clone(), rec);
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn get_by_slug(&self, slug: &str) -> Result<Option<McpServerRecord>, FmcpError> {
         let sql = format!("SELECT {COLUMNS} FROM mcp_servers WHERE slug = ?");
         let row: Option<Row> = sqlx::query_as(&sql)
@@ -669,6 +700,12 @@ impl fmcp_mcp::manager::ServerRepo for McpServersRepo {
     async fn get(&self, id: &str) -> Result<Option<McpServerRecord>, FmcpError> {
         McpServersRepo::get(self, id).await
     }
+    async fn get_many(
+        &self,
+        ids: &[String],
+    ) -> Result<std::collections::HashMap<String, McpServerRecord>, FmcpError> {
+        McpServersRepo::get_many(self, ids).await
+    }
 
     async fn enabled(&self) -> Result<Vec<McpServerRecord>, FmcpError> {
         Ok(McpServersRepo::list(self)
@@ -772,6 +809,38 @@ mod tests {
         assert!(repo.get("id-1").await.unwrap().is_none());
         assert!(repo.get_by_slug("echo").await.unwrap().is_none());
         assert!(repo.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_many_reads_the_whole_set_including_a_chunk_boundary() {
+        let (_d, repo) = open_repo().await;
+        // 501 records: the second chunk holds exactly one id.
+        for i in 0..501 {
+            repo.insert(&sample_record(&format!("id-{i}"), &format!("slug-{i}")))
+                .await
+                .unwrap();
+        }
+        let ids: Vec<String> = (0..501)
+            .map(|i| format!("id-{i}"))
+            .chain(["missing".to_string()])
+            .collect();
+        let got = repo.get_many(&ids).await.unwrap();
+        assert_eq!(
+            got.len(),
+            501,
+            "unknown id must be absent, known ones whole"
+        );
+        assert_eq!(got.get("id-500").unwrap().name, "Echo");
+        assert!(
+            got.get("id-500")
+                .unwrap()
+                .auth_config
+                .api_key
+                .as_ref()
+                .is_some_and(|k| k.value == "sk-super-secret-123"),
+            "records come back decrypted"
+        );
+        assert!(repo.get_many(&[]).await.unwrap().is_empty());
     }
 
     #[tokio::test]

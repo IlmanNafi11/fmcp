@@ -105,7 +105,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
 ## Phase 2: Store writes and boot
 
-- [ ] U6: `ServerRepo::get_many`; supervisors spawn from the record the caller holds
+- [x] U6: `ServerRepo::get_many`; supervisors spawn from the record the caller holds
 
   **Audit:** N6, N7
 
