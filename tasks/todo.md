@@ -533,7 +533,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Result:** `finish_inbound` in `mount.rs` owns the `SessionOwnerKey`/scope/`GatewayContext` inserts, `next.run` and the `mcp-session-id` → `owners.bind` tail; `union_middleware` and `slug_middleware` keep only their own checks and call it. `owners.bind` appears once; clippy `-p fmcp-server --all-targets -- -D warnings` clean; `inbound_mount` 7/7 and `inbound_slug` 5/5; phase 6 checkpoint `bash scripts/verify.sh` passed all stages.
 
-- [ ] U32: One slug validator with the reserved check
+- [x] U32: One slug validator with the reserved check
 
   **Audit:** DR6
 
@@ -546,6 +546,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `crates/fmcp-server/src/handlers/mcp_servers.rs`, `crates/fmcp-server/src/handlers/virtual_mcp.rs`
 
   **Depends on:** U31
+
+  **Result:** `validate_slug` lives in `api_error.rs` (syntax rule + `fmcp_store::is_reserved_slug`); `mcp_servers` create/update and both `virtual_mcp` sites call it, so server create/update now reject `sse`/`messages` with the VMCP path's `validation error: slug: reserved endpoint segment` (new route test `reserved_slug_is_rejected_by_server_create_and_update`). The message literal appears once; clippy `-p fmcp-server --all-targets -- -D warnings` clean; `mcp_servers_routes` 30/30; `virtual_mcp_routes` 10/10.
 
 **Checkpoint:** `bash scripts/verify.sh`.
 

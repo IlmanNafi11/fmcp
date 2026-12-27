@@ -125,6 +125,22 @@ pub(crate) fn not_found(what: &str) -> ApiError {
     ApiError::from(FmcpError::NotFound(format!("{what} not found")))
 }
 
+/// One slug predicate for servers and virtual MCPs: syntax plus the
+/// reserved-segment check (DR6). Both paths used to define their own,
+/// and only the VMCP path rejected reserved slugs.
+pub(crate) fn validate_slug(slug: &str) -> Result<(), ApiError> {
+    if !fmcp_mcp::types::is_valid_slug(slug) {
+        return Err(validation(
+            "slug",
+            "must be [a-z0-9-]{1,40}, no double hyphen",
+        ));
+    }
+    if fmcp_store::is_reserved_slug(slug) {
+        return Err(validation("slug", "reserved endpoint segment"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

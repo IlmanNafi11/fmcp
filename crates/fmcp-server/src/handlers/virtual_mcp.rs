@@ -14,11 +14,10 @@ use fmcp_core::grants::{
     GrantMode as CoreMode, GrantTarget as CoreTarget, Pattern, ResolvedGrant, ResolvedVmcpRule,
     ToolDef as CoreToolDef, ToolSource, UpstreamTools, visible_tools,
 };
-use fmcp_mcp::types::{McpServerRecord, is_valid_slug};
-use fmcp_store::slug_registry::is_reserved_slug;
+use fmcp_mcp::types::McpServerRecord;
 use fmcp_store::r#virtual::{NewVmcp, RuleMode, Vmcp, VmcpToolRule};
 
-use crate::api_error::{ApiError, not_found, validation};
+use crate::api_error::{ApiError, not_found, validate_slug, validation};
 use crate::handlers::mcp_servers::gateway_base_url;
 use crate::middleware::AuthedAdmin;
 use crate::state::AppState;
@@ -147,19 +146,6 @@ fn slug_conflict(slug: &str) -> ApiError {
         "slug_taken",
         format!("`{slug}` is already used by another server."),
     )
-}
-
-fn validate_slug(slug: &str) -> Result<(), ApiError> {
-    if !is_valid_slug(slug) {
-        return Err(validation(
-            "slug",
-            "must be [a-z0-9-]{1,40}, no double hyphen",
-        ));
-    }
-    if is_reserved_slug(slug) {
-        return Err(validation("slug", "reserved endpoint segment"));
-    }
-    Ok(())
 }
 
 fn validate_description(description: &Option<String>) -> Result<(), ApiError> {

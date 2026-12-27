@@ -19,10 +19,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use fmcp_core::error::FmcpError;
-use fmcp_mcp::types::{AuthConfig, AuthMode, McpServerRecord, Transport, is_valid_slug};
+use fmcp_mcp::types::{AuthConfig, AuthMode, McpServerRecord, Transport};
 use fmcp_store::{IconChange, IconMeta, McpServerSummary, McpServersRepo};
 
-use crate::api_error::{ApiError, validation};
+use crate::api_error::{ApiError, validate_slug, validation};
 use crate::middleware::AuthedAdmin;
 use crate::state::AppState;
 
@@ -445,12 +445,7 @@ pub async fn create(
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| validation("slug", "required"))?
         .to_owned();
-    if !is_valid_slug(&slug) {
-        return Err(validation(
-            "slug",
-            "must be [a-z0-9-]{1,40}, no double hyphen",
-        ));
-    }
+    validate_slug(&slug)?;
     let name = input
         .name
         .as_deref()
@@ -544,12 +539,7 @@ pub async fn update(
 
     let slug = match &input.slug {
         Some(s) => {
-            if !is_valid_slug(s) {
-                return Err(validation(
-                    "slug",
-                    "must be [a-z0-9-]{1,40}, no double hyphen",
-                ));
-            }
+            validate_slug(s)?;
             s.clone()
         }
         None => existing.slug.clone(),
