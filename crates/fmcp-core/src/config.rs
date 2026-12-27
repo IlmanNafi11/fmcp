@@ -401,23 +401,7 @@ pub fn parse_cidrs(list: &[impl AsRef<str>]) -> Result<Vec<(IpAddr, u8)>, FmcpEr
 
 /// True for plain-`http://` loopback URLs (`localhost`, `127.0.0.0/8`, `::1`).
 fn url_is_loopback_http(url: &str) -> bool {
-    let url = url.trim();
-    let scheme_ok = url
-        .split_once("://")
-        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("http"));
-    if !scheme_ok {
-        return false;
-    }
-    let Some(bare) = crate::net::host_of_url(url) else {
-        return false;
-    };
-    bare == "localhost"
-        || bare == "[::1]"
-        || bare == "::1"
-        || bare
-            .trim_matches(['[', ']'])
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
+    crate::net::url_scheme_is_http(url) && crate::net::is_loopback_host_of(url)
 }
 
 #[cfg(test)]

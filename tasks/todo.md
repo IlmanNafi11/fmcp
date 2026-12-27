@@ -669,7 +669,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
 **Checkpoint:** `bash scripts/verify.sh`.
 
-- [ ] U40: `url_is_loopback_http` delegates to `net::`
+- [x] U40: `url_is_loopback_http` delegates to `net::`
 
   **Audit:** DR17
 
@@ -682,6 +682,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `crates/fmcp-core/src/config.rs`
 
   **Depends on:** U39
+
+  **Result:** `url_is_loopback_http` is now the one-line delegation `crate::net::url_scheme_is_http(url) && crate::net::is_loopback_host_of(url)`; the 19-line local reimplementation of both helpers is gone, so a loopback-policy change lives only in `net.rs`. `rg -n 'fn url_is_loopback_http' crates/fmcp-core/src` = 1; clippy `-p fmcp-core --all-targets -- -D warnings` clean; `cargo test -p fmcp-core --test config` 5/5; lib config tests 10/10 (incl. `cookie_secure_defaults_from_public_base_url`).
 
 ## Phase 7: Complexity and performance
 
