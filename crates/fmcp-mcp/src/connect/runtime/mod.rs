@@ -1134,6 +1134,24 @@ fn sweep_staging_orphans_at(root: &Path, rt: &ManagedRuntime, arch: Arch, libc: 
     }
 }
 
+/// Recursively remove one managed stdio home. Every descendant is
+/// classified with `symlink_metadata` first: a symlink (or any other
+/// non-directory) is unlinked, never entered, so a planted link cannot
+/// redirect the reclaim outside the home. Directories are emptied first
+/// and then removed, which keeps the same guarantee at every level.
+fn remove_home_tree(dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            remove_home_tree(&entry.path())?;
+        } else {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    std::fs::remove_dir(dir)
+}
+
 impl RuntimeService {
     pub fn new(cfg: RuntimeConfig) -> Self {
         let permits = cfg.fetch_permits;
@@ -2153,6 +2171,38 @@ impl RuntimeService {
         let root = self.root.as_ref()?;
         let parent = root.parent()?;
         Some(parent.join("stdio-homes").join(server_id))
+    }
+
+    /// Remove the managed per-server stdio home when its server is
+    /// removed (M4): the home holds the child's HOME/TMPDIR caches and
+    /// credentials, so it must not outlive the record.
+    ///
+    /// Symlink-refusing, like the runtime cache sweeps: the home must be
+    /// a plain directory (not a symlink) before anything inside is
+    /// deleted, and descendants that are symlinks are unlinked, never
+    /// followed — a planted link can never turn the reclaim into a
+    /// delete outside `stdio-homes/`. A missing home is a no-op; any
+    /// other failure is logged and left for the next attempt.
+    pub fn remove_server_home(&self, server_id: &str) {
+        let Some(home) = self.per_server_home(server_id) else {
+            return;
+        };
+        let Ok(md) = std::fs::symlink_metadata(&home) else {
+            return;
+        };
+        if md.file_type().is_symlink() {
+            tracing::warn!(
+                home = %home.display(),
+                "refusing to reclaim symlinked stdio home"
+            );
+            return;
+        }
+        if !md.is_dir() {
+            return;
+        }
+        if let Err(e) = remove_home_tree(&home) {
+            tracing::warn!(home = %home.display(), error = %e, "stdio home reclaim failed");
+        }
     }
 
     /// Resolve `command` for spawn against the process `PATH`:

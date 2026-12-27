@@ -598,7 +598,23 @@ impl<R: ServerRepo> UpstreamManager<R> {
         // can never linger as a stale cached view (/ship R3).
         lock_recover(&self.view_stamps).remove(server_id);
         match action {
-            Change::Removed | Change::Disabled => {
+            Change::Removed => {
+                self.teardown(server_id).await;
+                // The record is gone for good: reclaim the managed stdio
+                // home (HOME/TMPDIR caches and credentials) it owned. A
+                // disabled server keeps its home, since re-enabling must
+                // reuse the same caches. Off the async worker: the tree
+                // can hold thousands of entries.
+                let runtime = self.runtime();
+                let id = server_id.to_owned();
+                let swept =
+                    tokio::task::spawn_blocking(move || runtime.remove_server_home(&id)).await;
+                if let Err(e) = swept {
+                    tracing::warn!(server_id, error = %e, "stdio home reclaim task failed");
+                }
+                return Ok(());
+            }
+            Change::Disabled => {
                 self.teardown(server_id).await;
                 return Ok(());
             }

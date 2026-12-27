@@ -124,7 +124,7 @@ drive console-defects \
 # server and key, before console-round2 so it does not disturb rows
 # those drives count.
 drive mcp-sessions \
-  env BASE="$(cat "$SCRATCH/base")" ROOT="$ROOT" \
+  env BASE="$(cat "$SCRATCH/base")" ROOT="$ROOT" DATA_DIR="$DATA_DIR" \
   bun "$ROOT/.verify/drive/mcp-sessions.mjs"
 # The second console pass: a 50-tool Tools dialog and the vmcp picker's
 # state once every server is attached. It seeds its own servers, so it

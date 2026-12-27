@@ -8,7 +8,10 @@
 // Also proves the debug route is admin-only (401 without a cookie) and
 // carries the client cache size and the stdio home flag.
 //
-// Env: BASE (from $SCRATCH/base, as smoke.sh passes it).
+// Env: BASE (from $SCRATCH/base, as smoke.sh passes it) and DATA_DIR
+// (the instance's data dir, for the managed stdio home check).
+import { existsSync } from "node:fs";
+import { mkdir, writeFile } from "node:fs/promises";
 const base = process.env.BASE;
 if (!base) {
   console.error("mcp-sessions: BASE is required");
@@ -211,6 +214,26 @@ check(
     afterDelete === priorClients,
     `prior ${priorClients}, after delete ${afterDelete}`,
   );
+}
+
+// --- M4: removing a server reclaims its managed stdio home ----------
+// The home is planted where a managed spawn creates it
+// (`<data>/stdio-homes/<id>`): this drive's server is host-path, so
+// nothing else creates the tree. Removing the server must delete it.
+{
+  const dataDir = process.env.DATA_DIR;
+  const home = dataDir ? `${dataDir}/stdio-homes/${serverId}` : null;
+  if (!home) {
+    check("smoke passes DATA_DIR so the stdio home can be located", false, "DATA_DIR unset");
+  } else {
+    await mkdir(`${home}/tmp`, { recursive: true });
+    await writeFile(`${home}/tmp/cache-entry`, "managed home payload");
+    check("a planted managed stdio home is reported by the debug seam", (await serverRow(serverId))?.stdio_home === true, JSON.stringify(await serverRow(serverId)));
+    await api("DELETE", `/api/mcp-servers/${serverId}`);
+    check("removing the server leaves no home path on disk", !existsSync(home), home);
+    const gone = (await debug()).servers.find((s) => s.id === serverId);
+    check("the removed server is absent from the debug seam", gone === undefined, JSON.stringify(gone));
+  }
 }
 
 await api("DELETE", `/api/virtual-keys/${keyId}`);

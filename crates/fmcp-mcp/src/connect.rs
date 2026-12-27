@@ -1185,27 +1185,21 @@ mod tests {
     /// a merely-dead server in `NeedsReauth`.
     #[tokio::test]
     async fn dead_port_is_unavailable_even_when_its_number_looks_like_401() {
-        // Bind then drop so the port is free (hence refused) and its number
-        // contains "401".
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut addr = listener.local_addr().unwrap();
-        drop(listener);
-        if !addr.port().to_string().contains("401") {
-            // Retry a bounded number of times for a port whose number
-            // contains "401"; the OS assigns ports in a small range.
-            for _ in 0..200 {
-                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let a = l.local_addr().unwrap();
+        // Pick a port whose number contains "401" by binding the candidates
+        // directly (never by hoping the ephemeral allocator hands one out),
+        // then drop the listener so the port is refused when dialed.
+        let mut addr = None;
+        for port in 40100..40200 {
+            if let Ok(l) = tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+                addr = Some(l.local_addr().unwrap());
                 drop(l);
-                if a.port().to_string().contains("401") {
-                    addr = a;
-                    break;
-                }
+                break;
             }
         }
+        let addr = addr.expect("one port in 40100..40200 must be free in a test");
         let url = format!("http://{addr}/mcp");
         assert!(
-            url.contains("401"),
+            addr.port().to_string().contains("401"),
             "fixture must contain 401 in the port: {url}"
         );
         let rec = crate::types::McpServerRecord {

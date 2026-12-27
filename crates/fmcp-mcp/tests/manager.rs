@@ -1694,6 +1694,79 @@ async fn transient_runtime_fetch_backs_off_instead_of_parking() {
     );
 }
 
+#[tokio::test]
+async fn removed_server_reclaims_its_stdio_home_without_following_links() {
+    // M4: the managed home holds the child's HOME/TMPDIR caches and
+    // credentials, so a deleted record must not leave it behind. The
+    // home is planted exactly where `managed_env` would create it
+    // (a sibling of the runtime root), with an outside directory
+    // reachable only through a symlink: the reclaim must delete the
+    // home, never follow the link, and leave the target alone.
+    let dir = tempfile::tempdir().unwrap();
+    // Nested root so `stdio-homes/<id>` stays inside this test's own
+    // tempdir: a root at the tempdir itself would put the shared name
+    // under `/tmp` and collide with any other run.
+    let root = dir.path().join("runtimes");
+    let runtime = fmcp_mcp::connect::runtime::RuntimeService::for_test_enabled(&root)
+        .with_path_dirs(Vec::new());
+    let rec = stdio_record("/nonexistent/echo-fixture");
+    let home = runtime
+        .per_server_home(&rec.id)
+        .expect("runtime root gives a per-server home");
+    assert!(
+        home.starts_with(dir.path()),
+        "home must stay in the tempdir"
+    );
+    let outside = tempfile::tempdir().unwrap();
+    let outside_file = outside.path().join("keep-me");
+    std::fs::write(&outside_file, b"outside the home").unwrap();
+    #[cfg(unix)]
+    {
+        // A home that is itself a symlink is refused outright: the
+        // record's own directory is never a link, so this can only be
+        // planted, and deleting through it would reach outside.
+        std::fs::create_dir_all(home.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &home).unwrap();
+        runtime.remove_server_home(&rec.id);
+        let link = std::fs::symlink_metadata(&home).expect("symlinked home stays");
+        assert!(link.file_type().is_symlink(), "the planted link is refused");
+        assert!(outside_file.is_file(), "the link target is untouched");
+        std::fs::remove_file(&home).unwrap();
+    }
+    std::fs::create_dir_all(home.join("tmp/cache")).unwrap();
+    std::fs::write(home.join("tmp/cache/entry"), b"home payload").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.path(), home.join("escape")).unwrap();
+
+    let mgr = test_support::upstream_manager(MemRepo::with(rec.clone()), crypto(), oauth())
+        .with_runtime(runtime);
+    assert_eq!(
+        mgr.debug_server_state(&rec.id),
+        (0, true),
+        "the planted home must be visible to the debug seam before removal"
+    );
+    mgr.apply_change(&rec.id, fmcp_mcp::manager::Change::Disabled)
+        .await
+        .unwrap();
+    assert!(
+        home.is_dir(),
+        "a disabled server keeps its home (re-enabling reuses the caches)"
+    );
+    mgr.apply_change(&rec.id, fmcp_mcp::manager::Change::Removed)
+        .await
+        .unwrap();
+    assert!(
+        std::fs::symlink_metadata(&home).is_err(),
+        "the removed server's home must be gone: {}",
+        home.display()
+    );
+    assert!(
+        outside_file.is_file(),
+        "the reclaim must never write or delete through a symlink"
+    );
+    assert_eq!(mgr.debug_server_state(&rec.id), (0, false));
+}
+
 /// Fetcher that announces entry, then blocks until its future is
 /// dropped — recording that the probe deadline's cancellation
 /// (ct.cancel() before deadline.abort()) actually tore the
