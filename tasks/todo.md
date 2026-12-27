@@ -499,7 +499,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Result:** `mcp_servers.rs` and `virtual/mod.rs` copies deleted; `mcp_servers.rs`, `virtual/keys.rs`, `virtual/rules.rs` and `virtual/vmcp.rs` import `crate::map_db_error`. `rg -c 'fn map_db_error' crates/fmcp-store/src` = 1 (`lib.rs`); `cargo clippy -p fmcp-store --all-targets -- -D warnings` clean; `cargo test -p fmcp-store` 88/88.
 
-- [ ] U30: Handler error helpers live once
+- [x] U30: Handler error helpers live once
 
   **Audit:** DR3
 
@@ -512,6 +512,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `crates/fmcp-server/src/api_error.rs`, `crates/fmcp-server/src/state.rs`, `crates/fmcp-server/src/handlers/{mcp_servers,password_reset,virtual_keys,virtual_mcp,mount}.rs`
 
   **Depends on:** U29
+
+  **Result:** `api_error.rs` now owns `validation`, `forbidden` and `not_found`; `AppState::virtual_repo()` sits beside `mcp_servers_repo()`. The copies in `mcp_servers.rs`, `mcp_servers/oauth.rs`, `password_reset.rs`, `virtual_keys.rs`, `virtual_mcp.rs` and `mount.rs` are deleted (same bodies, same wire strings), and their call sites use `state.mcp_servers_repo()` / `state.virtual_repo()`. `rg -c 'fn validation\(' crates/fmcp-server/src` = 1, `fn not_found\(` = 1, `fn forbidden\(` = 1; `cargo clippy -p fmcp-server --all-targets -- -D warnings` clean; `cargo test -p fmcp-server` all binaries pass.
 
 **Checkpoint:** `bash scripts/verify.sh`.
 

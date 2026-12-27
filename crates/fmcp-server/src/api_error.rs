@@ -106,6 +106,25 @@ pub async fn api_not_found_fallback() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "not_found", "Not found.")
 }
 
+/// One `validation_error` body for every handler (DR3).
+pub(crate) fn validation(field: &str, reason: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "validation_error",
+        format!("validation error: {field}: {reason}"),
+    )
+}
+
+/// One `403 forbidden` body for every handler (DR3).
+pub(crate) fn forbidden() -> ApiError {
+    ApiError::new(StatusCode::FORBIDDEN, "forbidden", "Forbidden.")
+}
+
+/// One `404 not_found` body for a missing named resource (DR3).
+pub(crate) fn not_found(what: &str) -> ApiError {
+    ApiError::from(FmcpError::NotFound(format!("{what} not found")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -16,7 +16,7 @@ use fmcp_auth::reset::{ConfirmOutcome, PolicyViolation, ResetRequest};
 use fmcp_core::error::FmcpError;
 use serde::{Deserialize, Serialize};
 
-use crate::api_error::ApiError;
+use crate::api_error::{ApiError, validation};
 use crate::handlers::admin::{clear_session_cookie_headers, no_store_headers};
 use crate::middleware::ClientIp;
 use crate::state::AppState;
@@ -128,14 +128,6 @@ fn too_many_attempts() -> ApiError {
         StatusCode::TOO_MANY_REQUESTS,
         "too_many_attempts",
         "Too many attempts; retry in a few minutes.",
-    )
-}
-
-fn validation(field: &str, reason: &str) -> ApiError {
-    ApiError::new(
-        StatusCode::BAD_REQUEST,
-        "validation_error",
-        format!("validation error: {field}: {reason}"),
     )
 }
 

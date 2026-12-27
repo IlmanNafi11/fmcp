@@ -22,25 +22,9 @@ use fmcp_store::r#virtual::{
     VirtualKey, Vmcp,
 };
 
-use crate::api_error::ApiError;
+use crate::api_error::{ApiError, not_found, validation};
 use crate::middleware::AuthedAdmin;
 use crate::state::AppState;
-
-fn repo(state: &AppState) -> VirtualRepo {
-    VirtualRepo::new(state.store.pool().clone())
-}
-
-fn validation(field: &str, reason: &str) -> ApiError {
-    ApiError::new(
-        StatusCode::BAD_REQUEST,
-        "validation_error",
-        format!("validation error: {field}: {reason}"),
-    )
-}
-
-fn not_found(what: &str) -> ApiError {
-    ApiError::from(FmcpError::NotFound(format!("{what} not found")))
-}
 
 /// The one `409 key_not_active` body (contracts §20/§21).
 fn key_not_active() -> ApiError {
@@ -302,7 +286,7 @@ pub async fn list(
     _admin: AuthedAdmin,
 ) -> Result<Json<Vec<VirtualKeyView>>, ApiError> {
     let now = OffsetDateTime::now_utc();
-    let rows = repo(&state).list_keys_with_summary().await?;
+    let rows = state.virtual_repo().list_keys_with_summary().await?;
     Ok(Json(
         rows.into_iter()
             .map(|row| VirtualKeyView::new(&row.key, row.summary, now))
@@ -330,7 +314,7 @@ pub async fn create(
         .ok_or_else(|| validation("expiry_preset", "required"))?
         .to_owned();
     let expires_at = preset_expires_at(&preset, OffsetDateTime::now_utc())?;
-    let vrepo = repo(&state);
+    let vrepo = state.virtual_repo();
     let raw_grants = input.grants.as_ref();
     let grants = match raw_grants {
         Some(raw) => validate_grants(&state, &vrepo, raw).await?,
@@ -366,7 +350,7 @@ pub async fn get(
     _admin: AuthedAdmin,
     Path(id): Path<String>,
 ) -> Result<Json<KeyDetail>, ApiError> {
-    let vrepo = repo(&state);
+    let vrepo = state.virtual_repo();
     let key = vrepo
         .get_key(&id)
         .await?
@@ -419,7 +403,7 @@ pub async fn view(
     _admin: AuthedAdmin,
     Path(id): Path<String>,
 ) -> Result<Json<KeyViewResponse>, ApiError> {
-    let vrepo = repo(&state);
+    let vrepo = state.virtual_repo();
     let key = vrepo
         .get_key(&id)
         .await?
@@ -556,7 +540,7 @@ pub async fn update(
         }
         None => None,
     };
-    let vrepo = repo(&state);
+    let vrepo = state.virtual_repo();
     let grants = match &input.grants {
         Some(raw) => Some(validate_grants(&state, &vrepo, raw).await?),
         None => None,
@@ -597,7 +581,7 @@ pub async fn rotate(
     admin: AuthedAdmin,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let vrepo = repo(&state);
+    let vrepo = state.virtual_repo();
     let (replacement, token) = vrepo
         .rotate_key(&id, Some(&admin.email.to_lowercase()))
         .await
@@ -616,6 +600,6 @@ pub async fn revoke(
     _admin: AuthedAdmin,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    repo(&state).revoke_key(&id).await?;
+    state.virtual_repo().revoke_key(&id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

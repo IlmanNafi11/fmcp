@@ -22,7 +22,7 @@ use fmcp_core::error::FmcpError;
 use fmcp_mcp::types::{AuthConfig, AuthMode, McpServerRecord, Transport, is_valid_slug};
 use fmcp_store::{IconChange, IconMeta, McpServerSummary, McpServersRepo};
 
-use crate::api_error::ApiError;
+use crate::api_error::{ApiError, validation};
 use crate::middleware::AuthedAdmin;
 use crate::state::AppState;
 
@@ -232,14 +232,6 @@ fn server_view_with_dirs(
     }
 }
 
-fn validation(field: &str, reason: &str) -> ApiError {
-    ApiError::new(
-        StatusCode::BAD_REQUEST,
-        "validation_error",
-        format!("validation error: {field}: {reason}"),
-    )
-}
-
 /// Transport + wiring cross-checks (plan 02 Task 6 validation rules).
 fn validate_wiring(
     input: &ServerInput,
@@ -372,12 +364,6 @@ fn validate_auth(state: &AppState, auth_mode: AuthMode, auth: &AuthConfig) -> Re
     }
 }
 
-fn repo(state: &AppState) -> McpServersRepo {
-    // The manager already holds a repo; build a cheap handle for handler
-    // writes over the same pool + crypto.
-    state.mcp_servers_repo()
-}
-
 /// Notify the supervisor; DB writes persist even when this fails, so the
 /// failure is reported as `saved_not_applied` (500) instead of a silent
 /// divergence.
@@ -404,7 +390,7 @@ pub async fn list(
     State(state): State<AppState>,
     _admin: AuthedAdmin,
 ) -> Result<Json<Vec<ServerView>>, ApiError> {
-    let records = repo(&state).list().await?;
+    let records = state.mcp_servers_repo().list().await?;
     // One PATH snapshot for the whole list: probing each record must
     // not re-split the process PATH per row. Icons load in one metadata
     // query that never reads the BLOBs.
@@ -434,7 +420,8 @@ pub async fn get(
     _admin: AuthedAdmin,
     Path(id): Path<String>,
 ) -> Result<Json<ServerView>, ApiError> {
-    let rec = repo(&state)
+    let rec = state
+        .mcp_servers_repo()
         .get(&id)
         .await?
         .ok_or_else(|| ApiError::from(FmcpError::NotFound(format!("mcp server {id}"))))?;
@@ -512,9 +499,13 @@ pub async fn create(
         Some(icon) => IconChange::Set(icon),
         None => IconChange::Keep,
     };
-    repo(&state).insert_with_icon(&rec, icon_change).await?;
+    state
+        .mcp_servers_repo()
+        .insert_with_icon(&rec, icon_change)
+        .await?;
     apply_change(&state, &id, fmcp_mcp::manager::Change::Added).await?;
-    let stored = repo(&state)
+    let stored = state
+        .mcp_servers_repo()
         .get(&id)
         .await?
         .ok_or_else(|| FmcpError::Internal("record vanished after insert".into()))?;
@@ -545,7 +536,8 @@ pub async fn update(
     Path(id): Path<String>,
     Json(input): Json<ServerInput>,
 ) -> Result<Json<ServerView>, ApiError> {
-    let existing = repo(&state)
+    let existing = state
+        .mcp_servers_repo()
         .get(&id)
         .await?
         .ok_or_else(|| ApiError::from(FmcpError::NotFound(format!("mcp server {id}"))))?;
@@ -629,11 +621,13 @@ pub async fn update(
         updated_at: now,
         verified_at: existing.verified_at,
     };
-    repo(&state)
+    state
+        .mcp_servers_repo()
         .update_with_expected_auth_and_icon(&rec, &existing.auth_config, icon_change)
         .await?;
     apply_change(&state, &id, fmcp_mcp::manager::Change::Updated).await?;
-    let stored = repo(&state)
+    let stored = state
+        .mcp_servers_repo()
         .get(&id)
         .await?
         .ok_or_else(|| FmcpError::Internal("record vanished after update".into()))?;
@@ -659,7 +653,8 @@ pub async fn update_by_slug(
     Path(slug): Path<String>,
     input: Json<ServerInput>,
 ) -> Result<Json<ServerView>, ApiError> {
-    let existing = repo(&state)
+    let existing = state
+        .mcp_servers_repo()
         .get_by_slug(&slug)
         .await?
         .ok_or_else(|| ApiError::from(FmcpError::NotFound(format!("mcp server {slug}"))))?;
@@ -703,11 +698,12 @@ pub async fn delete(
     _admin: AuthedAdmin,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let existing = repo(&state)
+    let existing = state
+        .mcp_servers_repo()
         .get(&id)
         .await?
         .ok_or_else(|| ApiError::from(FmcpError::NotFound(format!("mcp server {id}"))))?;
-    repo(&state).delete(&id).await?;
+    state.mcp_servers_repo().delete(&id).await?;
     apply_change(&state, &existing.id, fmcp_mcp::manager::Change::Removed).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -725,7 +721,8 @@ pub async fn disconnect(
     _admin: AuthedAdmin,
     Path(id): Path<String>,
 ) -> Result<Json<ServerView>, ApiError> {
-    let existing = repo(&state)
+    let existing = state
+        .mcp_servers_repo()
         .get(&id)
         .await?
         .ok_or_else(|| ApiError::from(FmcpError::NotFound(format!("mcp server {id}"))))?;
@@ -754,7 +751,8 @@ pub async fn disconnect(
             let mut cleared = existing.clone();
             cleared.auth_config.api_key = None;
             cleared.updated_at = fmcp_core::datetime::now_rfc3339();
-            repo(&state)
+            state
+                .mcp_servers_repo()
                 .update_with_expected_auth(&cleared, &existing.auth_config)
                 .await?;
         }
@@ -771,7 +769,8 @@ pub async fn disconnect(
             .ack_reconnect(&id, DISCONNECT_ACK_TIMEOUT)
             .await;
     }
-    let stored = repo(&state)
+    let stored = state
+        .mcp_servers_repo()
         .get(&id)
         .await?
         .ok_or_else(|| FmcpError::Internal("record vanished after disconnect".into()))?;
@@ -790,7 +789,8 @@ pub async fn test_connection(
     _admin: AuthedAdmin,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let rec = repo(&state)
+    let rec = state
+        .mcp_servers_repo()
         .get(&id)
         .await?
         .ok_or_else(|| ApiError::from(FmcpError::NotFound(format!("mcp server {id}"))))?;
@@ -841,7 +841,7 @@ pub async fn tools(
     _admin: AuthedAdmin,
     Path(id): Path<String>,
 ) -> Result<Json<fmcp_mcp::types::ToolSnapshot>, ApiError> {
-    if repo(&state).get(&id).await?.is_none() {
+    if state.mcp_servers_repo().get(&id).await?.is_none() {
         return Err(ApiError::from(FmcpError::NotFound(format!(
             "mcp server {id}"
         ))));

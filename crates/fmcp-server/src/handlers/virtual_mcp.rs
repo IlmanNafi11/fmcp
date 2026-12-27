@@ -15,18 +15,13 @@ use fmcp_core::grants::{
     ToolDef as CoreToolDef, ToolSource, UpstreamTools, visible_tools,
 };
 use fmcp_mcp::types::{McpServerRecord, is_valid_slug};
-use fmcp_store::VirtualRepo;
 use fmcp_store::slug_registry::is_reserved_slug;
 use fmcp_store::r#virtual::{NewVmcp, RuleMode, Vmcp, VmcpToolRule};
 
-use crate::api_error::ApiError;
+use crate::api_error::{ApiError, not_found, validation};
 use crate::handlers::mcp_servers::gateway_base_url;
 use crate::middleware::AuthedAdmin;
 use crate::state::AppState;
-
-fn repo(state: &AppState) -> VirtualRepo {
-    VirtualRepo::new(state.store.pool().clone())
-}
 
 /// Server rows keyed by id, loaded once per request so a breakdown never
 /// queries per member server (audit N3).
@@ -42,18 +37,6 @@ pub(crate) async fn server_map(state: &AppState) -> Result<ServerMap, ApiError> 
         .into_iter()
         .map(|rec| (rec.id.clone(), rec))
         .collect())
-}
-
-fn validation(field: &str, reason: &str) -> ApiError {
-    ApiError::new(
-        StatusCode::BAD_REQUEST,
-        "validation_error",
-        format!("validation error: {field}: {reason}"),
-    )
-}
-
-fn not_found(what: &str) -> ApiError {
-    ApiError::from(FmcpError::NotFound(format!("{what} not found")))
 }
 
 /// VMCP + its rules; rule mode serializes as `include`/`exclude`.
@@ -398,7 +381,7 @@ async fn view_with_rules(
 }
 
 async fn view(state: &AppState, vmcp: &Vmcp) -> Result<VmcpView, ApiError> {
-    let rules = repo(state).tools_for_vmcp(&vmcp.id).await?;
+    let rules = state.virtual_repo().tools_for_vmcp(&vmcp.id).await?;
     let servers = server_map(state).await?;
     Ok(view_with_rules(state, vmcp, rules, &servers).await?.0)
 }
@@ -408,7 +391,8 @@ pub async fn get(
     _admin: AuthedAdmin,
     Path(id): Path<String>,
 ) -> Result<Json<VmcpView>, ApiError> {
-    let vmcp = repo(&state)
+    let vmcp = state
+        .virtual_repo()
         .get_vmcp(&id)
         .await?
         .ok_or_else(|| not_found("virtual mcp"))?;
@@ -422,7 +406,7 @@ pub async fn view_detail(
     _admin: AuthedAdmin,
     Path(id): Path<String>,
 ) -> Result<Json<VmcpDetailView>, ApiError> {
-    let vrepo = repo(&state);
+    let vrepo = state.virtual_repo();
     let vmcp = vrepo
         .get_vmcp(&id)
         .await?
@@ -440,7 +424,7 @@ pub async fn list(
     State(state): State<AppState>,
     _admin: AuthedAdmin,
 ) -> Result<Json<Vec<VmcpView>>, ApiError> {
-    let vrepo = repo(&state);
+    let vrepo = state.virtual_repo();
     let vmcp_rows = vrepo.list_vmcps().await?;
     let mut rules_by_vmcp = vrepo.list_vmcp_rules().await?;
     let servers = server_map(&state).await?;
@@ -476,7 +460,8 @@ pub async fn create(
         Some(tools) => Some(build_rules(&state, &tools).await?),
         None => None,
     };
-    let vmcp = repo(&state)
+    let vmcp = state
+        .virtual_repo()
         .create_vmcp(
             &NewVmcp {
                 slug: slug.clone(),
@@ -497,7 +482,7 @@ pub async fn update(
     Path(id): Path<String>,
     Json(input): Json<VmcpInput>,
 ) -> Result<Json<VmcpView>, ApiError> {
-    let vrepo = repo(&state);
+    let vrepo = state.virtual_repo();
     let mut vmcp = vrepo
         .get_vmcp(&id)
         .await?
@@ -549,7 +534,7 @@ pub async fn delete(
     _admin: AuthedAdmin,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    repo(&state).delete_vmcp(&id).await?;
+    state.virtual_repo().delete_vmcp(&id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -560,7 +545,7 @@ pub async fn set_tools(
     Path(id): Path<String>,
     Json(input): Json<VmcpToolsInput>,
 ) -> Result<Json<VmcpView>, ApiError> {
-    let vrepo = repo(&state);
+    let vrepo = state.virtual_repo();
     let vmcp = vrepo
         .get_vmcp(&id)
         .await?
@@ -578,7 +563,7 @@ pub async fn preview_tools(
     _admin: AuthedAdmin,
     Path(id): Path<String>,
 ) -> Result<Json<PreviewResponse>, ApiError> {
-    let vrepo = repo(&state);
+    let vrepo = state.virtual_repo();
     let vmcp = vrepo
         .get_vmcp(&id)
         .await?

@@ -69,6 +69,11 @@ impl AppState {
         fmcp_store::ServerIconRepo::new(self.store.pool().clone())
     }
 
+    /// Cheap virtual-composition/keys handle for handler writes (same pool).
+    pub fn virtual_repo(&self) -> fmcp_store::VirtualRepo {
+        fmcp_store::VirtualRepo::new(self.store.pool().clone())
+    }
+
     /// Shared OAuth flow handle (in-flight code flows per upstream).
     pub fn oauth_flow(&self) -> &std::sync::Arc<fmcp_mcp::auth::OAuthFlow> {
         &self.oauth_flow

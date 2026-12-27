@@ -12,7 +12,6 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{Extension, FromRequestParts, Path, Request, State};
-use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::Response;
 use fmcp_auth::virtual_key::AuthenticatedKey;
@@ -26,17 +25,13 @@ use fmcp_mcp::inbound::{
     InboundDeps, InboundHandler, ResolvedScope, SessionsActive, SlugScopeTarget, SseInbound,
     SseInboundDeps, streamable_service_reaping,
 };
+use fmcp_store::SlugRegistryRepo;
 use fmcp_store::slug_registry::TargetKind as StoreKind;
 use fmcp_store::r#virtual::{GrantTarget as StoreTarget, VmcpToolRule};
-use fmcp_store::{SlugRegistryRepo, VirtualRepo};
 
-use crate::api_error::ApiError;
+use crate::api_error::{ApiError, forbidden};
 use crate::middleware::AuthedVirtualKey;
 use crate::state::AppState;
-
-fn vrepo(state: &AppState) -> VirtualRepo {
-    VirtualRepo::new(state.store.pool().clone())
-}
 
 fn core_grants(grants: Vec<fmcp_store::r#virtual::Grant>) -> Vec<ResolvedGrant> {
     grants
@@ -78,7 +73,7 @@ async fn union_rules(
     state: &AppState,
     key: &AuthenticatedKey,
 ) -> Result<Vec<ResolvedVmcpRule>, ApiError> {
-    let repo = vrepo(state);
+    let repo = state.virtual_repo();
     let mut out: Vec<ResolvedVmcpRule> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     for g in &key.grants {
@@ -96,10 +91,6 @@ async fn union_rules(
         }
     }
     Ok(out)
-}
-
-fn forbidden() -> ApiError {
-    ApiError::new(StatusCode::FORBIDDEN, "forbidden", "Forbidden.")
 }
 
 /// Emit the one `warn` gateway row for a post-auth `403 forbidden`
@@ -299,7 +290,7 @@ async fn slug_middleware(
         );
         return Err(forbidden());
     };
-    let repo = vrepo(&state);
+    let repo = state.virtual_repo();
     let (scope_target, rules) = match target.kind {
         // A server slug needs the key's direct grant for that server and
         // serves only its own tools.
