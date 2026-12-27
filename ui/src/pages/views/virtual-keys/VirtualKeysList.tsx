@@ -10,6 +10,7 @@ import type { VirtualKeyView } from "../../../api/virtual";
 import { keyMask } from "../../../api/virtual";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { EmptyState } from "@/components/EmptyState";
 import { cn } from "@/lib/utils";
 import { ActionsMenu } from "./ActionsMenu";
 import { chipFit } from "./chips";
@@ -490,36 +491,29 @@ export function VirtualKeyCard({
  */
 export function VirtualKeysEmpty({ onCreate }: { onCreate: () => void }) {
   return (
-    <div
-      className="flex flex-1 flex-col items-center px-4 pb-11 pt-12 text-center sm:justify-center sm:py-10"
+    <EmptyState
       data-testid="virtual-keys-empty"
-    >
-      <div className="flex size-16 shrink-0 items-center justify-center rounded-2xl border border-line bg-glass">
-        <KeyRound className="size-7 text-faint" strokeWidth={1.6} aria-hidden="true" />
-      </div>
-      <div className="h-5 shrink-0" aria-hidden="true" />
-      <h2 className="text-base/[24px] font-semibold text-ink">No virtual keys yet</h2>
-      <div className="h-2 shrink-0" aria-hidden="true" />
-      <p className="max-w-[300px] text-[13px]/[20px] text-muted sm:max-w-[360px]">
-        Create a key to call your endpoints from Claude Code, Cursor, VS Code or Codex. Each key
-        decides which servers and which virtual MCPs it can reach.
-      </p>
-      <div className="h-6 shrink-0" aria-hidden="true" />
-      <Button
-        type="button"
-        onClick={onCreate}
-        data-testid="virtual-keys-empty-add"
-        className="h-10 rounded-[10px] px-4 text-[13px]/[18px] font-medium sm:h-9 sm:rounded-lg sm:px-3.5"
-      >
-        <Plus className="size-3" aria-hidden="true" />
-        Create your first key
-      </Button>
-      <div className="h-4 shrink-0" aria-hidden="true" />
-      <p className="flex items-center gap-1.5 text-xs/[16px] text-faint">
-        <Lock className="size-3 shrink-0" aria-hidden="true" />
-        A key is shown once, right after you create it.
-      </p>
-    </div>
+      icon={<KeyRound className="size-7 text-faint" strokeWidth={1.6} aria-hidden="true" />}
+      title="No virtual keys yet"
+      description="Create a key to call your endpoints from Claude Code, Cursor, VS Code or Codex. Each key decides which servers and which virtual MCPs it can reach."
+      action={
+        <Button
+          type="button"
+          onClick={onCreate}
+          data-testid="virtual-keys-empty-add"
+          className="h-10 rounded-[10px] px-4 text-[13px]/[18px] font-medium sm:h-9 sm:rounded-lg sm:px-3.5"
+        >
+          <Plus className="size-3" aria-hidden="true" />
+          Create your first key
+        </Button>
+      }
+      hint={
+        <>
+          <Lock className="size-3 shrink-0" aria-hidden="true" />
+          A key is shown once, right after you create it.
+        </>
+      }
+    />
   );
 }
 
