@@ -174,6 +174,16 @@ impl McpServersRepo {
             .map_err(|e| FmcpError::Storage(format!("stored secret payload malformed: {e}")))
     }
 
+    /// The three sealed/serialised columns every `mcp_servers` write
+    /// needs (DR13): auth ciphertext, env ciphertext and the args JSON.
+    fn sealed_row(&self, rec: &McpServerRecord) -> Result<(String, String, String), FmcpError> {
+        let auth_enc = self.seal_json_ctx(&rec.auth_config, &Self::auth_context(&rec.id))?;
+        let env_enc = self.seal_json_ctx(&rec.env, &Self::env_context(&rec.id))?;
+        let args_json = serde_json::to_string(&rec.args)
+            .map_err(|e| FmcpError::Internal(format!("args serialization failed: {e}")))?;
+        Ok((auth_enc, env_enc, args_json))
+    }
+
     fn auth_context(id: &str) -> String {
         format!("mcp_server:{id}:auth_config")
     }
@@ -275,10 +285,7 @@ impl McpServersRepo {
         if !is_valid_slug(&rec.slug) {
             return Err(FmcpError::Storage(format!("invalid slug: {}", rec.slug)));
         }
-        let auth_enc = self.seal_json_ctx(&rec.auth_config, &Self::auth_context(&rec.id))?;
-        let env_enc = self.seal_json_ctx(&rec.env, &Self::env_context(&rec.id))?;
-        let args_json = serde_json::to_string(&rec.args)
-            .map_err(|e| FmcpError::Internal(format!("args serialization failed: {e}")))?;
+        let (auth_enc, env_enc, args_json) = self.sealed_row(rec)?;
         let transport = transport_to_wire(rec.transport)?;
         let auth_mode = auth_mode_to_wire(rec.auth_mode)?;
         crate::immediate_tx(self.pool(), async |tx| {
@@ -357,10 +364,7 @@ impl McpServersRepo {
                 rec.id
             )));
         }
-        let auth_enc = self.seal_json_ctx(&rec.auth_config, &Self::auth_context(&rec.id))?;
-        let env_enc = self.seal_json_ctx(&rec.env, &Self::env_context(&rec.id))?;
-        let args_json = serde_json::to_string(&rec.args)
-            .map_err(|e| FmcpError::Internal(format!("args serialization failed: {e}")))?;
+        let (auth_enc, env_enc, args_json) = self.sealed_row(rec)?;
         let transport = transport_to_wire(rec.transport)?;
         let auth_mode = auth_mode_to_wire(rec.auth_mode)?;
         // Row write and slug claim share one transaction: a rename onto a
@@ -584,8 +588,8 @@ impl McpServersRepo {
             let mut merged = oauth.clone();
             merge(&mut merged, rec.auth_config.oauth2.as_ref())?;
             rec.auth_config.oauth2 = Some(merged.clone());
-            let auth_enc = self
-                .seal_json_ctx(&rec.auth_config, &Self::auth_context(server_id))
+            let (auth_enc, _, _) = self
+                .sealed_row(&rec)
                 .map_err(|_| client_config_unavailable())?;
             let result = sqlx::query(
                 "UPDATE mcp_servers SET auth_config_enc = ? WHERE id = ? AND auth_config_enc = ?",

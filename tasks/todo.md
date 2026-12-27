@@ -601,7 +601,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
 **Checkpoint:** `bash scripts/verify.sh`.
 
-- [ ] U36: One sealed-row helper
+- [x] U36: One sealed-row helper
 
   **Audit:** DR13
 
@@ -614,6 +614,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `crates/fmcp-store/src/mcp_servers.rs`
 
   **Depends on:** U35
+
+  **Result:** `McpServersRepo::sealed_row(rec)` owns the auth ciphertext, env ciphertext and args JSON; `insert_with_icon`, `update` and `cas_oauth2` call it (the CAS path takes `auth_enc` from it). `rg -c 'args serialization failed' crates/fmcp-store/src/mcp_servers.rs` = 1; clippy `-p fmcp-store -p fmcp-server --all-targets -- -D warnings` clean; `cargo test -p fmcp-store` 88/88; `mcp_servers_routes` 30/30.
 
 - [ ] U37: Two generic wire converters
 
