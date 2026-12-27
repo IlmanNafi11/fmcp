@@ -1,6 +1,7 @@
 import { useMemo, useRef, useState } from "react";
 import { ListTree, Search, SearchX } from "lucide-react";
 import type { EventFacets, EventsEnvelope, EventView } from "../../../api/events";
+import { EmptyState } from "@/components/EmptyState";
 import { cn } from "@/lib/utils";
 import { LogLevelBadge } from "./LogLevelBadge";
 import { LogFilterMenu, type FilterAxis } from "./LogFilterMenu";
@@ -426,24 +427,14 @@ export function LogsList({
               </p>
             </div>
           ) : total === 0 ? (
-            <div
-              className="flex flex-1 flex-col items-center px-4 pb-11 pt-11 text-center sm:justify-center sm:py-10"
+            <EmptyState
+              className="pt-11"
               data-testid="logs-empty"
-            >
-              <div className="flex size-16 shrink-0 items-center justify-center rounded-2xl border border-line bg-glass">
-                <ListTree className="size-7 text-faint" strokeWidth={1.6} aria-hidden="true" />
-              </div>
-              <div className="h-5 shrink-0" aria-hidden="true" />
-              <h2 className="text-base/[24px] font-semibold text-ink">No events yet</h2>
-              <div className="h-2 shrink-0" aria-hidden="true" />
-              <p className="max-w-[300px] text-[13px]/[20px] text-muted sm:max-w-[360px]">
-                Time, level, server, message and virtual key appear here as events arrive.
-              </p>
-              <div className="h-6 shrink-0" aria-hidden="true" />
-              <p className="text-[11px]/[16px] text-faint">
-                Logs are kept for 30 days, then dropped.
-              </p>
-            </div>
+              icon={<ListTree className="size-7 text-faint" strokeWidth={1.6} aria-hidden="true" />}
+              title="No events yet"
+              description="Time, level, server, message and virtual key appear here as events arrive."
+              hint="Logs are kept for 30 days, then dropped."
+            />
           ) : shown.length === 0 ? (
             <div
               className="flex flex-1 flex-col items-center px-4 pb-11 pt-11 text-center sm:justify-center sm:py-10"

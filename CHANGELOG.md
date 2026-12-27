@@ -9,6 +9,15 @@ Release channels and promotion (`dev` → `staging` → `main`) are described in
 tag (`vX.Y.Z`); unreleased work accumulates under **Unreleased**.
 
 ## [Unreleased]
+- **One empty-state body for the console lists (audit C4, O1)**: the
+  `EmptyState` component, dead since it was added, now carries the
+  anatomy all four lists hand-rolled: a 64px rounded tile with the page's
+  glyph, a 24px title, a 13px body capped at 300px (360px from `sm`), an
+  optional action and hint, the spec's 20/8/24/16 spacers, and the 390px
+  top-aligned variant. Logs' empty state is the first page moved onto it,
+  pixel-identical to before at 1440×900 and 390×844. Servers, Virtual
+  MCP, Virtual Keys, the no-match states, the shared page header and the
+  search field follow in later units of the same audit pass.
 - **Removed the dead UI surface from the code-quality audit (K4)**: the
   `ToolPicker` component, `ServerStatusBadge` and its duplicate
   `badgeVariant`/`statusLabel` status map (the live one is
