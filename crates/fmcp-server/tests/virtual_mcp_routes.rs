@@ -798,3 +798,68 @@ async fn list_breakdown_costs_constant_statements_per_vmcp_count() {
         query_log::log().sql()
     );
 }
+
+/// (N13) A 50-rule VMCP update costs TWO rule statements — one DELETE plus
+/// one multi-row INSERT into `virtual_mcp_tools` — and the rules read back in
+/// submitted (attach) order.
+#[tokio::test]
+async fn rule_save_costs_one_insert_however_many_rules() {
+    let _serial = query_log::exclusive().await;
+    let fx = fixture().await;
+    let mut rules = Vec::new();
+    for i in 0..50 {
+        let id = add_offline_server(&fx, &format!("m-n13-{i}")).await;
+        rules.push(json!({ "server_id": id, "tool_pattern": "*", "mode": "include" }));
+    }
+    let (status, body) = fx
+        .req(
+            "POST",
+            "/api/virtual-mcp",
+            Some(json!({ "slug": "vmcp-n13", "name": "n13", "tools": rules })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {body}");
+    let vmcp_id = body["id"].as_str().expect("id").to_owned();
+
+    query_log::log().settled_count("").await;
+    query_log::log().clear();
+    let (status, body) = fx
+        .req(
+            "PUT",
+            &format!("/api/virtual-mcp/{vmcp_id}"),
+            Some(json!({ "tools": rules })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let deletes = query_log::log()
+        .settled_count("DELETE FROM virtual_mcp_tools")
+        .await;
+    let inserts = query_log::log()
+        .settled_count("INSERT INTO virtual_mcp_tools")
+        .await;
+    assert_eq!(
+        (deletes, inserts),
+        (1, 1),
+        "50 rules must be one DELETE + one multi-row INSERT: {:?}",
+        query_log::log().sql()
+    );
+    let inserts_sql: Vec<String> = query_log::log()
+        .sql()
+        .into_iter()
+        .filter(|q| q.contains("INSERT INTO virtual_mcp_tools"))
+        .collect();
+    assert_eq!(
+        inserts_sql[0].matches("(?, ?, ?, ?, ?)").count(),
+        50,
+        "the single INSERT carries all 50 rule tuples: {}",
+        inserts_sql[0]
+    );
+
+    let (status, body) = fx
+        .req("GET", &format!("/api/virtual-mcp/{vmcp_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let stored = body["tools"].as_array().expect("tools array");
+    assert_eq!(stored.len(), 50, "every rule persisted");
+    assert_eq!(stored[49]["server_id"], rules[49]["server_id"]);
+}

@@ -1849,3 +1849,71 @@ async fn key_view_costs_constant_statements_per_target_count() {
         query_log::log().sql()
     );
 }
+
+/// (N13) A 50-grant save costs TWO grant statements — one DELETE plus one
+/// multi-row INSERT — not one INSERT per grant. Every grant save is an admin
+/// form submit carrying the whole set, so the per-row write made a large key
+/// slow to save on a WAL-checkpointing SQLite.
+#[tokio::test]
+async fn grant_save_costs_one_insert_however_many_grants() {
+    let _serial = query_log::exclusive().await;
+    let (_dir, state, admin, _probe) = test_state().await;
+    let cookie = login(&admin).await;
+    let mut grants = Vec::new();
+    for i in 0..50 {
+        let id = format!("srv-n13-{i}");
+        insert_server(&state, &id, &id, &format!("Srv {i}"), true).await;
+        grants.push(json!({ "target_kind": "server", "target_id": id, "mode": "all" }));
+    }
+    let (key_id, _token, _created) = create_key(&admin, &cookie, "n13", "srv-n13-0").await;
+
+    query_log::log().settled_count("").await;
+    query_log::log().clear();
+    let (status, body) = req_json(
+        &admin,
+        &cookie,
+        "PUT",
+        &format!("/api/virtual-keys/{key_id}"),
+        Some(json!({ "grants": grants })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let deletes = query_log::log()
+        .settled_count("DELETE FROM virtual_key_grants")
+        .await;
+    let inserts = query_log::log()
+        .settled_count("INSERT INTO virtual_key_grants")
+        .await;
+    assert_eq!(
+        (deletes, inserts),
+        (1, 1),
+        "50 grants must be one DELETE + one multi-row INSERT: {:?}",
+        query_log::log().sql()
+    );
+    let inserts_sql: Vec<String> = query_log::log()
+        .sql()
+        .into_iter()
+        .filter(|q| q.contains("INSERT INTO virtual_key_grants"))
+        .collect();
+    assert_eq!(
+        inserts_sql[0].matches("(?, ?, ?, ?, ?, ?, ?)").count(),
+        50,
+        "the single INSERT carries all 50 grant tuples: {}",
+        inserts_sql[0]
+    );
+
+    // The same set reads back whole, in submitted order.
+    let (status, body) = req_json(
+        &admin,
+        &cookie,
+        "GET",
+        &format!("/api/virtual-keys/{key_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let stored = body["grants"].as_array().expect("grants array");
+    assert_eq!(stored.len(), 50, "every grant persisted");
+    assert_eq!(stored[0]["target"], json!({ "Server": "srv-n13-0" }));
+    assert_eq!(stored[49]["target"], json!({ "Server": "srv-n13-49" }));
+}

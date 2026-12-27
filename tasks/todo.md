@@ -133,7 +133,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Depends on:** U6
 
-- [ ] U8: Grants and rules written as one multi-row statement
+- [x] U8: Grants and rules written as one multi-row statement
 
   **Audit:** N13
 

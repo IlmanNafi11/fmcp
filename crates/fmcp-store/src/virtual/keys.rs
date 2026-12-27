@@ -14,7 +14,7 @@ use crate::r#virtual::{
     NewKeyWithGrants, UpdateKey, VirtualKey, VirtualRepo, map_db_error, now_rfc3339,
 };
 
-use super::rules::{insert_grant, replace_grants};
+use super::rules::{insert_grants, replace_grants};
 
 /// A fresh key row (id, display label, timestamps, lineage, token). The token
 /// is returned exactly once; only its SHA-256 hash is persisted.
@@ -159,9 +159,7 @@ impl VirtualRepo {
         );
         crate::immediate_tx(self.pool(), async |tx| {
             insert_key_row(tx, &key, &plaintext).await?;
-            for grant in &input.grants {
-                insert_grant(tx, &key.id, grant).await?;
-            }
+            insert_grants(tx, &key.id, &input.grants).await?;
             Ok(())
         })
         .await?;
@@ -288,9 +286,7 @@ impl VirtualRepo {
                 now_ts.clone(),
             );
             insert_key_row(tx, &replacement, &plaintext).await?;
-            for grant in &grants {
-                insert_grant(tx, &replacement.id, grant).await?;
-            }
+            insert_grants(tx, &replacement.id, &grants).await?;
             Ok((replacement, plaintext))
         })
         .await

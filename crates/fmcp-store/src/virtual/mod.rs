@@ -18,7 +18,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 mod keys;
-mod rules;
+pub(crate) mod rules;
 mod vmcp;
 
 use crate::slug_registry::TargetKind;

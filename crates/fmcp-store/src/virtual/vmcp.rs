@@ -4,6 +4,8 @@
 
 use sqlx::SqlitePool;
 
+use super::rules::replace_rules;
+
 use crate::r#virtual::{
     NewVmcp, RuleMode, TargetKind, VirtualRepo, Vmcp, VmcpToolRule, map_db_error, now_rfc3339,
 };
@@ -58,7 +60,7 @@ impl VirtualRepo {
             .map_err(map_db_error)?;
             crate::slug_registry::claim(tx, &vmcp.slug, TargetKind::Vmcp, &id).await?;
             if let Some(rules) = rules {
-                replace_vmcp_rules(tx, &id, rules).await?;
+                replace_rules(tx, &id, rules).await?;
             }
             Ok(())
         })
@@ -93,7 +95,7 @@ impl VirtualRepo {
             }
             crate::slug_registry::rename(tx, &vmcp.slug, TargetKind::Vmcp, &vmcp.id).await?;
             if let Some(rules) = rules {
-                replace_vmcp_rules(tx, &vmcp.id, rules).await?;
+                replace_rules(tx, &vmcp.id, rules).await?;
             }
             Ok(())
         })
@@ -191,7 +193,7 @@ impl VirtualRepo {
             if exists.is_none() {
                 return Err(FmcpError::NotFound("virtual mcp not found".into()));
             }
-            replace_vmcp_rules(tx, vmcp_id, rules).await?;
+            replace_rules(tx, vmcp_id, rules).await?;
             Ok(())
         })
         .await
@@ -235,33 +237,4 @@ impl VirtualRepo {
         })
         .await
     }
-}
-
-/// Replace the rule rows of `vmcp_id` inside the caller's transaction:
-/// delete the old set, then insert in list order (rowid = attach order).
-async fn replace_vmcp_rules(
-    conn: &mut sqlx::SqliteConnection,
-    vmcp_id: &str,
-    rules: &[VmcpToolRule],
-) -> Result<(), FmcpError> {
-    sqlx::query("DELETE FROM virtual_mcp_tools WHERE vmcp_id = ?")
-        .bind(vmcp_id)
-        .execute(&mut *conn)
-        .await
-        .map_err(FmcpError::Database)?;
-    for rule in rules {
-        sqlx::query(
-            "INSERT INTO virtual_mcp_tools \
-             (id, vmcp_id, server_id, tool_pattern, mode) VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind(uuid::Uuid::new_v4().to_string())
-        .bind(vmcp_id)
-        .bind(&rule.server_id)
-        .bind(&rule.tool_pattern)
-        .bind(rule.mode_to_wire())
-        .execute(&mut *conn)
-        .await
-        .map_err(map_db_error)?;
-    }
-    Ok(())
 }
