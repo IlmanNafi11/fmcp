@@ -72,6 +72,8 @@ pub trait ServerRepo: Send + Sync + 'static {
         }
     }
     /// All enabled servers (boot set for [`UpstreamManager::start_all`]).
+    /// Backends should exclude disabled rows in storage so their sealed
+    /// secrets are never decrypted (D15).
     fn enabled(&self) -> impl Future<Output = Result<Vec<McpServerRecord>, FmcpError>> + Send;
     /// Decrypt the secrets for a record (api key value + custom headers).
     fn secrets(

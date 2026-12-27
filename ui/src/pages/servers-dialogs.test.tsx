@@ -92,7 +92,6 @@ function serverView(overrides: Record<string, unknown>): Record<string, unknown>
     env_keys: [],
     auth_mode: "oauth2_code",
     auth: {
-      auth_mode: "oauth2_code",
       has_api_key: false,
       api_key_location: null,
       api_key_header: null,

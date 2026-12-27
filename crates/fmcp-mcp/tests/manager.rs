@@ -888,6 +888,64 @@ async fn start_all_reads_records_once_and_secrets_per_server() {
     );
 }
 
+/// Boot over D disabled servers reads only the enabled rows: one query
+/// with `WHERE enabled = 1` and no decrypts for the disabled rows (D15).
+#[tokio::test]
+async fn start_all_unseals_only_enabled_servers() {
+    let dir = tempfile::tempdir().unwrap();
+    let crypto = crypto();
+    let store = fmcp_store::Store::open(&dir.path().join("fmcp.sqlite"))
+        .await
+        .unwrap();
+    let repo = fmcp_store::McpServersRepo::new(store.pool().clone(), crypto.clone());
+    for i in 0..5u8 {
+        let mut rec = record("http://127.0.0.1:1/mcp".into());
+        rec.id = format!("srv-disabled-{i}");
+        rec.slug = format!("disabled-{i}");
+        rec.enabled = false;
+        repo.insert(&rec).await.unwrap();
+    }
+    let mut on = record("http://127.0.0.1:1/mcp".into());
+    on.id = "srv-enabled".into();
+    on.slug = "enabled".into();
+    repo.insert(&on).await.unwrap();
+    assert_eq!(crypto.decrypt_count(), 0, "inserts only seal");
+
+    let mgr = test_support::upstream_manager(repo, crypto.clone(), oauth());
+    let before = logged();
+    let ct = CancellationToken::new();
+    mgr.start_all(ct.clone()).await;
+
+    assert_eq!(
+        crypto.decrypt_count(),
+        2,
+        "only the enabled row's two sealed columns are unsealed"
+    );
+    assert!(
+        mgr.status("srv-disabled-0").is_none(),
+        "disabled servers get no supervisor"
+    );
+    let mut delta = logged();
+    for _ in 0..50 {
+        if delta.len() > before.len() && delta[before.len()..].contains("FROM mcp_servers") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        delta = logged();
+    }
+    let delta = &delta[before.len()..];
+    assert_eq!(
+        delta.matches("FROM mcp_servers").count(),
+        1,
+        "boot issues one query for the enabled set: {delta}"
+    );
+    assert!(
+        delta.contains("WHERE enabled = 1"),
+        "enabled filter runs in SQL, not in Rust: {delta}"
+    );
+    ct.cancel();
+}
+
 #[tokio::test]
 async fn concurrent_apply_added_spawns_single_supervisor() {
     let up = ToggleUpstream::start().await;

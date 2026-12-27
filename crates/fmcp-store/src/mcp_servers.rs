@@ -41,9 +41,9 @@ pub struct McpServerSummary {
 }
 
 /// Secret-free view of `AuthConfig`: booleans and names only, never values.
+/// `auth_mode` lives once on `McpServerSummary`, not duplicated here (D14).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthSummary {
-    pub auth_mode: AuthMode,
     pub has_api_key: bool,
     pub api_key_location: Option<ApiKeyLocation>,
     pub api_key_header: Option<String>,
@@ -491,7 +491,20 @@ impl McpServersRepo {
     }
 
     pub async fn list(&self) -> Result<Vec<McpServerRecord>, FmcpError> {
-        let sql = format!("SELECT {COLUMNS} FROM mcp_servers ORDER BY created_at, slug");
+        self.list_where(false).await
+    }
+
+    /// `list()` with an optional SQL-level `enabled = 1` filter. The boot
+    /// path uses it so disabled rows' sealed columns are never decrypted
+    /// (D15); filtering in Rust after `list()` would pay two AES-GCM
+    /// decrypts per disabled row.
+    async fn list_where(&self, enabled_only: bool) -> Result<Vec<McpServerRecord>, FmcpError> {
+        let filter = if enabled_only {
+            " WHERE enabled = 1"
+        } else {
+            ""
+        };
+        let sql = format!("SELECT {COLUMNS} FROM mcp_servers{filter} ORDER BY created_at, slug");
         let rows: Vec<Row> = sqlx::query_as(&sql)
             .fetch_all(&self.pool)
             .await
@@ -521,7 +534,6 @@ impl McpServersRepo {
             env_keys,
             auth_mode: rec.auth_mode,
             auth: AuthSummary {
-                auth_mode: rec.auth_mode,
                 has_api_key,
                 api_key_location,
                 api_key_header,
@@ -710,11 +722,7 @@ impl fmcp_mcp::manager::ServerRepo for McpServersRepo {
     }
 
     async fn enabled(&self) -> Result<Vec<McpServerRecord>, FmcpError> {
-        Ok(McpServersRepo::list(self)
-            .await?
-            .into_iter()
-            .filter(|r| r.enabled)
-            .collect())
+        McpServersRepo::list_where(self, true).await
     }
 
     async fn secrets(
@@ -791,6 +799,35 @@ mod tests {
     ];
 
     #[tokio::test]
+    async fn enabled_filters_disabled_rows_before_unsealing() {
+        let crypto = test_crypto();
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::open(&dir.path().join("test.db"))
+            .await
+            .unwrap();
+        let repo = McpServersRepo::new(store.pool.clone(), crypto.clone());
+        for i in 0..4 {
+            let mut rec = sample_record(&format!("off-{i}"), &format!("off-{i}"));
+            rec.enabled = false;
+            repo.insert(&rec).await.unwrap();
+        }
+        let on = sample_record("on-1", "on-1");
+        repo.insert(&on).await.unwrap();
+        assert_eq!(crypto.decrypt_count(), 0, "inserts only seal");
+
+        let enabled = fmcp_mcp::manager::ServerRepo::enabled(&repo).await.unwrap();
+        assert_eq!(enabled, vec![on.clone()]);
+        assert_eq!(
+            crypto.decrypt_count(),
+            2,
+            "only the enabled row is unsealed (auth_config + env)"
+        );
+
+        assert_eq!(repo.list().await.unwrap().len(), 5);
+        assert_eq!(crypto.decrypt_count(), 12, "list() still unseals every row");
+    }
+
+    #[tokio::test]
     async fn full_roundtrip_preserves_all_fields() {
         let (_d, repo) = open_repo().await;
         let rec = sample_record("id-1", "echo");
@@ -860,6 +897,11 @@ mod tests {
         for secret in SECRETS {
             assert!(!json.contains(secret), "json leaked {secret}");
         }
+        let value = serde_json::to_value(&summary).unwrap();
+        assert!(
+            value["auth"].get("auth_mode").is_none(),
+            "auth_mode lives once at the top level, not duplicated under auth: {value}"
+        );
 
         assert!(summary.auth.has_api_key);
         assert_eq!(

@@ -35,7 +35,6 @@ export type ServerStatus =
 
 /** Secret-free auth summary returned in place of `auth_config`. */
 export interface AuthSummary {
-  auth_mode: AuthMode;
   has_api_key: boolean;
   api_key_location: ApiKeyLocation | null;
   api_key_header: string | null;

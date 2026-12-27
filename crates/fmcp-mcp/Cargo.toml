@@ -67,6 +67,7 @@ harness = false
 
 [dev-dependencies]
 tracing-subscriber = { workspace = true }
+fmcp-core = { workspace = true, features = ["test-fixtures"] }
 fmcp-store = { workspace = true }
 sqlx = { workspace = true }
 tempfile = { workspace = true }

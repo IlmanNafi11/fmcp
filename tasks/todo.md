@@ -463,7 +463,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Result:** `insert_reset_token`, `Store::reset_token_expiry`, `Store::resend_cooldown_until`, `Store::list_admins`, `VirtualRepo::delete_key` and their shared `add_duration_rfc3339` helper are `#[cfg(test)]`; `VirtualRepo::set_vmcp_enabled` is `#[cfg(any(test, feature = "test-fixtures"))]` with a new `test-fixtures` feature on `fmcp-store` enabled only by `fmcp-server`'s dev-dependencies (the repo's `test-fixtures` convention; no `test-support` feature exists). `McpServersRepo::redacted_all`, `Store::now_rfc3339`, the `virtual/mod.rs` `now_rfc3339` wrapper, the `manager.rs` wrapper and the `handlers/mcp_servers.rs` wrapper are gone; every remaining site calls `fmcp_core::datetime::now_rfc3339` directly and `fmcp-store`'s `crate::now_rfc3339` stays the single fallible wrapper. `rg -n 'redacted_all|Store::now_rfc3339' crates --type rust` returns nothing; `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo test -p fmcp-store` 87/87; `cargo test -p fmcp-server --test inbound_slug` 5/5; `cargo test -p fmcp-mcp --test manager` 35/35.
 
-- [ ] U28: `AuthSummary.auth_mode` gone; `enabled()` filters in SQL
+- [x] U28: `AuthSummary.auth_mode` gone; `enabled()` filters in SQL
 
   **Audit:** D14, D15
 
@@ -476,6 +476,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `crates/fmcp-store/src/mcp_servers.rs`, `crates/fmcp-mcp/src/manager.rs`, `ui/src/api/servers.ts`
 
   **Depends on:** U27
+
+  **Result:** `AuthSummary.auth_mode` is gone from the struct, `redacted()` and `ui/src/api/servers.ts` (plus 8 test fixtures). `McpServersRepo::list_where(enabled_only)` is the single SELECT and `ServerRepo::enabled` uses it; `ServerRepo::enabled`'s trait doc states the invariant. The decrypt counter is a `#[cfg(any(test, feature = "test-fixtures"))]` field on `Crypto` (`decrypt_count()`), enabled for fmcp-mcp tests by its dev-dependency. Store test: 4 disabled + 1 enabled → `enabled()` returns 1 record after 2 decrypts (was 10); `list()` still decrypts 12. Manager test: boot over 5 disabled + 1 enabled issues 1 `FROM mcp_servers` query containing `WHERE enabled = 1` and 2 decrypts (was 12). `bash scripts/verify.sh` all stages passed (run 20261227T213224Z).
 
 **Checkpoint:** `bash scripts/verify.sh` + `cd ui && npm test`.
 
