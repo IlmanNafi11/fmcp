@@ -163,7 +163,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Depends on:** U8
 
-- [ ] U10: Telemetry: one multi-row insert per batch; drops warn once per second
+- [x] U10: Telemetry: one multi-row insert per batch; drops warn once per second
 
   **Audit:** N11, M5
 

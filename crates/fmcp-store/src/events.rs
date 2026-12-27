@@ -335,9 +335,26 @@ impl EventsRepo {
             return Ok(0);
         }
         let at = crate::now_rfc3339()?;
+        // One statement for the whole tick: a row per `sqlx::query` meant one
+        // autocommit write (and one WAL frame batch) per gateway event.
+        // Twelve bound columns per row keeps a full batch far under SQLite's
+        // 32 766 bind-variable limit.
+        let mut sql = String::with_capacity(INSERT_EVENT_SQL.len() + events.len() * 32);
+        sql.push_str(
+            "INSERT INTO events \
+             (at, level, kind, server_id, vmcp_id, endpoint, virtual_key_id, \
+              virtual_key_display_id, duration_ms, outcome, message, detail) VALUES ",
+        );
+        for (i, _) in events.iter().enumerate() {
+            if i > 0 {
+                sql.push(',');
+            }
+            sql.push_str("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+        }
         crate::immediate_tx(self.pool(), async |tx| {
+            let mut query = sqlx::query(&sql);
             for event in events {
-                sqlx::query(INSERT_EVENT_SQL)
+                query = query
                     .bind(&at)
                     .bind(event.level.as_str())
                     .bind(event.kind.as_str())
@@ -349,11 +366,12 @@ impl EventsRepo {
                     .bind(event.duration_ms)
                     .bind(event.outcome.map(|o| o.as_str()))
                     .bind(&event.message)
-                    .bind(&event.detail)
-                    .execute(&mut **tx)
-                    .await
-                    .map_err(FmcpError::Database)?;
+                    .bind(&event.detail);
             }
+            query
+                .execute(&mut **tx)
+                .await
+                .map_err(FmcpError::Database)?;
             Ok(())
         })
         .await?;
