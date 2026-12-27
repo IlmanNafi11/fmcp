@@ -232,31 +232,38 @@ impl McpServersRepo {
     /// Any decrypt failure propagates — boot must stop rather than serve
     /// unreadable secrets silently.
     pub async fn migrate_legacy_secrets(&self) -> Result<u64, FmcpError> {
-        let rows: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT id, auth_config_enc, env_enc FROM mcp_servers \
-             WHERE auth_config_enc LIKE 'v1:%' OR env_enc LIKE 'v1:%'",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(FmcpError::Database)?;
-        let mut migrated = 0u64;
-        for (id, auth_enc, env_enc) in rows {
-            let new_auth = self.reseal_legacy(&auth_enc, &Self::auth_context(&id))?;
-            let new_env = self.reseal_legacy(&env_enc, &Self::env_context(&id))?;
-            sqlx::query(
+        // One transaction for the whole pass: boot either serves a fully
+        // resealed fleet or (on an undecryptable row) fails without having
+        // touched a single row. `immediate_tx` takes the write lock up front
+        // because the pass reads and then writes.
+        crate::immediate_tx(self.pool(), async |tx| {
+            let rows: Vec<(String, String, String)> = sqlx::query_as(
+                "SELECT id, auth_config_enc, env_enc FROM mcp_servers \
+                 WHERE auth_config_enc LIKE 'v1:%' OR env_enc LIKE 'v1:%'",
+            )
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(FmcpError::Database)?;
+            let mut updates = Vec::with_capacity(rows.len());
+            for (id, auth_enc, env_enc) in rows {
+                updates.push((
+                    id.clone(),
+                    vec![
+                        self.reseal_legacy(&auth_enc, &Self::auth_context(&id))?,
+                        self.reseal_legacy(&env_enc, &Self::env_context(&id))?,
+                    ],
+                ));
+            }
+            crate::reseal::reseal_and_update(
+                tx,
                 "UPDATE mcp_servers SET \
                  auth_config_enc = COALESCE(?, auth_config_enc), \
                  env_enc = COALESCE(?, env_enc) WHERE id = ?",
+                &updates,
             )
-            .bind(&new_auth)
-            .bind(&new_env)
-            .bind(&id)
-            .execute(&self.pool)
             .await
-            .map_err(FmcpError::Database)?;
-            migrated += 1;
-        }
-        Ok(migrated)
+        })
+        .await
     }
 
     /// Insert a new record without an icon.

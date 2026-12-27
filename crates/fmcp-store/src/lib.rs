@@ -19,6 +19,8 @@ pub mod reset_tokens;
 pub mod server_icons;
 pub mod slug_registry;
 pub mod r#virtual;
+
+mod reseal;
 pub use events::EventsRepo;
 pub use mcp_servers::{AuthSummary, McpServerSummary, McpServersRepo};
 pub use oauth_credentials::{OAuthCredentialRepo, StoredCredentials};

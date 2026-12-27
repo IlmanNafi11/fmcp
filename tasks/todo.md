@@ -149,7 +149,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
 **Checkpoint:** `bash scripts/verify.sh`.
 
-- [ ] U9: Boot reseal in one `BEGIN IMMEDIATE` transaction
+- [x] U9: Boot reseal in one `BEGIN IMMEDIATE` transaction
 
   **Audit:** N14
 
