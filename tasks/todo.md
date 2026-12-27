@@ -73,7 +73,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
 **Checkpoint:** `bash scripts/verify.sh`.
 
-- [ ] U4: Catalog `configured` from one claimed-slug set
+- [x] U4: Catalog `configured` from one claimed-slug set
 
   **Audit:** N4, N15
 

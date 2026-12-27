@@ -45,10 +45,12 @@ pub async fn list(
     State(state): State<AppState>,
     _admin: AuthedAdmin,
 ) -> Result<Json<Vec<CatalogView>>, ApiError> {
-    let reader = CatalogReader::new(state.store.pool().clone());
+    let claimed = CatalogReader::new(state.store.pool().clone())
+        .claimed_slugs()
+        .await?;
     let mut views = Vec::with_capacity(fmcp_store::catalog::CATALOG.len());
     for entry in fmcp_store::catalog::CATALOG {
-        let configured = reader.slug_configured(entry.slug).await?;
+        let configured = claimed.contains(entry.slug);
         views.push(CatalogView {
             slug: entry.slug.to_owned(),
             name: entry.name.to_owned(),
