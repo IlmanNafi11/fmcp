@@ -517,7 +517,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
 **Checkpoint:** `bash scripts/verify.sh`.
 
-- [ ] U31: One inbound middleware tail for both mounts
+- [x] U31: One inbound middleware tail for both mounts
 
   **Audit:** DR5
 
@@ -530,6 +530,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `crates/fmcp-server/src/handlers/mount.rs`
 
   **Depends on:** U30
+
+  **Result:** `finish_inbound` in `mount.rs` owns the `SessionOwnerKey`/scope/`GatewayContext` inserts, `next.run` and the `mcp-session-id` → `owners.bind` tail; `union_middleware` and `slug_middleware` keep only their own checks and call it. `owners.bind` appears once; clippy `-p fmcp-server --all-targets -- -D warnings` clean; `inbound_mount` 7/7 and `inbound_slug` 5/5; phase 6 checkpoint `bash scripts/verify.sh` passed all stages.
 
 - [ ] U32: One slug validator with the reserved check
 

@@ -152,33 +152,23 @@ fn auth_parts(req: &Request) -> axum::http::request::Parts {
     parts
 }
 
-async fn union_middleware(
-    State(state): State<AppState>,
-    Extension(owners): Extension<OwnerBinder>,
+/// Shared tail of both auth middlewares (DR5): the three extension
+/// inserts, the handler call and the `mcp-session-id` → owner binding.
+/// The session-owner contract lives here once, so the union and slug
+/// mounts cannot drift apart.
+async fn finish_inbound(
     mut req: Request,
+    authenticated: AuthenticatedKey,
+    scope: ResolvedScope,
+    ctx: GatewayContext,
     next: Next,
+    owners: &OwnerBinder,
 ) -> Result<Response, ApiError> {
-    if !host_allowed(&state, &req) {
-        return Err(forbidden());
-    }
-    let mut parts = auth_parts(&req);
-    let key = AuthedVirtualKey::from_request_parts(&mut parts, &state).await?;
-    let authenticated = key.0;
-    let rules = union_rules(&state, &authenticated).await?;
     let key_id = authenticated.key_id.clone();
     req.extensions_mut()
         .insert(fmcp_mcp::inbound::sse::SessionOwnerKey(key_id.clone()));
-    req.extensions_mut().insert(ResolvedScope::Union {
-        grants: core_grants(authenticated.grants.clone()),
-        rules,
-    });
-    req.extensions_mut().insert(GatewayContext {
-        endpoint: EndpointKind::Union,
-        server_id: None,
-        vmcp_id: None,
-        key_id: key_id.clone(),
-        key_display_id: authenticated.display_id.clone(),
-    });
+    req.extensions_mut().insert(scope);
+    req.extensions_mut().insert(ctx);
     let resp = next.run(req).await;
     if let Some(sid) = resp
         .headers()
@@ -188,6 +178,33 @@ async fn union_middleware(
         owners.bind(sid, &key_id).await;
     }
     Ok(resp)
+}
+
+async fn union_middleware(
+    State(state): State<AppState>,
+    Extension(owners): Extension<OwnerBinder>,
+    req: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    if !host_allowed(&state, &req) {
+        return Err(forbidden());
+    }
+    let mut parts = auth_parts(&req);
+    let key = AuthedVirtualKey::from_request_parts(&mut parts, &state).await?;
+    let authenticated = key.0;
+    let rules = union_rules(&state, &authenticated).await?;
+    let scope = ResolvedScope::Union {
+        grants: core_grants(authenticated.grants.clone()),
+        rules,
+    };
+    let ctx = GatewayContext {
+        endpoint: EndpointKind::Union,
+        server_id: None,
+        vmcp_id: None,
+        key_id: authenticated.key_id.clone(),
+        key_display_id: authenticated.display_id.clone(),
+    };
+    finish_inbound(req, authenticated, scope, ctx, next, &owners).await
 }
 
 /// Both SSE transports' owner binders, delivered to the auth
@@ -268,7 +285,7 @@ async fn slug_middleware(
     State(state): State<AppState>,
     Path(slug): Path<String>,
     Extension(owners): Extension<OwnerBinder>,
-    mut req: Request,
+    req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
     let started = std::time::Instant::now();
@@ -350,34 +367,23 @@ async fn slug_middleware(
             )
         }
     };
-    let key_id = authenticated.key_id.clone();
     let (ctx_endpoint, ctx_server_id, ctx_vmcp_id) = match &scope_target {
         SlugScopeTarget::Server(id) => (EndpointKind::Server, Some(id.clone()), None),
         SlugScopeTarget::Vmcp(id) => (EndpointKind::Vmcp, None, Some(id.clone())),
     };
-    req.extensions_mut()
-        .insert(fmcp_mcp::inbound::sse::SessionOwnerKey(key_id.clone()));
-    req.extensions_mut().insert(ResolvedScope::Slug {
+    let scope = ResolvedScope::Slug {
         target: scope_target,
         grants: core_grants(authenticated.grants.clone()),
         rules,
-    });
-    req.extensions_mut().insert(GatewayContext {
+    };
+    let ctx = GatewayContext {
         endpoint: ctx_endpoint,
         server_id: ctx_server_id,
         vmcp_id: ctx_vmcp_id,
-        key_id: key_id.clone(),
+        key_id: authenticated.key_id.clone(),
         key_display_id: authenticated.display_id.clone(),
-    });
-    let resp = next.run(req).await;
-    if let Some(sid) = resp
-        .headers()
-        .get("mcp-session-id")
-        .and_then(|v| v.to_str().ok())
-    {
-        owners.bind(sid, &key_id).await;
-    }
-    Ok(resp)
+    };
+    finish_inbound(req, authenticated, scope, ctx, next, &owners).await
 }
 
 /// Static deps for factory-built handlers: empty scope (the real scope
