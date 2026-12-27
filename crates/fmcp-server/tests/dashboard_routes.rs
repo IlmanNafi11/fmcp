@@ -5,7 +5,7 @@
 //! mixed fixture, agreement with the three list endpoints, UTC-day exclusion
 //! of lifecycle and other-day rows, nearest-rank p95 and the expiring window.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, Once};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -235,6 +235,7 @@ fn gateway_events_today(n: i64, errors: i64) -> Vec<fmcp_core::events::NewEvent>
 
 #[tokio::test]
 async fn unauthenticated_dashboard_summary_is_401() {
+    let _serial = TEST_LOCK.lock().await;
     let fx = test_state().await;
     let resp = fx
         .admin
@@ -254,6 +255,7 @@ async fn unauthenticated_dashboard_summary_is_401() {
 
 #[tokio::test]
 async fn empty_install_returns_zero_cards_and_null_p95() {
+    let _serial = TEST_LOCK.lock().await;
     let fx = test_state().await;
     let (status, body) = fx.get("/api/dashboard/summary").await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
@@ -270,6 +272,7 @@ async fn empty_install_returns_zero_cards_and_null_p95() {
 
 #[tokio::test]
 async fn dashboard_cards_agree_with_list_endpoints_and_today_metrics() {
+    let _serial = TEST_LOCK.lock().await;
     let fx = test_state().await;
     let ct = CancellationToken::new();
 
@@ -462,5 +465,227 @@ async fn dashboard_cards_agree_with_list_endpoints_and_today_metrics() {
     assert!(
         (rate - 0.1).abs() < 1e-9,
         "error_rate 2/20 = 0.1, got {rate}"
+    );
+}
+
+/// Every `sqlx::query` statement text this test process executes. sqlx emits
+/// that event on its pool worker thread, so the subscriber has to be the
+/// process-wide one and a test that counts queries must own the process: the
+/// mutex below serialises the tests in this binary.
+#[derive(Clone, Default)]
+struct QueryLog(Arc<Mutex<Vec<LoggedQuery>>>);
+
+/// One logged statement: its SQL and how many rows it returned.
+#[derive(Clone, Default)]
+struct LoggedQuery {
+    sql: String,
+    rows: u64,
+}
+
+static QUERY_LOG: LazyLock<QueryLog> = LazyLock::new(QueryLog::default);
+static QUERY_LOG_INSTALLED: Once = Once::new();
+/// Serialises this binary's tests so only the counting test's own queries
+/// reach the process-wide log.
+static TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
+
+/// Installs the counting subscriber once and returns a guard that keeps this
+/// test's queries as the only ones in the log.
+async fn exclusive_query_log() -> tokio::sync::MutexGuard<'static, ()> {
+    let guard = TEST_LOCK.lock().await;
+    QUERY_LOG_INSTALLED.call_once(|| {
+        let subscriber = tracing_subscriber::layer::SubscriberExt::with(
+            tracing_subscriber::registry(),
+            QUERY_LOG.clone(),
+        );
+        tracing::subscriber::set_global_default(subscriber).expect("query log subscriber");
+    });
+    guard
+}
+
+impl QueryLog {
+    /// Never panics on a poisoned mutex: this runs on sqlx's worker thread,
+    /// where a panic would take the connection pool down with it.
+    fn log(&self) -> std::sync::MutexGuard<'_, Vec<LoggedQuery>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn sql(&self) -> Vec<String> {
+        self.log().iter().map(|q| q.sql.clone()).collect()
+    }
+
+    fn count_containing(&self, needle: &str) -> usize {
+        self.log().iter().filter(|q| q.sql.contains(needle)).count()
+    }
+
+    /// Most rows any single statement over the day's events returned.
+    fn max_rows_over_events(&self) -> u64 {
+        self.log()
+            .iter()
+            .filter(|q| q.sql.contains("FROM events"))
+            .map(|q| q.rows)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Statement count once the pool's worker threads have logged everything
+    /// the finished request ran. sqlx logs when the statement finishes, on the
+    /// worker thread, so a query's event can trail its result by a moment.
+    async fn settled_count(&self, needle: &str) -> usize {
+        let mut last = self.count_containing(needle);
+        let mut stable = 0;
+        while stable < 20 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let now = self.count_containing(needle);
+            if now == last {
+                stable += 1;
+            } else {
+                stable = 0;
+                last = now;
+            }
+        }
+        last
+    }
+}
+
+struct FieldCapture<'a> {
+    statement: &'a mut Option<String>,
+    summary: &'a mut Option<String>,
+    rows: &'a mut u64,
+}
+
+impl tracing::field::Visit for FieldCapture<'_> {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        match field.name() {
+            "db.statement" => *self.statement = Some(value.to_owned()),
+            "summary" => *self.summary = Some(value.to_owned()),
+            _ => {}
+        }
+    }
+
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        if field.name() == "rows_returned" {
+            *self.rows = value;
+        }
+    }
+
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+        if field.name() == "rows_returned" {
+            *self.rows = u64::try_from(value).unwrap_or(0);
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        let rendered = format!("{value:?}");
+        match field.name() {
+            "db.statement" => *self.statement = Some(rendered),
+            "summary" => *self.summary = Some(rendered),
+            _ => {}
+        }
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for QueryLog {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if event.metadata().target() != "sqlx::query" {
+            return;
+        }
+        let mut statement = None;
+        let mut summary = None;
+        let mut rows = 0;
+        event.record(&mut FieldCapture {
+            statement: &mut statement,
+            summary: &mut summary,
+            rows: &mut rows,
+        });
+        let sql = statement
+            .filter(|s| !s.is_empty())
+            .or(summary)
+            .unwrap_or_default();
+        self.log().push(LoggedQuery { sql, rows });
+    }
+}
+
+/// (H3) The polled summary reads the day's metrics with bounded SQL, not one
+/// row buffer per gateway request. (M6) the log envelope's key labels are one
+/// newest-row-per-key query, not a scan of every keyed row.
+#[tokio::test]
+async fn polled_reads_issue_bounded_event_queries() {
+    let _serial = exclusive_query_log().await;
+    let fx = test_state().await;
+    let day = fmcp_store::events::current_utc_day();
+    let rows = gateway_events_today(20, 2);
+    fx.state.events.append_gateway_batch(&rows).await.unwrap();
+    // Two keys, oldest row labelled aaaa, newest row labelled cccc.
+    for (hour, key, label) in [
+        ("01", "key-1", "fmk_…aaaa"),
+        ("02", "key-2", "fmk_…bbbb"),
+        ("03", "key-1", "fmk_…cccc"),
+    ] {
+        sqlx::query(
+            "INSERT INTO events (at, level, kind, endpoint, virtual_key_id, \
+             virtual_key_display_id, duration_ms, outcome, message) \
+             VALUES (?, 'info', 'gateway', 'union', ?, ?, 5, 'ok', ?)",
+        )
+        .bind(format!("{day}T{hour}:00:00Z"))
+        .bind(key)
+        .bind(label)
+        .bind(format!("keyed-{hour}"))
+        .execute(fx.state.store.pool())
+        .await
+        .unwrap();
+    }
+
+    // Summary: two aggregate/scalar queries over `events`, no row fetch.
+    // Drain first: the seeding statements log asynchronously on worker threads.
+    QUERY_LOG.settled_count("").await;
+    QUERY_LOG.log().clear();
+    let (status, body) = fx.get("/api/dashboard/summary").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["requests_today"]["total"], 23);
+    assert_eq!(body["requests_today"]["errors"], 2);
+    assert_eq!(body["requests_today"]["p95_ms"], 19);
+    let summary_queries = QUERY_LOG.settled_count("FROM events").await;
+    assert!(
+        summary_queries <= 2,
+        "summary must not scan the day's event rows, ran {summary_queries}: {:?}",
+        QUERY_LOG.sql()
+    );
+    let summary_rows = QUERY_LOG.max_rows_over_events();
+    assert!(
+        summary_rows <= 1,
+        "summary read {summary_rows} event rows at once; it must aggregate in SQL: {:?}",
+        QUERY_LOG.sql()
+    );
+
+    // Log envelope: exactly one key-label query (the MAX(id) subquery).
+    QUERY_LOG.settled_count("").await;
+    QUERY_LOG.log().clear();
+    let (status, body) = fx.get("/api/events").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let keys: Vec<(&str, &str)> = body["facets"]["virtual_key"]
+        .as_array()
+        .expect("virtual_key facet array")
+        .iter()
+        .map(|f| (f["id"].as_str().unwrap(), f["display_id"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            ("key-1", "fmk_…cccc"),
+            ("key-2", "fmk_…bbbb"),
+            ("key-dash", "fmk_…d999"),
+        ],
+        "key-1 keeps its newest row's label, not the older one"
+    );
+    let label_queries = QUERY_LOG.settled_count("MAX(id)").await;
+    assert_eq!(
+        label_queries,
+        1,
+        "labels must come from one newest-row-per-key query: {:?}",
+        QUERY_LOG.sql()
     );
 }

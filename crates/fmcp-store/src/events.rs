@@ -192,16 +192,22 @@ pub fn retention_cutoff_rfc3339() -> String {
         .unwrap_or_default()
 }
 
+/// Zero-based offset of the nearest-rank p95 (`ceil(0.95 * n) - 1`) in an
+/// ascending list of `n` values, or `None` for an empty list. Stated once so
+/// the in-memory helper and the SQL `LIMIT 1 OFFSET` agree.
+pub fn nearest_rank(n: usize) -> Option<usize> {
+    if n == 0 {
+        return None;
+    }
+    Some((95 * n).div_ceil(100).max(1) - 1)
+}
+
 /// Nearest-rank p95: sort ascending, take the 1-based element at
 /// `ceil(0.95 * n)`. `None` for an empty list.
 pub fn nearest_rank_p95(durations: &mut [i64]) -> Option<i64> {
-    if durations.is_empty() {
-        return None;
-    }
+    let offset = nearest_rank(durations.len())?;
     durations.sort_unstable();
-    let n = durations.len();
-    let rank = (95 * n).div_ceil(100).max(1);
-    Some(durations[rank - 1])
+    Some(durations[offset])
 }
 
 fn event_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Event, FmcpError> {
@@ -488,8 +494,9 @@ impl EventsRepo {
             // with the newest row's display snapshot; counts ignore the key
             // filter but respect level + source.
             let key_options_sql = "SELECT virtual_key_id, virtual_key_display_id FROM events \
-                 WHERE at >= ?1 AND at < ?2 AND virtual_key_id IS NOT NULL \
-                 ORDER BY at ASC, id ASC";
+                 WHERE id IN (SELECT MAX(id) FROM events \
+                              WHERE at >= ?1 AND at < ?2 AND virtual_key_id IS NOT NULL \
+                              GROUP BY virtual_key_id)";
             let key_counts_sql = format!(
                 "SELECT virtual_key_id, COUNT(*) AS count FROM events \
                  WHERE at >= ?1 AND at < ?2 AND virtual_key_id IS NOT NULL \
@@ -497,6 +504,8 @@ impl EventsRepo {
                    AND (?4 IS NULL OR ({SOURCE_BUCKET}) = ?4) \
                  GROUP BY virtual_key_id"
             );
+            // One row per key: `id IN (MAX(id) GROUP BY key)` picks the newest
+            // row per key without reading the day's other keyed rows.
             let mut key_labels: BTreeMap<String, String> = BTreeMap::new();
             for row in sqlx::query(key_options_sql)
                 .bind(&start)
@@ -556,32 +565,43 @@ impl EventsRepo {
 
     /// Gateway request metrics for one UTC day (contracts §24). Lifecycle
     /// rows are excluded; p95 is nearest-rank over the day's durations.
+    /// Both counters and the rank come from SQL, so a busy day costs two
+    /// scalars instead of one row buffer per gateway request.
     pub async fn today_summary(&self, day: &str) -> Result<TodaySummary, FmcpError> {
         let (start, end) = day_bounds(day)?;
-        let rows = sqlx::query(
-            "SELECT duration_ms, outcome FROM events \
-             WHERE kind = 'gateway' AND at >= ?1 AND at < ?2",
+        let counts = sqlx::query(
+            "SELECT COUNT(*) AS total, \
+                    COALESCE(SUM(outcome = 'error'), 0) AS errors, \
+                    COUNT(duration_ms) AS timed \
+             FROM events WHERE kind = 'gateway' AND at >= ?1 AND at < ?2",
         )
         .bind(&start)
         .bind(&end)
-        .fetch_all(&self.pool)
+        .fetch_one(&self.pool)
         .await
         .map_err(FmcpError::Database)?;
-        let mut durations: Vec<i64> = Vec::with_capacity(rows.len());
-        let mut errors = 0i64;
-        for row in &rows {
-            let duration: Option<i64> = row.try_get("duration_ms").map_err(FmcpError::Database)?;
-            if let Some(d) = duration {
-                durations.push(d);
-            }
-            let outcome: Option<String> = row.try_get("outcome").map_err(FmcpError::Database)?;
-            if outcome.as_deref() == Some("error") {
-                errors += 1;
-            }
-        }
+        let total: i64 = counts.try_get("total").map_err(FmcpError::Database)?;
+        let errors: i64 = counts.try_get("errors").map_err(FmcpError::Database)?;
+        let timed: i64 = counts.try_get("timed").map_err(FmcpError::Database)?;
+        let rank = nearest_rank(usize::try_from(timed).unwrap_or(usize::MAX));
+        let p95_ms = match rank {
+            Some(offset) => sqlx::query_scalar::<_, i64>(
+                "SELECT duration_ms FROM events \
+                 WHERE kind = 'gateway' AND at >= ?1 AND at < ?2 \
+                   AND duration_ms IS NOT NULL \
+                 ORDER BY duration_ms ASC LIMIT 1 OFFSET ?3",
+            )
+            .bind(&start)
+            .bind(&end)
+            .bind(i64::try_from(offset).unwrap_or(i64::MAX))
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(FmcpError::Database)?,
+            None => None,
+        };
         Ok(TodaySummary {
-            total: rows.len() as i64,
-            p95_ms: nearest_rank_p95(&mut durations),
+            total,
+            p95_ms,
             errors,
         })
     }

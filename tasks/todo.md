@@ -43,7 +43,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
 ## Phase 1: Store cost on polled endpoints
 
-- [ ] U2: `today_summary` aggregates; key facet takes the newest row per key
+- [x] U2: `today_summary` aggregates; key facet takes the newest row per key
 
   **Audit:** H3, M6
 
