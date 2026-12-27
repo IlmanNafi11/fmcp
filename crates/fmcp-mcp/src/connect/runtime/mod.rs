@@ -859,6 +859,186 @@ struct PendingInstall {
     plant_after_sweep: Option<(String, String)>,
 }
 
+/// Transient error for a cancelled install phase: the supervisor backs
+/// off and retries. One spelling, so cancel points cannot drift.
+fn install_cancelled() -> InstallError {
+    InstallError::Transient("runtime install cancelled".into())
+}
+
+/// Race `f` against `ct`: a fired token yields the cancellable `Transient`
+/// error and drops `f` instead of waiting it out (DR10). Every cancel point
+/// in the install path goes through this one select.
+async fn cancel_or<F: Future>(
+    ct: &Option<tokio_util::sync::CancellationToken>,
+    f: F,
+) -> Result<F::Output, InstallError> {
+    match &ct {
+        Some(token) => {
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => Err(install_cancelled()),
+                out = f => Ok(out),
+            }
+        }
+        None => Ok(f.await),
+    }
+}
+
+/// Remove a staging tree on the blocking pool: a multi-thousand-file
+/// runtime tree on the async executor would stall a worker. Failure to
+/// remove is intentionally ignored (best-effort residue cleanup).
+async fn cleanup_staging(dir: PathBuf) {
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = std::fs::remove_dir_all(dir);
+    })
+    .await;
+}
+
+/// Run `r`; on `Err`, clean the staging tree before returning the error
+/// (DR10). Success keeps the staging path for the swap-in.
+async fn with_staging_cleanup<T, F>(staging: PathBuf, r: F) -> Result<T, InstallError>
+where
+    F: Future<Output = Result<T, InstallError>>,
+{
+    match r.await {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            cleanup_staging(staging).await;
+            Err(e)
+        }
+    }
+}
+
+/// Test seam: which window a planted link stands in for.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum PlantPhase {
+    /// After extraction and before the pre-swap containment sweep.
+    BeforeSweep,
+    /// After the staging sweep and before the rename.
+    AfterSweep,
+}
+
+/// Test seam: plant `(name, target)` into the staging tree for `phase`.
+/// Production builds compile no plant at all (DR9).
+#[cfg(test)]
+fn inject_test_link(pending: &PendingInstall, phase: PlantPhase) -> Result<(), InstallError> {
+    let planted = match phase {
+        PlantPhase::BeforeSweep => pending.plant_before_sweep.as_ref(),
+        PlantPhase::AfterSweep => pending.plant_after_sweep.as_ref(),
+    };
+    let Some((name, target)) = planted else {
+        return Ok(());
+    };
+    let link = pending.staging.join(name);
+    if let Some(parent) = link.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| InstallError::permanent(format!("plant parent: {e}")))?;
+    }
+    std::os::unix::fs::symlink(target, &link)
+        .map_err(|e| InstallError::permanent(format!("plant link: {e}")))?;
+    Ok(())
+}
+
+/// Swap the staged tree into place: park any prior tree under `trash`,
+/// rename staging in, and sync the parent. Returns `(trash, had_old)`
+/// so a later restrict failure can roll back (DR9).
+fn publish_swap(pending: &PendingInstall, parent: &Path) -> Result<(PathBuf, bool), InstallError> {
+    let trash = trash_path_for(&pending.install, &pending.trash_nonce);
+    let had_old = pending.install.exists();
+    if had_old {
+        let _ = std::fs::remove_dir_all(&trash);
+        std::fs::rename(&pending.install, &trash)
+            .map_err(|e| InstallError::permanent(format!("install swap aside: {e}")))?;
+    }
+    if let Err(e) = std::fs::rename(&pending.staging, &pending.install) {
+        if had_old {
+            let _ = std::fs::rename(&trash, &pending.install);
+        }
+        return Err(InstallError::permanent(format!("install swap in: {e}")));
+    }
+    // The swap-in must be durable before the old tree is dropped.
+    sync_dir(parent);
+    Ok((trash, had_old))
+}
+
+/// This parent chain was just created with umask modes (0775 on many
+/// hosts) — and the trust gate refuses group/other-writable components on
+/// the NEXT cache hit. Tighten every directory we just made (flavor, id,
+/// version, bin) to 0700 so our own install always passes the gate it must
+/// survive. A failed chmod FAILS the install (Permanent): swallowing it
+/// would park our own tree permanently on the next cache hit (DR9).
+fn restrict_installed_tree(pending: &PendingInstall) -> Result<(), InstallError> {
+    let restrict = |dir: &Path| {
+        restrict_dir_0700(dir).map_err(|e| InstallError::permanent(format!("{e} (post-swap)")))
+    };
+    #[cfg(test)]
+    if pending.fail_post_swap_restrict {
+        return Err(InstallError::permanent(
+            "forced post-swap restrict failure (test seam)",
+        ));
+    }
+    // The staging sweep ran BEFORE the rename, so a link planted in the
+    // sweep→rename window would survive into the installed tree unchecked.
+    // Re-verify the FINAL artifact — the tree this process will later
+    // trust — so that window is detected and rolled back instead of merely
+    // narrowed (ship #8 Important). Use-time gates remain the backstop for
+    // anything raced in after this point, which no in-process check can
+    // cover.
+    fetch::sweep_symlink_containment(&pending.install).map_err(InstallError::permanent)?;
+    restrict(&pending.install)?;
+    // `bin/` may legitimately be absent (an archive without launchers
+    // installs fine and parks Config at resolve); only tighten directories
+    // that exist. A present-but-unrestrictable dir still fails the install
+    // above.
+    if pending.install.join("bin").exists() {
+        restrict(&pending.install.join("bin"))?;
+    }
+    if let Some(id_dir) = pending.install.parent() {
+        restrict(id_dir)?;
+        if let Some(flavor_dir) = id_dir.parent() {
+            restrict(flavor_dir)?;
+        }
+    }
+    Ok(())
+}
+
+/// Roll back a failed post-swap restrict: park the unverifiable new tree
+/// under a fresh trash name, restore the prior tree (if any), and drop the
+/// new tree (DR9).
+///
+/// The install path must be CLEAR before the restore, or the restore
+/// collides and the prior — possibly only — good tree stays in trash,
+/// where `recover_orphaned_swap` will not adopt it (that needs a MISSING
+/// install) and will sweep it with everything else. So a failed park falls
+/// back to deleting the unverifiable new tree in place; only then does the
+/// restore run. Both failures are logged: either leaves a state the next
+/// ensure can recover from, but silently is exactly how a good tree got
+/// swept before (ship #8 Important).
+fn rollback_swap(pending: &PendingInstall, trash: &Path, had_old: bool, parent: &Path) {
+    let new_trash = trash_path_for(&pending.install, &format!("{}-rb", pending.trash_nonce));
+    if std::fs::rename(&pending.install, &new_trash).is_err()
+        && let Err(drop_err) = std::fs::remove_dir_all(&pending.install)
+    {
+        tracing::warn!(
+            install = %pending.install.display(),
+            error = %drop_err,
+            "rollback could not park or drop the unverifiable new tree"
+        );
+    }
+    if had_old && let Err(restore_err) = std::fs::rename(trash, &pending.install) {
+        tracing::warn!(
+            prior = %trash.display(),
+            install = %pending.install.display(),
+            error = %restore_err,
+            "rollback could not restore the prior install; it stays in trash for recover_orphaned_swap"
+        );
+    }
+    sync_dir(parent);
+    let _ = std::fs::remove_dir_all(&new_trash);
+    sync_dir(parent);
+}
+
 fn finish_install(
     bytes: Vec<u8>,
     pending: PendingInstall,
@@ -869,17 +1049,16 @@ fn finish_install(
     // next phase (and crucially before the rename swap) so a caller
     // that timed out never leaves a half-swapped tree that a retry
     // then races. The staging dir is cleaned by the caller on error.
-    let cancelled = || InstallError::Transient("runtime install cancelled".into());
     let byte_len = bytes.len();
     if ct.as_ref().is_some_and(|t| t.is_cancelled()) {
-        return Err(cancelled());
+        return Err(install_cancelled());
     }
     if let Err(e) = fetch::extract_archive(&bytes, pending.format, &pending.staging) {
         return Err(InstallError::permanent(e));
     }
     drop(bytes);
     if ct.as_ref().is_some_and(|t| t.is_cancelled()) {
-        return Err(cancelled());
+        return Err(install_cancelled());
     }
     if let Err(e) = normalize_layout(pending.rt, &pending.staging) {
         return Err(InstallError::permanent(e));
@@ -888,18 +1067,10 @@ fn finish_install(
         return Err(InstallError::permanent(e));
     }
     if ct.as_ref().is_some_and(|t| t.is_cancelled()) {
-        return Err(cancelled());
+        return Err(install_cancelled());
     }
     #[cfg(test)]
-    if let Some((name, target)) = &pending.plant_before_sweep {
-        let link = pending.staging.join(name);
-        if let Some(parent) = link.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| InstallError::permanent(format!("plant parent: {e}")))?;
-        }
-        std::os::unix::fs::symlink(target, &link)
-            .map_err(|e| InstallError::permanent(format!("plant link: {e}")))?;
-    }
+    inject_test_link(&pending, PlantPhase::BeforeSweep)?;
     let ok_path = pending.staging.join(".ok");
     // `create_new`, never `fs::write`: the staging tree is ours, but a
     // same-uid planter racing this window could have planted `.ok` as a
@@ -931,15 +1102,7 @@ fn finish_install(
         return Err(InstallError::permanent(e));
     }
     #[cfg(test)]
-    if let Some((name, target)) = &pending.plant_after_sweep {
-        let link = pending.staging.join(name);
-        if let Some(parent) = link.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| InstallError::permanent(format!("plant parent: {e}")))?;
-        }
-        std::os::unix::fs::symlink(target, &link)
-            .map_err(|e| InstallError::permanent(format!("plant link: {e}")))?;
-    }
+    inject_test_link(&pending, PlantPhase::AfterSweep)?;
     sync_tree(&pending.staging);
     let parent = pending
         .install
@@ -953,101 +1116,12 @@ fn finish_install(
         .to_path_buf();
     std::fs::create_dir_all(&parent)
         .map_err(|e| InstallError::permanent(format!("create install dir: {e}")))?;
-    let trash = trash_path_for(&pending.install, &pending.trash_nonce);
-    let had_old = pending.install.exists();
-    if had_old {
-        let _ = std::fs::remove_dir_all(&trash);
-        std::fs::rename(&pending.install, &trash)
-            .map_err(|e| InstallError::permanent(format!("install swap aside: {e}")))?;
-    }
-    if let Err(e) = std::fs::rename(&pending.staging, &pending.install) {
-        if had_old {
-            let _ = std::fs::rename(&trash, &pending.install);
-        }
-        return Err(InstallError::permanent(format!("install swap in: {e}")));
-    }
-    // The swap-in must be durable before the old tree is dropped.
-    sync_dir(&parent);
-    // The parent chain was just created with umask modes (0775 on
-    // many hosts) — and the trust gate refuses group/other-writable
-    // components on the NEXT cache hit. Tighten every directory we
-    // just made (flavor, id, version, bin) to 0700 so our own
-    // install always passes the gate it must survive. A failed
-    // chmod FAILS the install (Permanent): swallowing it would park
-    // our own tree permanently on the next cache hit. The prior
-    // tree is NOT dropped until restrict succeeds: on failure the
-    // new tree is renamed aside and the prior tree restored, so a
+    let (trash, had_old) = publish_swap(&pending, &parent)?;
+    // The prior tree is NOT dropped until restrict succeeds: on failure
+    // the new tree is renamed aside and the prior tree restored, so a
     // post-swap IO error can never strand a good prior install.
-    let restrict_result = (|| -> Result<(), InstallError> {
-        let restrict = |dir: &Path| {
-            restrict_dir_0700(dir).map_err(|e| InstallError::permanent(format!("{e} (post-swap)")))
-        };
-        #[cfg(test)]
-        if pending.fail_post_swap_restrict {
-            return Err(InstallError::permanent(
-                "forced post-swap restrict failure (test seam)",
-            ));
-        }
-        // The staging sweep ran BEFORE the rename, so a link planted
-        // in the sweep→rename window would survive into the installed
-        // tree unchecked. Re-verify the FINAL artifact — the tree this
-        // process will later trust — so that window is detected and
-        // rolled back instead of merely narrowed (ship #8 Important).
-        // Use-time gates remain the backstop for anything raced in
-        // after this point, which no in-process check can cover.
-        fetch::sweep_symlink_containment(&pending.install).map_err(InstallError::permanent)?;
-        restrict(&pending.install)?;
-        // `bin/` may legitimately be absent (an archive without
-        // launchers installs fine and parks Config at resolve); only
-        // tighten directories that exist. A present-but-unrestrictable
-        // dir still fails the install above.
-        if pending.install.join("bin").exists() {
-            restrict(&pending.install.join("bin"))?;
-        }
-        if let Some(id_dir) = pending.install.parent() {
-            restrict(id_dir)?;
-            if let Some(flavor_dir) = id_dir.parent() {
-                restrict(flavor_dir)?;
-            }
-        }
-        Ok(())
-    })();
-    if let Err(e) = restrict_result {
-        // Roll back: park the unverifiable new tree under a fresh
-        // trash name, restore the prior tree (if any), and drop the
-        // new tree.
-        //
-        // The install path must be CLEAR before the restore, or the
-        // restore collides and the prior — possibly only — good tree
-        // stays in trash, where `recover_orphaned_swap` will not
-        // adopt it (that needs a MISSING install) and will sweep it
-        // with everything else. So a failed park falls back to
-        // deleting the unverifiable new tree in place; only then does
-        // the restore run. Both failures are logged: either leaves a
-        // state the next ensure can recover from, but silently is
-        // exactly how a good tree got swept before (ship #8
-        // Important).
-        let new_trash = trash_path_for(&pending.install, &format!("{}-rb", pending.trash_nonce));
-        if std::fs::rename(&pending.install, &new_trash).is_err()
-            && let Err(drop_err) = std::fs::remove_dir_all(&pending.install)
-        {
-            tracing::warn!(
-                install = %pending.install.display(),
-                error = %drop_err,
-                "rollback could not park or drop the unverifiable new tree"
-            );
-        }
-        if had_old && let Err(restore_err) = std::fs::rename(&trash, &pending.install) {
-            tracing::warn!(
-                prior = %trash.display(),
-                install = %pending.install.display(),
-                error = %restore_err,
-                "rollback could not restore the prior install; it stays in trash for recover_orphaned_swap"
-            );
-        }
-        sync_dir(&parent);
-        let _ = std::fs::remove_dir_all(&new_trash);
-        sync_dir(&parent);
+    if let Err(e) = restrict_installed_tree(&pending) {
+        rollback_swap(&pending, &trash, had_old, &parent);
         return Err(e);
     }
     if had_old {
@@ -1584,18 +1658,7 @@ impl RuntimeService {
         libc: Libc,
         ct: &Option<tokio_util::sync::CancellationToken>,
     ) -> Result<tokio::sync::OwnedMutexGuard<()>, InstallError> {
-        match ct {
-            Some(token) => {
-                tokio::select! {
-                    biased;
-                    _ = token.cancelled() => {
-                        Err(InstallError::Transient("runtime install cancelled".into()))
-                    }
-                    guard = self.install_guard(rt, arch, libc) => Ok(guard),
-                }
-            }
-            None => Ok(self.install_guard(rt, arch, libc).await),
-        }
+        cancel_or(ct, self.install_guard(rt, arch, libc)).await
     }
 
     /// Per-runtime install lock: distinct runtimes download in parallel,
@@ -1728,7 +1791,7 @@ impl RuntimeService {
             )));
         }
         if ct.as_ref().is_some_and(|t| t.is_cancelled()) {
-            return Err(InstallError::Transient("runtime install cancelled".into()));
+            return Err(install_cancelled());
         }
         let guard = self.install_guard_ct(rt, arch, libc, &ct).await?;
         // Adopt a tree stranded by a crashed earlier swap and sweep
@@ -1824,15 +1887,6 @@ impl RuntimeService {
                 "create staging dir: name collisions exhausted",
             ));
         }
-        // Staging cleanup runs on the blocking pool: removing a
-        // multi-thousand-file runtime tree on the async executor
-        // would stall a worker for hundreds of ms to seconds.
-        let cleanup = |dir: PathBuf| async move {
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = std::fs::remove_dir_all(dir);
-            })
-            .await;
-        };
         // F3: bound total in-memory download concurrency across
         // runtimes. The permit is held through fetch AND extraction
         // (already under the per-runtime install lock): extraction
@@ -1842,75 +1896,32 @@ impl RuntimeService {
         // host - the exact failure the semaphore exists to prevent.
         // Cancellation while waiting for a permit maps to Transient
         // like every other cancel point.
-        let _permit = match &ct {
-            Some(token) => {
-                tokio::select! {
-                    biased;
-                    _ = token.cancelled() => {
-                        cleanup(staging.clone()).await;
-                        return Err(InstallError::Transient("runtime install cancelled".into()));
-                    }
-                    permit = self.fetch_semaphore.clone().acquire_owned() => {
-                        match permit {
-                            Ok(p) => p,
-                            Err(_) => {
-                                cleanup(staging.clone()).await;
-                                return Err(InstallError::permanent(
-                                    "runtime fetch semaphore closed",
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-            None => match self.fetch_semaphore.clone().acquire_owned().await {
-                Ok(p) => p,
-                Err(_) => {
-                    cleanup(staging.clone()).await;
-                    return Err(InstallError::permanent("runtime fetch semaphore closed"));
-                }
-            },
-        };
-        let fetched = match &ct {
-            Some(token) => {
-                tokio::select! {
-                    biased;
-                    _ = token.cancelled() => {
-                        cleanup(staging.clone()).await;
-                        return Err(InstallError::Transient("runtime install cancelled".into()));
-                    }
-                    got = self.fetcher.fetch(
-                        asset.url,
-                        asset.hosts,
-                        fetch::MAX_ARCHIVE_BYTES,
-                        self.fetch_timeout,
-                    ) => got,
-                }
-            }
-            None => {
-                self.fetcher
-                    .fetch(
-                        asset.url,
-                        asset.hosts,
-                        fetch::MAX_ARCHIVE_BYTES,
-                        self.fetch_timeout,
-                    )
-                    .await
-            }
-        };
+        let _permit = with_staging_cleanup(staging.clone(), async {
+            cancel_or(&ct, self.fetch_semaphore.clone().acquire_owned())
+                .await?
+                .map_err(|_| InstallError::permanent("runtime fetch semaphore closed"))
+        })
+        .await?;
         // The permit stays held through checksum + extraction below;
         // it is dropped when `ensure_runtime_inner` returns.
-        let bytes = match fetched {
-            Ok(bytes) => bytes,
-            Err(FetchError::Transient(m)) => {
-                cleanup(staging.clone()).await;
-                return Err(InstallError::Transient(m));
+        let bytes = with_staging_cleanup(staging.clone(), async {
+            match cancel_or(
+                &ct,
+                self.fetcher.fetch(
+                    asset.url,
+                    asset.hosts,
+                    fetch::MAX_ARCHIVE_BYTES,
+                    self.fetch_timeout,
+                ),
+            )
+            .await?
+            {
+                Ok(bytes) => Ok(bytes),
+                Err(FetchError::Transient(m)) => Err(InstallError::Transient(m)),
+                Err(FetchError::Permanent(m)) => Err(InstallError::permanent(m)),
             }
-            Err(FetchError::Permanent(m)) => {
-                cleanup(staging.clone()).await;
-                return Err(InstallError::permanent(m));
-            }
-        };
+        })
+        .await?;
         let expected = self
             .expected_digest_for(rt, arch, libc)
             .unwrap_or_else(|| asset.sha256.to_string());
@@ -1919,7 +1930,7 @@ impl RuntimeService {
         // mixed-case override/pin must not turn a good download into
         // a permanent mismatch.
         if !actual.eq_ignore_ascii_case(&expected) {
-            cleanup(staging.clone()).await;
+            cleanup_staging(staging.clone()).await;
             return Err(InstallError::permanent(format!(
                 "checksum mismatch for {} {}: expected {expected}, got {actual}",
                 rt.id, rt.version
@@ -1949,23 +1960,20 @@ impl RuntimeService {
         // them), so moving them into the closure is sound; dropping
         // the outer future detaches the blocking task, it does not
         // cancel it.
-        let byte_len = match tokio::task::spawn_blocking(move || {
-            let _permit = _permit;
-            let _guard = guard;
-            finish_install(bytes, pending, ct_clone)
+        let byte_len = with_staging_cleanup(staging.clone(), async {
+            match tokio::task::spawn_blocking(move || {
+                let _permit = _permit;
+                let _guard = guard;
+                finish_install(bytes, pending, ct_clone)
+            })
+            .await
+            {
+                Ok(Ok(len)) => Ok(len),
+                Ok(Err(e)) => Err(e),
+                Err(e) => Err(InstallError::permanent(format!("install task failed: {e}"))),
+            }
         })
-        .await
-        {
-            Ok(Ok(len)) => len,
-            Ok(Err(e)) => {
-                cleanup(staging.clone()).await;
-                return Err(e);
-            }
-            Err(e) => {
-                cleanup(staging.clone()).await;
-                return Err(InstallError::permanent(format!("install task failed: {e}")));
-            }
-        };
+        .await?;
         // Completion event spawned, not awaited — same discipline as
         // the "started" and "failed" events: the sink may wait up
         // to 5 s and must not add that latency to the resolve once
