@@ -595,8 +595,6 @@ impl<R: ServerRepo> UpstreamManager<R> {
         match action {
             Change::Removed | Change::Disabled => {
                 self.teardown(server_id).await;
-                lock_recover(&self.snapshots).remove(server_id);
-                lock_recover(&self.tool_versions).remove(server_id);
                 return Ok(());
             }
             _ => {}
@@ -614,8 +612,6 @@ impl<R: ServerRepo> UpstreamManager<R> {
                 }
             }
             self.teardown(server_id).await;
-            lock_recover(&self.snapshots).remove(server_id);
-            lock_recover(&self.tool_versions).remove(server_id);
             return Ok(());
         }
         let old = lock_recover(&self.servers).remove(server_id);
@@ -679,6 +675,18 @@ impl<R: ServerRepo> UpstreamManager<R> {
             h.ct.cancel();
         }
         self.close_sessions(server_id).await;
+        self.purge_server(server_id);
+    }
+
+    /// Drop every per-server cache entry: the view fingerprint, the
+    /// tool snapshot, its version and the pooled client that carries
+    /// the record's decrypted static secrets. One home for the purge so
+    /// a new per-server cache cannot be added without landing here.
+    fn purge_server(&self, server_id: &str) {
+        lock_recover(&self.view_stamps).remove(server_id);
+        lock_recover(&self.snapshots).remove(server_id);
+        lock_recover(&self.tool_versions).remove(server_id);
+        lock_recover(&self.clients).remove(server_id);
     }
 
     /// Close every layer-2 session for one server (Updated/Removed/Disabled).
@@ -1651,6 +1659,29 @@ mod client_stamp_tests {
         m.client_for_static(&rec, &s3).unwrap();
         let stamp3 = lock_recover(&m.clients).get("srv-static").unwrap().0;
         assert_ne!(stamp2, stamp3, "header removal must flip the cache stamp");
+    }
+
+    /// M1: removing a server must purge the pooled client carrying its
+    /// decrypted api key. The teardown path removed the view stamp,
+    /// snapshot and version but not this cache entry, so the secret
+    /// lived on in the manager after the record was gone.
+    #[tokio::test]
+    async fn removed_server_purges_its_pooled_client() {
+        let m = manager();
+        let rec = rec_with_key("key-one");
+        let s = AuthSecrets {
+            api_key: Some("key-one".into()),
+            headers: BTreeMap::new(),
+        };
+        m.client_for_static(&rec, &s).unwrap();
+        assert_eq!(lock_recover(&m.clients).len(), 1, "client cached");
+
+        m.apply_change("srv-static", Change::Removed).await.unwrap();
+
+        assert!(
+            lock_recover(&m.clients).is_empty(),
+            "removed server kept its decrypted-secret client"
+        );
     }
 
     /// Q3: `status_stamp` folds discriminants only — a Failed message

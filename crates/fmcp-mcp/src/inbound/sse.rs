@@ -153,6 +153,21 @@ impl<R: ServerRepo> SseInbound<R> {
     pub async fn unbind_session_owner(&self, session_id: &str) {
         self.state.owners.lock().await.remove(session_id);
     }
+
+    /// End a live session from the server side: the same purge a
+    /// process-side lifecycle performs (removing the row drops the
+    /// client sender, which ends the transport and the service loop).
+    /// Returns false when no such session is live. Test seam: no
+    /// production path ends an SSE session from inside the process.
+    #[cfg(feature = "test-fixtures")]
+    pub async fn end_session(&self, session_id: &str) -> bool {
+        self.state
+            .sessions
+            .lock()
+            .await
+            .remove(session_id)
+            .is_some()
+    }
     fn handler(&self) -> InboundHandler<R> {
         let deps = InboundDeps {
             upstreams: self.state.deps.upstreams.clone(),
@@ -223,7 +238,7 @@ async fn sse_get<R: ServerRepo>(
     let sessions_watch = sessions.clone();
     let owners_watch = owners.clone();
     let sid_watch = session_id.clone();
-    tokio::spawn(async move {
+    let watcher = tokio::spawn(async move {
         watch_tx.closed().await;
         sessions_watch.lock().await.remove(&sid_watch);
         owners_watch.lock().await.remove(&sid_watch);
@@ -245,6 +260,12 @@ async fn sse_get<R: ServerRepo>(
         handler_for_spawn.close().await;
         sessions.lock().await.remove(&sid_for_cleanup);
         owners.lock().await.remove(&sid_for_cleanup);
+        // The watcher holds its own sender clone: leaving it waiting
+        // would keep the body open (keep-alives only) after a
+        // server-side end. Once the session is gone the watcher has
+        // nothing left to do, so aborting it drops that clone and the
+        // response terminates.
+        watcher.abort();
     });
 
     let stream = futures_util::stream::once(futures_util::future::ok(

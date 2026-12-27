@@ -195,7 +195,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Depends on:** U10
 
-- [ ] U12: `purge_server` covers `clients`; SSE watcher ends with its session
+- [x] U12: `purge_server` covers `clients`; SSE watcher ends with its session
 
   **Audit:** M1, M2
 
@@ -208,6 +208,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `crates/fmcp-mcp/src/manager.rs`, `crates/fmcp-mcp/src/inbound/sse.rs`, `crates/fmcp-mcp/tests/inbound_http.rs`
 
   **Depends on:** U11
+
+  **Result:** `purge_server(id)` now covers the four per-server caches and is the only purge on `teardown`; the duplicate removes in `apply_change` are gone. The SSE serve task keeps the watcher's `JoinHandle` and aborts it after `close()`, so the last sender drops and the body terminates. No production path ends an SSE session server-side, so the trigger is a `test-fixtures` seam, `SseInbound::end_session` (removes the row, the same purge a process-side lifecycle performs). Proof: `cargo test -p fmcp-mcp --features test-fixtures` -> 236 + 77 + 34 + 11 + 9 + 5 + 1 pass, `guard_routes` 13, `inbound_mount` 7; drive `mcp-sessions.mjs` 14/14 ok against a real instance. Both checks were seen failing first (`removed_server_purges_its_pooled_client`, `sse_session_ended_server_side_leaves_nothing_behind` -> body stayed open), and the drive was seen failing on its M1 assertion with `purge_server` disabled (`prior 0, after delete 1`).
 
 - [ ] U13: `teardown` goes through `quiesce_bounded`
 

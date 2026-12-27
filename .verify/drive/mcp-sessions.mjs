@@ -183,6 +183,36 @@ check(
   `status ${after.status}`,
 );
 
+// --- M1: removing a server purges its pooled secret-bearing client ---
+// The supervisor caches a reqwest client baked with the record's
+// decrypted api key. Removing the server must drop it, or the secret
+// lives on in the manager after the record is gone.
+{
+  const priorClients = (await debug()).clients;
+  const keyed = await api("POST", "/api/mcp-servers", {
+    slug: "sessions-keyed",
+    name: "Sessions Keyed",
+    transport: "streamable_http",
+    url: "http://127.0.0.1:1/mcp",
+    enabled: true,
+    auth_mode: "api_key",
+    auth: { api_key: { location: "header", name: "X-Api-Key", value: "sk-sessions" } },
+  });
+  const afterCreate = (await debug()).clients;
+  check(
+    "an api_key server caches one secret-bearing client",
+    afterCreate === priorClients + 1,
+    `prior ${priorClients}, after create ${afterCreate}`,
+  );
+  await api("DELETE", `/api/mcp-servers/${keyed.id}`);
+  const afterDelete = (await debug()).clients;
+  check(
+    "DELETE purges the pooled client (no secret left behind)",
+    afterDelete === priorClients,
+    `prior ${priorClients}, after delete ${afterDelete}`,
+  );
+}
+
 await api("DELETE", `/api/virtual-keys/${keyId}`);
 if (failed > 0) {
   console.error(`mcp-sessions: ${failed} check(s) failed`);

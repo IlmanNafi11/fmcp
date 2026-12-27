@@ -624,6 +624,100 @@ async fn sse_endpoint_event_then_message_works() {
     }
 }
 
+/// M2: a session ended by the server (not by the client hanging up)
+/// must release the response body and the watcher task, not just the
+/// session row. The watcher holds its own sender clone, so without the
+/// abort the body never terminates and one task plus one response leak
+/// per ended session.
+#[tokio::test]
+async fn sse_session_ended_server_side_leaves_nothing_behind() {
+    let fx = fixture().await;
+    let scope = scope_for(&fx, None).await;
+    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let inbound = SseInbound::new(
+        SseInboundDeps {
+            upstreams: fx.manager.clone(),
+            scope,
+            sessions_active: counter.clone(),
+            gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
+        },
+        "/mcp",
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ct = fx.ct.clone();
+    // The router shares the inbound's state, so the test keeps the
+    // handle and ends the session from the server side.
+    let router = inbound.router();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move { ct.cancelled_owned().await })
+            .await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .get(format!("{base}/mcp/sse"))
+        .header("accept", "text/event-stream")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let mut stream = Box::pin(resp.bytes_stream());
+    let mut buf = String::new();
+    let (_ev, endpoint) = next_event(&mut stream, &mut buf, |ev, _| ev == "endpoint")
+        .await
+        .expect("endpoint event");
+    let session_id = endpoint
+        .trim()
+        .rsplit_once("sessionId=")
+        .map(|(_, id)| id.to_owned())
+        .unwrap_or_else(|| panic!("endpoint carries no sessionId: {endpoint}"));
+    assert_eq!(
+        counter.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "one SSE session active"
+    );
+
+    assert!(
+        inbound.end_session(&session_id).await,
+        "the server-side end must find the live session"
+    );
+
+    // The counter returns to 0: the transport loop ended and the
+    // handler closed its relay.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while counter.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "sessions_active never returned to 0 after a server-side end"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // ... and the body terminates: the watcher no longer holds a
+    // sender, so axum ends the response instead of keep-aliving it.
+    let ended = tokio::time::timeout(
+        Duration::from_secs(2),
+        futures_util::StreamExt::next(&mut stream),
+    )
+    .await;
+    assert!(
+        matches!(ended, Ok(None)),
+        "SSE body stayed open after a server-side end: {ended:?}"
+    );
+    // The POST path finds no session row either.
+    let post = client
+        .post(format!("{base}/mcp/messages?sessionId={session_id}"))
+        .header("content-type", "application/json")
+        .body(init_body(2).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post.status().as_u16(), 404, "ended session must be gone");
+}
+
 #[tokio::test]
 async fn owner_binding_roundtrip_and_unbind_cleanup() {
     // /ship test gap: the session-owner map must not leak bindings —
