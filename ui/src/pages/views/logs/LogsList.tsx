@@ -434,6 +434,7 @@ export function LogsList({
               title="No events yet"
               description="Time, level, server, message and virtual key appear here as events arrive."
               hint="Logs are kept for 30 days, then dropped."
+              hintClassName="text-[11px]/[16px]"
             />
           ) : shown.length === 0 ? (
             <div

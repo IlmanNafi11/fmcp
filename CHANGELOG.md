@@ -14,9 +14,10 @@ tag (`vX.Y.Z`); unreleased work accumulates under **Unreleased**.
   anatomy all four lists hand-rolled: a 64px rounded tile with the page's
   glyph, a 24px title, a 13px body capped at 300px (360px from `sm`), an
   optional action and hint, the spec's 20/8/24/16 spacers, and the 390px
-  top-aligned variant. Logs' empty state is the first page moved onto it,
-  pixel-identical to before at 1440×900 and 390×844. Servers, Virtual
-  MCP, Virtual Keys, the no-match states, the shared page header and the
+  top-aligned variant, plus the centred margins layout Servers and
+  Virtual MCP use. Logs' and Servers' empty states are moved onto it,
+  pixel-identical to before at 1440×900 and 390×844. Virtual MCP,
+  Virtual Keys, the no-match states, the shared page header and the
   search field follow in later units of the same audit pass.
 - **Removed the dead UI surface from the code-quality audit (K4)**: the
   `ToolPicker` component, `ServerStatusBadge` and its duplicate

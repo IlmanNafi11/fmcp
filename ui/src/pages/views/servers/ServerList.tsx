@@ -13,6 +13,7 @@ import {
   transportLabel,
 } from "./display";
 import { Button } from "@/components/ui/button";
+import { EmptyState } from "@/components/EmptyState";
 import { cn } from "@/lib/utils";
 
 export interface RowHandlers {
@@ -329,38 +330,45 @@ export function ServerCard({
 /**
  * Empty panel body: illustration tile (64px, dashed second slot so it
  * reads as "nothing plugged in yet"), title, body, the primary action and
- * the hint, separated by spacers instead of margins. The action duplicates
- * Add server on purpose; both run the same handler.
+ * the hint, on the centred margins layout. The action duplicates Add
+ * server on purpose; both run the same handler.
  */
 export function ServersEmpty({ onAdd }: { onAdd: () => void }) {
   return (
-    <div
-      className="flex flex-1 flex-col items-center justify-center px-4 py-12 text-center sm:py-16"
+    <EmptyState
+      layout="margins"
       data-testid="servers-empty"
-    >
-      <div className="flex size-16 items-center justify-center gap-1.5 rounded-2xl border border-line bg-glass text-faint">
-        <ServerOff className="size-7" strokeWidth={1.25} aria-hidden="true" />
-        <span className="size-7 rounded-lg border border-dashed border-white/18" aria-hidden="true" />
-      </div>
-      <h2 className="mt-5 text-base/[24px] font-semibold text-ink">No servers yet</h2>
-      <p className="mt-2 w-[300px] max-w-full text-[13px]/[20px] text-muted sm:w-[340px]">
-        Connect your first MCP server to expose its tools through the gateway. Canva, Notion,
-        Linear and any custom HTTP or SSE endpoint work.
-      </p>
-      <Button
-        type="button"
-        onClick={onAdd}
-        data-testid="servers-empty-add"
-        className="mt-6 h-10 rounded-lg px-4 text-[13px] font-medium sm:h-9"
-      >
-        <Plus className="size-3" aria-hidden="true" />
-        Add your first server
-      </Button>
-      <p className="mt-4 flex items-center gap-1.5 text-xs/[16px] text-faint">
-        <Info className="size-3 shrink-0" aria-hidden="true" />
-        Servers added here become available to every virtual key.
-      </p>
-    </div>
+      tileClassName="gap-1.5 text-faint"
+      icon={
+        <>
+          <ServerOff className="size-7" strokeWidth={1.25} aria-hidden="true" />
+          <span
+            className="size-7 rounded-lg border border-dashed border-white/18"
+            aria-hidden="true"
+          />
+        </>
+      }
+      title="No servers yet"
+      description="Connect your first MCP server to expose its tools through the gateway. Canva, Notion, Linear and any custom HTTP or SSE endpoint work."
+      bodyClassName="sm:w-[340px]"
+      action={
+        <Button
+          type="button"
+          onClick={onAdd}
+          data-testid="servers-empty-add"
+          className="mt-6 h-10 rounded-lg px-4 text-[13px] font-medium sm:h-9"
+        >
+          <Plus className="size-3" aria-hidden="true" />
+          Add your first server
+        </Button>
+      }
+      hint={
+        <>
+          <Info className="size-3 shrink-0" aria-hidden="true" />
+          Servers added here become available to every virtual key.
+        </>
+      }
+    />
   );
 }
 
