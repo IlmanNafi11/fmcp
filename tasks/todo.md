@@ -347,7 +347,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
 ## Phase 5: Dead code and public surface
 
-- [ ] U21: `RelayHandle` inbound-peer half gone
+- [x] U21: `RelayHandle` inbound-peer half gone
 
   **Audit:** D4
 
@@ -360,6 +360,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `crates/fmcp-mcp/src/connect.rs`
 
   **Depends on:** U20
+
+  **Result:** `set_inbound_peer`, `inbound()`, `create_message`, `create_elicitation`, `list_roots` and the `inbound: Arc<Mutex<Option<Peer<RoleServer>>>>` field are gone from `RelayHandle`; the handle keeps `relay_client`, `notify_progress`, `notify_cancelled`, `cancel`. `relay_handle_surface_exists` in `tests/connect.rs` went with them (the inbound-free error it pinned is no longer reachable; sampling/elicitation/roots are answered by `RelayClient` through the installed delegate and are covered in `tests/relay.rs`). `rg -n 'set_inbound_peer|fn create_message|fn list_roots' crates` now matches only the live `ClientHandler` impl on `RelayClient` (`connect.rs:576,606`) and the test fake in `tests/relay.rs:271,312`, so the done-when grep is narrower than the words: the `RelayHandle` methods are gone. clippy + fmt clean; `cargo test -p fmcp-mcp` pass.
 
 - [ ] U22: `InboundDeps` dead fields gone
 

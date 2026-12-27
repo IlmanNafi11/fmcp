@@ -674,13 +674,12 @@ impl ClientHandler for RelayClient {
 }
 
 /// Server-initiated relay handle over a live upstream session. Wraps the
-/// upstream peer (client→server notifications) and — once the inbound
-/// session installs it — the inbound client peer, which is what actually
-/// carries sampling/elicitation/roots to the real client (plan 03 task 6).
+/// upstream peer (client→server notifications: progress, cancellation,
+/// sampling/elicitation/roots requests are answered by `RelayClient`
+/// through the installed delegate).
 #[derive(Clone)]
 pub struct RelayHandle {
     upstream: Peer<RoleClient>,
-    inbound: Arc<std::sync::Mutex<Option<Peer<rmcp::RoleServer>>>>,
     ct: CancellationToken,
     relay_client: RelayClient,
 }
@@ -689,7 +688,6 @@ impl RelayHandle {
     fn new(upstream: Peer<RoleClient>, ct: CancellationToken, relay_client: RelayClient) -> Self {
         Self {
             upstream,
-            inbound: Arc::new(std::sync::Mutex::new(None)),
             ct,
             relay_client,
         }
@@ -698,51 +696,6 @@ impl RelayHandle {
     /// The `RelayClient` driving this session (delegate/sink installs).
     pub fn relay_client(&self) -> &RelayClient {
         &self.relay_client
-    }
-
-    /// Install the inbound client peer for this session (plan 03).
-    pub fn set_inbound_peer(&self, peer: Peer<rmcp::RoleServer>) {
-        *lock_recover(&self.inbound) = Some(peer);
-    }
-
-    fn inbound(&self) -> Result<Peer<rmcp::RoleServer>, McpError> {
-        lock_recover(&self.inbound)
-            .clone()
-            .ok_or_else(|| McpError::internal_error("client does not support sampling", None))
-    }
-
-    /// Ask the inbound client to sample (server → client, plan 03).
-    pub async fn create_message(
-        &self,
-        params: serde_json::Value,
-    ) -> Result<CreateMessageResult, McpError> {
-        let parsed: CreateMessageRequestParam = serde_json::from_value(params)
-            .map_err(|e| McpError::internal_error(format!("bad params: {e}"), None))?;
-        self.inbound()?
-            .create_message(parsed)
-            .await
-            .map_err(service_error_to_mcp)
-    }
-
-    /// Ask the inbound client for interactive input (server → client).
-    pub async fn create_elicitation(
-        &self,
-        params: serde_json::Value,
-    ) -> Result<CreateElicitationResult, McpError> {
-        let parsed: CreateElicitationRequestParam = serde_json::from_value(params)
-            .map_err(|e| McpError::internal_error(format!("bad params: {e}"), None))?;
-        self.inbound()?
-            .create_elicitation(parsed)
-            .await
-            .map_err(service_error_to_mcp)
-    }
-
-    /// Ask the inbound client for its roots (server → client).
-    pub async fn list_roots(&self) -> Result<ListRootsResult, McpError> {
-        self.inbound()?
-            .list_roots()
-            .await
-            .map_err(service_error_to_mcp)
     }
 
     /// Forward a progress notification upstream (original token preserved).
