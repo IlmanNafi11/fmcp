@@ -181,7 +181,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
 ## Phase 3: Supervisor and inbound lifecycle (sequential chain)
 
-- [ ] U11: Streamable session close deregisters its layer-2 sessions
+- [x] U11: Streamable session close deregisters its layer-2 sessions
 
   **Audit:** H1
 

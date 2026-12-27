@@ -435,6 +435,12 @@ impl<R: ServerRepo> UpstreamManager<R> {
     /// (called when an inbound session ends, so the session table cannot
     /// leak tokens for dead inbound sessions).
     pub async fn deregister_session(&self, inbound_id: &str) {
+        self.deregister_session_sync(inbound_id);
+    }
+
+    /// The synchronous body of [`Self::deregister_session`]: inbound
+    /// session ends are signalled from a `Drop`, which cannot await.
+    pub fn deregister_session_sync(&self, inbound_id: &str) {
         let tokens: Vec<CancellationToken> = {
             let mut guard = lock_recover(&self.sessions);
             let mut out = Vec::new();
@@ -449,6 +455,34 @@ impl<R: ServerRepo> UpstreamManager<R> {
         for token in tokens {
             token.cancel();
         }
+    }
+
+    /// One server's observable runtime state for the verify harness:
+    /// registered layer-2 sessions and whether the stdio home exists.
+    #[cfg(feature = "test-fixtures")]
+    pub fn debug_server_state(&self, server_id: &str) -> (usize, bool) {
+        let sessions = lock_recover(&self.sessions)
+            .get(server_id)
+            .map_or(0, HashMap::len);
+        let stdio_home = self
+            .runtime()
+            .per_server_home(server_id)
+            .is_some_and(|home| home.is_dir());
+        (sessions, stdio_home)
+    }
+
+    /// Size of the pooled static-auth client cache.
+    #[cfg(feature = "test-fixtures")]
+    pub fn debug_client_count(&self) -> usize {
+        lock_recover(&self.clients).len()
+    }
+
+    /// Registered layer-2 session tokens for one server.
+    #[cfg(feature = "test-fixtures")]
+    pub fn debug_session_count(&self, server_id: &str) -> usize {
+        lock_recover(&self.sessions)
+            .get(server_id)
+            .map_or(0, HashMap::len)
     }
 
     /// Spawn the supervisor for a record the caller already read (and

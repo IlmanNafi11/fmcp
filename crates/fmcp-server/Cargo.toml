@@ -7,6 +7,9 @@ edition.workspace = true
 [features]
 default = []
 embed-ui = ["dep:rust-embed"]
+# Admin-only GET /api/debug/upstreams (layer-2 sessions, client cache,
+# stdio home). Compiled out unless the verify harness asks for it.
+test-fixtures = ["fmcp-mcp/test-fixtures"]
 
 [dependencies]
 tokio = { workspace = true }

@@ -70,7 +70,9 @@ stage smoke-feature-map
 # The UI is rebuilt unconditionally: embed-ui bakes ui/dist into the
 # binary, and a stale dist would drive old UI code against new tests.
 (cd ui && npm run build)
-mise exec -- cargo build -p fmcp --features embed-ui
+# test-fixtures adds the admin-only GET /api/debug/upstreams seam the
+# leak drives assert on; release builds never enable it (K3).
+mise exec -- cargo build -p fmcp --features embed-ui,test-fixtures
 # The feature-map drives need the echo upstream fixture binary as well.
 mise exec -- cargo build -p fmcp-mcp --features test-fixtures --bin fmcp-test-echo-mcp
 # Ephemeral port; drives servers, virtual keys, MCP inbound, CLI and the

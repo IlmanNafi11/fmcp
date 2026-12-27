@@ -2,6 +2,8 @@
 
 pub mod api_error;
 pub mod boot;
+#[cfg(feature = "test-fixtures")]
+pub mod debug;
 #[cfg(feature = "embed-ui")]
 pub mod embed;
 pub mod handlers;
@@ -141,6 +143,8 @@ pub fn router(state: AppState) -> Router {
     // These routes are added BEFORE the layers below: in axum,
     // `Router::layer` only wraps routes present at call time, so routes
     // added afterwards would silently bypass the guard layers (/ship B2).
+    #[cfg(feature = "test-fixtures")]
+    let router = router.route("/api/debug/upstreams", axum::routing::get(debug::upstreams));
     #[cfg(feature = "embed-ui")]
     let router = router
         .route("/", axum::routing::get(embed::root))

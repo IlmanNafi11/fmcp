@@ -428,6 +428,48 @@ async fn per_slug_lists_vmcp_tools() {
     );
 }
 
+/// H1: a streamable session that calls a tool registers a layer-2 token
+/// in the manager's session table; closing the session (DELETE, the same
+/// funnel a transport error uses) must purge it. Before the fix the only
+/// remover was `InboundHandler::close()`, which streamable never calls.
+#[tokio::test]
+async fn streamable_session_close_deregisters_its_layer2_sessions() {
+    let fx = fixture().await;
+    let scope = scope_for(&fx, None).await;
+    let url = spawn_streamable(&fx, scope).await;
+    let client = reqwest::Client::new();
+    let sessions = || fx.manager.debug_session_count("id-echo1");
+
+    let (sid, datas) = rpc(
+        &client,
+        &url,
+        &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "__echo1__echo", "arguments": {"text": "hi"}}}),
+    )
+    .await;
+    assert_eq!(datas[0]["result"]["content"][0]["text"], "hi", "{datas:?}");
+    assert_eq!(sessions(), 1, "the call opened one layer-2 session");
+
+    let res = client
+        .delete(&url)
+        .header("mcp-session-id", &sid)
+        .header("accept", ACCEPT)
+        .send()
+        .await
+        .expect("DELETE session");
+    assert_eq!(res.status(), 202, "rmcp answers 202 on close");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while sessions() != 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "layer-2 session survived the streamable close: {} left",
+            sessions()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test]
 async fn call_unlisted_tool_is_method_not_found() {
     let fx = fixture().await;

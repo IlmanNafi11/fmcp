@@ -71,6 +71,10 @@ pub struct SessionRelay {
     inner: Arc<SessionRelayInner>,
 }
 
+/// Inbound-session-end hook: drops the relay's rows from the manager's
+/// layer-2 session table (`UpstreamManager::deregister_session_sync`).
+type DeregisterHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 struct SessionRelayInner {
     /// Stable per-session id (UUID); keys the manager's layer-2 session
     /// table and is deregistered on `close()`.
@@ -88,6 +92,9 @@ struct SessionRelayInner {
     gateway_context: Mutex<Option<GatewayContext>>,
     /// `sessions_active` counter shared with the SSE transport.
     sessions_active: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    /// Drops this relay's rows from the manager's layer-2 session table
+    /// when the last clone goes (session end, however it ends).
+    deregister: Option<DeregisterHook>,
     /// Ensures the active mark is taken once per relay.
     marked: std::sync::atomic::AtomicBool,
     /// Client progress tokens (serialized) registered per inbound request.
@@ -178,7 +185,10 @@ fn annotations_of(v: &serde_json::Value) -> Option<rmcp::model::Annotations> {
 }
 
 impl SessionRelay {
-    fn new(sessions_active: Option<Arc<std::sync::atomic::AtomicUsize>>) -> Self {
+    fn new(
+        sessions_active: Option<Arc<std::sync::atomic::AtomicUsize>>,
+        deregister: Option<DeregisterHook>,
+    ) -> Self {
         Self {
             inner: Arc::new(SessionRelayInner {
                 id: uuid::Uuid::new_v4().to_string(),
@@ -188,6 +198,7 @@ impl SessionRelay {
                 scope: Mutex::new(None),
                 gateway_context: Mutex::new(None),
                 sessions_active,
+                deregister,
                 marked: std::sync::atomic::AtomicBool::new(false),
                 progress_tokens: Mutex::new(HashMap::new()),
                 view_cache: Mutex::new(None),
@@ -333,6 +344,9 @@ impl SessionRelay {
 
 impl Drop for SessionRelayInner {
     fn drop(&mut self) {
+        if let Some(deregister) = self.deregister.take() {
+            deregister(&self.id);
+        }
         if self.marked.load(std::sync::atomic::Ordering::SeqCst)
             && let Some(c) = &self.sessions_active
         {
@@ -368,7 +382,19 @@ where
     R: ServerRepo,
 {
     pub fn new(deps: InboundDeps<R>) -> Self {
-        let relay = SessionRelay::new(deps.sessions_active.clone());
+        // The relay's lifetime is the inbound session's lifetime on
+        // every transport: the streamable service drops the handler when
+        // rmcp closes the session (DELETE or transport error), and the
+        // SSE path drops it after `close()`. Purging here is what keeps
+        // the manager's session table bounded; `deregister_session` from
+        // `close()` stays for the SSE path and is idempotent.
+        let relay = SessionRelay::new(
+            deps.sessions_active.clone(),
+            Some({
+                let upstreams = deps.upstreams.clone();
+                Arc::new(move |id: &str| upstreams.deregister_session_sync(id))
+            }),
+        );
         Self { deps, relay }
     }
 
@@ -1098,7 +1124,7 @@ mod tests {
         // returned as loser and killed AFTER the peers lock drops.
         let url =
             crate::fixture::spawn_echo_http(tokio_util::sync::CancellationToken::new(), None).await;
-        let relay = SessionRelay::new(None);
+        let relay = SessionRelay::new(None, None);
         let (c1, ct1) = fake_conn(&url, "srv-1").await;
         let (c2, ct2) = fake_conn(&url, "srv-1").await;
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
