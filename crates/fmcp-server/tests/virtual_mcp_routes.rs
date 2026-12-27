@@ -823,6 +823,9 @@ async fn rule_save_costs_one_insert_however_many_rules() {
 
     query_log::log().settled_count("").await;
     query_log::log().clear();
+    // Statements logged before this save (by other tests sharing the
+    // process-wide log) are not part of the measurement.
+    let window_start = query_log::log().entries().len();
     let (status, body) = fx
         .req(
             "PUT",
@@ -831,28 +834,29 @@ async fn rule_save_costs_one_insert_however_many_rules() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
-    let deletes = query_log::log()
-        .settled_count("DELETE FROM virtual_mcp_tools")
-        .await;
-    let inserts = query_log::log()
-        .settled_count("INSERT INTO virtual_mcp_tools")
-        .await;
-    assert_eq!(
-        (deletes, inserts),
-        (1, 1),
-        "50 rules must be one DELETE + one multi-row INSERT: {:?}",
-        query_log::log().sql()
-    );
-    let inserts_sql: Vec<String> = query_log::log()
-        .sql()
-        .into_iter()
-        .filter(|q| q.contains("INSERT INTO virtual_mcp_tools"))
+    query_log::log().settled_count("").await;
+    let writes: Vec<String> = query_log::log().entries()[window_start..]
+        .iter()
+        .map(|(sql, _)| sql.clone())
+        .filter(|q| {
+            q.contains("INSERT INTO virtual_mcp_tools")
+                || q.contains("DELETE FROM virtual_mcp_tools")
+        })
         .collect();
     assert_eq!(
-        inserts_sql[0].matches("(?, ?, ?, ?, ?)").count(),
+        writes.len(),
+        2,
+        "50 rules must be one DELETE + one multi-row INSERT: {writes:?}"
+    );
+    assert!(
+        writes[0].contains("DELETE FROM virtual_mcp_tools"),
+        "delete first: {writes:?}"
+    );
+    assert_eq!(
+        writes[1].matches("(?, ?, ?, ?, ?)").count(),
         50,
         "the single INSERT carries all 50 rule tuples: {}",
-        inserts_sql[0]
+        writes[1]
     );
 
     let (status, body) = fx
