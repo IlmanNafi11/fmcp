@@ -280,37 +280,36 @@ impl McpServersRepo {
         let env_enc = self.seal_json_ctx(&rec.env, &Self::env_context(&rec.id))?;
         let args_json = serde_json::to_string(&rec.args)
             .map_err(|e| FmcpError::Internal(format!("args serialization failed: {e}")))?;
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
+        let transport = transport_to_wire(rec.transport)?;
+        let auth_mode = auth_mode_to_wire(rec.auth_mode)?;
+        crate::immediate_tx(self.pool(), async |tx| {
+            sqlx::query(
+                "INSERT INTO mcp_servers (id, slug, name, transport, url, command, args_json, \
+                 env_enc, auth_mode, auth_config_enc, enabled, created_at, updated_at, verified_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&rec.id)
+            .bind(&rec.slug)
+            .bind(&rec.name)
+            .bind(&transport)
+            .bind(&rec.url)
+            .bind(&rec.command)
+            .bind(&args_json)
+            .bind(&env_enc)
+            .bind(&auth_mode)
+            .bind(&auth_enc)
+            .bind(i64::from(rec.enabled))
+            .bind(&rec.created_at)
+            .bind(&rec.updated_at)
+            .bind(&rec.verified_at)
+            .execute(&mut **tx)
             .await
-            .map_err(FmcpError::Database)?;
-        sqlx::query(
-            "INSERT INTO mcp_servers (id, slug, name, transport, url, command, args_json, \
-             env_enc, auth_mode, auth_config_enc, enabled, created_at, updated_at, verified_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(&rec.id)
-        .bind(&rec.slug)
-        .bind(&rec.name)
-        .bind(transport_to_wire(rec.transport)?)
-        .bind(&rec.url)
-        .bind(&rec.command)
-        .bind(&args_json)
-        .bind(&env_enc)
-        .bind(auth_mode_to_wire(rec.auth_mode)?)
-        .bind(&auth_enc)
-        .bind(i64::from(rec.enabled))
-        .bind(&rec.created_at)
-        .bind(&rec.updated_at)
-        .bind(&rec.verified_at)
-        .execute(&mut *tx)
+            .map_err(map_db_error)?;
+            crate::slug_registry::claim(tx, &rec.slug, TargetKind::Server, &rec.id).await?;
+            crate::server_icons::write(tx, &rec.id, icon).await?;
+            Ok(())
+        })
         .await
-        .map_err(map_db_error)?;
-        crate::slug_registry::claim(&mut tx, &rec.slug, TargetKind::Server, &rec.id).await?;
-        crate::server_icons::write(&mut tx, &rec.id, icon).await?;
-        tx.commit().await.map_err(FmcpError::Database)?;
-        Ok(())
     }
 
     /// Overwrite an existing record by `id` without touching its icon;
@@ -363,39 +362,44 @@ impl McpServersRepo {
         let env_enc = self.seal_json_ctx(&rec.env, &Self::env_context(&rec.id))?;
         let args_json = serde_json::to_string(&rec.args)
             .map_err(|e| FmcpError::Internal(format!("args serialization failed: {e}")))?;
+        let transport = transport_to_wire(rec.transport)?;
+        let auth_mode = auth_mode_to_wire(rec.auth_mode)?;
         // Row write and slug claim share one transaction: a rename onto a
         // taken slug rolls both back, keeping the previous slug live.
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
+        let updated = crate::immediate_tx(self.pool(), async |tx| {
+            let result = sqlx::query(
+                "UPDATE mcp_servers SET slug = ?, name = ?, transport = ?, url = ?, command = ?, \
+                 args_json = ?, env_enc = ?, auth_mode = ?, auth_config_enc = ?, enabled = ?, \
+                 updated_at = ?, verified_at = ? WHERE id = ? AND auth_config_enc = ?",
+            )
+            .bind(&rec.slug)
+            .bind(&rec.name)
+            .bind(&transport)
+            .bind(&rec.url)
+            .bind(&rec.command)
+            .bind(&args_json)
+            .bind(&env_enc)
+            .bind(&auth_mode)
+            .bind(&auth_enc)
+            .bind(i64::from(rec.enabled))
+            .bind(&rec.updated_at)
+            .bind(&rec.verified_at)
+            .bind(&rec.id)
+            .bind(&current_auth_enc)
+            .execute(&mut **tx)
             .await
-            .map_err(FmcpError::Database)?;
-        let result = sqlx::query(
-            "UPDATE mcp_servers SET slug = ?, name = ?, transport = ?, url = ?, command = ?, \
-             args_json = ?, env_enc = ?, auth_mode = ?, auth_config_enc = ?, enabled = ?, \
-             updated_at = ?, verified_at = ? WHERE id = ? AND auth_config_enc = ?",
-        )
-        .bind(&rec.slug)
-        .bind(&rec.name)
-        .bind(transport_to_wire(rec.transport)?)
-        .bind(&rec.url)
-        .bind(&rec.command)
-        .bind(&args_json)
-        .bind(&env_enc)
-        .bind(auth_mode_to_wire(rec.auth_mode)?)
-        .bind(&auth_enc)
-        .bind(i64::from(rec.enabled))
-        .bind(&rec.updated_at)
-        .bind(&rec.verified_at)
-        .bind(&rec.id)
-        .bind(current_auth_enc)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_db_error)?;
-        if result.rows_affected() == 0 {
-            // Release the write lock before the read below; nothing was
-            // written, so no slug may be claimed either.
-            tx.rollback().await.map_err(FmcpError::Database)?;
+            .map_err(map_db_error)?;
+            if result.rows_affected() == 0 {
+                return Ok(false);
+            }
+            crate::slug_registry::rename(tx, &rec.slug, TargetKind::Server, &rec.id).await?;
+            crate::server_icons::write(tx, &rec.id, icon).await?;
+            Ok(true)
+        })
+        .await?;
+        if !updated {
+            // Nothing was written, so no slug may be claimed either. The
+            // transaction is already closed; the read below runs on the pool.
             let exists: bool =
                 sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mcp_servers WHERE id = ?)")
                     .bind(&rec.id)
@@ -410,28 +414,22 @@ impl McpServersRepo {
             }
             return Err(FmcpError::NotFound(format!("mcp server {}", rec.id)));
         }
-        crate::slug_registry::rename(&mut tx, &rec.slug, TargetKind::Server, &rec.id).await?;
-        crate::server_icons::write(&mut tx, &rec.id, icon).await?;
-        tx.commit().await.map_err(FmcpError::Database)?;
         Ok(())
     }
 
     pub async fn delete(&self, id: &str) -> Result<(), FmcpError> {
         // The registry row goes with the target so the word becomes
         // reusable in the same transaction.
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(FmcpError::Database)?;
-        sqlx::query("DELETE FROM mcp_servers WHERE id = ?")
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .map_err(FmcpError::Database)?;
-        crate::slug_registry::release(&mut tx, TargetKind::Server, id).await?;
-        tx.commit().await.map_err(FmcpError::Database)?;
-        Ok(())
+        crate::immediate_tx(self.pool(), async |tx| {
+            sqlx::query("DELETE FROM mcp_servers WHERE id = ?")
+                .bind(id)
+                .execute(&mut **tx)
+                .await
+                .map_err(FmcpError::Database)?;
+            crate::slug_registry::release(tx, TargetKind::Server, id).await?;
+            Ok(())
+        })
+        .await
     }
 
     pub async fn get(&self, id: &str) -> Result<Option<McpServerRecord>, FmcpError> {

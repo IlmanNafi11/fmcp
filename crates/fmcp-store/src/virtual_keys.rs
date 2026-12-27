@@ -201,16 +201,14 @@ impl VirtualRepo {
             None,
             now_rfc3339()?,
         );
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(FmcpError::Database)?;
-        insert_key_row(&mut tx, &key, &plaintext).await?;
-        for grant in &input.grants {
-            insert_grant(&mut tx, &key.id, grant).await?;
-        }
-        tx.commit().await.map_err(FmcpError::Database)?;
+        crate::immediate_tx(self.pool(), async |tx| {
+            insert_key_row(tx, &key, &plaintext).await?;
+            for grant in &input.grants {
+                insert_grant(tx, &key.id, grant).await?;
+            }
+            Ok(())
+        })
+        .await?;
         Ok((key, plaintext))
     }
 
@@ -229,65 +227,62 @@ impl VirtualRepo {
                 "grants: at least one server or virtual mcp".into(),
             ));
         }
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(FmcpError::Database)?;
-        let stored = sqlx::query_as::<_, VirtualKey>(&format!("{KEY_COLUMNS} WHERE id = ?"))
+        crate::immediate_tx(self.pool(), async |tx| {
+            let stored = sqlx::query_as::<_, VirtualKey>(&format!("{KEY_COLUMNS} WHERE id = ?"))
+                .bind(id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(FmcpError::Database)?
+                .ok_or_else(|| FmcpError::NotFound("virtual key not found".into()))?;
+            let stored_grants = load_grants(tx, id).await?;
+            let preset_changed = input
+                .expiry_preset
+                .as_deref()
+                .is_some_and(|preset| stored.expiry_preset.as_deref() != Some(preset));
+            let name_changed = input
+                .name
+                .as_deref()
+                .is_some_and(|name| name != stored.name);
+            let grants_changed = input
+                .grants
+                .as_deref()
+                .is_some_and(|grants| !same_grants(grants, &stored_grants));
+            let changes = name_changed || preset_changed || grants_changed;
+            let active = stored.status_at(OffsetDateTime::now_utc()) == KeyStatus::Active;
+            if changes && !active {
+                return Err(FmcpError::KeyNotActive);
+            }
+            let name = input.name.clone().unwrap_or_else(|| stored.name.clone());
+            let expiry_preset = input
+                .expiry_preset
+                .clone()
+                .or_else(|| stored.expiry_preset.clone());
+            let expires_at = if preset_changed {
+                input.expires_at.clone()
+            } else {
+                stored.expires_at.clone()
+            };
+            sqlx::query(
+                "UPDATE virtual_keys SET name = ?, expiry_preset = ?, expires_at = ? WHERE id = ?",
+            )
+            .bind(&name)
+            .bind(&expiry_preset)
+            .bind(&expires_at)
             .bind(id)
-            .fetch_optional(&mut *tx)
+            .execute(&mut **tx)
             .await
-            .map_err(FmcpError::Database)?
-            .ok_or_else(|| FmcpError::NotFound("virtual key not found".into()))?;
-        let stored_grants = load_grants(&mut tx, id).await?;
-        let preset_changed = input
-            .expiry_preset
-            .as_deref()
-            .is_some_and(|preset| stored.expiry_preset.as_deref() != Some(preset));
-        let name_changed = input
-            .name
-            .as_deref()
-            .is_some_and(|name| name != stored.name);
-        let grants_changed = input
-            .grants
-            .as_deref()
-            .is_some_and(|grants| !same_grants(grants, &stored_grants));
-        let changes = name_changed || preset_changed || grants_changed;
-        let active = stored.status_at(OffsetDateTime::now_utc()) == KeyStatus::Active;
-        if changes && !active {
-            return Err(FmcpError::KeyNotActive);
-        }
-        let name = input.name.clone().unwrap_or_else(|| stored.name.clone());
-        let expiry_preset = input
-            .expiry_preset
-            .clone()
-            .or_else(|| stored.expiry_preset.clone());
-        let expires_at = if preset_changed {
-            input.expires_at.clone()
-        } else {
-            stored.expires_at.clone()
-        };
-        sqlx::query(
-            "UPDATE virtual_keys SET name = ?, expiry_preset = ?, expires_at = ? WHERE id = ?",
-        )
-        .bind(&name)
-        .bind(&expiry_preset)
-        .bind(&expires_at)
-        .bind(id)
-        .execute(&mut *tx)
+            .map_err(map_db_error)?;
+            if let Some(grants) = &input.grants {
+                replace_grants(tx, id, grants).await?;
+            }
+            let updated = sqlx::query_as::<_, VirtualKey>(&format!("{KEY_COLUMNS} WHERE id = ?"))
+                .bind(id)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(FmcpError::Database)?;
+            Ok(updated)
+        })
         .await
-        .map_err(map_db_error)?;
-        if let Some(grants) = &input.grants {
-            replace_grants(&mut tx, id, grants).await?;
-        }
-        let updated = sqlx::query_as::<_, VirtualKey>(&format!("{KEY_COLUMNS} WHERE id = ?"))
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(FmcpError::Database)?;
-        tx.commit().await.map_err(FmcpError::Database)?;
-        Ok(updated)
     }
 
     /// Rotate a key: in one `BEGIN IMMEDIATE` transaction, conditionally
@@ -303,49 +298,46 @@ impl VirtualRepo {
     ) -> Result<(VirtualKey, String), FmcpError> {
         let now = OffsetDateTime::now_utc();
         let now_ts = now_rfc3339()?;
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
+        crate::immediate_tx(self.pool(), async |tx| {
+            let old = sqlx::query_as::<_, VirtualKey>(&format!("{KEY_COLUMNS} WHERE id = ?"))
+                .bind(id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(FmcpError::Database)?
+                .ok_or_else(|| FmcpError::NotFound("virtual key not found".into()))?;
+            if old.status_at(now) != KeyStatus::Active {
+                return Err(FmcpError::KeyNotActive);
+            }
+            let revoked = sqlx::query(
+                "UPDATE virtual_keys SET revoked_at = ? \
+                 WHERE id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+            )
+            .bind(&now_ts)
+            .bind(id)
+            .bind(&now_ts)
+            .execute(&mut **tx)
             .await
             .map_err(FmcpError::Database)?;
-        let old = sqlx::query_as::<_, VirtualKey>(&format!("{KEY_COLUMNS} WHERE id = ?"))
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(FmcpError::Database)?
-            .ok_or_else(|| FmcpError::NotFound("virtual key not found".into()))?;
-        if old.status_at(now) != KeyStatus::Active {
-            return Err(FmcpError::KeyNotActive);
-        }
-        let revoked = sqlx::query(
-            "UPDATE virtual_keys SET revoked_at = ? \
-             WHERE id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
-        )
-        .bind(&now_ts)
-        .bind(id)
-        .bind(&now_ts)
-        .execute(&mut *tx)
+            if revoked.rows_affected() == 0 {
+                return Err(FmcpError::KeyNotActive);
+            }
+            let grants = load_grants(tx, id).await?;
+            let (replacement, plaintext) = mint_key(
+                old.name.clone(),
+                old.expiry_preset.clone(),
+                old.expires_at.clone(),
+                actor_email.map(str::to_owned),
+                old.rotation_count + 1,
+                Some(old.id.clone()),
+                now_ts.clone(),
+            );
+            insert_key_row(tx, &replacement, &plaintext).await?;
+            for grant in &grants {
+                insert_grant(tx, &replacement.id, grant).await?;
+            }
+            Ok((replacement, plaintext))
+        })
         .await
-        .map_err(FmcpError::Database)?;
-        if revoked.rows_affected() == 0 {
-            return Err(FmcpError::KeyNotActive);
-        }
-        let grants = load_grants(&mut tx, id).await?;
-        let (replacement, plaintext) = mint_key(
-            old.name.clone(),
-            old.expiry_preset.clone(),
-            old.expires_at.clone(),
-            actor_email.map(str::to_owned),
-            old.rotation_count + 1,
-            Some(old.id.clone()),
-            now_ts.clone(),
-        );
-        insert_key_row(&mut tx, &replacement, &plaintext).await?;
-        for grant in &grants {
-            insert_grant(&mut tx, &replacement.id, grant).await?;
-        }
-        tx.commit().await.map_err(FmcpError::Database)?;
-        Ok((replacement, plaintext))
     }
 
     pub async fn list_keys(&self) -> Result<Vec<VirtualKey>, FmcpError> {
@@ -420,27 +412,24 @@ impl VirtualRepo {
 
     /// Replace the grant set of a key atomically; unknown key → NotFound.
     pub async fn set_grants(&self, key_id: &str, grants: &[Grant]) -> Result<(), FmcpError> {
-        // BEGIN IMMEDIATE takes the RESERVED lock up front. The deferred
-        // BEGIN sqlx issues by default lets this connection read first and
-        // upgrade to a write later; if another writer commits in between,
-        // SQLite returns SQLITE_BUSY_SNAPSHOT immediately (busy_timeout is
-        // NOT retried) and the caller sees `database is locked`.
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(FmcpError::Database)?;
-        let exists: Option<String> = sqlx::query_scalar("SELECT id FROM virtual_keys WHERE id = ?")
-            .bind(key_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(FmcpError::Database)?;
-        if exists.is_none() {
-            return Err(FmcpError::NotFound("virtual key not found".into()));
-        }
-        replace_grants(&mut tx, key_id, grants).await?;
-        tx.commit().await.map_err(FmcpError::Database)?;
-        Ok(())
+        // `immediate_tx` takes the RESERVED lock up front; a deferred BEGIN
+        // that reads first and upgrades later can fail with
+        // SQLITE_BUSY_SNAPSHOT (`database is locked`) when a writer commits
+        // in between. See its doc.
+        crate::immediate_tx(self.pool(), async |tx| {
+            let exists: Option<String> =
+                sqlx::query_scalar("SELECT id FROM virtual_keys WHERE id = ?")
+                    .bind(key_id)
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(FmcpError::Database)?;
+            if exists.is_none() {
+                return Err(FmcpError::NotFound("virtual key not found".into()));
+            }
+            replace_grants(tx, key_id, grants).await?;
+            Ok(())
+        })
+        .await
     }
 
     pub async fn grants_for_key(&self, key_id: &str) -> Result<Vec<Grant>, FmcpError> {

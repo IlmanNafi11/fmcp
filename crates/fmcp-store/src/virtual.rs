@@ -330,30 +330,29 @@ impl VirtualRepo {
         };
         // Row, slug claim and rules in one transaction: a slug owned by
         // an MCP server or another virtual MCP conflicts and leaves no row.
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
+        let id = vmcp.id.clone();
+        crate::immediate_tx(self.pool(), async |tx| {
+            sqlx::query(
+                "INSERT INTO virtual_mcps (id, slug, name, description, enabled, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&vmcp.id)
+            .bind(&vmcp.slug)
+            .bind(&vmcp.name)
+            .bind(&vmcp.description)
+            .bind(i64::from(vmcp.enabled))
+            .bind(&vmcp.created_at)
+            .bind(&vmcp.updated_at)
+            .execute(&mut **tx)
             .await
-            .map_err(FmcpError::Database)?;
-        sqlx::query(
-            "INSERT INTO virtual_mcps (id, slug, name, description, enabled, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(&vmcp.id)
-        .bind(&vmcp.slug)
-        .bind(&vmcp.name)
-        .bind(&vmcp.description)
-        .bind(i64::from(vmcp.enabled))
-        .bind(&vmcp.created_at)
-        .bind(&vmcp.updated_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_db_error)?;
-        crate::slug_registry::claim(&mut tx, &vmcp.slug, TargetKind::Vmcp, &vmcp.id).await?;
-        if let Some(rules) = rules {
-            replace_vmcp_rules(&mut tx, &vmcp.id, rules).await?;
-        }
-        tx.commit().await.map_err(FmcpError::Database)?;
+            .map_err(map_db_error)?;
+            crate::slug_registry::claim(tx, &vmcp.slug, TargetKind::Vmcp, &id).await?;
+            if let Some(rules) = rules {
+                replace_vmcp_rules(tx, &id, rules).await?;
+            }
+            Ok(())
+        })
+        .await?;
         Ok(vmcp)
     }
 
@@ -365,33 +364,30 @@ impl VirtualRepo {
         rules: Option<&[VmcpToolRule]>,
     ) -> Result<(), FmcpError> {
         let updated_at = now_rfc3339()?;
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
+        crate::immediate_tx(self.pool(), async |tx| {
+            let res = sqlx::query(
+                "UPDATE virtual_mcps SET slug = ?, name = ?, description = ?, enabled = ?, updated_at = ? \
+                 WHERE id = ?",
+            )
+            .bind(&vmcp.slug)
+            .bind(&vmcp.name)
+            .bind(&vmcp.description)
+            .bind(i64::from(vmcp.enabled))
+            .bind(&updated_at)
+            .bind(&vmcp.id)
+            .execute(&mut **tx)
             .await
-            .map_err(FmcpError::Database)?;
-        let res = sqlx::query(
-            "UPDATE virtual_mcps SET slug = ?, name = ?, description = ?, enabled = ?, updated_at = ? \
-             WHERE id = ?",
-        )
-        .bind(&vmcp.slug)
-        .bind(&vmcp.name)
-        .bind(&vmcp.description)
-        .bind(i64::from(vmcp.enabled))
-        .bind(&updated_at)
-        .bind(&vmcp.id)
-        .execute(&mut *tx)
+            .map_err(map_db_error)?;
+            if res.rows_affected() == 0 {
+                return Err(FmcpError::NotFound("virtual mcp not found".into()));
+            }
+            crate::slug_registry::rename(tx, &vmcp.slug, TargetKind::Vmcp, &vmcp.id).await?;
+            if let Some(rules) = rules {
+                replace_vmcp_rules(tx, &vmcp.id, rules).await?;
+            }
+            Ok(())
+        })
         .await
-        .map_err(map_db_error)?;
-        if res.rows_affected() == 0 {
-            return Err(FmcpError::NotFound("virtual mcp not found".into()));
-        }
-        crate::slug_registry::rename(&mut tx, &vmcp.slug, TargetKind::Vmcp, &vmcp.id).await?;
-        if let Some(rules) = rules {
-            replace_vmcp_rules(&mut tx, &vmcp.id, rules).await?;
-        }
-        tx.commit().await.map_err(FmcpError::Database)?;
-        Ok(())
     }
 
     /// Flip only `enabled` on the VMCP row; slug registry, rules and key
@@ -473,25 +469,22 @@ impl VirtualRepo {
         vmcp_id: &str,
         rules: &[VmcpToolRule],
     ) -> Result<(), FmcpError> {
-        // BEGIN IMMEDIATE: see set_grants (virtual_keys.rs) — a deferred
-        // BEGIN that reads before writing risks SQLITE_BUSY_SNAPSHOT
-        // (`database is locked`) when a concurrent writer commits first.
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(FmcpError::Database)?;
-        let exists: Option<String> = sqlx::query_scalar("SELECT id FROM virtual_mcps WHERE id = ?")
-            .bind(vmcp_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(FmcpError::Database)?;
-        if exists.is_none() {
-            return Err(FmcpError::NotFound("virtual mcp not found".into()));
-        }
-        replace_vmcp_rules(&mut tx, vmcp_id, rules).await?;
-        tx.commit().await.map_err(FmcpError::Database)?;
-        Ok(())
+        // `immediate_tx` opens BEGIN IMMEDIATE: see its doc for why a read
+        // before a write risks SQLITE_BUSY_SNAPSHOT.
+        crate::immediate_tx(self.pool(), async |tx| {
+            let exists: Option<String> =
+                sqlx::query_scalar("SELECT id FROM virtual_mcps WHERE id = ?")
+                    .bind(vmcp_id)
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(FmcpError::Database)?;
+            if exists.is_none() {
+                return Err(FmcpError::NotFound("virtual mcp not found".into()));
+            }
+            replace_vmcp_rules(tx, vmcp_id, rules).await?;
+            Ok(())
+        })
+        .await
     }
 
     /// Rules of one VMCP (`virtual_mcp_tools` rows); unknown vmcp → NotFound.
@@ -519,22 +512,19 @@ impl VirtualRepo {
     }
 
     pub async fn delete_vmcp(&self, id: &str) -> Result<(), FmcpError> {
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(FmcpError::Database)?;
-        let res = sqlx::query("DELETE FROM virtual_mcps WHERE id = ?")
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_db_error)?;
-        if res.rows_affected() == 0 {
-            return Err(FmcpError::NotFound("virtual mcp not found".into()));
-        }
-        crate::slug_registry::release(&mut tx, TargetKind::Vmcp, id).await?;
-        tx.commit().await.map_err(FmcpError::Database)?;
-        Ok(())
+        crate::immediate_tx(self.pool(), async |tx| {
+            let res = sqlx::query("DELETE FROM virtual_mcps WHERE id = ?")
+                .bind(id)
+                .execute(&mut **tx)
+                .await
+                .map_err(map_db_error)?;
+            if res.rows_affected() == 0 {
+                return Err(FmcpError::NotFound("virtual mcp not found".into()));
+            }
+            crate::slug_registry::release(tx, TargetKind::Vmcp, id).await?;
+            Ok(())
+        })
+        .await
     }
 }
 

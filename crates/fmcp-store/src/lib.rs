@@ -74,6 +74,40 @@ pub(crate) fn map_db_error(e: sqlx::Error) -> FmcpError {
     FmcpError::Database(e)
 }
 
+/// One place states which mode a transaction opens in, so the write-first
+/// rule cannot be missed at one site. `BEGIN IMMEDIATE` takes the RESERVED
+/// (write) lock up front: a transaction that reads first and upgrades to a
+/// write later can fail with `SQLITE_BUSY_SNAPSHOT` when another writer
+/// commits in between, and `busy_timeout` does not retry that error. Every
+/// write transaction in this crate opens here; the body commits on `Ok`
+/// and rolls back on `Err`.
+pub(crate) async fn immediate_tx<T>(
+    pool: &sqlx::SqlitePool,
+    f: impl AsyncFnOnce(&mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<T, FmcpError>,
+) -> Result<T, FmcpError> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(FmcpError::Database)?;
+    let out = f(&mut tx).await?;
+    tx.commit().await.map_err(FmcpError::Database)?;
+    Ok(out)
+}
+
+/// Read-only snapshot transaction: several SELECTs that must see one
+/// consistent database state (e.g. totals and their facets). No write
+/// happens, so a deferred BEGIN cannot hit the upgrade hazard; use
+/// [`immediate_tx`] for anything that writes.
+pub(crate) async fn read_tx<T>(
+    pool: &sqlx::SqlitePool,
+    f: impl AsyncFnOnce(&mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<T, FmcpError>,
+) -> Result<T, FmcpError> {
+    let mut tx = pool.begin().await.map_err(FmcpError::Database)?;
+    let out = f(&mut tx).await?;
+    tx.commit().await.map_err(FmcpError::Database)?;
+    Ok(out)
+}
+
 pub(crate) fn now_rfc3339() -> Result<String, FmcpError> {
     // Delegates to the single core implementation; the Result wrapper keeps
     // existing store-internal call sites (`now_rfc3339()?`) unchanged.
