@@ -32,13 +32,6 @@ pub mod oauth;
 pub use icon::IconInput;
 pub use oauth::{oauth_authorize, oauth_callback, oauth_complete};
 
-/// RFC3339 timestamp for `created_at`/`updated_at` (core batch:
-/// `fmcp_core::datetime::now_rfc3339`); kept as a local alias so handler
-/// bodies stay unchanged.
-pub(crate) fn now_rfc3339() -> Result<String, FmcpError> {
-    Ok(fmcp_core::datetime::now_rfc3339())
-}
-
 /// Full upstream-URL policy (SEC-01 + SEC-02): scheme must be http(s);
 /// plain http only for loopback hosts; IP-literal hosts must be global
 /// or allowlisted. DNS names are NOT resolved here (TOCTOU-prone); the
@@ -497,7 +490,7 @@ pub async fn create(
         .map(icon::parse)
         .transpose()?;
 
-    let now = now_rfc3339()?;
+    let now = fmcp_core::datetime::now_rfc3339();
     let rec = McpServerRecord {
         id: Uuid::new_v4().to_string(),
         slug,
@@ -619,7 +612,7 @@ pub async fn update(
     validate_wiring(&wiring_input, transport, &state.cfg.upstream_allow_cidrs)?;
     validate_auth(&state, auth_mode, &auth)?;
 
-    let now = now_rfc3339()?;
+    let now = fmcp_core::datetime::now_rfc3339();
     let rec = McpServerRecord {
         id: id.clone(),
         slug,
@@ -760,7 +753,7 @@ pub async fn disconnect(
         AuthMode::ApiKey => {
             let mut cleared = existing.clone();
             cleared.auth_config.api_key = None;
-            cleared.updated_at = now_rfc3339()?;
+            cleared.updated_at = fmcp_core::datetime::now_rfc3339();
             repo(&state)
                 .update_with_expected_auth(&cleared, &existing.auth_config)
                 .await?;

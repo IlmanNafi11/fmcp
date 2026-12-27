@@ -49,4 +49,6 @@ async-trait = { workspace = true }
 fmcp-mcp = { workspace = true, features = ["test-fixtures"] }
 # `Crypto::encrypt` (v1 legacy tokens) is fixture-only, for the reseal tests.
 fmcp-core = { workspace = true, features = ["test-fixtures"] }
+# `VirtualRepo::set_vmcp_enabled` is test-only, exercised by inbound_slug.rs.
+fmcp-store = { workspace = true, features = ["test-fixtures"] }
 tracing-subscriber = { workspace = true }

@@ -197,6 +197,7 @@ impl Store {
         .map_err(FmcpError::Database)
     }
 
+    #[cfg(test)]
     pub async fn list_admins(&self) -> Result<Vec<AdminUser>, FmcpError> {
         sqlx::query_as::<_, AdminUser>(
             "SELECT id, email, password_hash, created_at FROM admin_users \

@@ -7,7 +7,7 @@ use sqlx::SqlitePool;
 use super::rules::replace_rules;
 
 use crate::r#virtual::{
-    NewVmcp, RuleMode, TargetKind, VirtualRepo, Vmcp, VmcpToolRule, map_db_error, now_rfc3339,
+    NewVmcp, RuleMode, TargetKind, VirtualRepo, Vmcp, VmcpToolRule, map_db_error,
 };
 use fmcp_core::error::FmcpError;
 
@@ -37,8 +37,8 @@ impl VirtualRepo {
             name: input.name.clone(),
             description: input.description.clone(),
             enabled: input.enabled,
-            created_at: now_rfc3339()?,
-            updated_at: now_rfc3339()?,
+            created_at: crate::now_rfc3339()?,
+            updated_at: crate::now_rfc3339()?,
         };
         // Row, slug claim and rules in one transaction: a slug owned by
         // an MCP server or another virtual MCP conflicts and leaves no row.
@@ -75,7 +75,7 @@ impl VirtualRepo {
         vmcp: &Vmcp,
         rules: Option<&[VmcpToolRule]>,
     ) -> Result<(), FmcpError> {
-        let updated_at = now_rfc3339()?;
+        let updated_at = crate::now_rfc3339()?;
         crate::immediate_tx(self.pool(), async |tx| {
             let res = sqlx::query(
                 "UPDATE virtual_mcps SET slug = ?, name = ?, description = ?, enabled = ?, updated_at = ? \
@@ -103,9 +103,10 @@ impl VirtualRepo {
     }
 
     /// Flip only `enabled` on the VMCP row; slug registry, rules and key
-    /// grants are never touched.
+    /// grants are never touched. Test-only helper (inbound_slug.rs).
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub async fn set_vmcp_enabled(&self, id: &str, enabled: bool) -> Result<(), FmcpError> {
-        let updated_at = now_rfc3339()?;
+        let updated_at = crate::now_rfc3339()?;
         let res = sqlx::query("UPDATE virtual_mcps SET enabled = ?, updated_at = ? WHERE id = ?")
             .bind(i64::from(enabled))
             .bind(&updated_at)

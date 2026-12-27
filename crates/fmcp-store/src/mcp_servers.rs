@@ -539,11 +539,6 @@ impl McpServersRepo {
         }
     }
 
-    /// Secret-free view of many records.
-    pub fn redacted_all(recs: &[McpServerRecord]) -> Vec<McpServerSummary> {
-        recs.iter().map(Self::redacted).collect()
-    }
-
     /// Decrypted secrets for a connector (`ServerRepo::secrets`).
     /// API key value + custom header values; never logged.
     pub async fn secrets_for(

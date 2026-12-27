@@ -7,10 +7,12 @@
 use std::time::Duration;
 
 use fmcp_core::error::FmcpError;
+#[cfg(test)]
 use time::OffsetDateTime;
+#[cfg(test)]
 use time::format_description::well_known::Rfc3339;
 
-use crate::{Store, now_rfc3339};
+use crate::Store;
 
 /// Lifetime of a reset link (fixed per design).
 pub const RESET_TOKEN_TTL: Duration = Duration::from_secs(30 * 60);
@@ -59,6 +61,7 @@ async fn insert_reset_token_row(
     Ok(())
 }
 
+#[cfg(test)]
 fn add_duration_rfc3339(base: &str, delta: Duration) -> Result<String, FmcpError> {
     let parsed = OffsetDateTime::parse(base, &Rfc3339)
         .map_err(|e| FmcpError::Storage(format!("corrupt timestamp {base:?}: {e}")))?;
@@ -95,7 +98,8 @@ impl Store {
     }
 
     /// Insert a token without clearing prior rows; the partial unique index
-    /// rejects a second unused token for the same admin.
+    /// rejects a second unused token for the same admin. Test-only fixture.
+    #[cfg(test)]
     pub async fn insert_reset_token(&self, token: &NewResetToken) -> Result<(), FmcpError> {
         crate::immediate_tx(self.pool(), async |tx| {
             insert_reset_token_row(tx, token).await
@@ -210,19 +214,16 @@ impl Store {
 }
 
 impl Store {
-    /// RFC3339 timestamp `base + RESET_TOKEN_TTL`; used by the service.
+    /// RFC3339 timestamp `base + RESET_TOKEN_TTL`. Test-only fixture.
+    #[cfg(test)]
     pub fn reset_token_expiry(base: &str) -> Result<String, FmcpError> {
         add_duration_rfc3339(base, RESET_TOKEN_TTL)
     }
 
-    /// RFC3339 timestamp `base + RESEND_COOLDOWN`; used by the service.
+    /// RFC3339 timestamp `base + RESEND_COOLDOWN`. Test-only fixture.
+    #[cfg(test)]
     pub fn resend_cooldown_until(base: &str) -> Result<String, FmcpError> {
         add_duration_rfc3339(base, RESEND_COOLDOWN)
-    }
-
-    /// Current time as RFC3339 (single source for reset timestamps).
-    pub fn now_rfc3339() -> Result<String, FmcpError> {
-        now_rfc3339()
     }
 }
 

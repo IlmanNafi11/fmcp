@@ -303,9 +303,5 @@ pub(crate) fn map_db_error(e: sqlx::Error) -> FmcpError {
     FmcpError::Database(e)
 }
 
-pub(crate) fn now_rfc3339() -> Result<String, FmcpError> {
-    crate::now_rfc3339()
-}
-
 #[cfg(test)]
 mod tests;

@@ -11,7 +11,7 @@ use time::OffsetDateTime;
 
 use crate::r#virtual::{
     Grant, GrantMode, GrantTarget, GrantsSummary, KEY_COLUMNS, KeyStatus, KeyWithSummary, NewKey,
-    NewKeyWithGrants, UpdateKey, VirtualKey, VirtualRepo, map_db_error, now_rfc3339,
+    NewKeyWithGrants, UpdateKey, VirtualKey, VirtualRepo, map_db_error,
 };
 
 use super::rules::{insert_grants, replace_grants};
@@ -129,7 +129,7 @@ impl VirtualRepo {
             None,
             0,
             None,
-            now_rfc3339()?,
+            crate::now_rfc3339()?,
         );
         let mut conn = self.pool.acquire().await.map_err(FmcpError::Database)?;
         insert_key_row(&mut conn, &key, &plaintext).await?;
@@ -155,7 +155,7 @@ impl VirtualRepo {
             input.created_by_email.clone(),
             0,
             None,
-            now_rfc3339()?,
+            crate::now_rfc3339()?,
         );
         crate::immediate_tx(self.pool(), async |tx| {
             insert_key_row(tx, &key, &plaintext).await?;
@@ -251,7 +251,7 @@ impl VirtualRepo {
         actor_email: Option<&str>,
     ) -> Result<(VirtualKey, String), FmcpError> {
         let now = OffsetDateTime::now_utc();
-        let now_ts = now_rfc3339()?;
+        let now_ts = crate::now_rfc3339()?;
         crate::immediate_tx(self.pool(), async |tx| {
             let old = sqlx::query_as::<_, VirtualKey>(&format!("{KEY_COLUMNS} WHERE id = ?"))
                 .bind(id)
@@ -351,7 +351,7 @@ impl VirtualRepo {
     /// Revoke in place; the record (and its grants) stay for auditing.
     pub async fn revoke_key(&self, id: &str) -> Result<(), FmcpError> {
         let res = sqlx::query("UPDATE virtual_keys SET revoked_at = ? WHERE id = ?")
-            .bind(now_rfc3339()?)
+            .bind(crate::now_rfc3339()?)
             .bind(id)
             .execute(&self.pool)
             .await
@@ -391,6 +391,8 @@ impl VirtualRepo {
 
     /// Hard-delete a key; its grants go with it via FK cascade. Prefer
     /// [`VirtualRepo::revoke_key`] — revocation preserves the audit trail.
+    /// Test-only fixture.
+    #[cfg(test)]
     pub async fn delete_key(&self, id: &str) -> Result<(), FmcpError> {
         let res = sqlx::query("DELETE FROM virtual_keys WHERE id = ?")
             .bind(id)

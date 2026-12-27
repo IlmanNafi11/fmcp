@@ -193,10 +193,6 @@ pub struct UpstreamManager<R: ServerRepo> {
     runtime: std::sync::RwLock<Arc<crate::connect::runtime::RuntimeService>>,
 }
 
-fn now_rfc3339() -> String {
-    fmcp_core::datetime::now_rfc3339()
-}
-
 /// Build the pooled static client through the fail-closed SEC-01
 /// seam ([`crate::connect::guarded_client`]): a platform store
 /// failure retries the guarded builder without it, and a double
@@ -1275,7 +1271,7 @@ async fn supervisor_loop(
                 let tool_count = tools.len();
                 status_tx.send_replace(ServerStatus::Connected {
                     tools: tool_count,
-                    since: now_rfc3339(),
+                    since: fmcp_core::datetime::now_rfc3339(),
                 });
                 publish_to(&snapshots, &tool_versions, &rec.id, tools);
                 emit(
@@ -1386,7 +1382,7 @@ fn publish_to(
         ToolSnapshot {
             server_id: server_id.to_string(),
             tools,
-            fetched_at: now_rfc3339(),
+            fetched_at: fmcp_core::datetime::now_rfc3339(),
             stale: false,
         },
     );
@@ -1489,7 +1485,7 @@ async fn watch_phase(conn: &UpstreamConnection, args: WatchArgs<'_>) -> Watch {
                             publish_to(snapshots, tool_versions, rec_id, tools);
                             status_tx.send_replace(ServerStatus::Connected {
                                 tools: tool_count,
-                                since: now_rfc3339(),
+                                since: fmcp_core::datetime::now_rfc3339(),
                             });
                             emit(
                                 event_sink,

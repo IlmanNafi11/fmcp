@@ -447,7 +447,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Result:** `Store::get_meta`/`set_meta` deleted; `meta_roundtrip` deleted with them; the concurrency test now hammers `insert_admin` and asserts `count_admins() == 160`; the `set_grants` concurrent-writer test now writes `events` rows instead of `app_meta`. Migration `0017_drop_app_meta.sql` drops the table. `migration_0017_drops_app_meta_and_keeps_every_other_row` applies 0001-0016 through a filtered `Migrator`, seeds rows in `app_meta`, `admin_users`, `sessions`, `virtual_keys` and `events`, then boots `Store::open` and asserts only `app_meta` left the table list and every seeded row survived. `rg -n 'app_meta|get_meta|set_meta' crates --type rust` matches only that test; `cargo test -p fmcp-store` 87/87; `cargo clippy -p fmcp-store --all-targets -- -D warnings` clean.
 
-- [ ] U27: Test-only store APIs gated; `redacted_all`/`Store::now_rfc3339`/wrapper gone
+- [x] U27: Test-only store APIs gated; `redacted_all`/`Store::now_rfc3339`/wrapper gone
 
   **Audit:** D13, DR2
 
@@ -460,6 +460,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `crates/fmcp-store/src/{reset_tokens,lib,mcp_servers,virtual_keys}.rs`, `crates/fmcp-store/src/virtual/vmcp.rs`
 
   **Depends on:** U26
+
+  **Result:** `insert_reset_token`, `Store::reset_token_expiry`, `Store::resend_cooldown_until`, `Store::list_admins`, `VirtualRepo::delete_key` and their shared `add_duration_rfc3339` helper are `#[cfg(test)]`; `VirtualRepo::set_vmcp_enabled` is `#[cfg(any(test, feature = "test-fixtures"))]` with a new `test-fixtures` feature on `fmcp-store` enabled only by `fmcp-server`'s dev-dependencies (the repo's `test-fixtures` convention; no `test-support` feature exists). `McpServersRepo::redacted_all`, `Store::now_rfc3339`, the `virtual/mod.rs` `now_rfc3339` wrapper, the `manager.rs` wrapper and the `handlers/mcp_servers.rs` wrapper are gone; every remaining site calls `fmcp_core::datetime::now_rfc3339` directly and `fmcp-store`'s `crate::now_rfc3339` stays the single fallible wrapper. `rg -n 'redacted_all|Store::now_rfc3339' crates --type rust` returns nothing; `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo test -p fmcp-store` 87/87; `cargo test -p fmcp-server --test inbound_slug` 5/5; `cargo test -p fmcp-mcp --test manager` 35/35.
 
 - [ ] U28: `AuthSummary.auth_mode` gone; `enabled()` filters in SQL
 
