@@ -161,6 +161,10 @@ pub struct UpstreamManager<R: ServerRepo> {
     /// Serializes `apply_change` mutations (teardown + respawn) so two
     /// concurrent changes can never double-spawn a supervisor.
     apply_lock: tokio::sync::Mutex<()>,
+    /// Bound [`Self::teardown`] waits for a supervisor to exit before
+    /// aborting it. `None` means [`QUIESCE_BOUND`]; the
+    /// `test-fixtures` seam `set_teardown_bound` injects a shorter one.
+    teardown_bound: std::sync::Mutex<Option<Duration>>,
     root_ct: CancellationToken,
     /// Lifecycle event sink (connect/disconnect/reconnect/needs_reauth/
     /// refresh-tools); defaults to [`NoopSink`] until wired to the store
@@ -223,6 +227,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
             tool_versions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             clients: std::sync::Mutex::new(HashMap::new()),
             apply_lock: tokio::sync::Mutex::new(()),
+            teardown_bound: std::sync::Mutex::new(None),
             root_ct: CancellationToken::new(),
             event_sink: Arc::new(NoopSink),
             health_interval: DEFAULT_HEALTH_INTERVAL,
@@ -649,6 +654,14 @@ impl<R: ServerRepo> UpstreamManager<R> {
         self.quiesce_bounded(server_id, bound).await;
     }
 
+    /// Registry-change bound for [`Self::teardown`], injectable so a
+    /// test can prove the disable/remove path aborts a supervisor that
+    /// ignores cancellation without waiting out the production bound.
+    #[cfg(feature = "test-fixtures")]
+    pub fn set_teardown_bound(&self, bound: Duration) {
+        *lock_recover(&self.teardown_bound) = Some(bound);
+    }
+
     pub async fn quiesce(&self, server_id: &str) {
         self.quiesce_bounded(server_id, QUIESCE_BOUND).await;
     }
@@ -668,13 +681,15 @@ impl<R: ServerRepo> UpstreamManager<R> {
         self.close_sessions(server_id).await;
     }
 
+    /// Disable/remove path: quiesce the supervisor under the same bound
+    /// `quiesce` uses (cancel, wait, abort), then purge. Routing through
+    /// `quiesce_bounded` is what keeps a supervisor that ignores its
+    /// cancellation token from surviving its server; the old body only
+    /// cancelled and walked away.
     async fn teardown(&self, server_id: &str) {
         lock_recover(&self.view_stamps).remove(server_id);
-        let old = lock_recover(&self.servers).remove(server_id);
-        if let Some(h) = old {
-            h.ct.cancel();
-        }
-        self.close_sessions(server_id).await;
+        let bound = lock_recover(&self.teardown_bound).unwrap_or(QUIESCE_BOUND);
+        self.quiesce_bounded(server_id, bound).await;
         self.purge_server(server_id);
     }
 
@@ -1980,5 +1995,104 @@ mod client_stamp_tests {
             "must wait the bound then abort, took {took:?}"
         );
         assert!(m.status("srv-stuck").is_none());
+    }
+}
+
+#[cfg(all(test, feature = "test-fixtures"))]
+mod teardown_bound_tests {
+    use super::*;
+    use crate::connect::AuthSecrets;
+    use crate::fixture::test_support;
+
+    /// `Change::Disabled` returns before any repo read, so the stub
+    /// never needs a record.
+    struct StubRepo;
+
+    impl ServerRepo for StubRepo {
+        async fn get(
+            &self,
+            _id: &str,
+        ) -> Result<Option<McpServerRecord>, fmcp_core::error::FmcpError> {
+            Ok(None)
+        }
+        async fn enabled(&self) -> Result<Vec<McpServerRecord>, fmcp_core::error::FmcpError> {
+            Ok(Vec::new())
+        }
+        async fn secrets(
+            &self,
+            _rec: &McpServerRecord,
+        ) -> Result<AuthSecrets, fmcp_core::error::FmcpError> {
+            Ok(AuthSecrets {
+                api_key: None,
+                headers: Default::default(),
+            })
+        }
+    }
+
+    fn manager() -> UpstreamManager<StubRepo> {
+        test_support::upstream_manager(
+            StubRepo,
+            Arc::new(fmcp_core::crypto::Crypto::from_raw_key([6u8; 32])),
+            Arc::new(crate::fixture::test_support::oauth_flow_from_backend(
+                Arc::new(crate::auth::InMemoryBackend::default()),
+                crate::auth::PendingAuthRegistry::new(),
+                None,
+            )),
+        )
+    }
+
+    /// Insert a supervisor task that ignores cancellation, exactly the
+    /// shape a download stuck inside a connect holds.
+    fn stuck_handle(m: &UpstreamManager<StubRepo>) {
+        let task = tokio::spawn(std::future::pending::<()>());
+        let (cmd_tx, _cmd_rx) = mpsc::channel(1);
+        let (status_tx, status_rx) = watch::channel(ServerStatus::Connecting);
+        lock_recover(&m.servers).insert(
+            "srv-stuck".into(),
+            ServerHandle {
+                cmd_tx,
+                status_tx,
+                status_rx,
+                ct: CancellationToken::new(),
+                last_seen: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
+                task,
+            },
+        );
+    }
+
+    /// H2: the disable/remove path must abort a supervisor that ignores
+    /// its cancellation token at the bound. The old `teardown` only
+    /// cancelled and walked away, so the task outlived its server.
+    #[tokio::test]
+    async fn disabled_server_aborts_a_never_acking_supervisor_at_the_bound() {
+        let m = manager();
+        m.set_teardown_bound(Duration::from_millis(100));
+        stuck_handle(&m);
+        let task = lock_recover(&m.servers)
+            .get("srv-stuck")
+            .expect("handle inserted")
+            .task
+            .abort_handle();
+        assert!(!task.is_finished(), "task is pending before teardown");
+
+        let started = std::time::Instant::now();
+        m.apply_change("srv-stuck", Change::Disabled).await.unwrap();
+        let took = started.elapsed();
+
+        assert!(
+            took >= Duration::from_millis(100) && took < Duration::from_secs(2),
+            "must wait the bound then abort, took {took:?}"
+        );
+        assert!(m.status("srv-stuck").is_none(), "handle removed");
+        // The abort is observed through the task, not just the map: a
+        // teardown that cancelled and walked away would leave it pending.
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while !task.is_finished() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "supervisor task survived its server"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }
