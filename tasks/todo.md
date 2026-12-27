@@ -567,7 +567,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Result:** `effective_status(state, rec)` in `mcp_servers.rs` is the one definition of the live-status / enabled→Connecting / disabled→Disabled fallback; the list, get, create, update, disconnect and dashboard summary sites call it (and `test_connection`'s poll fallback, where `rec.enabled` is checked true). Create now reports `disabled` for a disabled server instead of always `connecting`. `rg 'ServerStatus::Connecting' crates/fmcp-server/src/handlers` = 1 (inside the helper); clippy `-p fmcp-server --all-targets -- -D warnings` clean; `mcp_servers_routes` 30/30; `dashboard_routes` 5/5; `bash scripts/verify.sh` all stages passed after U32.
 
-- [ ] U34: `serve` opens state through `open_state`
+- [x] U34: `serve` opens state through `open_state`
 
   **Audit:** DR8
 
@@ -580,6 +580,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `crates/fmcp/src/main.rs`
 
   **Depends on:** U33
+
+  **Result:** `serve` now loads config and calls `open_state(&cfg)`, the same `Crypto::resolve` → `create_dir_all` → `Store::open` → `AppStateBuilder` chain `fmcp admin create` uses; the duplicated builder in `serve` is gone and `open_state` names the builder by full path. `rg -c 'AppStateBuilder' crates/fmcp/src/main.rs` = 1; clippy `-p fmcp --all-targets -- -D warnings` clean; `cargo test -p fmcp` all binaries pass (`cli` 4/4, `acceptance_v1` 8/8).
 
 - [ ] U35: One CAS loop for both OAuth2 writes
 
