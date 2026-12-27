@@ -1,10 +1,11 @@
 import { useState } from "react";
 import { Link } from "react-router";
-import { Plus, Search } from "lucide-react";
+import { Plus } from "lucide-react";
 import { useDashboardSummary } from "../api/dashboard";
 import { StatCards } from "./views/dashboard/StatCards";
 import { ConnectPanel } from "./views/dashboard/ConnectPanel";
 import { PageHeader } from "@/components/PageHeader";
+import { SearchField } from "@/components/SearchField";
 
 /**
  * Dashboard page (`design-project/docs/design/specs/dashboard.md`,
@@ -24,21 +25,14 @@ export function Dashboard() {
         data-testid="dashboard-top-bar"
         title="Dashboard"
       >
-        <div className="relative hidden sm:block">
-          <Search
-            className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-faint"
-            aria-hidden="true"
-          />
-          <input
-            type="search"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            data-testid="dashboard-search"
-            aria-label="Search dashboard"
-            placeholder="Search…"
-            className="h-9 w-[240px] rounded-lg border border-line bg-glass pl-9 pr-3 text-[13px]/[18px] text-ink placeholder:text-faint focus-visible:border-white/24 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
-          />
-        </div>
+        <SearchField
+          value={query}
+          onChange={setQuery}
+          testId="dashboard-search"
+          ariaLabel="Search dashboard"
+          placeholder="Search…"
+          leadingClassName="text-[13px]/[18px]"
+        />
         <Link
           to="/servers"
           data-testid="dashboard-add-server"

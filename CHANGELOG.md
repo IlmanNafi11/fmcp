@@ -17,8 +17,8 @@ tag (`vX.Y.Z`); unreleased work accumulates under **Unreleased**.
   top-aligned variant, plus the centred margins layout Servers and
   Virtual MCP use. Logs', Servers', Virtual MCP and Virtual Keys empty
   states are moved onto it, pixel-identical to before at 1440×900 and
-  390×844. The no-match states and the search field follow in later
-  units of the same audit pass.
+  390×844. The no-match states follow in later units of the same
+  audit pass.
 - **One top bar for the five console pages (audit C4, O1)**:
   `PageHeader` carries the title (the four compact pages' shared type,
   or Servers' 28px one), an optional plain count beside it and the
@@ -27,6 +27,14 @@ tag (`vX.Y.Z`); unreleased work accumulates under **Unreleased**.
   Dashboard, Logs and Virtual Keys `h-[54px] sm:h-16 sm:px-8`). The
   five headers are moved onto it, pixel-identical to before at
   1440×900 and 390×844.
+- **One search field for the console (audit C4)**: `SearchField` owns
+  the Search icon and the 13px glass input the top bars and the server
+  catalog dialog hand-rolled. Header fields are the 240×36 box hidden
+  below `sm`, with the 13px/18px leading Dashboard, Logs and Virtual
+  Keys use; the catalog dialog field fills its column at 40px on
+  mobile and 36px from `sm`. All six call sites are moved onto it with
+  their class tokens preserved, pixel-identical to before at 1440×900
+  and 390×844.
 - **Removed the dead UI surface from the code-quality audit (K4)**: the
   `ToolPicker` component, `ServerStatusBadge` and its duplicate
   `badgeVariant`/`statusLabel` status map (the live one is

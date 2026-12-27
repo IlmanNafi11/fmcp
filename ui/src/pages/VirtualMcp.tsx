@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Plus, Search } from "lucide-react";
+import { Plus } from "lucide-react";
 import {
   useCreateVmcp,
   useDeleteVmcp,
@@ -43,6 +43,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { DialogShell } from "@/components/ui/dialog";
 import { PageHeader } from "@/components/PageHeader";
+import { SearchField } from "@/components/SearchField";
 
 /**
  * Virtual MCP page (`docs/design/specs/virtual-mcp.md`): a 64px/54px top
@@ -178,21 +179,13 @@ export function VirtualMcp() {
         count={query.trim().length > 0 ? `${shown.length} of ${total}` : `${total} of ${total}`}
         countTestId="vmcps-count"
       >
-        <div className="relative hidden sm:block">
-          <Search
-            className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-faint"
-            aria-hidden="true"
-          />
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            data-testid="vmcps-search"
-            aria-label="Search virtual MCPs"
-            placeholder="Search virtual MCPs"
-            className="h-9 w-[240px] rounded-lg border border-line bg-glass pl-9 pr-3 text-[13px] text-ink placeholder:text-faint focus-visible:border-white/24 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
-          />
-        </div>
+        <SearchField
+          value={query}
+          onChange={setQuery}
+          testId="vmcps-search"
+          ariaLabel="Search virtual MCPs"
+          placeholder="Search virtual MCPs"
+        />
         <button
           type="button"
           data-testid="vmcps-add"

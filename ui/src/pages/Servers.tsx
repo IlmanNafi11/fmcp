@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { useSearchParams } from "react-router";
 import { useQueryClient } from "@tanstack/react-query";
-import { Grid2x2, Plus, Search } from "lucide-react";
+import { Grid2x2, Plus } from "lucide-react";
 import {
   catalogPrefill,
   useAuthorizeServer,
@@ -37,6 +37,7 @@ import {
 import { Alert } from "@/components/ui/alert";
 import { DialogShell } from "@/components/ui/dialog";
 import { PageHeader } from "@/components/PageHeader";
+import { SearchField } from "@/components/SearchField";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -277,21 +278,13 @@ export function Servers() {
         count={query.trim().length > 0 ? `${shown.length} of ${total}` : `${total} of ${total}`}
         countTestId="servers-count"
       >
-        <div className="relative hidden sm:block">
-          <Search
-            className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-faint"
-            aria-hidden="true"
-          />
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            data-testid="servers-search"
-            aria-label="Search servers"
-            placeholder="Search servers"
-            className="h-9 w-[240px] rounded-lg border border-line bg-glass pl-9 pr-3 text-[13px] text-ink placeholder:text-faint focus-visible:border-white/24 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
-          />
-        </div>
+        <SearchField
+          value={query}
+          onChange={setQuery}
+          testId="servers-search"
+          ariaLabel="Search servers"
+          placeholder="Search servers"
+        />
         <button
           type="button"
           data-testid="servers-add-from-catalog"

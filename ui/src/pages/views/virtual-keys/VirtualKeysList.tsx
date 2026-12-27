@@ -4,7 +4,6 @@ import {
   KeyRound,
   Lock,
   Plus,
-  Search,
 } from "lucide-react";
 import type { VirtualKeyView } from "../../../api/virtual";
 import { keyMask } from "../../../api/virtual";
@@ -12,6 +11,7 @@ import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/EmptyState";
 import { PageHeader } from "@/components/PageHeader";
+import { SearchField } from "@/components/SearchField";
 import { cn } from "@/lib/utils";
 import { ActionsMenu } from "./ActionsMenu";
 import { chipFit } from "./chips";
@@ -588,21 +588,14 @@ export function VirtualKeysList({
         count={`${shown.length} of ${total}`}
         countTestId="virtual-keys-count"
       >
-        <div className="relative hidden sm:block">
-          <Search
-            className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-faint"
-            aria-hidden="true"
-          />
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            data-testid="virtual-keys-search"
-            aria-label="Search keys"
-            placeholder="Search keys…"
-            className="h-9 w-[240px] rounded-lg border border-line bg-glass pl-9 pr-3 text-[13px]/[18px] text-ink placeholder:text-faint focus-visible:border-white/24 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
-          />
-        </div>
+        <SearchField
+          value={query}
+          onChange={setQuery}
+          testId="virtual-keys-search"
+          ariaLabel="Search keys"
+          placeholder="Search keys…"
+          leadingClassName="text-[13px]/[18px]"
+        />
         <button
           type="button"
           data-testid="virtual-keys-add"

@@ -1,8 +1,9 @@
 import { useMemo, useRef, useState } from "react";
-import { ListTree, Search, SearchX } from "lucide-react";
+import { ListTree, SearchX } from "lucide-react";
 import type { EventFacets, EventsEnvelope, EventView } from "../../../api/events";
 import { EmptyState } from "@/components/EmptyState";
 import { PageHeader } from "@/components/PageHeader";
+import { SearchField } from "@/components/SearchField";
 import { cn } from "@/lib/utils";
 import { LogLevelBadge } from "./LogLevelBadge";
 import { LogFilterMenu, type FilterAxis } from "./LogFilterMenu";
@@ -331,22 +332,15 @@ export function LogsList({
         countTestId="logs-count"
         countAriaLive="off"
       >
-        <div className="relative hidden sm:block">
-          <Search
-            className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-faint"
-            aria-hidden="true"
-          />
-          <input
-            ref={searchRef}
-            type="search"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            data-testid="logs-search"
-            aria-label="Search messages"
-            placeholder="Search messages…"
-            className="h-9 w-[240px] rounded-lg border border-line bg-glass pl-9 pr-3 text-[13px]/[18px] text-ink placeholder:text-faint focus-visible:border-white/24 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
-          />
-        </div>
+        <SearchField
+          value={query}
+          onChange={setQuery}
+          testId="logs-search"
+          ariaLabel="Search messages"
+          placeholder="Search messages…"
+          leadingClassName="text-[13px]/[18px]"
+          inputRef={searchRef}
+        />
         <LiveToggle live={live} onChange={onLiveChange} className="hidden h-9 px-2.5 sm:inline-flex" />
       </PageHeader>
 

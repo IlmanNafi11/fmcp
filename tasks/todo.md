@@ -311,7 +311,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Result:** The plan's observable ("N not 2N `/tools` requests") does not hold as written: the pre-change code already issued N requests, because react-query deduplicates concurrent fetches for one key, so a fetch counter passes before and after. The defect is the duplicate subscription: each attached server had one observer from `AttachedServerRow` and another from `AttachedServerGroup`, and both refetch when a snapshot goes stale. The new test reads `getObserversCount()` per `["mcp-server-tools", <id>]` entry off the page's `QueryClient` and failed first with `[2, 2]`. The dialog now runs one `useQueries` over `values.attached`; `serverToolsQuery(id)` in `api/servers.ts` carries the key and fetch, and `useServerTools` spreads it and keeps its `enabled` flag, so the two share one cache entry. The row takes a `count` prop and the group takes the loaded `entry`, `knownTools` is derived from the snapshots, and `reportKnownTools`, its state and its effect are gone. A removed server drops its observer as the attach list shrinks. Proof: `bun test src/pages/virtual-mcp-form.test.tsx` 8/8; `npm test` 74; `test:components` 155; `typecheck` and `typecheck:test` clean; `bash scripts/verify.sh` all stages passed, including the smoke drives `24-vmcp-reattach.png` and `25-vmcp-group-expanded.png`.
 
-- [ ] U19: `EmptyState`/`PageHeader`/`SearchField` live; pages use them
+- [x] U19: `EmptyState`/`PageHeader`/`SearchField` live; pages use them
 
   **Audit:** C4, O1
 
@@ -324,6 +324,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `ui/src/components/EmptyState.tsx`, new `ui/src/components/{PageHeader,SearchField}.tsx`, `ui/src/pages/views/{servers/ServerList,virtual-mcp/VirtualMcpList,virtual-keys/VirtualKeysList,logs/LogsList}.tsx`
 
   **Depends on:** U17
+
+  **Result:** `EmptyState` carries the 64px tile, hint slot, 20/8/24/16 spacers and the 390px anatomy (plus the centred margins layout Servers and Virtual MCP use); the Logs, Servers, Virtual MCP and Virtual Keys empty states are moved onto it. `PageHeader` draws the five console top bars with each page's root and title class verbatim. `SearchField` owns the icon and glass input for the five page headers and the catalog dialog, with per-page leading preserved (`leadingClassName`). Each slice was captured at 1440×900 and 390×844 and diffed pixel-for-pixel against its predecessor (evidence `.verify/evidence/audit-u19/`): 0 changed pixels on shared states and matching class-token sets; the Dashboard body diff is the ephemeral instance port in the Connect panel, header region 0 changed px. Existing page tests pass unchanged. U19 is the last unit before U20.
 
 - [ ] U20: `FetchError::is_transient`, `resolve_command_scoped`, `ensure_runtime` gone
 
