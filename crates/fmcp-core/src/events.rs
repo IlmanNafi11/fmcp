@@ -21,27 +21,69 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::FmcpError;
 
-/// Severity of one event-log row. Serializes lowercase (`debug`/`info`/`warn`/`error`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum EventLevel {
-    Debug,
-    Info,
-    Warn,
-    Error,
+/// Declares a lowercase wire enum from one source list: `as_str`, `FromStr`,
+/// `Display` and the serde names all come from the same `variant => "wire"`
+/// pairs, so the spelling cannot drift between directions (DR16).
+macro_rules! wire_enum {
+    (
+        $(#[$meta:meta])*
+        pub enum $name:ident {
+            $($variant:ident => $wire:literal),+ $(,)?
+        }
+        unknown: $label:literal
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        pub enum $name {
+            $(
+                #[serde(rename = $wire)]
+                $variant,
+            )+
+        }
+
+        impl $name {
+            /// Lowercase wire/DB spelling.
+            pub fn as_str(&self) -> &'static str {
+                match self {
+                    $(Self::$variant => $wire,)+
+                }
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = FmcpError;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                match s {
+                    $($wire => Ok(Self::$variant),)+
+                    other => Err(FmcpError::Config(format!(
+                        concat!("unknown ", $label, ": {}"),
+                        other
+                    ))),
+                }
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+    };
+}
+
+wire_enum! {
+    /// Severity of one event-log row. Serializes lowercase (`debug`/`info`/`warn`/`error`).
+    pub enum EventLevel {
+        Debug => "debug",
+        Info => "info",
+        Warn => "warn",
+        Error => "error",
+    }
+    unknown: "event level"
 }
 
 impl EventLevel {
-    /// Lowercase wire/DB spelling.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            EventLevel::Debug => "debug",
-            EventLevel::Info => "info",
-            EventLevel::Warn => "warn",
-            EventLevel::Error => "error",
-        }
-    }
-
     /// All four levels in filter-menu order (most severe first is the UI's
     /// job); the fixed order here keeps facet construction deterministic.
     pub const ALL: [EventLevel; 4] = [
@@ -52,135 +94,33 @@ impl EventLevel {
     ];
 }
 
-impl FromStr for EventLevel {
-    type Err = FmcpError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "debug" => Ok(EventLevel::Debug),
-            "info" => Ok(EventLevel::Info),
-            "warn" => Ok(EventLevel::Warn),
-            "error" => Ok(EventLevel::Error),
-            other => Err(FmcpError::Config(format!("unknown event level: {other}"))),
-        }
+wire_enum! {
+    /// Row family of an `events` row: supervisor/runtime lifecycle or an
+    /// authenticated gateway request.
+    pub enum EventKind {
+        Lifecycle => "lifecycle",
+        Gateway => "gateway",
     }
+    unknown: "event kind"
 }
 
-impl std::fmt::Display for EventLevel {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
+wire_enum! {
+    /// Arrival route kind of a gateway request.
+    pub enum EndpointKind {
+        Server => "server",
+        Vmcp => "vmcp",
+        Union => "union",
     }
+    unknown: "event endpoint"
 }
 
-/// Row family of an `events` row: supervisor/runtime lifecycle or an
-/// authenticated gateway request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum EventKind {
-    Lifecycle,
-    Gateway,
-}
-
-impl EventKind {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            EventKind::Lifecycle => "lifecycle",
-            EventKind::Gateway => "gateway",
-        }
+wire_enum! {
+    /// Result family of a gateway request, used for `Requests today` errors.
+    pub enum EventOutcome {
+        Ok => "ok",
+        Error => "error",
     }
-}
-
-impl FromStr for EventKind {
-    type Err = FmcpError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "lifecycle" => Ok(EventKind::Lifecycle),
-            "gateway" => Ok(EventKind::Gateway),
-            other => Err(FmcpError::Config(format!("unknown event kind: {other}"))),
-        }
-    }
-}
-
-impl std::fmt::Display for EventKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Arrival route kind of a gateway request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum EndpointKind {
-    Server,
-    Vmcp,
-    Union,
-}
-
-impl EndpointKind {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            EndpointKind::Server => "server",
-            EndpointKind::Vmcp => "vmcp",
-            EndpointKind::Union => "union",
-        }
-    }
-}
-
-impl FromStr for EndpointKind {
-    type Err = FmcpError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "server" => Ok(EndpointKind::Server),
-            "vmcp" => Ok(EndpointKind::Vmcp),
-            "union" => Ok(EndpointKind::Union),
-            other => Err(FmcpError::Config(format!(
-                "unknown event endpoint: {other}"
-            ))),
-        }
-    }
-}
-
-impl std::fmt::Display for EndpointKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Result family of a gateway request, used for `Requests today` errors.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum EventOutcome {
-    Ok,
-    Error,
-}
-
-impl EventOutcome {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            EventOutcome::Ok => "ok",
-            EventOutcome::Error => "error",
-        }
-    }
-}
-
-impl FromStr for EventOutcome {
-    type Err = FmcpError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "ok" => Ok(EventOutcome::Ok),
-            "error" => Ok(EventOutcome::Error),
-            other => Err(FmcpError::Config(format!("unknown event outcome: {other}"))),
-        }
-    }
-}
-
-impl std::fmt::Display for EventOutcome {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
+    unknown: "event outcome"
 }
 
 /// One persisted event-log row (`events` table, migration 0016).
@@ -361,6 +301,46 @@ mod tests {
             assert_eq!(EventOutcome::from_str(text).unwrap().as_str(), text);
         }
         assert!(EventOutcome::from_str("fail").is_err());
+    }
+
+    #[test]
+    fn every_variant_round_trips_wire_and_json() {
+        macro_rules! check {
+            ($ty:ty, $text:expr, $value:expr) => {{
+                assert_eq!($value.as_str(), $text);
+                assert_eq!($value.to_string(), $text);
+                let parsed: $ty = $text.parse().unwrap();
+                assert_eq!(parsed, $value);
+                let json = serde_json::to_string(&$value).unwrap();
+                assert_eq!(json, format!("\"{}\"", $text));
+                let back: $ty = serde_json::from_str(&json).unwrap();
+                assert_eq!(back, $value);
+            }};
+        }
+        for (text, level) in [
+            ("debug", EventLevel::Debug),
+            ("info", EventLevel::Info),
+            ("warn", EventLevel::Warn),
+            ("error", EventLevel::Error),
+        ] {
+            check!(EventLevel, text, level);
+        }
+        for (text, kind) in [
+            ("lifecycle", EventKind::Lifecycle),
+            ("gateway", EventKind::Gateway),
+        ] {
+            check!(EventKind, text, kind);
+        }
+        for (text, endpoint) in [
+            ("server", EndpointKind::Server),
+            ("vmcp", EndpointKind::Vmcp),
+            ("union", EndpointKind::Union),
+        ] {
+            check!(EndpointKind, text, endpoint);
+        }
+        for (text, outcome) in [("ok", EventOutcome::Ok), ("error", EventOutcome::Error)] {
+            check!(EventOutcome, text, outcome);
+        }
     }
 
     #[test]
