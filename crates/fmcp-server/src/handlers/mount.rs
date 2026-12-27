@@ -401,14 +401,11 @@ fn factory_deps(
 ) -> InboundDeps<fmcp_store::McpServersRepo> {
     InboundDeps {
         upstreams: state.upstreams.clone(),
-        grants: Vec::new(),
-        vmcp_rules: Vec::new(),
         scope: ResolvedScope::Union {
             grants: Vec::new(),
             rules: Vec::new(),
         },
         sessions_active: Some(sessions_active),
-        slug: None,
         gateway_sink: Arc::clone(&state.telemetry) as Arc<dyn GatewaySink>,
     }
 }

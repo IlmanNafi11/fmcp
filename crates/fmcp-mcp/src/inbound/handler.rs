@@ -1233,14 +1233,11 @@ mod tests {
         ));
         let handler = InboundHandler::new(super::super::InboundDeps {
             upstreams: manager,
-            grants: vec![],
-            vmcp_rules: vec![],
             scope: super::super::ResolvedScope::Union {
                 grants: vec![],
                 rules: vec![],
             },
             sessions_active: None,
-            slug: None,
             gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
         });
 
@@ -1398,8 +1395,6 @@ mod tests {
 
         let handler = InboundHandler::new(super::super::InboundDeps {
             upstreams: manager,
-            grants: vec![],
-            vmcp_rules: vec![],
             scope: super::super::ResolvedScope::Union {
                 grants: vec![super::super::ResolvedGrant {
                     target: fmcp_core::grants::GrantTarget::Server("srv-1".into()),
@@ -1410,7 +1405,6 @@ mod tests {
                 rules: vec![],
             },
             sessions_active: None,
-            slug: None,
             gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
         });
 
@@ -1550,11 +1544,8 @@ mod tests {
 
         let handler = InboundHandler::new(super::super::InboundDeps {
             upstreams: manager,
-            grants: vec![],
-            vmcp_rules: vec![],
             scope: scoped("srv-1"),
             sessions_active: None,
-            slug: None,
             gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
         });
 
@@ -1685,14 +1676,11 @@ mod tests {
             .collect();
         let handler = InboundHandler::new(super::super::InboundDeps {
             upstreams: manager,
-            grants: vec![],
-            vmcp_rules: vec![],
             scope: super::super::ResolvedScope::Union {
                 grants,
                 rules: Vec::new(),
             },
             sessions_active: None,
-            slug: None,
             gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
         });
         handler.visible().await.expect("cold visible");
@@ -1814,8 +1802,6 @@ mod tests {
 
         let handler = InboundHandler::new(super::super::InboundDeps {
             upstreams: manager,
-            grants: vec![],
-            vmcp_rules: vec![],
             scope: super::super::ResolvedScope::Union {
                 grants: vec![super::super::ResolvedGrant {
                     target: fmcp_core::grants::GrantTarget::Server("srv-1".into()),
@@ -1826,7 +1812,6 @@ mod tests {
                 rules: vec![],
             },
             sessions_active: None,
-            slug: None,
             gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
         });
 

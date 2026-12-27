@@ -171,11 +171,8 @@ impl<R: ServerRepo> SseInbound<R> {
     fn handler(&self) -> InboundHandler<R> {
         let deps = InboundDeps {
             upstreams: self.state.deps.upstreams.clone(),
-            grants: self.state.deps.scope.grants().to_vec(),
-            vmcp_rules: self.state.deps.scope.rules().to_vec(),
             scope: self.state.deps.scope.clone(),
             sessions_active: Some(self.state.deps.sessions_active.clone()),
-            slug: None,
             gateway_sink: self.state.deps.gateway_sink.clone(),
         };
         InboundHandler::new(deps)

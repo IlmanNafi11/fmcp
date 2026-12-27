@@ -363,7 +363,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Result:** `set_inbound_peer`, `inbound()`, `create_message`, `create_elicitation`, `list_roots` and the `inbound: Arc<Mutex<Option<Peer<RoleServer>>>>` field are gone from `RelayHandle`; the handle keeps `relay_client`, `notify_progress`, `notify_cancelled`, `cancel`. `relay_handle_surface_exists` in `tests/connect.rs` went with them (the inbound-free error it pinned is no longer reachable; sampling/elicitation/roots are answered by `RelayClient` through the installed delegate and are covered in `tests/relay.rs`). `rg -n 'set_inbound_peer|fn create_message|fn list_roots' crates` now matches only the live `ClientHandler` impl on `RelayClient` (`connect.rs:576,606`) and the test fake in `tests/relay.rs:271,312`, so the done-when grep is narrower than the words: the `RelayHandle` methods are gone. clippy + fmt clean; `cargo test -p fmcp-mcp` pass.
 
-- [ ] U22: `InboundDeps` dead fields gone
+- [x] U22: `InboundDeps` dead fields gone
 
   **Audit:** D5
 
@@ -376,6 +376,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `crates/fmcp-mcp/src/inbound/mod.rs`, `crates/fmcp-mcp/src/inbound/sse.rs`, `crates/fmcp-server/src/handlers/mount.rs`
 
   **Depends on:** U21
+
+  **Result:** `InboundDeps` now carries only `upstreams`, `scope`, `sessions_active`, `gateway_sink`; the three dead fields (`grants`, `vmcp_rules`, `slug`), their clone lines, the `sse.rs` fills, the `mount.rs` literal and `with_noop_sink` are gone. Every other literal (handler tests, `tests/inbound_http.rs`, `tests/relay.rs`, both benches) was updated. `rg -n 'deps\.grants|deps\.vmcp_rules|with_noop_sink' crates` returns nothing; `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo test -p fmcp-mcp --test inbound_http` (9) and `--test relay` (6) pass.
 
 - [ ] U23: `mcp_errormap` facade gone; the test points at the real function
 

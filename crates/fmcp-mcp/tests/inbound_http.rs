@@ -176,15 +176,10 @@ async fn wait_for_tools<R: ServerRepo>(manager: &UpstreamManager<R>, server_id: 
 }
 
 fn deps(fx: &Fixture, scope: ResolvedScope) -> InboundDeps<fmcp_store::McpServersRepo> {
-    let grants = scope.grants().to_vec();
-    let vmcp_rules = scope.rules().to_vec();
     InboundDeps {
         upstreams: fx.manager.clone(),
-        grants,
-        vmcp_rules,
         scope,
         sessions_active: None,
-        slug: None,
         gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
     }
 }
@@ -852,11 +847,8 @@ async fn tools_list_db_error_fails_closed_not_empty() {
     };
     let deps = InboundDeps {
         upstreams: manager.clone(),
-        grants: scope.grants().to_vec(),
-        vmcp_rules: Vec::new(),
         scope,
         sessions_active: None,
-        slug: None,
         gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
     };
     let d = Arc::new(deps);

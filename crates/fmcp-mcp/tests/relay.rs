@@ -491,11 +491,8 @@ async fn spawn_inbound_with_handler(fx: &Fixture) -> (String, Arc<Mutex<Option<C
     };
     let deps = Arc::new(InboundDeps {
         upstreams: fx.manager.clone(),
-        grants: scope.grants().to_vec(),
-        vmcp_rules: Vec::new(),
         scope,
         sessions_active: None,
-        slug: None,
         gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
     });
     let first: Arc<Mutex<Option<CapturedHandler>>> = Arc::new(Mutex::new(None));
