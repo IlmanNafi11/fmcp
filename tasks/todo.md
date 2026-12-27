@@ -583,7 +583,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Result:** `serve` now loads config and calls `open_state(&cfg)`, the same `Crypto::resolve` → `create_dir_all` → `Store::open` → `AppStateBuilder` chain `fmcp admin create` uses; the duplicated builder in `serve` is gone and `open_state` names the builder by full path. `rg -c 'AppStateBuilder' crates/fmcp/src/main.rs` = 1; clippy `-p fmcp --all-targets -- -D warnings` clean; `cargo test -p fmcp` all binaries pass (`cli` 4/4, `acceptance_v1` 8/8).
 
-- [ ] U35: One CAS loop for both OAuth2 writes
+- [x] U35: One CAS loop for both OAuth2 writes
 
   **Audit:** DR12
 
@@ -596,6 +596,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `crates/fmcp-store/src/mcp_servers.rs`
 
   **Depends on:** U34
+
+  **Result:** `McpServersRepo::cas_oauth2(server_id, oauth, merge)` holds the SELECT, ciphertext capture, `row_to_record`, seal and CAS `UPDATE`; `save_oauth2` preserves a non-empty manual client while `replace_oauth2` requires the stored `client_id` to match `expected_client_id`. Both callers use `client_config_conflict()` for a refused merge (the correct constructor, resolving the audit's drift note). `rg -c 'for _ in 0..SAVE_OAUTH2_MAX_ATTEMPTS' crates/fmcp-store/src/mcp_servers.rs` = 1; clippy `-p fmcp-store -p fmcp-server --all-targets -- -D warnings` clean; `cargo test -p fmcp-store` 88/88; `oauth_routes` 30/30; `bash scripts/verify.sh` all stages passed.
 
 **Checkpoint:** `bash scripts/verify.sh`.
 

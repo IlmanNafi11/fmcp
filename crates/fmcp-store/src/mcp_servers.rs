@@ -554,6 +554,54 @@ impl McpServersRepo {
             headers: rec.auth_config.headers.clone(),
         })
     }
+
+    /// Compare-and-swap the encrypted auth config: read the row, let
+    /// `merge` turn the caller's `oauth` plus the stored block into the
+    /// new oauth2 block, seal, and write only when the ciphertext is
+    /// unchanged. Retries are bounded so a constantly-mutated row fails
+    /// loudly (DR12).
+    async fn cas_oauth2(
+        &self,
+        server_id: &str,
+        oauth: &OAuth2Auth,
+        merge: impl Fn(
+            &mut OAuth2Auth,
+            Option<&OAuth2Auth>,
+        ) -> Result<(), fmcp_mcp::error::UpstreamError>,
+    ) -> Result<OAuth2Auth, fmcp_mcp::error::UpstreamError> {
+        for _ in 0..SAVE_OAUTH2_MAX_ATTEMPTS {
+            let row: Option<Row> =
+                sqlx::query_as(&format!("SELECT {COLUMNS} FROM mcp_servers WHERE id = ?"))
+                    .bind(server_id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(|_| client_config_unavailable())?;
+            let row = row.ok_or_else(client_config_unavailable)?;
+            let previous_ciphertext = row.auth_config_enc.clone();
+            let mut rec = self
+                .row_to_record(&row)
+                .map_err(|_| client_config_unavailable())?;
+            let mut merged = oauth.clone();
+            merge(&mut merged, rec.auth_config.oauth2.as_ref())?;
+            rec.auth_config.oauth2 = Some(merged.clone());
+            let auth_enc = self
+                .seal_json_ctx(&rec.auth_config, &Self::auth_context(server_id))
+                .map_err(|_| client_config_unavailable())?;
+            let result = sqlx::query(
+                "UPDATE mcp_servers SET auth_config_enc = ? WHERE id = ? AND auth_config_enc = ?",
+            )
+            .bind(auth_enc)
+            .bind(server_id)
+            .bind(previous_ciphertext)
+            .execute(&self.pool)
+            .await
+            .map_err(|_| client_config_unavailable())?;
+            if result.rows_affected() == 1 {
+                return Ok(merged);
+            }
+        }
+        Err(client_config_conflict())
+    }
 }
 
 /// Static mapping for every store failure crossing the trait boundary:
@@ -588,24 +636,11 @@ impl fmcp_mcp::auth::ClientConfigBackend for McpServersRepo {
         server_id: &str,
         oauth: &OAuth2Auth,
     ) -> Result<OAuth2Auth, fmcp_mcp::error::UpstreamError> {
-        // Compare-and-swap the ciphertext read with the write. A concurrent
-        // settings update wins the first CAS; retry against its latest value
-        // so DCR cannot overwrite a manual client or unrelated auth fields.
-        // Retries are bounded so a constantly-mutated row fails loudly.
-        for _ in 0..SAVE_OAUTH2_MAX_ATTEMPTS {
-            let row: Option<Row> =
-                sqlx::query_as(&format!("SELECT {COLUMNS} FROM mcp_servers WHERE id = ?"))
-                    .bind(server_id)
-                    .fetch_optional(&self.pool)
-                    .await
-                    .map_err(|_| client_config_unavailable())?;
-            let row = row.ok_or_else(client_config_unavailable)?;
-            let previous_ciphertext = row.auth_config_enc.clone();
-            let mut rec = self
-                .row_to_record(&row)
-                .map_err(|_| client_config_unavailable())?;
-            let mut merged = oauth.clone();
-            if let Some(existing) = rec.auth_config.oauth2.as_ref() {
+        // A concurrent settings update wins the first CAS; retry against
+        // its latest value so DCR cannot overwrite a manual client or
+        // unrelated auth fields.
+        self.cas_oauth2(server_id, oauth, |merged, existing| {
+            if let Some(existing) = existing {
                 if !existing.client_id.trim().is_empty() {
                     merged.client_id.clone_from(&existing.client_id);
                     merged.client_secret.clone_from(&existing.client_secret);
@@ -620,24 +655,9 @@ impl fmcp_mcp::auth::ClientConfigBackend for McpServersRepo {
                     merged.scopes.clone_from(&existing.scopes);
                 }
             }
-            rec.auth_config.oauth2 = Some(merged.clone());
-            let auth_enc = self
-                .seal_json_ctx(&rec.auth_config, &Self::auth_context(server_id))
-                .map_err(|_| client_config_unavailable())?;
-            let result = sqlx::query(
-                "UPDATE mcp_servers SET auth_config_enc = ? WHERE id = ? AND auth_config_enc = ?",
-            )
-            .bind(auth_enc)
-            .bind(server_id)
-            .bind(previous_ciphertext)
-            .execute(&self.pool)
-            .await
-            .map_err(|_| client_config_unavailable())?;
-            if result.rows_affected() == 1 {
-                return Ok(merged);
-            }
-        }
-        Err(client_config_conflict())
+            Ok(())
+        })
+        .await
     }
 
     async fn replace_oauth2(
@@ -651,54 +671,25 @@ impl fmcp_mcp::auth::ClientConfigBackend for McpServersRepo {
         // compared inside the CAS window, so a concurrent manual edit
         // wins and this cannot silently overwrite a client the admin
         // just entered.
-        for _ in 0..SAVE_OAUTH2_MAX_ATTEMPTS {
-            let row: Option<Row> =
-                sqlx::query_as(&format!("SELECT {COLUMNS} FROM mcp_servers WHERE id = ?"))
-                    .bind(server_id)
-                    .fetch_optional(&self.pool)
-                    .await
-                    .map_err(|_| client_config_unavailable())?;
-            let row = row.ok_or_else(client_config_unavailable)?;
-            let previous_ciphertext = row.auth_config_enc.clone();
-            let mut rec = self
-                .row_to_record(&row)
-                .map_err(|_| client_config_unavailable())?;
-            let mut merged = oauth.clone();
-            match rec.auth_config.oauth2.as_ref() {
-                Some(existing) if existing.client_id != expected_client_id => {
-                    return Err(client_config_conflict());
-                }
-                Some(existing) => {
-                    if merged.authorize_url.is_none() {
-                        merged.authorize_url.clone_from(&existing.authorize_url);
-                    }
-                    if merged.token_url.is_none() {
-                        merged.token_url.clone_from(&existing.token_url);
-                    }
-                    if merged.scopes.is_empty() {
-                        merged.scopes.clone_from(&existing.scopes);
-                    }
-                }
-                None => return Err(client_config_conflict()),
+        self.cas_oauth2(server_id, oauth, |merged, existing| match existing {
+            Some(existing) if existing.client_id != expected_client_id => {
+                Err(client_config_conflict())
             }
-            rec.auth_config.oauth2 = Some(merged.clone());
-            let auth_enc = self
-                .seal_json_ctx(&rec.auth_config, &Self::auth_context(server_id))
-                .map_err(|_| client_config_unavailable())?;
-            let result = sqlx::query(
-                "UPDATE mcp_servers SET auth_config_enc = ? WHERE id = ? AND auth_config_enc = ?",
-            )
-            .bind(auth_enc)
-            .bind(server_id)
-            .bind(previous_ciphertext)
-            .execute(&self.pool)
-            .await
-            .map_err(|_| client_config_unavailable())?;
-            if result.rows_affected() == 1 {
-                return Ok(merged);
+            Some(existing) => {
+                if merged.authorize_url.is_none() {
+                    merged.authorize_url.clone_from(&existing.authorize_url);
+                }
+                if merged.token_url.is_none() {
+                    merged.token_url.clone_from(&existing.token_url);
+                }
+                if merged.scopes.is_empty() {
+                    merged.scopes.clone_from(&existing.scopes);
+                }
+                Ok(())
             }
-        }
-        Err(client_config_conflict())
+            None => Err(client_config_conflict()),
+        })
+        .await
     }
 }
 
