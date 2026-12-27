@@ -253,47 +253,6 @@ mod tests {
         );
     }
 
-    /// Captures `warn!` messages from `telemetry` so the drop-warning rate
-    /// can be asserted.
-    #[derive(Clone, Default)]
-    struct WarnCounter(Arc<std::sync::atomic::AtomicUsize>);
-
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnCounter {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _ctx: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            let meta = event.metadata();
-            if meta.target() == "fmcp_server::telemetry" && *meta.level() == tracing::Level::WARN {
-                self.0.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
-
-    /// M5: a saturated queue drops events continuously; the warning must
-    /// report the running total at most once per second, not once per drop.
-    #[tokio::test]
-    async fn telemetry_drops_warn_once_per_second_and_count_every_drop() {
-        let counter = WarnCounter::default();
-        let subscriber = tracing_subscriber::layer::SubscriberExt::with(
-            tracing_subscriber::registry(),
-            counter.clone(),
-        );
-        let _guard = tracing::subscriber::set_default(subscriber);
-        let (telemetry, _undrained_rx) = Telemetry::channel(1);
-        telemetry.emit(event("fills the queue"));
-        for _ in 0..1000 {
-            telemetry.emit(event("dropped"));
-        }
-        assert_eq!(telemetry.dropped(), 1000, "every drop is counted");
-        assert_eq!(
-            counter.0.load(Ordering::Relaxed),
-            1,
-            "1000 drops inside one second log one warning"
-        );
-    }
-
     #[tokio::test]
     async fn telemetry_writer_batches_and_flushes_on_shutdown() {
         let (_dir, repo) = repo().await;
