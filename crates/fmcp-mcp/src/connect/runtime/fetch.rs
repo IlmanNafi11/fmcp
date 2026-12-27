@@ -28,6 +28,14 @@ const MAX_RAW_TAR_BYTES: u64 = MAX_EXTRACTED_BYTES + 64 * 1024 * 1024;
 /// force a large allocation before any size accounting runs (F4).
 const MAX_SYMLINK_BODY_BYTES: u64 = 4096;
 
+// Extraction counters (per test thread, so parallel tests never see each
+// other's counts): realpath walks, and zip symlink-body reads.
+#[cfg(test)]
+thread_local! {
+    static CANONICALIZE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ZIP_SYMLINK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Entry-count cap: byte caps alone leave millions of ~0-byte entries
 /// possible (inode exhaustion in staging from a compromised pinned
 /// asset). Real runtime archives ship thousands of files; 100k is
@@ -41,6 +49,8 @@ fn read_zip_symlink_body(
     file: &mut (impl std::io::Read + ?Sized),
     entry: &Path,
 ) -> Result<String, String> {
+    #[cfg(test)]
+    ZIP_SYMLINK_READS.with(|n| n.set(n.get() + 1));
     let mut limited = std::io::Read::take(file, MAX_SYMLINK_BODY_BYTES + 1);
     let mut body = Vec::new();
     limited
@@ -468,16 +478,21 @@ fn resolve_redirect(base: &str, location: &str) -> Result<url::Url, String> {
 /// even when each link target passes the lexical depth check.
 pub fn extract_archive(archive: &[u8], format: ArchiveFormat, dest: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
+    // Canonicalized once per archive: every per-entry write check
+    // resolves paths against this one root, so a Node archive's
+    // thousands of entries cost one realpath walk each instead of a
+    // dozen.
+    let canon_dest = canonicalize(dest)?;
     let result = match format {
         ArchiveFormat::TarGz => {
             let decoder = flate2::read::GzDecoder::new(archive);
-            extract_tar(decoder, dest)
+            extract_tar(decoder, &canon_dest)
         }
         ArchiveFormat::TarXz => {
             let decoder = xz2::read::XzDecoder::new(archive);
-            extract_tar(decoder, dest)
+            extract_tar(decoder, &canon_dest)
         }
-        ArchiveFormat::Zip => extract_zip(archive, dest),
+        ArchiveFormat::Zip => extract_zip(archive, &canon_dest),
     };
     result?;
     // Final tree, final verdict (ship #6 round 2): creation-time
@@ -587,17 +602,17 @@ fn unpack_tar(raw: &[u8], dest: &Path) -> Result<(), String> {
         let target = dest.join(&stripped);
         match entry.header().entry_type() {
             tar::EntryType::Directory => {
-                check_write_target(dest, &target)?;
+                check_write_target_resolved(dest, dest, &target)?;
                 std::fs::create_dir_all(&target)
                     .map_err(|e| format!("create {}: {e}", target.display()))?;
                 // Re-check after creation (uniform discipline with the
                 // Regular branch): `create_dir_all` on a path whose
                 // ancestor was just materialized must land inside dest.
-                check_write_target(dest, &target)?;
+                check_write_target_resolved(dest, dest, &target)?;
             }
             tar::EntryType::Regular | tar::EntryType::XHeader | tar::EntryType::XGlobalHeader => {
                 if entry.header().entry_type() == tar::EntryType::Regular {
-                    check_write_target(dest, &target)?;
+                    check_write_target_resolved(dest, dest, &target)?;
                     if let Some(parent) = target.parent() {
                         std::fs::create_dir_all(parent)
                             .map_err(|e| format!("create {}: {e}", parent.display()))?;
@@ -607,7 +622,7 @@ fn unpack_tar(raw: &[u8], dest: &Path) -> Result<(), String> {
                     // now materialized, so the final-component and
                     // canonical-parent checks must run against the
                     // path `unpack` will actually touch.
-                    check_write_target(dest, &target)?;
+                    check_write_target_resolved(dest, dest, &target)?;
                     // Capture header mode before unpack consumes the
                     // entry, then mask setuid/setgid/sticky bits (SEC-05):
                     // archive metadata must never grant privilege.
@@ -669,7 +684,7 @@ fn unpack_tar(raw: &[u8], dest: &Path) -> Result<(), String> {
                     .map(|p| p.into_owned())
                     .ok_or_else(|| format!("link entry {} has no target", stripped.display()))?;
                 check_link_target(&stripped, &link_target)?;
-                check_write_target(dest, &target)?;
+                check_write_target_resolved(dest, dest, &target)?;
                 if let Some(parent) = target.parent() {
                     std::fs::create_dir_all(parent)
                         .map_err(|e| format!("create {}: {e}", parent.display()))?;
@@ -677,14 +692,14 @@ fn unpack_tar(raw: &[u8], dest: &Path) -> Result<(), String> {
                 // Re-check after parent creation, mirroring Regular:
                 // the link itself must never be planted through a
                 // symlinked parent materialized by `create_dir_all`.
-                check_write_target(dest, &target)?;
+                check_write_target_resolved(dest, dest, &target)?;
                 if entry_type == tar::EntryType::Symlink {
                     // Canonical target containment (ship #5): the
                     // lexical depth check misses chain escapes whose
                     // parent traverses an earlier in-dest symlink, so
                     // the resolved target itself must stay in dest —
                     // otherwise the escaping link survives the swap.
-                    check_link_target_canonical(dest, &stripped, &link_target)?;
+                    check_link_target_resolved(dest, &stripped, &link_target)?;
                 }
                 if entry_type == tar::EntryType::Link {
                     let rel = strip_first_component(&link_target).ok_or_else(|| {
@@ -700,18 +715,16 @@ fn unpack_tar(raw: &[u8], dest: &Path) -> Result<(), String> {
                     // by an earlier entry (`bin -> ..`, source
                     // `bin/tool` outside). Refuse unless the fully
                     // resolved source stays inside dest.
-                    check_write_target(dest, &target)?;
+                    check_write_target_resolved(dest, dest, &target)?;
                     let source = dest.join(&rel);
-                    let canon_dest = std::fs::canonicalize(dest)
-                        .map_err(|e| format!("canonicalize {}: {e}", dest.display()))?;
-                    let canon_source = std::fs::canonicalize(&source).map_err(|e| {
+                    let canon_source = canonicalize(&source).map_err(|e| {
                         format!(
                             "hard link {} source {}: {e}",
                             stripped.display(),
                             source.display()
                         )
                     })?;
-                    if !canon_source.starts_with(&canon_dest) {
+                    if !canon_source.starts_with(dest) {
                         return Err(format!(
                             "refusing hard link {} escaping the install dir",
                             stripped.display()
@@ -745,7 +758,7 @@ fn extract_zip(archive: &[u8], dest: &Path) -> Result<(), String> {
         ));
     }
     let mut extracted: u64 = 0;
-    let mut entries: Vec<(usize, PathBuf, bool)> = Vec::new();
+    let mut entries: Vec<ZipEntry> = Vec::new();
     for i in 0..zip.len() {
         let mut file = zip
             .by_index(i)
@@ -759,36 +772,63 @@ fn extract_zip(archive: &[u8], dest: &Path) -> Result<(), String> {
             continue;
         };
         check_entry_path(&stripped)?;
-        let is_symlink = is_zip_symlink(&file);
-        if is_symlink && !file.is_dir() {
-            // Pass 1 reads symlink bodies too, so a late escaping link
-            // refuses the whole archive before anything is written.
-            let body = read_zip_symlink_body(&mut file, &stripped)?;
-            check_link_target(&stripped, Path::new(&body))?;
+        let is_dir = file.is_dir();
+        let is_symlink = !is_dir && is_zip_symlink(&file);
+        let mut body = None;
+        if is_symlink {
+            // Read and validate the link body once, here: a late
+            // escaping link refuses the whole archive before anything
+            // is written, and the write pass reuses this body instead
+            // of reopening the entry to validate it a second time.
+            let read = read_zip_symlink_body(&mut file, &stripped)?;
+            check_link_target(&stripped, Path::new(&read))?;
+            body = Some(read);
         }
-        if !file.is_dir() {
-            extracted = extracted.saturating_add(file.size());
+        let size = file.size();
+        if !is_dir {
+            extracted = extracted.saturating_add(size);
             if extracted > MAX_EXTRACTED_BYTES {
                 return Err(format!(
                     "extracted size exceeds the {MAX_EXTRACTED_BYTES}-byte cap"
                 ));
             }
         }
-        entries.push((i, stripped, is_symlink));
+        #[cfg(unix)]
+        let mode = file.unix_mode().map(|m| m & 0o755);
+        #[cfg(not(unix))]
+        let mode = None;
+        entries.push(ZipEntry {
+            index: i,
+            name: stripped,
+            is_dir,
+            is_symlink,
+            body,
+            size,
+            mode,
+        });
     }
-    for (i, stripped, is_symlink) in entries {
+    for entry in entries {
+        let ZipEntry {
+            index,
+            name: stripped,
+            is_dir,
+            is_symlink,
+            body,
+            size: declared,
+            mode,
+        } = entry;
         let mut file = zip
-            .by_index(i)
+            .by_index(index)
             .map_err(|e| format!("invalid zip entry: {e}"))?;
         let target = dest.join(&stripped);
-        if file.is_dir() {
-            check_write_target(dest, &target)?;
+        if is_dir {
+            check_write_target_resolved(dest, dest, &target)?;
             std::fs::create_dir_all(&target)
                 .map_err(|e| format!("create {}: {e}", target.display()))?;
-            check_write_target(dest, &target)?;
+            check_write_target_resolved(dest, dest, &target)?;
             continue;
         }
-        check_write_target(dest, &target)?;
+        check_write_target_resolved(dest, dest, &target)?;
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("create {}: {e}", parent.display()))?;
@@ -797,14 +837,13 @@ fn extract_zip(archive: &[u8], dest: &Path) -> Result<(), String> {
         // be symlinks, but a pre-existing symlinked parent resolved
         // above is now materialized — the final-component check must
         // run against the path writes will actually touch.
-        check_write_target(dest, &target)?;
+        check_write_target_resolved(dest, dest, &target)?;
         if is_symlink {
-            let link_target = read_zip_symlink_body(&mut file, &stripped)?;
-            check_link_target(&stripped, Path::new(&link_target))?;
+            let link_target = body.expect("pass 1 read every symlink body");
             // Canonical target containment (ship #5, zip twin of the
             // tar check): refuse chain escapes that the lexical
             // depth check passes but canonical resolution escapes.
-            check_link_target_canonical(dest, &stripped, Path::new(&link_target))?;
+            check_link_target_resolved(dest, &stripped, Path::new(&link_target))?;
             std::os::unix::fs::symlink(&link_target, &target)
                 .map_err(|e| format!("symlink {}: {e}", target.display()))?;
             continue;
@@ -824,7 +863,6 @@ fn extract_zip(archive: &[u8], dest: &Path) -> Result<(), String> {
             .map_err(|e| format!("create {}: {e}", target.display()))?;
         // Running cap: declared sizes were summed in pass 1, but the
         // stream itself must not exceed them (SEC-01 zip twin).
-        let declared = file.size();
         let mut limited = std::io::Read::take(&mut file, declared + 1);
         // Any copy failure (CRC mismatch from a lying header, I/O
         // error mid-stream) must remove the partial file too — a
@@ -846,12 +884,34 @@ fn extract_zip(archive: &[u8], dest: &Path) -> Result<(), String> {
                 stripped.display()
             ));
         }
-        #[cfg(unix)]
-        if let Some(mode) = file.unix_mode() {
-            mask_mode(&target, mode & 0o755)?;
+        if let Some(mode) = mode {
+            mask_mode(&target, mode)?;
         }
     }
     Ok(())
+}
+
+/// `std::fs::canonicalize` with a test-visible call count: extraction
+/// canonicalizes the dest once per archive and each entry's existing
+/// parents once, so the counter is the proof that the realpath walks
+/// did not grow back (N8).
+pub(crate) fn canonicalize(path: &Path) -> Result<PathBuf, String> {
+    #[cfg(test)]
+    CANONICALIZE_CALLS.with(|n| n.set(n.get() + 1));
+    std::fs::canonicalize(path).map_err(|e| format!("canonicalize {}: {e}", path.display()))
+}
+
+/// One zip entry, validated in pass 1 and written in pass 2. The body,
+/// size and mode travel with it so the write pass never reopens an
+/// entry to re-validate what pass 1 already checked (N9).
+struct ZipEntry {
+    index: usize,
+    name: PathBuf,
+    is_dir: bool,
+    is_symlink: bool,
+    body: Option<String>,
+    size: u64,
+    mode: Option<u32>,
 }
 
 /// Apply an already-masked mode to `path` (unix only; no-op elsewhere).
@@ -875,7 +935,8 @@ fn mask_mode(path: &Path, mode: u32) -> Result<(), String> {
 }
 
 /// Full write-target gate for one archive entry: the parent-chain
-/// check ([`check_write_parent`]) PLUS the final component itself.
+/// check ([`check_write_parent_resolved`]) PLUS the final component
+/// itself.
 ///
 /// Two escape shapes the parent-only check cannot see:
 /// 1. The final component already exists as a symlink (planted by an
@@ -891,25 +952,16 @@ fn mask_mode(path: &Path, mode: u32) -> Result<(), String> {
 /// callers (unlink-then-create is NOT used: removing a symlink and
 /// recreating the name is atomic enough under the install lock and
 /// can never follow the link).
-fn check_write_target(dest: &Path, target: &Path) -> Result<(), String> {
-    check_write_parent(dest, target)?;
-    // Resolved-parent containment: canonicalize the parent when it
-    // exists; a symlinked parent component must still resolve inside
-    // dest AFTER full resolution (not just per-component).
-    if let Some(parent) = target.parent()
-        && parent.exists()
-    {
-        let canon_dest = std::fs::canonicalize(dest)
-            .map_err(|e| format!("canonicalize {}: {e}", dest.display()))?;
-        let canon_parent = std::fs::canonicalize(parent)
-            .map_err(|e| format!("canonicalize {}: {e}", parent.display()))?;
-        if !canon_parent.starts_with(&canon_dest) {
-            return Err(format!(
-                "refusing write to {} escaping the install dir",
-                target.display()
-            ));
-        }
-    }
+/// The write gate, for a caller that already holds the canonical dest:
+/// one realpath walk over the entry's existing parents, none for the
+/// root. Extraction canonicalizes the dest once per archive and passes
+/// it in, so an entry costs a single walk instead of a dozen.
+fn check_write_target_resolved(
+    canon_dest: &Path,
+    dest: &Path,
+    target: &Path,
+) -> Result<(), String> {
+    check_write_parent_resolved(canon_dest, dest, target)?;
     // Final component must not be an existing symlink.
     if let Ok(md) = std::fs::symlink_metadata(target)
         && md.file_type().is_symlink()
@@ -930,9 +982,11 @@ fn check_write_target(dest: &Path, target: &Path) -> Result<(), String> {
 /// parent components that do not exist yet are created by callers only
 /// after this check, and creation goes through `create_dir_all` on the
 /// checked parent, never through a symlinked component below dest.
-fn check_write_parent(dest: &Path, target: &Path) -> Result<(), String> {
-    let canon_dest =
-        std::fs::canonicalize(dest).map_err(|e| format!("canonicalize {}: {e}", dest.display()))?;
+fn check_write_parent_resolved(
+    canon_dest: &Path,
+    dest: &Path,
+    target: &Path,
+) -> Result<(), String> {
     // Walk existing ancestors of target from dest downward; a symlink
     // component whose canonical resolution leaves dest refuses the write.
     let mut cur = dest.to_path_buf();
@@ -950,9 +1004,9 @@ fn check_write_parent(dest: &Path, target: &Path) -> Result<(), String> {
         if let Ok(md) = std::fs::symlink_metadata(&cur)
             && md.file_type().is_symlink()
         {
-            let canon = std::fs::canonicalize(&cur)
+            let canon = canonicalize(&cur)
                 .map_err(|e| format!("refusing write through symlink {}: {e}", cur.display()))?;
-            if !canon.starts_with(&canon_dest) {
+            if !canon.starts_with(canon_dest) {
                 return Err(format!(
                     "refusing write through symlink {} escaping the install dir",
                     cur.display()
@@ -960,13 +1014,16 @@ fn check_write_parent(dest: &Path, target: &Path) -> Result<(), String> {
             }
         }
     }
-    // Non-existing tail: canonical parent must still be inside dest.
+    // One resolved-parent verdict per entry: a symlinked parent
+    // component must still resolve inside dest after FULL resolution,
+    // which is what the per-component walk above cannot conclude alone
+    // (it only sees components that already exist). This single walk
+    // replaces the duplicate canonicalize the old pair of checks made.
     if let Some(parent) = target.parent()
         && parent.exists()
     {
-        let canon_parent = std::fs::canonicalize(parent)
-            .map_err(|e| format!("canonicalize {}: {e}", parent.display()))?;
-        if !canon_parent.starts_with(&canon_dest) {
+        let canon_parent = canonicalize(parent)?;
+        if !canon_parent.starts_with(canon_dest) {
             return Err(format!(
                 "refusing write to {} escaping the install dir",
                 target.display()
@@ -1042,23 +1099,18 @@ fn check_entry_path(path: &Path) -> Result<(), String> {
 /// resolved the way the kernel resolves it (see
 /// [`resolve_link_target`]); dangling tail components fold
 /// lexically only after the longest existing prefix resolves.
-fn check_link_target_canonical(dest: &Path, link_rel: &Path, target: &Path) -> Result<(), String> {
-    let canon_dest =
-        std::fs::canonicalize(dest).map_err(|e| format!("canonicalize {}: {e}", dest.display()))?;
-    check_link_target_resolved(&canon_dest, link_rel, target)
-}
-
-/// [`check_link_target_canonical`] for a caller that already holds the
-/// canonicalized dest (the post-extraction sweep validates every link
-/// in one tree, so re-canonicalizing dest per link is pure overhead).
+/// [`check_link_target_resolved`] is the same gate for a caller that
+/// already holds the canonical dest: extraction resolves the root once
+/// per archive and the post-extraction sweep once per tree, so each
+/// link costs only its own parent resolve.
 fn check_link_target_resolved(
     canon_dest: &Path,
     link_rel: &Path,
     target: &Path,
 ) -> Result<(), String> {
     let parent = canon_dest.join(link_rel.parent().unwrap_or(Path::new("")));
-    let canon_parent = std::fs::canonicalize(&parent)
-        .map_err(|e| format!("canonicalize link parent {}: {e}", parent.display()))?;
+    let canon_parent =
+        canonicalize(&parent).map_err(|e| format!("link parent {}: {e}", parent.display()))?;
     if target.is_absolute() {
         return Err(format!(
             "refusing absolute symlink target {} for {}",
@@ -1169,8 +1221,7 @@ pub(crate) fn sweep_symlink_containment(dest: &Path) -> Result<(), String> {
         }
         Ok(())
     }
-    let canon_dest =
-        std::fs::canonicalize(dest).map_err(|e| format!("canonicalize {}: {e}", dest.display()))?;
+    let canon_dest = canonicalize(dest)?;
     walk(&canon_dest, &canon_dest)
 }
 
@@ -3370,5 +3421,67 @@ mod tests {
         assert!(allowed("http://localhost/x"));
         assert!(!allowed("http://example.com/x"));
         assert!(!allowed("ftp://127.0.0.1/x"));
+    }
+    /// Counts one extraction's realpath walks and zip symlink-body reads.
+    /// Reports `(archive_open, total)` so the per-entry rate is visible.
+    fn count_calls(archive: &[u8], format: ArchiveFormat) -> (usize, usize, usize) {
+        let dir = tempfile::tempdir().unwrap();
+        super::CANONICALIZE_CALLS.with(|n| n.set(0));
+        super::ZIP_SYMLINK_READS.with(|n| n.set(0));
+        extract_archive(archive, format, dir.path()).unwrap();
+        let total = super::CANONICALIZE_CALLS.with(|n| n.get());
+        let reads = super::ZIP_SYMLINK_READS.with(|n| n.get());
+        (0, total, reads)
+    }
+
+    fn zip_with_symlink() -> Vec<u8> {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default().unix_permissions(0o755);
+            zip.start_file("pkg/bun", opts).unwrap();
+            std::io::Write::write_all(&mut zip, b"bun").unwrap();
+            zip.add_symlink("pkg/bunx", "bun", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    #[test]
+    fn extraction_canonicalizes_the_dest_once_per_archive() {
+        // N8: a Node archive ships thousands of entries, so the gate must
+        // cost a bounded number of realpath walks per entry, never a
+        // dozen. Measured on two-entry archives: the root once per
+        // archive, one walk per entry for its parent, the directory
+        // re-check that runs before and after `create_dir_all`, and one
+        // more for a symlink entry's link parent. The post-extraction
+        // sweep adds its own single root resolve.
+        let entries = 2;
+        let dir = tempfile::tempdir().unwrap();
+        super::CANONICALIZE_CALLS.with(|n| n.set(0));
+        extract_archive(&zip_with_symlink(), ArchiveFormat::Zip, dir.path()).unwrap();
+        let zip_calls = super::CANONICALIZE_CALLS.with(|n| n.get());
+        assert!(
+            zip_calls <= 2 + 3 * entries,
+            "zip: root + sweep + up to three walks per entry, saw {zip_calls}"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        super::CANONICALIZE_CALLS.with(|n| n.set(0));
+        extract_archive(&tiny_uv_tar_gz_launcher(), ArchiveFormat::TarGz, dir.path()).unwrap();
+        let tar_calls = super::CANONICALIZE_CALLS.with(|n| n.get());
+        assert!(
+            tar_calls <= 2 + 3 * entries,
+            "tar: root + sweep + up to three walks per entry, saw {tar_calls}"
+        );
+    }
+
+    #[test]
+    fn zip_symlink_body_is_read_once() {
+        // N9: pass 1 validates the link target; pass 2 must write the
+        // carried body instead of reopening the entry to validate it
+        // again, so two copies of the rule can never drift.
+        let (_, _, reads) = count_calls(&zip_with_symlink(), ArchiveFormat::Zip);
+        assert_eq!(reads, 1, "one symlink entry means one body read");
     }
 }
