@@ -635,7 +635,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
 **Checkpoint:** `bash scripts/verify.sh`.
 
-- [ ] U38: One reset-token insert; expiry math owned by `fmcp-auth`
+- [x] U38: One reset-token insert; expiry math owned by `fmcp-auth`
 
   **Audit:** DR15
 
@@ -648,6 +648,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `crates/fmcp-store/src/reset_tokens.rs`, `crates/fmcp-auth/src/reset.rs`
 
   **Depends on:** U37
+
+  **Result:** `insert_reset_token_row` was already the one INSERT for both paths (replace and the test-only insert). The dead `add_duration_rfc3339` and the three `impl Store` test-only timestamp helpers (`reset_token_expiry`, `resend_cooldown_until`, and the wrapper block) are deleted; the store's timestamp math no longer exists. The arithmetic assertions moved to `fmcp-auth`'s `expiry_helpers_add_the_fixed_durations` test (asserting `reset_expiry` → +30 min and `cooldown_until` → +45 s). `rg -c 'INSERT INTO password_reset_tokens' crates/fmcp-store/src/reset_tokens.rs` = 1; `rg 'add_duration_rfc3339' crates` empty; clippy `-p fmcp-store -p fmcp-auth -p fmcp-server --all-targets -- -D warnings` clean; `cargo test -p fmcp-store` 88/88; `cargo test -p fmcp-auth` 31/31; `password_reset_routes` 7/7.
 
 - [ ] U39: `wire_enum!` emits both directions from one list
 

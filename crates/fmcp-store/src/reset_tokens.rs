@@ -7,10 +7,6 @@
 use std::time::Duration;
 
 use fmcp_core::error::FmcpError;
-#[cfg(test)]
-use time::OffsetDateTime;
-#[cfg(test)]
-use time::format_description::well_known::Rfc3339;
 
 use crate::Store;
 
@@ -59,19 +55,6 @@ async fn insert_reset_token_row(
     .await
     .map_err(crate::map_db_error)?;
     Ok(())
-}
-
-#[cfg(test)]
-fn add_duration_rfc3339(base: &str, delta: Duration) -> Result<String, FmcpError> {
-    let parsed = OffsetDateTime::parse(base, &Rfc3339)
-        .map_err(|e| FmcpError::Storage(format!("corrupt timestamp {base:?}: {e}")))?;
-    let delta = time::Duration::try_from(delta)
-        .map_err(|_| FmcpError::Config("reset duration out of range".into()))?;
-    parsed
-        .checked_add(delta)
-        .ok_or_else(|| FmcpError::Internal("timestamp overflow".into()))?
-        .format(&Rfc3339)
-        .map_err(|e| FmcpError::Internal(format!("timestamp formatting failed: {e}")))
 }
 
 impl ResetToken {
@@ -210,20 +193,6 @@ impl Store {
         .await
         .map_err(FmcpError::Database)?;
         Ok(result.rows_affected())
-    }
-}
-
-impl Store {
-    /// RFC3339 timestamp `base + RESET_TOKEN_TTL`. Test-only fixture.
-    #[cfg(test)]
-    pub fn reset_token_expiry(base: &str) -> Result<String, FmcpError> {
-        add_duration_rfc3339(base, RESET_TOKEN_TTL)
-    }
-
-    /// RFC3339 timestamp `base + RESEND_COOLDOWN`. Test-only fixture.
-    #[cfg(test)]
-    pub fn resend_cooldown_until(base: &str) -> Result<String, FmcpError> {
-        add_duration_rfc3339(base, RESEND_COOLDOWN)
     }
 }
 
@@ -461,16 +430,8 @@ mod tests {
     }
 
     #[test]
-    fn expiry_helpers_add_the_fixed_durations() {
+    fn is_active_checks_unused_and_not_expired() {
         let base = "2026-12-23T00:00:00Z";
-        assert_eq!(
-            Store::reset_token_expiry(base).unwrap(),
-            "2026-12-23T00:30:00Z"
-        );
-        assert_eq!(
-            Store::resend_cooldown_until(base).unwrap(),
-            "2026-12-23T00:00:45Z"
-        );
         let row = ResetToken {
             id: "1".into(),
             admin_id: "a".into(),
