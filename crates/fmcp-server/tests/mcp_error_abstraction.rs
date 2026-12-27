@@ -16,7 +16,7 @@
 //! exempted by basename below; every other inbound module stays scanned.
 
 use fmcp_mcp::error::UpstreamError;
-use fmcp_server::handlers::mcp_errormap::client_rpc_error;
+use fmcp_mcp::inbound::errormap::client_rpc_error;
 use std::path::{Path, PathBuf};
 
 const SECRET: &str = "secret detail: token=sk-live-12345 internal-host=db.internal";

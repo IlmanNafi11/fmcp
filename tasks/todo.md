@@ -379,7 +379,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Result:** `InboundDeps` now carries only `upstreams`, `scope`, `sessions_active`, `gateway_sink`; the three dead fields (`grants`, `vmcp_rules`, `slug`), their clone lines, the `sse.rs` fills, the `mount.rs` literal and `with_noop_sink` are gone. Every other literal (handler tests, `tests/inbound_http.rs`, `tests/relay.rs`, both benches) was updated. `rg -n 'deps\.grants|deps\.vmcp_rules|with_noop_sink' crates` returns nothing; `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo test -p fmcp-mcp --test inbound_http` (9) and `--test relay` (6) pass.
 
-- [ ] U23: `mcp_errormap` facade gone; the test points at the real function
+- [x] U23: `mcp_errormap` facade gone; the test points at the real function
 
   **Audit:** D8
 
@@ -392,6 +392,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `crates/fmcp-server/src/handlers/mcp_errormap.rs`, `crates/fmcp-server/src/handlers.rs`, `crates/fmcp-server/tests/mcp_error_abstraction.rs`
 
   **Depends on:** U22
+
+  **Result:** `crates/fmcp-server/src/handlers/mcp_errormap.rs` deleted and `pub mod mcp_errormap;` removed from `handlers.rs`; `tests/mcp_error_abstraction.rs` imports `fmcp_mcp::inbound::errormap::client_rpc_error` directly (matching the other crate tests; `fmcp-mcp` is already a dev-dependency). The source scan still covers `fmcp-mcp/src/inbound/**` and `fmcp-server/src/**`. `rg -n 'mcp_errormap' crates` returns nothing; `cargo test -p fmcp-server --test mcp_error_abstraction` 6/6; `cargo clippy -p fmcp-server --all-targets -- -D warnings` clean.
 
 **Checkpoint:** `bash scripts/verify.sh`.
 
