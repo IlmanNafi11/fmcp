@@ -422,6 +422,14 @@ impl RelaySink {
         lock_recover(&self.progress_tokens).remove(token);
     }
 
+    /// Number of client progress tokens still registered (test seam: M3
+    /// pins that a finished call leaves none behind, even when its
+    /// session disappears mid-call).
+    #[cfg(feature = "test-fixtures")]
+    pub fn registered_progress_tokens(&self) -> usize {
+        lock_recover(&self.progress_tokens).len()
+    }
+
     fn spawn_progress(&self, params: ProgressNotificationParam) {
         let token = match serde_json::to_value(&params.progress_token) {
             Ok(v) => v,

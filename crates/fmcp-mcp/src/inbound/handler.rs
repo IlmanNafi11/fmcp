@@ -97,10 +97,6 @@ struct SessionRelayInner {
     deregister: Option<DeregisterHook>,
     /// Ensures the active mark is taken once per relay.
     marked: std::sync::atomic::AtomicBool,
-    /// Client progress tokens (serialized) registered per inbound request.
-    /// Forwarded progress from upstreams must carry one of these tokens:
-    /// never remapped, dropped when unknown (T19).
-    progress_tokens: Mutex<HashMap<String, serde_json::Value>>,
     /// Cached assembled visible view, keyed by a fingerprint of EVERY
     /// input that shapes the view: scope grants/rules, per-server
     /// record (enabled + slug), manager status, and snapshot
@@ -108,6 +104,21 @@ struct SessionRelayInner {
     /// disabled or renamed server never serves a stale view. The view
     /// is shared behind `Arc` so `call_tool` lookups never clone it.
     view_cache: Mutex<Option<(u64, Arc<Vec<ExposedTool>>)>>,
+}
+
+/// Keeps a client progress token registered on the exact `RelaySink` that
+/// registered it for as long as the call is live, and forgets it through
+/// that same handle on every exit — success, error, or a future dropped
+/// mid-call (M3).
+struct ProgressTokenGuard {
+    sink: RelaySink,
+    token: serde_json::Value,
+}
+
+impl Drop for ProgressTokenGuard {
+    fn drop(&mut self) {
+        self.sink.forget_progress_token(&self.token);
+    }
 }
 
 /// Map one JSON-own outcome content block back to an rmcp `Content`.
@@ -200,7 +211,6 @@ impl SessionRelay {
                 sessions_active,
                 deregister,
                 marked: std::sync::atomic::AtomicBool::new(false),
-                progress_tokens: Mutex::new(HashMap::new()),
                 view_cache: Mutex::new(None),
             }),
         }
@@ -281,21 +291,21 @@ impl SessionRelay {
             .cloned()
     }
 
-    async fn note_progress_token(&self, request_id: &str, token: serde_json::Value) {
-        self.inner
-            .progress_tokens
-            .lock()
-            .await
-            .insert(request_id.to_owned(), token);
-    }
-
-    async fn forget_progress_token(&self, request_id: &str) {
-        self.inner.progress_tokens.lock().await.remove(request_id);
-    }
-
     /// Live layer-2 session for `server_id`, if one is open.
     async fn session_for(&self, server_id: &str) -> Option<Arc<UpstreamConnection>> {
         self.inner.peers.lock().await.get(server_id).cloned()
+    }
+
+    /// The progress-notification sink installed on the live layer-2
+    /// session for `server_id`, if any (test seam: M3 asserts a finished
+    /// call leaves no token behind even when the session disappears
+    /// mid-call). Production code reaches the sink through the
+    /// connection it is calling.
+    #[cfg(feature = "test-fixtures")]
+    pub async fn debug_layer2_sink(&self, server_id: &str) -> Option<crate::connect::RelaySink> {
+        self.session_for(server_id)
+            .await
+            .and_then(|conn| conn.relay().relay_client().inbound_sink())
     }
 
     /// Install a freshly opened layer-2 session under the peers lock and
@@ -908,19 +918,21 @@ where
         let client_token_value = client_token
             .as_ref()
             .and_then(|t| serde_json::to_value(t).ok());
-        if let Some(value) = &client_token_value {
-            self.relay
-                .note_progress_token(&request_id, value.clone())
-                .await;
-        }
 
         let result = async {
             let conn = self.layer2(&server_id).await?;
-            if let Some(value) = &client_token_value
-                && let Some(sink) = conn.relay().relay_client().inbound_sink()
-            {
+            // Bind the sink that registered the token so cleanup goes
+            // through the same handle: the post-call session lookup could
+            // miss when the session disappears mid-call (M3), and a
+            // dropped/cancelled future skips post-await cleanup entirely.
+            let _progress_guard = client_token_value.as_ref().and_then(|value| {
+                let sink = conn.relay().relay_client().inbound_sink()?;
                 sink.register_progress_token(value.clone());
-            }
+                Some(ProgressTokenGuard {
+                    sink,
+                    token: value.clone(),
+                })
+            });
             match &client_token {
                 Some(token) => {
                     conn.call_tool_with_progress(&raw, request.arguments, token.clone())
@@ -932,13 +944,6 @@ where
         .await;
 
         self.relay.forget_request(&request_id).await;
-        self.relay.forget_progress_token(&request_id).await;
-        if let Some(value) = &client_token_value
-            && let Some(conn) = self.relay.session_for(&server_id).await
-            && let Some(sink) = conn.relay().relay_client().inbound_sink()
-        {
-            sink.forget_progress_token(value);
-        }
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(err) => {
