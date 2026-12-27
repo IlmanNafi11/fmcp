@@ -9,6 +9,17 @@ Release channels and promotion (`dev` → `staging` → `main`) are described in
 tag (`vX.Y.Z`); unreleased work accumulates under **Unreleased**.
 
 ## [Unreleased]
+- **Removed the dead UI surface from the code-quality audit (K4)**: the
+  `ToolPicker` component, `ServerStatusBadge` and its duplicate
+  `badgeVariant`/`statusLabel` status map (the live one is
+  `servers/display.ts`), the unused `ui/table` and `ui/card` primitives,
+  the orphaned `useVmcpPreview`/`useSetVmcpTools` hooks,
+  `rulesToGroups`/`groupsToVmcpInputs`, `buildConnectSnippets` and the
+  `LOG_LEVEL_LABELS`/`LOG_LEVEL_STYLES` re-exports. The backing
+  endpoints `GET /api/virtual-mcp/:id/preview-tools` and
+  `PUT /api/virtual-mcp/:id/tools` stay (route-tested API surface):
+  wiring a second tools editor into the View dialog is new product
+  scope, not part of this cleanup.
 - **Dashboard page**: `/workspace` is now the Dashboard, out of the app
   shell's placeholder: a 64px top bar (240×36 search, `Add server`) and
   four stat cards fed by `GET /api/dashboard/summary` every 10 s — servers

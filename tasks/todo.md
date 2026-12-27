@@ -229,7 +229,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
 **Checkpoint:** `bash scripts/verify.sh`.
 
-- [ ] U14: Progress token forgotten through the sink that registered it; dead map deleted
+- [x] U14: Progress token forgotten through the sink that registered it; dead map deleted
 
   **Audit:** M3, D6
 
@@ -243,7 +243,9 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Depends on:** U13
 
-- [ ] U15: `stdio-homes/<id>` removed when a server is removed
+  **Result:** `call_tool` binds the `RelaySink` it registered with inside a `ProgressTokenGuard` (`handler.rs`), whose `Drop` forgets the token through that same handle — so success, error, a dropped/cancelled future, and a session torn down mid-call (old post-call `session_for` lookup returned `None`) all clean up. `SessionRelayInner.progress_tokens`, `note_progress_token`, `forget_progress_token` and both call sites are deleted; `rg -n 'progress_tokens' crates/fmcp-mcp/src` now hits only `RelaySink`. Test seam `RelaySink::registered_progress_tokens` + `SessionRelay::debug_layer2_sink` (behind `test-fixtures`). New relay test `torn_down_session_forgets_progress_token_through_its_sink` holds a `sample_wait` call with a progress token in flight, calls `handler.close()` mid-call, reads the sink count and asserts 0 — it fails on the old body (token stayed 1). Proof: `cargo test -p fmcp-mcp --test relay` 6 passed, `cargo test -p fmcp-mcp` 375 passed, clippy/fmt clean.
+
+- [x] U15: `stdio-homes/<id>` removed when a server is removed
 
   **Audit:** M4
 
@@ -257,11 +259,11 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Depends on:** U14
 
-**Checkpoint:** `bash scripts/verify.sh` + `cargo test --workspace`.
+  **Result:** `Change::Removed` (and only it — a disabled server keeps its home so re-enabling reuses the caches) calls `RuntimeService::remove_server_home` off the async worker via `spawn_blocking`. The removal is the symlink-refusing sweep the cache uses: the home must be a plain directory (a symlinked home is refused with a warning and left in place), and `remove_home_tree` classifies every descendant with `file_type()` so a planted link is unlinked, never entered. Manager test `removed_server_reclaims_its_stdio_home_without_following_links` plants the home where `managed_env` would (`per_server_home`), adds a link to an outside dir, asserts Disabled keeps the home, then Removed deletes it and leaves the outside file untouched — red before the fix, green after. The `mcp-sessions` drive now plants `<DATA_DIR>/stdio-homes/<id>`, sees `stdio_home: true` through the debug seam, DELETEs the server and asserts the path is gone on disk and the row is out of the seam. `DATA_DIR` is passed from `smoke.sh`.
 
 ## Phase 4: Archive extraction and the UI sweep
 
-- [ ] U16: Archive extraction canonicalizes once and validates zip entries once
+- [x] U16: Archive extraction canonicalizes once and validates zip entries once
 
   **Audit:** N8, N9
 
@@ -275,7 +277,9 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Depends on:** U10
 
-- [ ] U17: Dead UI surface deleted with its divergent status map
+  **Result:** `extract_archive` canonicalizes the dest once and passes it into `extract_tar`/`extract_zip`; `check_write_target_resolved`/`check_write_parent_resolved` take that root, and the duplicate parent resolve `check_write_target` used to repeat after the parent walk is gone (one verdict per entry). `check_link_target_canonical` is folded into `check_link_target_resolved`, so a symlink entry no longer re-canonicalizes the root. Zip pass 1 now carries a `ZipEntry { name, is_dir, is_symlink, body, size, mode }`, so the write pass never reopens an entry to re-read its link body or re-run `check_link_target`. Two test seams count the work per test thread: `canonicalize` (the one realpath wrapper) and `read_zip_symlink_body`. Measured 8 walks for a 2-entry zip and 6 for a 2-entry tar (was ~12/entry); `zip_symlink_body_is_read_once` pins one read per symlink. Both counting tests go red when the duplicate resolve is reintroduced (12 > 8). Traversal, chain-escape and symlink-parent tests unchanged and green.
+
+- [x] U17: Dead UI surface deleted with its divergent status map
 
   **Audit:** D1, DR4
 
@@ -288,6 +292,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `ui/src/components/{ToolPicker,EmptyState,ui/table,ui/card}.tsx`, `ui/src/pages/views/ServerStatusBadge.tsx`, `ui/src/api/{virtual,servers}.ts`, `ui/src/lib/connect.ts`, `ui/src/pages/views/logs/LogLevelBadge.tsx`, `ui/package.json`
 
   **Depends on:** U10
+
+  **Result:** Deleted `ToolPicker.tsx` + `ToolPicker.test.tsx` (and its `test:components` entry), `ServerStatusBadge.tsx`, `ui/table.tsx`, `ui/card.tsx`, `useVmcpPreview`/`useSetVmcpTools`/`rulesToGroups`/`groupsToVmcpInputs`/`buildConnectSnippets`/`ConnectSnippet`/`ConfigLanguage`, `LOG_LEVEL_LABELS`/`LOG_LEVEL_STYLES`, and the duplicate `badgeVariant`/`statusLabel`/`BadgeVariant` map in `servers.ts`. The preview/rule types only those hooks reached (`PreviewTool`, `PreviewResponse`, `VmcpGroup`, `pushPattern`) went with them; `EmptyState` is kept for U19. Test cases for the deleted symbols were removed from `interactions.test.tsx`, `connect.test.ts`, `servers.test.ts` and `virtual.test.ts`. The K4 endpoint decision (the two `/api/virtual-mcp/:id/{preview-tools,tools}` routes stay, their unused UI hooks go) is recorded in CHANGELOG. All 11 named symbols return nothing from the non-test `rg` sweep; UI unit tests 74/74, component tests 154/154, both typechecks clean, no skipped tests.
 
 - [ ] U18: VMCP form dialog queries tools once per server
 

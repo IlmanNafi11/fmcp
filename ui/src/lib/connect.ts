@@ -23,20 +23,12 @@
  */
 export const TOKEN_PLACEHOLDER = "fmk_<your-virtual-key>";
 
-export interface ConnectSnippet {
-  id: string;
-  title: string;
-  code: string;
-}
-
-export type ConfigLanguage = "shell" | "json" | "toml";
-
 /** One Dashboard Connect block: client label, file path and copied text. */
 export interface DashboardConfig {
   id: "claude-code" | "cursor" | "vscode" | "codex";
   client: string;
   path: string;
-  language: ConfigLanguage;
+  language: "shell" | "json" | "toml";
   code: string;
 }
 
@@ -181,70 +173,4 @@ export function buildDashboardConfigs(base: string): DashboardConfig[] {
       code: codexToml("fmcp", url),
     },
   ];
-}
-
-/**
- * All connect snippets for `base` + one set per VMCP slug. Union
- * (all servers the key is granted) first, then per-VMCP endpoints.
- * SSE variants are Claude-Code-only: the other clients speak
- * streamable HTTP natively, and their SSE entries would just repeat
- * the URL shape with a different transport key.
- */
-export function buildConnectSnippets(base: string, vmcpSlugs: string[]): ConnectSnippet[] {
-  const root = trimBase(base);
-  const snippets: ConnectSnippet[] = [
-    {
-      id: "claude-code",
-      title: "Claude Code — all granted servers",
-      code: claudeCode("fmcp", `${root}/mcp`),
-    },
-    {
-      id: "claude-code-sse",
-      title: "Claude Code — legacy SSE transport",
-      code: claudeCode("fmcp-sse", `${root}/mcp/sse`),
-    },
-    {
-      id: "cursor",
-      title: "Cursor — ~/.cursor/mcp.json",
-      code: cursorJson("fmcp", `${root}/mcp`),
-    },
-    {
-      id: "vscode",
-      title: "VS Code — .vscode/mcp.json",
-      code: vscodeJson("fmcp", `${root}/mcp`),
-    },
-    {
-      id: "codex",
-      title: "Codex — ~/.codex/config.toml",
-      code: codexToml("fmcp", `${root}/mcp`),
-    },
-  ];
-
-  for (const slug of vmcpSlugs) {
-    const name = `fmcp-${slug}`;
-    snippets.push(
-      {
-        id: `claude-code-${slug}`,
-        title: `Claude Code — virtual MCP “${slug}”`,
-        code: claudeCode(name, `${root}/mcp/${slug}`),
-      },
-      {
-        id: `claude-code-${slug}-sse`,
-        title: `Claude Code — virtual MCP “${slug}” (SSE)`,
-        code: claudeCode(`${name}-sse`, `${root}/mcp/${slug}/sse`),
-      },
-      {
-        id: `cursor-${slug}`,
-        title: `Cursor — virtual MCP “${slug}”`,
-        code: cursorJson(name, `${root}/mcp/${slug}`),
-      },
-      {
-        id: `codex-${slug}`,
-        title: `Codex — virtual MCP “${slug}”`,
-        code: codexToml(name, `${root}/mcp/${slug}`),
-      },
-    );
-  }
-
-  return snippets;
 }

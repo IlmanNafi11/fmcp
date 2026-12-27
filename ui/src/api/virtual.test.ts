@@ -2,11 +2,9 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
   expiryPresetLabel,
-  groupsToVmcpInputs,
   isExactToolName,
   keyMask,
   patchVmcpRow,
-  rulesToGroups,
   toVmcpInput,
   type GrantInput,
   type KeyDetailResponse,
@@ -79,52 +77,6 @@ describe("isExactToolName", () => {
   test("empty string is not an exact tool name", () => {
     assert.equal(isExactToolName(""), false);
     assert.equal(isExactToolName("  "), false);
-  });
-});
-
-describe("VMCP rule groups round-trip", () => {
-  test("duplicate server rule rows merge into one group, globs preserved", () => {
-    const rules = [
-      { server_id: "srv-a", tool_pattern: "get_users", mode: "include" as const },
-      { server_id: "srv-a", tool_pattern: "delete_*", mode: "exclude" as const },
-      { server_id: "srv-b", tool_pattern: "*", mode: "include" as const },
-      { server_id: "srv-a", tool_pattern: "get_*", mode: "include" as const },
-    ];
-    const groups = rulesToGroups(rules);
-    assert.deepEqual(groups, [
-      { serverId: "srv-a", include: ["get_users", "get_*"], exclude: ["delete_*"] },
-      { serverId: "srv-b", include: ["*"], exclude: [] },
-    ]);
-    assert.deepEqual(groupsToVmcpInputs(groups), [
-      { server_id: "srv-a", tool_pattern: "get_users", mode: "include" },
-      { server_id: "srv-a", tool_pattern: "get_*", mode: "include" },
-      { server_id: "srv-a", tool_pattern: "delete_*", mode: "exclude" },
-      { server_id: "srv-b", tool_pattern: "*", mode: "include" },
-    ]);
-  });
-
-  test("empty rule set round-trips to empty", () => {
-    assert.deepEqual(rulesToGroups([]), []);
-    assert.deepEqual(groupsToVmcpInputs([]), []);
-  });
-
-  test("blank server or blank pattern rows are dropped on serialize", () => {
-    assert.deepEqual(
-      groupsToVmcpInputs([
-        { serverId: "  ", include: ["echo"], exclude: [] },
-        { serverId: "srv-a", include: ["", "  "], exclude: [] },
-      ]),
-      [],
-    );
-  });
-
-  // Equivalence pins for the retired `toVmcpToolsInput`: blank server
-  // ids / blank patterns are dropped, patterns are trimmed.
-  test("patterns are trimmed on serialize", () => {
-    assert.deepEqual(
-      groupsToVmcpInputs([{ serverId: "srv-1", include: ["  echo_*  "], exclude: [] }]),
-      [{ server_id: "srv-1", tool_pattern: "echo_*", mode: "include" }],
-    );
   });
 });
 

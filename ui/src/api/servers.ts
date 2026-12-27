@@ -235,43 +235,6 @@ export interface EditServerForms {
   headerNames: string[];
 }
 
-/** Badge colour family for a status (plan 04 role colours). */
-export type BadgeVariant = "green" | "yellow" | "red" | "gray";
-
-/** Map a supervisor status to its badge colour. */
-export function badgeVariant(status: ServerStatus): BadgeVariant {
-  switch (status.status) {
-    case "connected":
-      return "green";
-    case "reconnecting":
-    case "connecting":
-      return "yellow";
-    case "needs_reauth":
-    case "failed":
-      return "red";
-    case "disabled":
-      return "gray";
-  }
-}
-
-/** Human label for a status, carrying the diagnostic detail that matters. */
-export function statusLabel(status: ServerStatus): string {
-  switch (status.status) {
-    case "connected":
-      return `Connected (${status.tools} tools)`;
-    case "reconnecting":
-      return `Reconnecting (attempt ${status.attempt})`;
-    case "needs_reauth":
-      return "Needs re-auth";
-    case "failed":
-      return `Failed: ${status.last_error}`;
-    case "connecting":
-      return "Connecting";
-    case "disabled":
-      return "Disabled";
-  }
-}
-
 /**
  * Map a probe result to a form status line. `host`/`managed` → `ok`;
  * `missing` is `warn` when the command cannot run at all, but a

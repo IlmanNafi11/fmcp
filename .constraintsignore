@@ -40,3 +40,12 @@ ui/src/api/events.test.ts
 # so the two override assertions were rewritten against the two-arg
 # `public_base_url`/origin resolution; assertion count grew 37 -> 49.
 ui/src/components/connect.test.ts
+# Audit 2026-12-27 U17 (D1, DR4): the dead UI surface and its tests were
+# deleted on purpose - ToolPicker.tsx, ServerStatusBadge.tsx, ui/table.tsx
+# and ui/card.tsx had no live importer, and the duplicate
+# badgeVariant/statusLabel map was only reachable through the dead
+# ServerStatusBadge. The live status wording is servers/display.ts,
+# exercised by the servers page tests; the API routes the removed hooks
+# called stay and keep their route tests (K4).
+ui/src/components/ToolPicker.test.tsx
+ui/src/api/servers.test.ts
