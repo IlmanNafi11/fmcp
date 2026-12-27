@@ -91,11 +91,13 @@ struct SessionRelayInner {
     /// mount middleware's extension; per-request extensions still win).
     gateway_context: Mutex<Option<GatewayContext>>,
     /// `sessions_active` counter shared with the SSE transport.
-    sessions_active: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    #[cfg(feature = "test-fixtures")]
+    sessions_active: Option<super::SessionsActive>,
     /// Drops this relay's rows from the manager's layer-2 session table
     /// when the last clone goes (session end, however it ends).
     deregister: Option<DeregisterHook>,
     /// Ensures the active mark is taken once per relay.
+    #[cfg(feature = "test-fixtures")]
     marked: std::sync::atomic::AtomicBool,
     /// Cached assembled visible view, keyed by a fingerprint of EVERY
     /// input that shapes the view: scope grants/rules, per-server
@@ -197,7 +199,7 @@ fn annotations_of(v: &serde_json::Value) -> Option<rmcp::model::Annotations> {
 
 impl SessionRelay {
     fn new(
-        sessions_active: Option<Arc<std::sync::atomic::AtomicUsize>>,
+        #[cfg(feature = "test-fixtures")] sessions_active: Option<super::SessionsActive>,
         deregister: Option<DeregisterHook>,
     ) -> Self {
         Self {
@@ -208,8 +210,10 @@ impl SessionRelay {
                 client_peer: Mutex::new(None),
                 scope: Mutex::new(None),
                 gateway_context: Mutex::new(None),
+                #[cfg(feature = "test-fixtures")]
                 sessions_active,
                 deregister,
+                #[cfg(feature = "test-fixtures")]
                 marked: std::sync::atomic::AtomicBool::new(false),
                 view_cache: Mutex::new(None),
             }),
@@ -243,6 +247,7 @@ impl SessionRelay {
     }
 
     /// Idempotently mark this session active (counter +1).
+    #[cfg(feature = "test-fixtures")]
     pub(crate) fn mark_active(&self) {
         if self
             .inner
@@ -252,11 +257,12 @@ impl SessionRelay {
             return;
         }
         if let Some(c) = &self.inner.sessions_active {
-            c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            c.inc();
         }
     }
 
     /// Idempotently unmark (counter −1). Called on drop-equivalent paths.
+    #[cfg(feature = "test-fixtures")]
     fn mark_inactive(&self) {
         if !self
             .inner
@@ -266,7 +272,7 @@ impl SessionRelay {
             return;
         }
         if let Some(c) = &self.inner.sessions_active {
-            c.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            c.dec();
         }
     }
 
@@ -348,6 +354,7 @@ impl SessionRelay {
             // drops the transport for everyone.
             conn.kill_child().await;
         }
+        #[cfg(feature = "test-fixtures")]
         self.mark_inactive();
     }
 }
@@ -357,10 +364,13 @@ impl Drop for SessionRelayInner {
         if let Some(deregister) = self.deregister.take() {
             deregister(&self.id);
         }
-        if self.marked.load(std::sync::atomic::Ordering::SeqCst)
-            && let Some(c) = &self.sessions_active
+        #[cfg(feature = "test-fixtures")]
         {
-            c.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            if self.marked.load(std::sync::atomic::Ordering::SeqCst)
+                && let Some(c) = &self.sessions_active
+            {
+                c.dec();
+            }
         }
     }
 }
@@ -399,6 +409,7 @@ where
         // the manager's session table bounded; `deregister_session` from
         // `close()` stays for the SSE path and is idempotent.
         let relay = SessionRelay::new(
+            #[cfg(feature = "test-fixtures")]
             deps.sessions_active.clone(),
             Some({
                 let upstreams = deps.upstreams.clone();
@@ -744,6 +755,7 @@ where
             self.relay.set_scope(scope).await;
         }
         self.relay.set_client_peer(context.peer.clone()).await;
+        #[cfg(feature = "test-fixtures")]
         self.relay.mark_active();
         if context.peer.peer_info().is_none() {
             context.peer.set_peer_info(request);
@@ -1129,7 +1141,11 @@ mod tests {
         // returned as loser and killed AFTER the peers lock drops.
         let url =
             crate::fixture::spawn_echo_http(tokio_util::sync::CancellationToken::new(), None).await;
-        let relay = SessionRelay::new(None, None);
+        let relay = SessionRelay::new(
+            #[cfg(feature = "test-fixtures")]
+            None,
+            None,
+        );
         let (c1, ct1) = fake_conn(&url, "srv-1").await;
         let (c2, ct2) = fake_conn(&url, "srv-1").await;
         let barrier = Arc::new(tokio::sync::Barrier::new(2));

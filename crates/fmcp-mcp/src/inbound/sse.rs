@@ -12,7 +12,6 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use axum::Router;
@@ -34,7 +33,7 @@ use tokio_util::sync::PollSender;
 use uuid::Uuid;
 
 use super::handler::InboundHandler;
-use super::{InboundDeps, ResolvedScope};
+use super::{InboundDeps, ResolvedScope, SessionsActive};
 use crate::manager::{ServerRepo, UpstreamManager};
 
 type RoleServerRx = ClientJsonRpcMessage;
@@ -59,7 +58,7 @@ pub struct SessionOwnerKey(pub String);
 pub struct SseInboundDeps<R: ServerRepo> {
     pub upstreams: Arc<UpstreamManager<R>>,
     pub scope: ResolvedScope,
-    pub sessions_active: Arc<AtomicUsize>,
+    pub sessions_active: SessionsActive,
     pub gateway_sink: Arc<dyn GatewaySink>,
 }
 
@@ -200,6 +199,7 @@ async fn sse_get<R: ServerRepo>(
     if let Some(context) = parts.extensions.get::<GatewayContext>().cloned() {
         handler.relay().set_gateway_context(context).await;
     }
+    #[cfg(feature = "test-fixtures")]
     handler.relay().mark_active();
 
     let session_id = Uuid::new_v4().to_string();

@@ -9,7 +9,6 @@
 //! VMCP so the matcher can compose union views.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 
 use axum::Router;
 use axum::extract::{Extension, FromRequestParts, Path, Request, State};
@@ -24,8 +23,8 @@ use fmcp_core::grants::{
     GrantMode as CoreMode, GrantTarget as CoreTarget, ResolvedGrant, ResolvedVmcpRule,
 };
 use fmcp_mcp::inbound::{
-    InboundDeps, InboundHandler, ResolvedScope, SlugScopeTarget, SseInbound, SseInboundDeps,
-    streamable_service_reaping,
+    InboundDeps, InboundHandler, ResolvedScope, SessionsActive, SlugScopeTarget, SseInbound,
+    SseInboundDeps, streamable_service_reaping,
 };
 use fmcp_store::slug_registry::TargetKind as StoreKind;
 use fmcp_store::r#virtual::{GrantTarget as StoreTarget, VmcpToolRule};
@@ -34,9 +33,6 @@ use fmcp_store::{SlugRegistryRepo, VirtualRepo};
 use crate::api_error::ApiError;
 use crate::middleware::AuthedVirtualKey;
 use crate::state::AppState;
-
-/// Shared `sessions_active` counter for inbound sessions.
-pub type SessionsActive = Arc<AtomicUsize>;
 
 fn vrepo(state: &AppState) -> VirtualRepo {
     VirtualRepo::new(state.store.pool().clone())
@@ -414,7 +410,8 @@ fn factory_deps(
 /// - `ANY /mcp` union streamable; `GET /mcp/sse`, `POST /mcp/messages`
 /// - `ANY /mcp/{slug}` per-slug streamable; `GET /mcp/{slug}/sse`,
 ///   `POST /mcp/{slug}/messages`
-pub fn inbound_router(state: AppState, sessions_active: SessionsActive) -> Router {
+pub fn inbound_router(state: AppState) -> Router {
+    let sessions_active = SessionsActive::new();
     let deps = Arc::new(factory_deps(&state, sessions_active.clone()));
 
     // Owner check (below) wraps each streamable service. Layer order per
@@ -502,9 +499,4 @@ pub fn inbound_router(state: AppState, sessions_active: SessionsActive) -> Route
         ));
 
     union.merge(slug).layer(Extension(owners))
-}
-
-/// Sessions counter shared by one inbound router instance.
-pub fn new_sessions_active() -> SessionsActive {
-    Arc::new(AtomicUsize::new(0))
 }

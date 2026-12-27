@@ -20,8 +20,8 @@ use fmcp_mcp::auth::{InMemoryBackend, OAuthFlow, PendingAuthRegistry};
 use fmcp_mcp::fixture::spawn_echo_http;
 use fmcp_mcp::fixture::test_support;
 use fmcp_mcp::inbound::{
-    InboundDeps, InboundHandler, ResolvedScope, SlugScopeTarget, SseInbound, SseInboundDeps,
-    streamable_service_reaping,
+    InboundDeps, InboundHandler, ResolvedScope, SessionsActive, SlugScopeTarget, SseInbound,
+    SseInboundDeps, streamable_service_reaping,
 };
 use fmcp_mcp::manager::{ServerRepo, UpstreamManager};
 use fmcp_mcp::types::{AuthConfig, AuthMode, McpServerRecord, Transport};
@@ -535,7 +535,7 @@ fn parse_events(buf: &str) -> Vec<(String, String)> {
 async fn sse_endpoint_event_then_message_works() {
     let fx = fixture().await;
     let scope = scope_for(&fx, None).await;
-    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = SessionsActive::new();
     let inbound = SseInbound::new(
         SseInboundDeps {
             upstreams: fx.manager.clone(),
@@ -597,18 +597,14 @@ async fn sse_endpoint_event_then_message_works() {
     );
 
     // Session shows active while connected.
-    assert_eq!(
-        counter.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "one SSE session active"
-    );
+    assert_eq!(counter.load(), 1, "one SSE session active");
     drop(stream);
     drop(client);
 
     // Disconnect closes the session promptly.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
-        if counter.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        if counter.load() == 0 {
             break;
         }
         assert!(
@@ -628,7 +624,7 @@ async fn sse_endpoint_event_then_message_works() {
 async fn sse_session_ended_server_side_leaves_nothing_behind() {
     let fx = fixture().await;
     let scope = scope_for(&fx, None).await;
-    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = SessionsActive::new();
     let inbound = SseInbound::new(
         SseInboundDeps {
             upstreams: fx.manager.clone(),
@@ -669,11 +665,7 @@ async fn sse_session_ended_server_side_leaves_nothing_behind() {
         .rsplit_once("sessionId=")
         .map(|(_, id)| id.to_owned())
         .unwrap_or_else(|| panic!("endpoint carries no sessionId: {endpoint}"));
-    assert_eq!(
-        counter.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "one SSE session active"
-    );
+    assert_eq!(counter.load(), 1, "one SSE session active");
 
     assert!(
         inbound.end_session(&session_id).await,
@@ -683,7 +675,7 @@ async fn sse_session_ended_server_side_leaves_nothing_behind() {
     // The counter returns to 0: the transport loop ended and the
     // handler closed its relay.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while counter.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+    while counter.load() != 0 {
         assert!(
             tokio::time::Instant::now() < deadline,
             "sessions_active never returned to 0 after a server-side end"
@@ -720,7 +712,7 @@ async fn owner_binding_roundtrip_and_unbind_cleanup() {
     // session is a no-op (idempotent cleanup on session end).
     let fx = fixture().await;
     let scope = scope_for(&fx, None).await;
-    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = SessionsActive::new();
     let inbound = SseInbound::new(
         SseInboundDeps {
             upstreams: fx.manager.clone(),
@@ -755,7 +747,7 @@ async fn owner_binding_roundtrip_and_unbind_cleanup() {
 async fn sse_disconnect_closes_session() {
     let fx = fixture().await;
     let scope = scope_for(&fx, None).await;
-    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = SessionsActive::new();
     let inbound = SseInbound::new(
         SseInboundDeps {
             upstreams: fx.manager.clone(),
@@ -788,12 +780,12 @@ async fn sse_disconnect_closes_session() {
     let _ = next_event(&mut stream, &mut buf, |ev, _| ev == "endpoint")
         .await
         .expect("endpoint event");
-    assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(counter.load(), 1);
 
     drop(stream);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
-        if counter.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        if counter.load() == 0 {
             break;
         }
         assert!(

@@ -134,10 +134,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/me", axum::routing::get(handlers::admin::me))
         .route("/api/logout", axum::routing::post(handlers::admin::logout))
-        .nest_service(
-            "/mcp",
-            handlers::mount::inbound_router(state.clone(), handlers::mount::new_sessions_active()),
-        );
+        .nest_service("/mcp", handlers::mount::inbound_router(state.clone()));
     // Embedded admin UI (plan 04): `/` → `/workspace`, SPA fallback.
     // Compiled out without the feature so dev builds stay UI-free.
     // These routes are added BEFORE the layers below: in axum,

@@ -18,7 +18,8 @@ pub mod sse;
 
 use fmcp_core::events::GatewaySink;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+#[cfg(feature = "test-fixtures")]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use fmcp_core::grants::{ResolvedGrant, ResolvedVmcpRule};
@@ -100,11 +101,53 @@ impl ResolvedScope {
     }
 }
 
+/// Shared counter of live inbound sessions.
+///
+/// `test-fixtures` seam: the atomic and its RMW sites exist only when
+/// the feature is enabled (the `.verify` harness and the inbound tests
+/// read it to prove sessions return to zero). Without the feature this
+/// is a zero-sized no-op, so a release binary carries no counter and
+/// no allocation.
+#[derive(Clone, Debug, Default)]
+pub struct SessionsActive {
+    #[cfg(feature = "test-fixtures")]
+    count: Arc<AtomicUsize>,
+}
+
+/// Compile-time proof that a release build carries no counter state.
+#[cfg(not(feature = "test-fixtures"))]
+const _: () = assert!(std::mem::size_of::<SessionsActive>() == 0);
+
+impl SessionsActive {
+    pub fn new() -> Self {
+        Self {
+            #[cfg(feature = "test-fixtures")]
+            count: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Current number of live inbound sessions (test seam).
+    #[cfg(feature = "test-fixtures")]
+    pub fn load(&self) -> usize {
+        self.count.load(Ordering::SeqCst)
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn inc(&self) {
+        self.count.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn dec(&self) {
+        self.count.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Dependencies shared by every inbound session handler.
 pub struct InboundDeps<R: ServerRepo> {
     pub upstreams: Arc<UpstreamManager<R>>,
     pub scope: ResolvedScope,
-    pub sessions_active: Option<Arc<AtomicUsize>>,
+    pub sessions_active: Option<SessionsActive>,
     pub gateway_sink: Arc<dyn GatewaySink>,
 }
 

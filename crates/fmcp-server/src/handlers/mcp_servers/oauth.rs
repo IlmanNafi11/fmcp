@@ -119,6 +119,7 @@ impl OAuthAttemptThrottle {
         }
     }
 
+    #[cfg(test)]
     pub fn is_limited(&self, admin_id: &str) -> bool {
         let mut map = self.failures.lock().unwrap_or_else(|p| p.into_inner());
         let now = self.now();
