@@ -104,40 +104,39 @@ impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for Row {
     }
 }
 
-fn wire_to_transport(wire: &str) -> Result<fmcp_mcp::types::Transport, FmcpError> {
+/// Deserialize one string-valued wire enum from the DB (DR14). `label` names
+/// the enum in both error messages.
+fn from_wire<T: serde::de::DeserializeOwned>(wire: &str, label: &str) -> Result<T, FmcpError> {
     serde_json::from_value(serde_json::Value::String(wire.to_string()))
-        .map_err(|_| FmcpError::Storage(format!("unknown transport in DB: {wire}")))
+        .map_err(|_| FmcpError::Storage(format!("unknown {label} in DB: {wire}")))
+}
+
+/// Serialize one string-valued wire enum for the DB (DR14). `label` names the
+/// enum in the error message.
+fn to_wire<T: Serialize>(value: T, label: &str) -> Result<String, FmcpError> {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| match v {
+            serde_json::Value::String(s) => Some(s),
+            _ => None,
+        })
+        .ok_or_else(|| FmcpError::Internal(format!("{label} serialization failed")))
+}
+
+fn wire_to_transport(wire: &str) -> Result<fmcp_mcp::types::Transport, FmcpError> {
+    from_wire(wire, "transport")
 }
 
 fn wire_to_auth_mode(wire: &str) -> Result<AuthMode, FmcpError> {
-    serde_json::from_value(serde_json::Value::String(wire.to_string()))
-        .map_err(|_| FmcpError::Storage(format!("unknown auth mode in DB: {wire}")))
+    from_wire(wire, "auth mode")
 }
 
 fn transport_to_wire(t: fmcp_mcp::types::Transport) -> Result<String, FmcpError> {
-    serde_json::to_value(t)
-        .ok()
-        .and_then(|v| {
-            if let serde_json::Value::String(s) = v {
-                Some(s)
-            } else {
-                None
-            }
-        })
-        .ok_or_else(|| FmcpError::Internal("transport serialization failed".into()))
+    to_wire(t, "transport")
 }
 
 fn auth_mode_to_wire(a: AuthMode) -> Result<String, FmcpError> {
-    serde_json::to_value(a)
-        .ok()
-        .and_then(|v| {
-            if let serde_json::Value::String(s) = v {
-                Some(s)
-            } else {
-                None
-            }
-        })
-        .ok_or_else(|| FmcpError::Internal("auth mode serialization failed".into()))
+    to_wire(a, "auth mode")
 }
 
 impl McpServersRepo {

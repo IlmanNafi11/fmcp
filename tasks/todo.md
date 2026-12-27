@@ -617,7 +617,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Result:** `McpServersRepo::sealed_row(rec)` owns the auth ciphertext, env ciphertext and args JSON; `insert_with_icon`, `update` and `cas_oauth2` call it (the CAS path takes `auth_enc` from it). `rg -c 'args serialization failed' crates/fmcp-store/src/mcp_servers.rs` = 1; clippy `-p fmcp-store -p fmcp-server --all-targets -- -D warnings` clean; `cargo test -p fmcp-store` 88/88; `mcp_servers_routes` 30/30.
 
-- [ ] U37: Two generic wire converters
+- [x] U37: Two generic wire converters
 
   **Audit:** DR14
 
@@ -630,6 +630,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `crates/fmcp-store/src/mcp_servers.rs`
 
   **Depends on:** U36
+
+  **Result:** `from_wire<T: DeserializeOwned>` and `to_wire<T: Serialize>` in `mcp_servers.rs`; `wire_to_transport`, `wire_to_auth_mode`, `transport_to_wire`, `auth_mode_to_wire` are one-line wrappers passing the enum label. `rg -n 'serde_json::from_value|serde_json::to_value'` hits only the two helpers in production code (plus one pre-existing test); clippy `-p fmcp-store -p fmcp-server --all-targets -- -D warnings` clean; `cargo test -p fmcp-store` 88/88.
 
 **Checkpoint:** `bash scripts/verify.sh`.
 
