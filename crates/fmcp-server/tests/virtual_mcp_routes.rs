@@ -23,6 +23,9 @@ use fmcp_server::{AppStateBuilder, router};
 use fmcp_store::Store;
 use tokio_util::sync::CancellationToken;
 
+#[path = "support/query_log.rs"]
+mod query_log;
+
 const EMAIL: &str = "a@b.c";
 const PASSWORD: &str = "password1234";
 const PUBLIC_BASE: &str = "http://127.0.0.1:19090";
@@ -206,6 +209,7 @@ async fn fixture() -> Fx {
 
 #[tokio::test]
 async fn create_with_rules_returns_counts_base_url_and_keeps_fields() {
+    let _serial = query_log::serial().await;
     let fx = fixture().await;
     let a = add_echo_server(&fx, &fx._ct, "alpha", &["alpha", "beta", "gamma"]).await;
     let b = add_echo_server(&fx, &fx._ct, "beta-srv", &["delta", "epsilon", "zeta"]).await;
@@ -254,6 +258,7 @@ async fn create_with_rules_returns_counts_base_url_and_keeps_fields() {
 
 #[tokio::test]
 async fn partial_toggle_disables_without_touching_other_fields_or_rules() {
+    let _serial = query_log::serial().await;
     let fx = fixture().await;
     let a = add_echo_server(&fx, &fx._ct, "alpha", &["alpha", "beta", "gamma"]).await;
     let (status, vmcp) = fx
@@ -316,6 +321,7 @@ async fn partial_toggle_disables_without_touching_other_fields_or_rules() {
 
 #[tokio::test]
 async fn rules_absent_keep_clear_replaces_and_failed_write_rolls_back() {
+    let _serial = query_log::serial().await;
     let fx = fixture().await;
     let a = add_echo_server(&fx, &fx._ct, "alpha", &["alpha", "beta"]).await;
     let (status, vmcp) = fx
@@ -398,6 +404,7 @@ async fn rules_absent_keep_clear_replaces_and_failed_write_rolls_back() {
 
 #[tokio::test]
 async fn slug_conflicts_return_slug_taken_and_reserved_slug_is_validation() {
+    let _serial = query_log::serial().await;
     let fx = fixture().await;
     let server = add_offline_server(&fx, "canva").await;
     let expected = json!({
@@ -505,6 +512,7 @@ async fn slug_conflicts_return_slug_taken_and_reserved_slug_is_validation() {
 
 #[tokio::test]
 async fn validation_reports_field_names_and_unknown_id_is_404() {
+    let _serial = query_log::serial().await;
     let fx = fixture().await;
 
     let long = "x".repeat(201);
@@ -578,6 +586,7 @@ async fn validation_reports_field_names_and_unknown_id_is_404() {
 
 #[tokio::test]
 async fn base_url_is_null_without_public_base_url() {
+    let _serial = query_log::serial().await;
     let (dir, admin) = test_state(None).await;
     let cookie = login(&admin).await;
     let (status, created) = req_json(
@@ -606,6 +615,7 @@ async fn base_url_is_null_without_public_base_url() {
 
 #[tokio::test]
 async fn view_breakdown_matches_list_counts_and_order() {
+    let _serial = query_log::serial().await;
     let fx = fixture().await;
     let a = add_echo_server(&fx, &fx._ct, "alpha", &["alpha", "beta", "gamma"]).await;
     let b = add_echo_server(&fx, &fx._ct, "delta", &["delta", "epsilon", "zeta"]).await;
@@ -675,6 +685,7 @@ async fn view_breakdown_matches_list_counts_and_order() {
 
 #[tokio::test]
 async fn view_reports_unavailable_without_snapshot_and_never_writes() {
+    let _serial = query_log::serial().await;
     let fx = fixture().await;
     let ready = add_echo_server(&fx, &fx._ct, "alpha", &["alpha", "beta"]).await;
     let offline = add_offline_server(&fx, "offline").await;
@@ -722,4 +733,68 @@ async fn view_reports_unavailable_without_snapshot_and_never_writes() {
     let (_, after) = fx.req("GET", &format!("/api/virtual-mcp/{id}"), None).await;
     assert_eq!(before["updated_at"], after["updated_at"]);
     assert_eq!(before["tools"], after["tools"]);
+}
+
+/// (N3) A polled VMCP read costs a constant number of statements: rules come
+/// from one indexed read and member servers from one `list()`, never one query
+/// per VMCP or per member server. Offline members still resolve their names,
+/// so the statement cost is the only thing that varies.
+#[tokio::test]
+async fn list_breakdown_costs_constant_statements_per_vmcp_count() {
+    let _serial = query_log::exclusive().await;
+    let fx = fixture().await;
+    let mut rules = Vec::new();
+    for slug in ["m-one", "m-two", "m-three", "m-four", "m-five"] {
+        let id = add_offline_server(&fx, slug).await;
+        rules.push(json!({ "server_id": id, "tool_pattern": "*", "mode": "include" }));
+    }
+
+    let (status, body) = fx
+        .req(
+            "POST",
+            "/api/virtual-mcp",
+            Some(json!({ "slug": "vmcp-0", "name": "0", "tools": rules })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {body}");
+
+    query_log::log().settled_count("").await;
+    query_log::log().clear();
+    let (status, body) = fx.req("GET", "/api/virtual-mcp", None).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let one_vmcp = query_log::log().settled_count("SELECT").await;
+
+    for i in 1..20 {
+        let (status, body) = fx
+            .req(
+                "POST",
+                "/api/virtual-mcp",
+                Some(json!({
+                    "slug": format!("vmcp-{i}"),
+                    "name": format!("{i}"),
+                    "tools": rules
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "body: {body}");
+    }
+
+    query_log::log().settled_count("").await;
+    query_log::log().clear();
+    let (status, body) = fx.req("GET", "/api/virtual-mcp", None).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body.as_array().map(Vec::len), Some(20));
+    let twenty_vmcps = query_log::log().settled_count("SELECT").await;
+
+    assert_eq!(
+        twenty_vmcps,
+        one_vmcp,
+        "20 VMCPs x 5 members must cost the same as 1 x 5: {:?}",
+        query_log::log().sql()
+    );
+    assert!(
+        one_vmcp <= 6,
+        "GET /api/virtual-mcp ran {one_vmcp} statements: {:?}",
+        query_log::log().sql()
+    );
 }

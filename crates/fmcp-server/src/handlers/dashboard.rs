@@ -21,7 +21,7 @@ use fmcp_store::events::{TodaySummary, current_utc_day};
 use fmcp_store::r#virtual::KeyStatus;
 
 use crate::api_error::ApiError;
-use crate::handlers::virtual_mcp::breakdown;
+use crate::handlers::virtual_mcp::{ServerMap, breakdown};
 use crate::middleware::AuthedAdmin;
 use crate::state::AppState;
 
@@ -88,17 +88,24 @@ pub async fn summary(
 
     // Virtual MCP: enabled VMCPs contribute exposed tools and their attached
     // upstreams through the same breakdown GET /api/virtual-mcp uses;
-    // upstreams count distinct servers across enabled VMCPs.
+    // upstreams count distinct servers across enabled VMCPs. Rules come from
+    // one indexed read and member servers from the rows already loaded for
+    // the servers card, so the cost is independent of VMCP count (audit N3).
     let vrepo = VirtualRepo::new(state.store.pool().clone());
     let vmcp_rows = vrepo.list_vmcps().await?;
+    let rules_by_vmcp = vrepo.list_vmcp_rules().await?;
+    let servers_by_id: ServerMap = records
+        .into_iter()
+        .map(|rec| (rec.id.clone(), rec))
+        .collect();
     let mut tools = 0usize;
     let mut upstreams: std::collections::HashSet<String> = std::collections::HashSet::new();
     for vmcp in &vmcp_rows {
         if !vmcp.enabled {
             continue;
         }
-        let rules = vrepo.tools_for_vmcp(&vmcp.id).await?;
-        let b = breakdown(&state, vmcp, &rules).await?;
+        let rules = rules_by_vmcp.get(&vmcp.id).cloned().unwrap_or_default();
+        let b = breakdown(&state, vmcp, &rules, &servers_by_id).await?;
         tools += b.tools_exposed;
         upstreams.extend(b.servers.into_iter().map(|s| s.server_id));
     }

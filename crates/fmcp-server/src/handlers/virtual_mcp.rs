@@ -14,7 +14,7 @@ use fmcp_core::grants::{
     GrantMode as CoreMode, GrantTarget as CoreTarget, Pattern, ResolvedGrant, ResolvedVmcpRule,
     ToolDef as CoreToolDef, ToolSource, UpstreamTools, visible_tools,
 };
-use fmcp_mcp::types::is_valid_slug;
+use fmcp_mcp::types::{McpServerRecord, is_valid_slug};
 use fmcp_store::VirtualRepo;
 use fmcp_store::slug_registry::is_reserved_slug;
 use fmcp_store::r#virtual::{NewVmcp, RuleMode, Vmcp, VmcpToolRule};
@@ -26,6 +26,22 @@ use crate::state::AppState;
 
 fn repo(state: &AppState) -> VirtualRepo {
     VirtualRepo::new(state.store.pool().clone())
+}
+
+/// Server rows keyed by id, loaded once per request so a breakdown never
+/// queries per member server (audit N3).
+pub(crate) type ServerMap = std::collections::HashMap<String, McpServerRecord>;
+
+/// Every server row in one `list()`; the caller passes it down so a VMCP
+/// with N member servers still costs one statement.
+pub(crate) async fn server_map(state: &AppState) -> Result<ServerMap, ApiError> {
+    Ok(state
+        .mcp_servers_repo()
+        .list()
+        .await?
+        .into_iter()
+        .map(|rec| (rec.id.clone(), rec))
+        .collect())
 }
 
 fn validation(field: &str, reason: &str) -> ApiError {
@@ -256,8 +272,8 @@ pub(crate) async fn breakdown(
     state: &AppState,
     vmcp: &Vmcp,
     rules: &[VmcpToolRule],
+    servers: &ServerMap,
 ) -> Result<Breakdown, ApiError> {
-    let registry = state.mcp_servers_repo();
     let mut attached: Vec<(String, String, String, Option<Vec<String>>)> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     let mut upstreams: Vec<UpstreamTools> = Vec::new();
@@ -266,9 +282,8 @@ pub(crate) async fn breakdown(
             continue;
         }
         seen.push(rule.server_id.clone());
-        let rec = registry.get(&rule.server_id).await?;
-        let (slug, name) = match rec {
-            Some(r) => (r.slug, r.name),
+        let (slug, name) = match servers.get(&rule.server_id) {
+            Some(r) => (r.slug.clone(), r.name.clone()),
             None => (rule.server_id.clone(), rule.server_id.clone()),
         };
         let names = state.upstreams.tools(&rule.server_id).map(|snap| {
@@ -368,8 +383,9 @@ async fn view_with_rules(
     state: &AppState,
     vmcp: &Vmcp,
     rules: Vec<VmcpToolRule>,
+    servers: &ServerMap,
 ) -> Result<(VmcpView, Vec<VmcpServerView>), ApiError> {
-    let b = breakdown(state, vmcp, &rules).await?;
+    let b = breakdown(state, vmcp, &rules, servers).await?;
     let view = VmcpView {
         vmcp: vmcp.clone(),
         base_url: gateway_base_url(state, &vmcp.slug),
@@ -383,7 +399,8 @@ async fn view_with_rules(
 
 async fn view(state: &AppState, vmcp: &Vmcp) -> Result<VmcpView, ApiError> {
     let rules = repo(state).tools_for_vmcp(&vmcp.id).await?;
-    Ok(view_with_rules(state, vmcp, rules).await?.0)
+    let servers = server_map(state).await?;
+    Ok(view_with_rules(state, vmcp, rules, &servers).await?.0)
 }
 
 pub async fn get(
@@ -411,7 +428,8 @@ pub async fn view_detail(
         .await?
         .ok_or_else(|| not_found("virtual mcp"))?;
     let rules = vrepo.tools_for_vmcp(&id).await?;
-    let (view, servers) = view_with_rules(&state, &vmcp, rules).await?;
+    let server_rows = server_map(&state).await?;
+    let (view, servers) = view_with_rules(&state, &vmcp, rules, &server_rows).await?;
     Ok(Json(VmcpDetailView {
         vmcp: view,
         servers,
@@ -422,9 +440,14 @@ pub async fn list(
     State(state): State<AppState>,
     _admin: AuthedAdmin,
 ) -> Result<Json<Vec<VmcpView>>, ApiError> {
-    let mut out = Vec::new();
-    for vmcp in repo(&state).list_vmcps().await? {
-        out.push(view(&state, &vmcp).await?);
+    let vrepo = repo(&state);
+    let vmcp_rows = vrepo.list_vmcps().await?;
+    let mut rules_by_vmcp = vrepo.list_vmcp_rules().await?;
+    let servers = server_map(&state).await?;
+    let mut out = Vec::with_capacity(vmcp_rows.len());
+    for vmcp in &vmcp_rows {
+        let rules = rules_by_vmcp.remove(&vmcp.id).unwrap_or_default();
+        out.push(view_with_rules(&state, vmcp, rules, &servers).await?.0);
     }
     Ok(Json(out))
 }

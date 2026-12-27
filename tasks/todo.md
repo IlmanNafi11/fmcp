@@ -57,7 +57,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Depends on:** U1
 
-- [ ] U3: One batched VMCP list path for both polled endpoints; `list_vmcp_rules` live
+- [x] U3: One batched VMCP list path for both polled endpoints; `list_vmcp_rules` live
 
   **Audit:** N1, N2, N3, N16, D7
 

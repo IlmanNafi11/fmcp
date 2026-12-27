@@ -487,11 +487,10 @@ impl VirtualRepo {
         .await
     }
 
-    /// Rules of one VMCP (`virtual_mcp_tools` rows); unknown vmcp → NotFound.
+    /// Rules of one VMCP (`virtual_mcp_tools` rows) in attach order. One
+    /// statement: every caller already holds the VMCP row (`get_vmcp`, or the
+    /// row it just wrote), so existence is not re-read here (audit N16).
     pub async fn tools_for_vmcp(&self, vmcp_id: &str) -> Result<Vec<VmcpToolRule>, FmcpError> {
-        if self.get_vmcp(vmcp_id).await?.is_none() {
-            return Err(FmcpError::NotFound("virtual mcp not found".into()));
-        }
         let rows: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT server_id, tool_pattern, mode FROM virtual_mcp_tools \
              WHERE vmcp_id = ? ORDER BY rowid",

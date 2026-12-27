@@ -5,7 +5,7 @@
 //! mixed fixture, agreement with the three list endpoints, UTC-day exclusion
 //! of lifecycle and other-day rows, nearest-rank p95 and the expiring window.
 
-use std::sync::{Arc, LazyLock, Mutex, Once};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -24,6 +24,9 @@ use fmcp_server::{AppState, AppStateBuilder, router};
 use fmcp_store::Store;
 use fmcp_store::r#virtual::{NewKey, NewVmcp, RuleMode, VirtualRepo, VmcpToolRule};
 use tokio_util::sync::CancellationToken;
+
+#[path = "support/query_log.rs"]
+mod query_log;
 
 const EMAIL: &str = "a@b.c";
 const PASSWORD: &str = "password1234";
@@ -235,7 +238,7 @@ fn gateway_events_today(n: i64, errors: i64) -> Vec<fmcp_core::events::NewEvent>
 
 #[tokio::test]
 async fn unauthenticated_dashboard_summary_is_401() {
-    let _serial = TEST_LOCK.lock().await;
+    let _serial = query_log::serial().await;
     let fx = test_state().await;
     let resp = fx
         .admin
@@ -255,7 +258,7 @@ async fn unauthenticated_dashboard_summary_is_401() {
 
 #[tokio::test]
 async fn empty_install_returns_zero_cards_and_null_p95() {
-    let _serial = TEST_LOCK.lock().await;
+    let _serial = query_log::serial().await;
     let fx = test_state().await;
     let (status, body) = fx.get("/api/dashboard/summary").await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
@@ -272,7 +275,7 @@ async fn empty_install_returns_zero_cards_and_null_p95() {
 
 #[tokio::test]
 async fn dashboard_cards_agree_with_list_endpoints_and_today_metrics() {
-    let _serial = TEST_LOCK.lock().await;
+    let _serial = query_log::serial().await;
     let fx = test_state().await;
     let ct = CancellationToken::new();
 
@@ -468,153 +471,12 @@ async fn dashboard_cards_agree_with_list_endpoints_and_today_metrics() {
     );
 }
 
-/// Every `sqlx::query` statement text this test process executes. sqlx emits
-/// that event on its pool worker thread, so the subscriber has to be the
-/// process-wide one and a test that counts queries must own the process: the
-/// mutex below serialises the tests in this binary.
-#[derive(Clone, Default)]
-struct QueryLog(Arc<Mutex<Vec<LoggedQuery>>>);
-
-/// One logged statement: its SQL and how many rows it returned.
-#[derive(Clone, Default)]
-struct LoggedQuery {
-    sql: String,
-    rows: u64,
-}
-
-static QUERY_LOG: LazyLock<QueryLog> = LazyLock::new(QueryLog::default);
-static QUERY_LOG_INSTALLED: Once = Once::new();
-/// Serialises this binary's tests so only the counting test's own queries
-/// reach the process-wide log.
-static TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
-
-/// Installs the counting subscriber once and returns a guard that keeps this
-/// test's queries as the only ones in the log.
-async fn exclusive_query_log() -> tokio::sync::MutexGuard<'static, ()> {
-    let guard = TEST_LOCK.lock().await;
-    QUERY_LOG_INSTALLED.call_once(|| {
-        let subscriber = tracing_subscriber::layer::SubscriberExt::with(
-            tracing_subscriber::registry(),
-            QUERY_LOG.clone(),
-        );
-        tracing::subscriber::set_global_default(subscriber).expect("query log subscriber");
-    });
-    guard
-}
-
-impl QueryLog {
-    /// Never panics on a poisoned mutex: this runs on sqlx's worker thread,
-    /// where a panic would take the connection pool down with it.
-    fn log(&self) -> std::sync::MutexGuard<'_, Vec<LoggedQuery>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn sql(&self) -> Vec<String> {
-        self.log().iter().map(|q| q.sql.clone()).collect()
-    }
-
-    fn count_containing(&self, needle: &str) -> usize {
-        self.log().iter().filter(|q| q.sql.contains(needle)).count()
-    }
-
-    /// Most rows any single statement over the day's events returned.
-    fn max_rows_over_events(&self) -> u64 {
-        self.log()
-            .iter()
-            .filter(|q| q.sql.contains("FROM events"))
-            .map(|q| q.rows)
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// Statement count once the pool's worker threads have logged everything
-    /// the finished request ran. sqlx logs when the statement finishes, on the
-    /// worker thread, so a query's event can trail its result by a moment.
-    async fn settled_count(&self, needle: &str) -> usize {
-        let mut last = self.count_containing(needle);
-        let mut stable = 0;
-        while stable < 20 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            let now = self.count_containing(needle);
-            if now == last {
-                stable += 1;
-            } else {
-                stable = 0;
-                last = now;
-            }
-        }
-        last
-    }
-}
-
-struct FieldCapture<'a> {
-    statement: &'a mut Option<String>,
-    summary: &'a mut Option<String>,
-    rows: &'a mut u64,
-}
-
-impl tracing::field::Visit for FieldCapture<'_> {
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        match field.name() {
-            "db.statement" => *self.statement = Some(value.to_owned()),
-            "summary" => *self.summary = Some(value.to_owned()),
-            _ => {}
-        }
-    }
-
-    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
-        if field.name() == "rows_returned" {
-            *self.rows = value;
-        }
-    }
-
-    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
-        if field.name() == "rows_returned" {
-            *self.rows = u64::try_from(value).unwrap_or(0);
-        }
-    }
-
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        let rendered = format!("{value:?}");
-        match field.name() {
-            "db.statement" => *self.statement = Some(rendered),
-            "summary" => *self.summary = Some(rendered),
-            _ => {}
-        }
-    }
-}
-
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for QueryLog {
-    fn on_event(
-        &self,
-        event: &tracing::Event<'_>,
-        _ctx: tracing_subscriber::layer::Context<'_, S>,
-    ) {
-        if event.metadata().target() != "sqlx::query" {
-            return;
-        }
-        let mut statement = None;
-        let mut summary = None;
-        let mut rows = 0;
-        event.record(&mut FieldCapture {
-            statement: &mut statement,
-            summary: &mut summary,
-            rows: &mut rows,
-        });
-        let sql = statement
-            .filter(|s| !s.is_empty())
-            .or(summary)
-            .unwrap_or_default();
-        self.log().push(LoggedQuery { sql, rows });
-    }
-}
-
 /// (H3) The polled summary reads the day's metrics with bounded SQL, not one
 /// row buffer per gateway request. (M6) the log envelope's key labels are one
 /// newest-row-per-key query, not a scan of every keyed row.
 #[tokio::test]
 async fn polled_reads_issue_bounded_event_queries() {
-    let _serial = exclusive_query_log().await;
+    let _serial = query_log::exclusive().await;
     let fx = test_state().await;
     let day = fmcp_store::events::current_utc_day();
     let rows = gateway_events_today(20, 2);
@@ -641,29 +503,35 @@ async fn polled_reads_issue_bounded_event_queries() {
 
     // Summary: two aggregate/scalar queries over `events`, no row fetch.
     // Drain first: the seeding statements log asynchronously on worker threads.
-    QUERY_LOG.settled_count("").await;
-    QUERY_LOG.log().clear();
+    query_log::log().settled_count("").await;
+    query_log::log().clear();
     let (status, body) = fx.get("/api/dashboard/summary").await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(body["requests_today"]["total"], 23);
     assert_eq!(body["requests_today"]["errors"], 2);
     assert_eq!(body["requests_today"]["p95_ms"], 19);
-    let summary_queries = QUERY_LOG.settled_count("FROM events").await;
+    let summary_queries = query_log::log().settled_count("FROM events").await;
     assert!(
         summary_queries <= 2,
         "summary must not scan the day's event rows, ran {summary_queries}: {:?}",
-        QUERY_LOG.sql()
+        query_log::log().sql()
     );
-    let summary_rows = QUERY_LOG.max_rows_over_events();
+    let summary_rows = query_log::log()
+        .entries()
+        .iter()
+        .filter(|(sql, _)| sql.contains("FROM events"))
+        .map(|(_, rows)| *rows)
+        .max()
+        .unwrap_or(0);
     assert!(
         summary_rows <= 1,
         "summary read {summary_rows} event rows at once; it must aggregate in SQL: {:?}",
-        QUERY_LOG.sql()
+        query_log::log().sql()
     );
 
     // Log envelope: exactly one key-label query (the MAX(id) subquery).
-    QUERY_LOG.settled_count("").await;
-    QUERY_LOG.log().clear();
+    query_log::log().settled_count("").await;
+    query_log::log().clear();
     let (status, body) = fx.get("/api/events").await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     let keys: Vec<(&str, &str)> = body["facets"]["virtual_key"]
@@ -681,11 +549,72 @@ async fn polled_reads_issue_bounded_event_queries() {
         ],
         "key-1 keeps its newest row's label, not the older one"
     );
-    let label_queries = QUERY_LOG.settled_count("MAX(id)").await;
+    let label_queries = query_log::log().settled_count("MAX(id)").await;
     assert_eq!(
         label_queries,
         1,
         "labels must come from one newest-row-per-key query: {:?}",
-        QUERY_LOG.sql()
+        query_log::log().sql()
+    );
+}
+
+/// (N3) The polled dashboard costs a constant number of statements however
+/// many VMCPs and member servers exist: rules and servers are read once, not
+/// per VMCP.
+#[tokio::test]
+async fn summary_costs_constant_statements_per_vmcp_count() {
+    let _serial = query_log::exclusive().await;
+    let fx = test_state().await;
+    let mut rules = Vec::new();
+    for slug in ["m-one", "m-two", "m-three", "m-four", "m-five"] {
+        let id = add_disabled_server(&fx, slug).await;
+        rules.push(json!({ "server_id": id, "tool_pattern": "*", "mode": "include" }));
+    }
+
+    let (status, body) = fx
+        .post(
+            "/api/virtual-mcp",
+            json!({ "slug": "vmcp-0", "name": "0", "tools": rules }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {body}");
+
+    query_log::log().settled_count("").await;
+    query_log::log().clear();
+    let (status, body) = fx.get("/api/dashboard/summary").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let one_vmcp = query_log::log().settled_count("SELECT").await;
+
+    for i in 1..20 {
+        let (status, body) = fx
+            .post(
+                "/api/virtual-mcp",
+                json!({
+                    "slug": format!("vmcp-{i}"),
+                    "name": format!("{i}"),
+                    "tools": rules
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "body: {body}");
+    }
+
+    query_log::log().settled_count("").await;
+    query_log::log().clear();
+    let (status, body) = fx.get("/api/dashboard/summary").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["virtual_mcp"]["total"], 20);
+    let twenty_vmcps = query_log::log().settled_count("SELECT").await;
+
+    assert_eq!(
+        twenty_vmcps,
+        one_vmcp,
+        "20 VMCPs x 5 members must cost the same as 1 x 5: {:?}",
+        query_log::log().sql()
+    );
+    assert!(
+        one_vmcp <= 10,
+        "GET /api/dashboard/summary ran {one_vmcp} statements: {:?}",
+        query_log::log().sql()
     );
 }
