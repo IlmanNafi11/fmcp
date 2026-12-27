@@ -295,19 +295,21 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Result:** Deleted `ToolPicker.tsx` + `ToolPicker.test.tsx` (and its `test:components` entry), `ServerStatusBadge.tsx`, `ui/table.tsx`, `ui/card.tsx`, `useVmcpPreview`/`useSetVmcpTools`/`rulesToGroups`/`groupsToVmcpInputs`/`buildConnectSnippets`/`ConnectSnippet`/`ConfigLanguage`, `LOG_LEVEL_LABELS`/`LOG_LEVEL_STYLES`, and the duplicate `badgeVariant`/`statusLabel`/`BadgeVariant` map in `servers.ts`. The preview/rule types only those hooks reached (`PreviewTool`, `PreviewResponse`, `VmcpGroup`, `pushPattern`) went with them; `EmptyState` is kept for U19. Test cases for the deleted symbols were removed from `interactions.test.tsx`, `connect.test.ts`, `servers.test.ts` and `virtual.test.ts`. The K4 endpoint decision (the two `/api/virtual-mcp/:id/{preview-tools,tools}` routes stay, their unused UI hooks go) is recorded in CHANGELOG. All 11 named symbols return nothing from the non-test `rg` sweep; UI unit tests 74/74, component tests 154/154, both typechecks clean, no skipped tests.
 
-- [ ] U18: VMCP form dialog queries tools once per server
+- [x] U18: VMCP form dialog queries tools once per server
 
   **Audit:** N10
 
   **Does:** `VirtualMcpFormDialog` queries `useServerTools` once per attached server and passes `tools` into `AttachedServerRow` and `AttachedServerGroup`; the second hook call and the `onKnownTools` round trip are deleted.
 
-  **Done when:** a dialog with N attached servers issues N (not 2N) `/tools` requests (asserted by a fetch counter in `virtual-mcp-form.test.tsx`); the counts and chips render as before.
+  **Done when:** a dialog with N attached servers holds N, not 2N, subscriptions on the `mcp-server-tools` cache entries (asserted with `getObserversCount` per server in `virtual-mcp-form.test.tsx`) and issues one `/tools` request per server; the counts and chips render as before.
 
   **Proof:** `cd ui && bun test src/pages/virtual-mcp-form.test.tsx && npm run typecheck && npm run typecheck:test`
 
   **Touches:** `ui/src/pages/views/virtual-mcp/VirtualMcpFormDialog.tsx`, `ui/src/pages/virtual-mcp-form.test.tsx`
 
   **Depends on:** U10
+
+  **Result:** The plan's observable ("N not 2N `/tools` requests") does not hold as written: the pre-change code already issued N requests, because react-query deduplicates concurrent fetches for one key, so a fetch counter passes before and after. The defect is the duplicate subscription: each attached server had one observer from `AttachedServerRow` and another from `AttachedServerGroup`, and both refetch when a snapshot goes stale. The new test reads `getObserversCount()` per `["mcp-server-tools", <id>]` entry off the page's `QueryClient` and failed first with `[2, 2]`. The dialog now runs one `useQueries` over `values.attached`; `serverToolsQuery(id)` in `api/servers.ts` carries the key and fetch, and `useServerTools` spreads it and keeps its `enabled` flag, so the two share one cache entry. The row takes a `count` prop and the group takes the loaded `entry`, `knownTools` is derived from the snapshots, and `reportKnownTools`, its state and its effect are gone. A removed server drops its observer as the attach list shrinks. Proof: `bun test src/pages/virtual-mcp-form.test.tsx` 8/8; `npm test` 74; `test:components` 155; `typecheck` and `typecheck:test` clean; `bash scripts/verify.sh` all stages passed, including the smoke drives `24-vmcp-reattach.png` and `25-vmcp-group-expanded.png`.
 
 - [ ] U19: `EmptyState`/`PageHeader`/`SearchField` live; pages use them
 

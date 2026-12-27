@@ -545,14 +545,21 @@ export interface ServerToolDef {
   description?: string | null;
 }
 
-/** Layer-1 tool cache snapshot (Tools action + picker source). */
-export function useServerTools(id: string | null) {
-  return useQuery({
+/** Layer-1 tool cache snapshot for one server: key and fetch, no hook. */
+export function serverToolsQuery(id: string) {
+  return {
     queryKey: ["mcp-server-tools", id] as const,
     queryFn: () =>
       api<{ server_id: string; tools: ServerToolDef[]; fetched_at: string; stale: boolean }>(
-        `/api/mcp-servers/${encodeURIComponent(id ?? "")}/tools`,
+        `/api/mcp-servers/${encodeURIComponent(id)}/tools`,
       ),
+  };
+}
+
+/** Layer-1 tool cache snapshot (Tools action + picker source). */
+export function useServerTools(id: string | null) {
+  return useQuery({
+    ...serverToolsQuery(id ?? ""),
     enabled: id !== null,
   });
 }
