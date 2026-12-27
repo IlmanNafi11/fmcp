@@ -271,6 +271,7 @@ fn client_or_guarded_fallback(
 /// Map a client-initialize failure from any transport onto
 /// `UpstreamError`. `status_hint` is used when the transport's inner
 /// reqwest error carries an HTTP status (401 → auth-required).
+/// A failure with no status is `Unavailable`: see [`transport_failure`].
 pub(crate) fn map_init_error(
     e: &rmcp::service::ClientInitializeError,
     status_hint: Option<u16>,
@@ -286,12 +287,7 @@ pub(crate) fn map_init_error(
             if let Some(status) = downcast_http_error(&*error.error) {
                 return classify_http_status(status, format!("{error}"));
             }
-            let msg = format!("{error}");
-            if msg.contains("401") || msg.contains("Unauthorized") {
-                UpstreamError::AuthRequired(msg)
-            } else {
-                UpstreamError::Unavailable(msg)
-            }
+            transport_failure(format!("{error}"))
         }
         other => UpstreamError::Protocol(format!("{other}")),
     }
@@ -1160,9 +1156,102 @@ impl Connector {
     }
 }
 
+/// A transport failure carries no status when the connection never got a
+/// response (refused, reset, timeout). `401`/`403` in free text is not
+/// evidence of one: a closed port whose number contains `401`
+/// (`127.0.0.1:37401`) or a proxy body mentioning "401" must not be read
+/// as an auth failure, because that parks a merely-dead server in
+/// `NeedsReauth` where no reconnect can ever heal it.
+pub(crate) fn transport_failure(msg: String) -> UpstreamError {
+    UpstreamError::Unavailable(msg)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A dead upstream (no HTTP response at all) is `Unavailable` whatever
+    /// the text says, and a real 401/403 still is not. The failure that
+    /// started this: a refused connection to a port whose number contains
+    /// `401` (e.g. `127.0.0.1:37401`) was read as an auth failure, parking
+    /// a merely-dead server in `NeedsReauth`.
+    #[tokio::test]
+    async fn dead_port_is_unavailable_even_when_its_number_looks_like_401() {
+        // Bind then drop so the port is free (hence refused) and its number
+        // contains "401".
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut addr = listener.local_addr().unwrap();
+        drop(listener);
+        if !addr.port().to_string().contains("401") {
+            // Retry a bounded number of times for a port whose number
+            // contains "401"; the OS assigns ports in a small range.
+            for _ in 0..200 {
+                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let a = l.local_addr().unwrap();
+                drop(l);
+                if a.port().to_string().contains("401") {
+                    addr = a;
+                    break;
+                }
+            }
+        }
+        let url = format!("http://{addr}/mcp");
+        assert!(
+            url.contains("401"),
+            "fixture must contain 401 in the port: {url}"
+        );
+        let rec = crate::types::McpServerRecord {
+            id: "srv-1".into(),
+            slug: "echo".into(),
+            name: "Echo".into(),
+            transport: crate::types::Transport::StreamableHttp,
+            url: Some(url.clone()),
+            command: None,
+            args: vec![],
+            env: Default::default(),
+            auth_mode: crate::types::AuthMode::None,
+            auth_config: crate::types::AuthConfig::default(),
+            enabled: true,
+            created_at: "2026-12-09T00:00:00Z".into(),
+            updated_at: "2026-12-09T00:00:00Z".into(),
+            verified_at: None,
+        };
+        let secrets = AuthSecrets {
+            api_key: None,
+            headers: BTreeMap::new(),
+        };
+        let out = Connector::connect_with(
+            &rec,
+            &secrets,
+            tokio_util::sync::CancellationToken::new(),
+            RelayClient::new(),
+            None,
+            &[],
+            None,
+        )
+        .await;
+        assert!(
+            matches!(out, Err(UpstreamError::Unavailable(_))),
+            "dead port must be unavailable: {out:?}"
+        );
+        assert!(matches!(
+            classify_http_status(401, "x".into()),
+            UpstreamError::AuthRequired(_)
+        ));
+        assert!(matches!(
+            classify_http_status(403, "x".into()),
+            UpstreamError::AuthRequired(_)
+        ));
+        assert!(matches!(
+            classify_http_status(500, "x".into()),
+            UpstreamError::Unavailable(_)
+        ));
+        // Text-only evidence is never auth: that is what misread the port.
+        assert!(matches!(
+            transport_failure(format!("error sending request for url ({url})")),
+            UpstreamError::Unavailable(_)
+        ));
+    }
 
     /// Ship#3 coverage: `GuardedResolver` Debug shows allowlist +
     /// base presence, never resolves or leaks resolver internals.
