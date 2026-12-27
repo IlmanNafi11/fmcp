@@ -87,7 +87,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Depends on:** U3
 
-- [ ] U5: Key view resolves targets from two maps, index instead of `find`
+- [x] U5: Key view resolves targets from two maps, index instead of `find`
 
   **Audit:** N5
 
