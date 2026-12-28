@@ -380,8 +380,15 @@ mod tests {
     /// request reads the same `Arc<[String]>`. Before the fix both guards
     /// called `Config::trusted_host_allowlist()` per request, which cloned
     /// the Vec and re-parsed `public_base_url`'s host each time.
+    ///
+    /// The counter is per-`Config` (not process-global) so parallel tests
+    /// cannot perturb it: one explicit read, one build, then requests must
+    /// not add any.
     #[tokio::test]
     async fn trusted_hosts_are_built_once_from_config() {
+        use axum::http::{Request, StatusCode, header::HOST};
+        use tower::ServiceExt as _;
+
         let dir = tempfile::tempdir().unwrap();
         let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());
         let store = store(&dir).await;
@@ -396,15 +403,70 @@ mod tests {
             .unwrap(),
         );
         let expected = cfg.trusted_host_allowlist();
+        assert_eq!(cfg.trusted_host_allowlist_builds.count(), 1);
         let state = AppStateBuilder::new()
             .store(store)
             .crypto(crypto)
-            .config(cfg)
+            .config(cfg.clone())
             .build()
             .unwrap();
+        assert_eq!(
+            cfg.trusted_host_allowlist_builds.count(),
+            2,
+            "AppStateBuilder::build must be the only caller"
+        );
         assert_eq!(&*state.trusted_hosts, expected.as_slice());
         assert!(state.trusted_hosts.iter().any(|h| h == "alt.example.com"));
         assert!(state.trusted_hosts.iter().any(|h| h == "mcp.example.com"));
+
+        // Both guards run per request; neither may rebuild the allowlist.
+        let app = crate::router(state);
+        for host in ["mcp.example.com", "evil.example.com"] {
+            let admin = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/me")
+                        .header(HOST, host)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                admin.status(),
+                if host == "mcp.example.com" {
+                    StatusCode::UNAUTHORIZED
+                } else {
+                    StatusCode::FORBIDDEN
+                }
+            );
+            let mount = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header(HOST, host)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                mount.status(),
+                if host == "mcp.example.com" {
+                    StatusCode::UNAUTHORIZED
+                } else {
+                    StatusCode::FORBIDDEN
+                }
+            );
+        }
+        assert_eq!(
+            cfg.trusted_host_allowlist_builds.count(),
+            2,
+            "a request rebuilt the allowlist"
+        );
     }
 
     #[tokio::test]
