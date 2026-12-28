@@ -103,7 +103,7 @@ pub fn parse_exposed(exposed: &str) -> Option<ToolRef> {
 
 /// Key grant target id (same shape as `fmcp_store`'s `GrantTarget`; the
 /// matcher lives in the bottom crate, so it owns its copy).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum GrantTarget {
     Server(String),
     Vmcp(String),
@@ -274,6 +274,27 @@ pub fn visible_tools(
     vmcp_rules: &[ResolvedVmcpRule],
     upstreams: &[UpstreamTools],
 ) -> Vec<ExposedTool> {
+    // Group once by borrowed key: every lookup below compares `&str` and so
+    // allocates nothing per check (C7).
+    let mut grants_by_vmcp: HashMap<&str, Vec<(&ResolvedGrant, CompiledPattern)>> = HashMap::new();
+    let mut grants_by_server: HashMap<&str, Vec<(&ResolvedGrant, CompiledPattern)>> =
+        HashMap::new();
+    for g in key_grants {
+        match &g.target {
+            GrantTarget::Vmcp(id) => grants_by_vmcp.entry(id).or_default(),
+            GrantTarget::Server(id) => grants_by_server.entry(id).or_default(),
+        }
+        .push((g, compile_pattern(&g.tool_pattern)));
+    }
+    let mut rules_by_vmcp: HashMap<&str, Vec<(&ResolvedVmcpRule, CompiledPattern)>> =
+        HashMap::new();
+    for r in vmcp_rules {
+        rules_by_vmcp
+            .entry(r.vmcp_id.as_str())
+            .or_default()
+            .push((r, compile_pattern(&r.tool_pattern)));
+    }
+
     let mut by_name: HashMap<String, ExposedTool> = HashMap::new();
 
     // VMCP views first: duplicate exposed names resolve VMCP-wins.
@@ -285,20 +306,11 @@ pub fn visible_tools(
             vmcp_ids.push(id);
         }
     }
-    let compiled_grants: Vec<CompiledPattern> = key_grants
-        .iter()
-        .map(|g| compile_pattern(&g.tool_pattern))
-        .collect();
-    let compiled_rules: Vec<CompiledPattern> = vmcp_rules
-        .iter()
-        .map(|r| compile_pattern(&r.tool_pattern))
-        .collect();
     for vmcp_id in vmcp_ids {
-        let grants: Vec<(&ResolvedGrant, &CompiledPattern)> = key_grants
-            .iter()
-            .zip(&compiled_grants)
-            .filter(|(g, _)| g.target == GrantTarget::Vmcp(vmcp_id.to_owned()))
-            .collect();
+        let grants: Vec<(&ResolvedGrant, &CompiledPattern)> = grants_by_vmcp
+            .get(vmcp_id)
+            .map(|v| v.iter().map(|(g, p)| (*g, p)).collect())
+            .unwrap_or_default();
         let vmcp_slug = vmcp_rules
             .iter()
             .find(|r| r.vmcp_id == vmcp_id)
@@ -306,12 +318,16 @@ pub fn visible_tools(
         let Some(vmcp_slug) = vmcp_slug else {
             continue;
         };
+        let vmcp_rules_for_id = rules_by_vmcp.get(vmcp_id);
         for upstream in upstreams {
-            let rules: Vec<(&ResolvedVmcpRule, &CompiledPattern)> = vmcp_rules
-                .iter()
-                .zip(&compiled_rules)
-                .filter(|(r, _)| r.vmcp_id == vmcp_id && r.server_id == upstream.server_id)
-                .collect();
+            let rules: Vec<(&ResolvedVmcpRule, &CompiledPattern)> = vmcp_rules_for_id
+                .map(|v| {
+                    v.iter()
+                        .filter(|(r, _)| r.server_id == upstream.server_id)
+                        .map(|(r, p)| (*r, p))
+                        .collect()
+                })
+                .unwrap_or_default();
             if rules.is_empty() {
                 continue;
             }
@@ -321,15 +337,19 @@ pub fn visible_tools(
                 {
                     let exposed_name =
                         format!("__{}__{}", escape_name(&vmcp_slug), escape_name(&tool.name));
-                    by_name.entry(exposed_name.clone()).or_insert(ExposedTool {
-                        exposed_name,
-                        source: ToolSource::Vmcp(
-                            vmcp_id.to_owned(),
-                            upstream.server_id.clone(),
-                            tool.name.clone(),
-                        ),
-                        tool_def: tool.clone(),
-                    });
+                    // Built only when the name is still vacant: duplicates
+                    // clone nothing (C7).
+                    by_name
+                        .entry(exposed_name)
+                        .or_insert_with_key(|name| ExposedTool {
+                            exposed_name: name.clone(),
+                            source: ToolSource::Vmcp(
+                                vmcp_id.to_owned(),
+                                upstream.server_id.clone(),
+                                tool.name.clone(),
+                            ),
+                            tool_def: tool.clone(),
+                        });
                 }
             }
         }
@@ -337,11 +357,10 @@ pub fn visible_tools(
 
     // Direct server grants.
     for upstream in upstreams {
-        let grants: Vec<(&ResolvedGrant, &CompiledPattern)> = key_grants
-            .iter()
-            .zip(&compiled_grants)
-            .filter(|(g, _)| g.target == GrantTarget::Server(upstream.server_id.clone()))
-            .collect();
+        let grants: Vec<(&ResolvedGrant, &CompiledPattern)> = grants_by_server
+            .get(upstream.server_id.as_str())
+            .map(|v| v.iter().map(|(g, p)| (*g, p)).collect())
+            .unwrap_or_default();
         if grants.is_empty() {
             continue;
         }
@@ -352,11 +371,13 @@ pub fn visible_tools(
                     escape_name(&upstream.slug),
                     escape_name(&tool.name)
                 );
-                by_name.entry(exposed_name.clone()).or_insert(ExposedTool {
-                    exposed_name,
-                    source: ToolSource::Server(upstream.server_id.clone(), tool.name.clone()),
-                    tool_def: tool.clone(),
-                });
+                by_name
+                    .entry(exposed_name)
+                    .or_insert_with_key(|name| ExposedTool {
+                        exposed_name: name.clone(),
+                        source: ToolSource::Server(upstream.server_id.clone(), tool.name.clone()),
+                        tool_def: tool.clone(),
+                    });
             }
         }
     }

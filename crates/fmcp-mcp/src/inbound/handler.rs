@@ -71,6 +71,10 @@ pub struct SessionRelay {
     inner: Arc<SessionRelayInner>,
 }
 
+/// Inbound-session-end hook: drops the relay's rows from the manager's
+/// layer-2 session table (`UpstreamManager::deregister_session_sync`).
+type DeregisterHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 struct SessionRelayInner {
     /// Stable per-session id (UUID); keys the manager's layer-2 session
     /// table and is deregistered on `close()`.
@@ -87,13 +91,14 @@ struct SessionRelayInner {
     /// mount middleware's extension; per-request extensions still win).
     gateway_context: Mutex<Option<GatewayContext>>,
     /// `sessions_active` counter shared with the SSE transport.
-    sessions_active: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    #[cfg(feature = "test-fixtures")]
+    sessions_active: Option<super::SessionsActive>,
+    /// Drops this relay's rows from the manager's layer-2 session table
+    /// when the last clone goes (session end, however it ends).
+    deregister: Option<DeregisterHook>,
     /// Ensures the active mark is taken once per relay.
+    #[cfg(feature = "test-fixtures")]
     marked: std::sync::atomic::AtomicBool,
-    /// Client progress tokens (serialized) registered per inbound request.
-    /// Forwarded progress from upstreams must carry one of these tokens:
-    /// never remapped, dropped when unknown (T19).
-    progress_tokens: Mutex<HashMap<String, serde_json::Value>>,
     /// Cached assembled visible view, keyed by a fingerprint of EVERY
     /// input that shapes the view: scope grants/rules, per-server
     /// record (enabled + slug), manager status, and snapshot
@@ -101,6 +106,21 @@ struct SessionRelayInner {
     /// disabled or renamed server never serves a stale view. The view
     /// is shared behind `Arc` so `call_tool` lookups never clone it.
     view_cache: Mutex<Option<(u64, Arc<Vec<ExposedTool>>)>>,
+}
+
+/// Keeps a client progress token registered on the exact `RelaySink` that
+/// registered it for as long as the call is live, and forgets it through
+/// that same handle on every exit — success, error, or a future dropped
+/// mid-call (M3).
+struct ProgressTokenGuard {
+    sink: RelaySink,
+    token: serde_json::Value,
+}
+
+impl Drop for ProgressTokenGuard {
+    fn drop(&mut self) {
+        self.sink.forget_progress_token(&self.token);
+    }
 }
 
 /// Map one JSON-own outcome content block back to an rmcp `Content`.
@@ -178,7 +198,10 @@ fn annotations_of(v: &serde_json::Value) -> Option<rmcp::model::Annotations> {
 }
 
 impl SessionRelay {
-    fn new(sessions_active: Option<Arc<std::sync::atomic::AtomicUsize>>) -> Self {
+    fn new(
+        #[cfg(feature = "test-fixtures")] sessions_active: Option<super::SessionsActive>,
+        deregister: Option<DeregisterHook>,
+    ) -> Self {
         Self {
             inner: Arc::new(SessionRelayInner {
                 id: uuid::Uuid::new_v4().to_string(),
@@ -187,9 +210,11 @@ impl SessionRelay {
                 client_peer: Mutex::new(None),
                 scope: Mutex::new(None),
                 gateway_context: Mutex::new(None),
+                #[cfg(feature = "test-fixtures")]
                 sessions_active,
+                deregister,
+                #[cfg(feature = "test-fixtures")]
                 marked: std::sync::atomic::AtomicBool::new(false),
-                progress_tokens: Mutex::new(HashMap::new()),
                 view_cache: Mutex::new(None),
             }),
         }
@@ -222,6 +247,7 @@ impl SessionRelay {
     }
 
     /// Idempotently mark this session active (counter +1).
+    #[cfg(feature = "test-fixtures")]
     pub(crate) fn mark_active(&self) {
         if self
             .inner
@@ -231,11 +257,12 @@ impl SessionRelay {
             return;
         }
         if let Some(c) = &self.inner.sessions_active {
-            c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            c.inc();
         }
     }
 
     /// Idempotently unmark (counter −1). Called on drop-equivalent paths.
+    #[cfg(feature = "test-fixtures")]
     fn mark_inactive(&self) {
         if !self
             .inner
@@ -245,7 +272,7 @@ impl SessionRelay {
             return;
         }
         if let Some(c) = &self.inner.sessions_active {
-            c.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            c.dec();
         }
     }
 
@@ -270,21 +297,21 @@ impl SessionRelay {
             .cloned()
     }
 
-    async fn note_progress_token(&self, request_id: &str, token: serde_json::Value) {
-        self.inner
-            .progress_tokens
-            .lock()
-            .await
-            .insert(request_id.to_owned(), token);
-    }
-
-    async fn forget_progress_token(&self, request_id: &str) {
-        self.inner.progress_tokens.lock().await.remove(request_id);
-    }
-
     /// Live layer-2 session for `server_id`, if one is open.
     async fn session_for(&self, server_id: &str) -> Option<Arc<UpstreamConnection>> {
         self.inner.peers.lock().await.get(server_id).cloned()
+    }
+
+    /// The progress-notification sink installed on the live layer-2
+    /// session for `server_id`, if any (test seam: M3 asserts a finished
+    /// call leaves no token behind even when the session disappears
+    /// mid-call). Production code reaches the sink through the
+    /// connection it is calling.
+    #[cfg(feature = "test-fixtures")]
+    pub async fn debug_layer2_sink(&self, server_id: &str) -> Option<crate::connect::RelaySink> {
+        self.session_for(server_id)
+            .await
+            .and_then(|conn| conn.relay().relay_client().inbound_sink())
     }
 
     /// Install a freshly opened layer-2 session under the peers lock and
@@ -327,16 +354,23 @@ impl SessionRelay {
             // drops the transport for everyone.
             conn.kill_child().await;
         }
+        #[cfg(feature = "test-fixtures")]
         self.mark_inactive();
     }
 }
 
 impl Drop for SessionRelayInner {
     fn drop(&mut self) {
-        if self.marked.load(std::sync::atomic::Ordering::SeqCst)
-            && let Some(c) = &self.sessions_active
+        if let Some(deregister) = self.deregister.take() {
+            deregister(&self.id);
+        }
+        #[cfg(feature = "test-fixtures")]
         {
-            c.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            if self.marked.load(std::sync::atomic::Ordering::SeqCst)
+                && let Some(c) = &self.sessions_active
+            {
+                c.dec();
+            }
         }
     }
 }
@@ -368,7 +402,20 @@ where
     R: ServerRepo,
 {
     pub fn new(deps: InboundDeps<R>) -> Self {
-        let relay = SessionRelay::new(deps.sessions_active.clone());
+        // The relay's lifetime is the inbound session's lifetime on
+        // every transport: the streamable service drops the handler when
+        // rmcp closes the session (DELETE or transport error), and the
+        // SSE path drops it after `close()`. Purging here is what keeps
+        // the manager's session table bounded; `deregister_session` from
+        // `close()` stays for the SSE path and is idempotent.
+        let relay = SessionRelay::new(
+            #[cfg(feature = "test-fixtures")]
+            deps.sessions_active.clone(),
+            Some({
+                let upstreams = deps.upstreams.clone();
+                Arc::new(move |id: &str| upstreams.deregister_session_sync(id))
+            }),
+        );
         Self { deps, relay }
     }
 
@@ -506,17 +553,19 @@ where
                 return Ok(view.clone());
             }
         }
-        // Slow path (cache miss only): read each record — a DB error
-        // propagates instead of silently degrading to an empty/-32601
-        // view; an unknown server (`Ok(None)`) contributes nothing —
-        // and clone snapshots only here.
+        // Slow path (cache miss only): read every record in ONE query — a
+        // DB error propagates instead of silently degrading to an
+        // empty/-32601 view; an unknown server contributes nothing — and
+        // clone snapshots only here.
+        let records = self
+            .deps
+            .upstreams
+            .record_results(&ids)
+            .await
+            .map_err(|e| UpstreamError::Unavailable(e.to_string()))?;
         let mut upstreams: Vec<UpstreamTools> = Vec::new();
         for id in &ids {
-            let rec = match self.deps.upstreams.record_result(id).await {
-                Ok(Some(rec)) => rec,
-                Ok(None) => continue,
-                Err(e) => return Err(UpstreamError::Unavailable(e.to_string())),
-            };
+            let Some(rec) = records.get(id) else { continue };
             let status = self.deps.upstreams.status(id);
             if !rec.enabled
                 || matches!(
@@ -542,8 +591,8 @@ where
                 None => Vec::new(),
             };
             upstreams.push(UpstreamTools {
-                server_id: rec.id,
-                slug: rec.slug,
+                server_id: rec.id.clone(),
+                slug: rec.slug.clone(),
                 tools,
             });
         }
@@ -706,6 +755,7 @@ where
             self.relay.set_scope(scope).await;
         }
         self.relay.set_client_peer(context.peer.clone()).await;
+        #[cfg(feature = "test-fixtures")]
         self.relay.mark_active();
         if context.peer.peer_info().is_none() {
             context.peer.set_peer_info(request);
@@ -880,19 +930,21 @@ where
         let client_token_value = client_token
             .as_ref()
             .and_then(|t| serde_json::to_value(t).ok());
-        if let Some(value) = &client_token_value {
-            self.relay
-                .note_progress_token(&request_id, value.clone())
-                .await;
-        }
 
         let result = async {
             let conn = self.layer2(&server_id).await?;
-            if let Some(value) = &client_token_value
-                && let Some(sink) = conn.relay().relay_client().inbound_sink()
-            {
+            // Bind the sink that registered the token so cleanup goes
+            // through the same handle: the post-call session lookup could
+            // miss when the session disappears mid-call (M3), and a
+            // dropped/cancelled future skips post-await cleanup entirely.
+            let _progress_guard = client_token_value.as_ref().and_then(|value| {
+                let sink = conn.relay().relay_client().inbound_sink()?;
                 sink.register_progress_token(value.clone());
-            }
+                Some(ProgressTokenGuard {
+                    sink,
+                    token: value.clone(),
+                })
+            });
             match &client_token {
                 Some(token) => {
                     conn.call_tool_with_progress(&raw, request.arguments, token.clone())
@@ -904,13 +956,6 @@ where
         .await;
 
         self.relay.forget_request(&request_id).await;
-        self.relay.forget_progress_token(&request_id).await;
-        if let Some(value) = &client_token_value
-            && let Some(conn) = self.relay.session_for(&server_id).await
-            && let Some(sink) = conn.relay().relay_client().inbound_sink()
-        {
-            sink.forget_progress_token(value);
-        }
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(err) => {
@@ -1096,7 +1141,11 @@ mod tests {
         // returned as loser and killed AFTER the peers lock drops.
         let url =
             crate::fixture::spawn_echo_http(tokio_util::sync::CancellationToken::new(), None).await;
-        let relay = SessionRelay::new(None);
+        let relay = SessionRelay::new(
+            #[cfg(feature = "test-fixtures")]
+            None,
+            None,
+        );
         let (c1, ct1) = fake_conn(&url, "srv-1").await;
         let (c2, ct2) = fake_conn(&url, "srv-1").await;
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
@@ -1200,14 +1249,11 @@ mod tests {
         ));
         let handler = InboundHandler::new(super::super::InboundDeps {
             upstreams: manager,
-            grants: vec![],
-            vmcp_rules: vec![],
             scope: super::super::ResolvedScope::Union {
                 grants: vec![],
                 rules: vec![],
             },
             sessions_active: None,
-            slug: None,
             gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
         });
 
@@ -1365,8 +1411,6 @@ mod tests {
 
         let handler = InboundHandler::new(super::super::InboundDeps {
             upstreams: manager,
-            grants: vec![],
-            vmcp_rules: vec![],
             scope: super::super::ResolvedScope::Union {
                 grants: vec![super::super::ResolvedGrant {
                     target: fmcp_core::grants::GrantTarget::Server("srv-1".into()),
@@ -1377,7 +1421,6 @@ mod tests {
                 rules: vec![],
             },
             sessions_active: None,
-            slug: None,
             gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
         });
 
@@ -1517,11 +1560,8 @@ mod tests {
 
         let handler = InboundHandler::new(super::super::InboundDeps {
             upstreams: manager,
-            grants: vec![],
-            vmcp_rules: vec![],
             scope: scoped("srv-1"),
             sessions_active: None,
-            slug: None,
             gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
         });
 
@@ -1555,6 +1595,122 @@ mod tests {
         );
         handler.close().await;
         ct.cancel();
+    }
+
+    /// Two-record repo that counts record reads by shape: `batches` is
+    /// one `get_many` call, `gets` one per-id `get`. A union scope over
+    /// two servers must cost ONE batch on a cold `visible()`, never two
+    /// per-id reads (N6).
+    struct BatchedRepo {
+        recs: std::sync::Arc<std::collections::BTreeMap<String, McpServerRecord>>,
+        gets: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        batches: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::manager::ServerRepo for BatchedRepo {
+        async fn get(
+            &self,
+            id: &str,
+        ) -> Result<Option<McpServerRecord>, fmcp_core::error::FmcpError> {
+            self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.recs.get(id).cloned())
+        }
+
+        async fn get_many(
+            &self,
+            ids: &[String],
+        ) -> Result<std::collections::HashMap<String, McpServerRecord>, fmcp_core::error::FmcpError>
+        {
+            self.batches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(ids
+                .iter()
+                .filter_map(|id| self.recs.get(id).map(|r| (id.clone(), r.clone())))
+                .collect())
+        }
+
+        async fn enabled(&self) -> Result<Vec<McpServerRecord>, fmcp_core::error::FmcpError> {
+            Ok(self.recs.values().cloned().collect())
+        }
+
+        async fn secrets(
+            &self,
+            _rec: &McpServerRecord,
+        ) -> Result<crate::connect::AuthSecrets, fmcp_core::error::FmcpError> {
+            Ok(crate::connect::AuthSecrets::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn union_scope_reads_records_in_one_batch() {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mk_rec = |id: &str| McpServerRecord {
+            id: id.into(),
+            slug: id.into(),
+            name: id.into(),
+            transport: crate::types::Transport::StreamableHttp,
+            url: Some("http://127.0.0.1:1/mcp".into()),
+            command: None,
+            args: vec![],
+            env: BTreeMap::new(),
+            auth_mode: crate::types::AuthMode::None,
+            auth_config: crate::types::AuthConfig::default(),
+            enabled: true,
+            created_at: "2026-12-09T00:00:00Z".into(),
+            updated_at: "2026-12-09T00:00:00Z".into(),
+            verified_at: None,
+        };
+        let recs: BTreeMap<String, McpServerRecord> = ["srv-1", "srv-2"]
+            .into_iter()
+            .map(|id| (id.to_string(), mk_rec(id)))
+            .collect();
+        let gets = Arc::new(AtomicUsize::new(0));
+        let batches = Arc::new(AtomicUsize::new(0));
+        let manager = Arc::new(test_support::upstream_manager(
+            BatchedRepo {
+                recs: Arc::new(recs),
+                gets: gets.clone(),
+                batches: batches.clone(),
+            },
+            Arc::new(fmcp_core::crypto::Crypto::from_raw_key([5u8; 32])),
+            Arc::new(test_support::oauth_flow(
+                crate::auth::InMemoryBackend::default(),
+                crate::auth::PendingAuthRegistry::new(),
+                None,
+            )),
+        ));
+        let grants = ["srv-1", "srv-2"]
+            .into_iter()
+            .map(|id| super::super::ResolvedGrant {
+                target: fmcp_core::grants::GrantTarget::Server(id.into()),
+                server_id: None,
+                tool_pattern: None,
+                mode: fmcp_core::grants::GrantMode::All,
+            })
+            .collect();
+        let handler = InboundHandler::new(super::super::InboundDeps {
+            upstreams: manager,
+            scope: super::super::ResolvedScope::Union {
+                grants,
+                rules: Vec::new(),
+            },
+            sessions_active: None,
+            gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
+        });
+        handler.visible().await.expect("cold visible");
+        assert_eq!(
+            batches.load(Ordering::SeqCst),
+            1,
+            "a two-server union must read records in one batch"
+        );
+        assert_eq!(
+            gets.load(Ordering::SeqCst),
+            0,
+            "the slow path must not fall back to per-id reads"
+        );
+        handler.close().await;
     }
 
     /// Repo that parks inside `get()` when armed — the test then bumps
@@ -1662,8 +1818,6 @@ mod tests {
 
         let handler = InboundHandler::new(super::super::InboundDeps {
             upstreams: manager,
-            grants: vec![],
-            vmcp_rules: vec![],
             scope: super::super::ResolvedScope::Union {
                 grants: vec![super::super::ResolvedGrant {
                     target: fmcp_core::grants::GrantTarget::Server("srv-1".into()),
@@ -1674,7 +1828,6 @@ mod tests {
                 rules: vec![],
             },
             sessions_active: None,
-            slug: None,
             gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
         });
 

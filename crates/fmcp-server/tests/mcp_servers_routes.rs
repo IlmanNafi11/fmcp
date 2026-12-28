@@ -1127,6 +1127,68 @@ async fn list_view_carries_command_status_for_stdio_records() {
     );
 }
 
+#[tokio::test]
+async fn reserved_slug_is_rejected_by_server_create_and_update() {
+    let (_dir, router) = test_state().await;
+    let cookie = login(&router).await;
+    let url = spawn_echo().await;
+    let expected = json!({
+        "error": {
+            "code": "validation_error",
+            "message": "validation error: slug: reserved endpoint segment"
+        }
+    });
+
+    for slug in ["sse", "messages"] {
+        let (status, body) = req_json(
+            &router,
+            &cookie,
+            "POST",
+            "/api/mcp-servers",
+            Some(create_body(slug, &url)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "slug {slug}: {body}");
+        assert_eq!(body, expected, "slug {slug}");
+    }
+
+    let (status, created) = req_json(
+        &router,
+        &cookie,
+        "POST",
+        "/api/mcp-servers",
+        Some(create_body("reserved-ok", &url)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let id = created["id"].as_str().expect("id");
+
+    let (status, body) = req_json(
+        &router,
+        &cookie,
+        "PUT",
+        &format!("/api/mcp-servers/{id}"),
+        Some(json!({ "slug": "sse" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(body, expected);
+
+    let (status, stored) = req_json(
+        &router,
+        &cookie,
+        "GET",
+        &format!("/api/mcp-servers/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        stored["slug"], "reserved-ok",
+        "failed rename keeps the slug"
+    );
+}
+
 // --- Disconnect (credential lifecycle) --------------------------------------
 
 /// State whose OAuthFlow shares the store token backend, returned so

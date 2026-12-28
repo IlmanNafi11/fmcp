@@ -7,10 +7,8 @@
 use std::time::Duration;
 
 use fmcp_core::error::FmcpError;
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 
-use crate::{Store, now_rfc3339};
+use crate::Store;
 
 /// Lifetime of a reset link (fixed per design).
 pub const RESET_TOKEN_TTL: Duration = Duration::from_secs(30 * 60);
@@ -38,16 +36,25 @@ pub struct NewResetToken {
     pub expires_at: String,
 }
 
-fn add_duration_rfc3339(base: &str, delta: Duration) -> Result<String, FmcpError> {
-    let parsed = OffsetDateTime::parse(base, &Rfc3339)
-        .map_err(|e| FmcpError::Storage(format!("corrupt timestamp {base:?}: {e}")))?;
-    let delta = time::Duration::try_from(delta)
-        .map_err(|_| FmcpError::Config("reset duration out of range".into()))?;
-    parsed
-        .checked_add(delta)
-        .ok_or_else(|| FmcpError::Internal("timestamp overflow".into()))?
-        .format(&Rfc3339)
-        .map_err(|e| FmcpError::Internal(format!("timestamp formatting failed: {e}")))
+/// Insert one reset-token row on an open transaction. Shared by the
+/// replace and consume paths so the five-column INSERT has one home.
+async fn insert_reset_token_row(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    token: &NewResetToken,
+) -> Result<(), FmcpError> {
+    sqlx::query(
+        "INSERT INTO password_reset_tokens \
+         (id, admin_id, token_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(&token.id)
+    .bind(&token.admin_id)
+    .bind(&token.token_hash)
+    .bind(&token.created_at)
+    .bind(&token.expires_at)
+    .execute(&mut **tx)
+    .await
+    .map_err(crate::map_db_error)?;
+    Ok(())
 }
 
 impl ResetToken {
@@ -61,44 +68,26 @@ impl Store {
     /// Delete the admin's unused tokens and insert `token` in one transaction
     /// so the partial unique index (`WHERE used_at IS NULL`) always holds.
     pub async fn replace_active_reset_token(&self, token: &NewResetToken) -> Result<(), FmcpError> {
-        let mut tx = self.pool().begin().await.map_err(FmcpError::Database)?;
-        sqlx::query("DELETE FROM password_reset_tokens WHERE admin_id = ? AND used_at IS NULL")
-            .bind(&token.admin_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(FmcpError::Database)?;
-        sqlx::query(
-            "INSERT INTO password_reset_tokens \
-             (id, admin_id, token_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind(&token.id)
-        .bind(&token.admin_id)
-        .bind(&token.token_hash)
-        .bind(&token.created_at)
-        .bind(&token.expires_at)
-        .execute(&mut *tx)
+        crate::immediate_tx(self.pool(), async |tx| {
+            sqlx::query("DELETE FROM password_reset_tokens WHERE admin_id = ? AND used_at IS NULL")
+                .bind(&token.admin_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(FmcpError::Database)?;
+            insert_reset_token_row(tx, token).await?;
+            Ok(())
+        })
         .await
-        .map_err(FmcpError::Database)?;
-        tx.commit().await.map_err(FmcpError::Database)?;
-        Ok(())
     }
 
     /// Insert a token without clearing prior rows; the partial unique index
-    /// rejects a second unused token for the same admin.
+    /// rejects a second unused token for the same admin. Test-only fixture.
+    #[cfg(test)]
     pub async fn insert_reset_token(&self, token: &NewResetToken) -> Result<(), FmcpError> {
-        sqlx::query(
-            "INSERT INTO password_reset_tokens \
-             (id, admin_id, token_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind(&token.id)
-        .bind(&token.admin_id)
-        .bind(&token.token_hash)
-        .bind(&token.created_at)
-        .bind(&token.expires_at)
-        .execute(self.pool())
+        crate::immediate_tx(self.pool(), async |tx| {
+            insert_reset_token_row(tx, token).await
+        })
         .await
-        .map_err(crate::map_db_error)?;
-        Ok(())
     }
 
     /// The admin's single active (unused) token, if any.
@@ -143,52 +132,43 @@ impl Store {
         new_password_hash: &str,
         now: &str,
     ) -> Result<Option<String>, FmcpError> {
-        let mut tx = self.pool().begin().await.map_err(FmcpError::Database)?;
-        let row: Option<(String, String, Option<String>)> = sqlx::query_as(
-            "SELECT admin_id, expires_at, used_at FROM password_reset_tokens \
-             WHERE token_hash = ?",
-        )
-        .bind(token_hash)
-        .fetch_optional(&mut *tx)
+        crate::immediate_tx(self.pool(), async |tx| {
+            // Write first: the active check lives in the UPDATE's WHERE, so
+            // no read precedes the write, and `BEGIN IMMEDIATE` already holds
+            // the write lock, so the upgrade hazard cannot occur.
+            let consumed = sqlx::query_as::<_, (String,)>(
+                "UPDATE password_reset_tokens SET used_at = ? \
+                 WHERE token_hash = ? AND used_at IS NULL AND expires_at > ? \
+                 RETURNING admin_id",
+            )
+            .bind(now)
+            .bind(token_hash)
+            .bind(now)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(FmcpError::Database)?;
+            let Some((admin_id,)) = consumed else {
+                return Ok(None);
+            };
+            sqlx::query("UPDATE admin_users SET password_hash = ? WHERE id = ?")
+                .bind(new_password_hash)
+                .bind(&admin_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(FmcpError::Database)?;
+            sqlx::query("DELETE FROM sessions WHERE admin_id = ?")
+                .bind(&admin_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(FmcpError::Database)?;
+            sqlx::query("DELETE FROM password_reset_tokens WHERE admin_id = ?")
+                .bind(&admin_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(FmcpError::Database)?;
+            Ok(Some(admin_id))
+        })
         .await
-        .map_err(FmcpError::Database)?;
-        let Some((admin_id, expires_at, used_at)) = row else {
-            return Ok(None);
-        };
-        if used_at.is_some() || expires_at.as_str() <= now {
-            return Ok(None);
-        }
-        let consumed = sqlx::query(
-            "UPDATE password_reset_tokens SET used_at = ? \
-             WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?",
-        )
-        .bind(now)
-        .bind(token_hash)
-        .bind(now)
-        .execute(&mut *tx)
-        .await
-        .map_err(FmcpError::Database)?;
-        if consumed.rows_affected() != 1 {
-            return Ok(None);
-        }
-        sqlx::query("UPDATE admin_users SET password_hash = ? WHERE id = ?")
-            .bind(new_password_hash)
-            .bind(&admin_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(FmcpError::Database)?;
-        sqlx::query("DELETE FROM sessions WHERE admin_id = ?")
-            .bind(&admin_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(FmcpError::Database)?;
-        sqlx::query("DELETE FROM password_reset_tokens WHERE admin_id = ?")
-            .bind(&admin_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(FmcpError::Database)?;
-        tx.commit().await.map_err(FmcpError::Database)?;
-        Ok(Some(admin_id))
     }
 
     /// Delete the admin's unused tokens; returns how many were removed.
@@ -213,23 +193,6 @@ impl Store {
         .await
         .map_err(FmcpError::Database)?;
         Ok(result.rows_affected())
-    }
-}
-
-impl Store {
-    /// RFC3339 timestamp `base + RESET_TOKEN_TTL`; used by the service.
-    pub fn reset_token_expiry(base: &str) -> Result<String, FmcpError> {
-        add_duration_rfc3339(base, RESET_TOKEN_TTL)
-    }
-
-    /// RFC3339 timestamp `base + RESEND_COOLDOWN`; used by the service.
-    pub fn resend_cooldown_until(base: &str) -> Result<String, FmcpError> {
-        add_duration_rfc3339(base, RESEND_COOLDOWN)
-    }
-
-    /// Current time as RFC3339 (single source for reset timestamps).
-    pub fn now_rfc3339() -> Result<String, FmcpError> {
-        now_rfc3339()
     }
 }
 
@@ -351,6 +314,43 @@ mod tests {
         );
     }
 
+    /// C5: concurrent callers on one token must not surface a
+    /// database-locked error. `consume_reset_token` used a deferred `BEGIN`
+    /// (read, then upgrade); with several callers racing, one caller's
+    /// write commits between another's read and write, SQLite returns
+    /// `SQLITE_BUSY_SNAPSHOT` (517) which `busy_timeout` does not retry,
+    /// and the user sees "reset failed". `BEGIN IMMEDIATE` takes the write
+    /// lock up front, so the upgrade cannot fail. Exactly one caller wins.
+    #[tokio::test]
+    async fn concurrent_consume_never_reports_database_locked() {
+        let (_d, s, admin) = setup().await;
+        s.replace_active_reset_token(&token(
+            &admin,
+            "h1",
+            "2026-12-23T00:00:00Z",
+            "2026-12-23T00:30:00Z",
+        ))
+        .await
+        .unwrap();
+        let now = "2026-12-23T00:10:00Z";
+        let mut tasks = Vec::new();
+        for i in 0..8 {
+            let s = s.clone();
+            tasks.push(tokio::spawn(async move {
+                s.consume_reset_token("h1", &format!("hash-{i}"), now).await
+            }));
+        }
+        let mut winners = 0;
+        for t in tasks {
+            match t.await.unwrap() {
+                Ok(Some(_)) => winners += 1,
+                Ok(None) => {}
+                Err(e) => panic!("concurrent consume must not error: {e:?}"),
+            }
+        }
+        assert_eq!(winners, 1, "exactly one caller consumes the token");
+    }
+
     #[tokio::test]
     async fn expired_or_used_token_is_not_consumed() {
         let (_d, s, admin) = setup().await;
@@ -430,16 +430,8 @@ mod tests {
     }
 
     #[test]
-    fn expiry_helpers_add_the_fixed_durations() {
+    fn is_active_checks_unused_and_not_expired() {
         let base = "2026-12-23T00:00:00Z";
-        assert_eq!(
-            Store::reset_token_expiry(base).unwrap(),
-            "2026-12-23T00:30:00Z"
-        );
-        assert_eq!(
-            Store::resend_cooldown_until(base).unwrap(),
-            "2026-12-23T00:00:45Z"
-        );
         let row = ResetToken {
             id: "1".into(),
             admin_id: "a".into(),

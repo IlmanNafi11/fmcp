@@ -152,6 +152,16 @@ check(entrypoint.includes("chown -R --no-dereference fmcp:fmcp"), "docker/entryp
 check(entrypoint.includes('exec su fmcp'), "docker/entrypoint.sh: root start must drop privileges via su before exec");
 check(entrypoint.includes('exec "$@"'), "docker/entrypoint.sh: non-root start must exec the CMD directly");
 
+// ci.yml — coverage gate refs. On pull_request synchronize, event.before
+// is the previous PR head, so the gate must prefer pull_request.base.sha
+// (it once diffed one commit and passed with "no changed Rust lines").
+check(ci.includes("BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}"),
+  "ci.yml: coverage BASE_REF must prefer pull_request.base.sha over event.before");
+check(ci.includes("HEAD_REF: ${{ github.event.pull_request.head.sha || github.event.after || github.sha }}"),
+  "ci.yml: coverage HEAD_REF must prefer pull_request.head.sha over event.after");
+check(!code(ci).includes("event.before || github.event.pull_request.base.sha"),
+  "ci.yml: coverage BASE_REF must not put event.before ahead of pull_request.base.sha");
+
 if (failures.length > 0) {
   console.error(`release workflow check FAILED (${failures.length}):`);
   for (const f of failures) console.error(`  - ${f}`);

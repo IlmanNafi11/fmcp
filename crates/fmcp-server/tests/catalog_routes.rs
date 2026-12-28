@@ -21,6 +21,9 @@ use fmcp_server::{AppStateBuilder, router};
 use fmcp_store::Store;
 use tokio_util::sync::CancellationToken;
 
+#[path = "support/query_log.rs"]
+mod query_log;
+
 const EMAIL: &str = "a@b.c";
 const PASSWORD: &str = "password1234";
 
@@ -130,6 +133,7 @@ async fn catalog_entry(router: &axum::Router, cookie: &str, slug: &str) -> Value
 /// longer seeds `mcp_servers`.
 #[tokio::test]
 async fn fresh_database_has_eight_unconfigured_entries() {
+    let _serial = query_log::serial().await;
     let (_dir, router) = test_state().await;
     let cookie = login(&router).await;
     let (status, body) = req_json(&router, &cookie, "GET", "/api/catalog", None).await;
@@ -156,6 +160,7 @@ async fn fresh_database_has_eight_unconfigured_entries() {
 
 #[tokio::test]
 async fn unauthenticated_catalog_is_401() {
+    let _serial = query_log::serial().await;
     let (_dir, router) = test_state().await;
     let resp = router
         .oneshot(
@@ -172,6 +177,7 @@ async fn unauthenticated_catalog_is_401() {
 
 #[tokio::test]
 async fn configured_reflects_the_registry_row() {
+    let _serial = query_log::serial().await;
     let (_dir, router) = test_state().await;
     let cookie = login(&router).await;
 
@@ -231,6 +237,7 @@ async fn configured_reflects_the_registry_row() {
 
 #[tokio::test]
 async fn configured_reflects_a_disabled_row() {
+    let _serial = query_log::serial().await;
     let (_dir, router) = test_state().await;
     let cookie = login(&router).await;
 
@@ -258,6 +265,7 @@ async fn configured_reflects_a_disabled_row() {
 
 #[tokio::test]
 async fn unknown_slug_put_is_404() {
+    let _serial = query_log::serial().await;
     let (_dir, router) = test_state().await;
     let cookie = login(&router).await;
     let (status, _) = req_json(
@@ -276,6 +284,7 @@ async fn unknown_slug_put_is_404() {
 /// the UI would render as a bare "Verified ".
 #[tokio::test]
 async fn trello_verified_at_is_null_not_empty() {
+    let _serial = query_log::serial().await;
     let (_dir, router) = test_state().await;
     let cookie = login(&router).await;
     let trello = catalog_entry(&router, &cookie, "trello").await;
@@ -292,5 +301,26 @@ async fn trello_verified_at_is_null_not_empty() {
             .is_some_and(|s| !s.is_empty()),
         "linear verified_at must be a timestamp, got {}",
         linear["verified_at"]
+    );
+}
+
+/// (N4/N15) The catalog's `configured` flags come from one claimed-slug set,
+/// not one `EXISTS` per entry.
+#[tokio::test]
+async fn catalog_costs_one_statement_however_many_entries() {
+    let _serial = query_log::exclusive().await;
+    let (_dir, router) = test_state().await;
+    let cookie = login(&router).await;
+    query_log::log().settled_count("").await;
+    query_log::log().clear();
+    let (status, body) = req_json(&router, &cookie, "GET", "/api/catalog", None).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body.as_array().map(Vec::len), Some(8));
+    let queries = query_log::log().settled_count("endpoint_slugs").await;
+    assert_eq!(
+        queries,
+        1,
+        "GET /api/catalog must read the claimed slugs once: {:?}",
+        query_log::log().sql()
     );
 }

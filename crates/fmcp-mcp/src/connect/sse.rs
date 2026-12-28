@@ -81,7 +81,10 @@ fn map_sse_error(
         E::UnexpectedContentType(_) | E::InvalidUri(_) | E::InvalidUriParts(_) => {
             UpstreamError::Protocol("bad sse endpoint".into())
         }
-        _ => UpstreamError::AuthRequired("sse auth failed".into()),
+        // An `auth`-feature error is a rejected credential exchange, not a
+        // reachability problem; everything else without a status is a dead
+        // transport and must stay retryable (`Unavailable`).
+        E::Auth(_) => UpstreamError::AuthRequired("sse auth failed".into()),
     }
 }
 

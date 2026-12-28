@@ -194,7 +194,6 @@ describe("Servers parked-row reason", () => {
   test("failed stdio row shows curated command_detail at server-row-status-detail", async () => {
     const { Servers } = await import("../pages/Servers.tsx");
     const auth = {
-      auth_mode: "none",
       has_api_key: false,
       api_key_location: null,
       api_key_header: null,
@@ -672,7 +671,6 @@ describe("Servers authorize while /api/me is pending", () => {
   test("dialog opens with paste field and no callback block", async () => {
     const { Servers } = await import("../pages/Servers.tsx");
     const auth = {
-      auth_mode: "oauth2_code",
       has_api_key: false,
       api_key_location: null,
       api_key_header: null,
@@ -805,7 +803,6 @@ describe("Servers authorize while /api/me is pending", () => {
   test("reauthorization completes through paste and confirms on the Servers page", async () => {
     const { Servers } = await import("../pages/Servers.tsx");
     const auth = {
-      auth_mode: "oauth2_code",
       has_api_key: false,
       api_key_location: null,
       api_key_header: null,

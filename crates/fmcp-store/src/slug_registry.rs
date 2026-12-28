@@ -91,6 +91,16 @@ impl SlugRegistryRepo {
             .await
             .map_err(FmcpError::Database)
     }
+
+    /// Every claimed slug in one statement, for readers that check many
+    /// slugs at once (catalog `configured` flags; audit N4).
+    pub async fn claimed_slugs(&self) -> Result<std::collections::HashSet<String>, FmcpError> {
+        let slugs: Vec<String> = sqlx::query_scalar("SELECT slug FROM endpoint_slugs")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(FmcpError::Database)?;
+        Ok(slugs.into_iter().collect())
+    }
 }
 
 /// Claim `slug` for `target` inside the caller's transaction. A slug held

@@ -10,7 +10,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fmcp_core::events::{GatewaySink, NewEvent};
 use fmcp_store::EventsRepo;
@@ -29,6 +29,11 @@ const RETRY_DELAY: Duration = Duration::from_millis(50);
 /// Attempts to flush a pending batch during shutdown before dropping it.
 const SHUTDOWN_ATTEMPTS: u32 = 3;
 
+/// Minimum spacing of the dropped-event warning. A saturated queue drops in
+/// bursts (one per response); the running count carries the volume, so the
+/// log line only has to appear at a readable rate.
+const DROP_WARN_INTERVAL: Duration = Duration::from_secs(1);
+
 struct WriterHandle {
     shutdown: oneshot::Sender<()>,
     join: JoinHandle<()>,
@@ -38,6 +43,8 @@ struct WriterHandle {
 pub struct Telemetry {
     tx: mpsc::Sender<NewEvent>,
     dropped: Arc<AtomicU64>,
+    /// When the drop warning last fired; see [`DROP_WARN_INTERVAL`].
+    last_drop_warn: Mutex<Option<Instant>>,
     writer: Mutex<Option<WriterHandle>>,
 }
 
@@ -71,6 +78,7 @@ impl Telemetry {
             Self {
                 tx,
                 dropped: Arc::new(AtomicU64::new(0)),
+                last_drop_warn: Mutex::new(None),
                 writer: Mutex::new(None),
             },
             rx,
@@ -101,15 +109,26 @@ impl Telemetry {
     /// Enqueue one event without awaiting. A full queue or stopped writer
     /// drops it and bumps [`Self::dropped`] with a warning.
     pub fn emit(&self, event: NewEvent) {
-        match self.tx.try_send(event) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-                tracing::warn!(dropped, "gateway telemetry queue full; event dropped");
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-                tracing::warn!(dropped, "gateway telemetry writer stopped; event dropped");
+        let Err(err) = self.tx.try_send(event) else {
+            return;
+        };
+        // A full queue and a stopped writer are the same loss to the caller;
+        // both count, and both share the rate-limited warning.
+        let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+        let now = Instant::now();
+        let mut last = self
+            .last_drop_warn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if last.is_none_or(|at| now.duration_since(at) >= DROP_WARN_INTERVAL) {
+            *last = Some(now);
+            match err {
+                mpsc::error::TrySendError::Full(_) => {
+                    tracing::warn!(dropped, "gateway telemetry queue full; events dropped");
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    tracing::warn!(dropped, "gateway telemetry writer stopped; events dropped");
+                }
             }
         }
     }

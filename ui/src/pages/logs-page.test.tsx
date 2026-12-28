@@ -114,7 +114,6 @@ function serverView(id: string, slug: string, name: string): Record<string, unkn
     env_keys: [],
     auth_mode: "none",
     auth: {
-      auth_mode: "none",
       has_api_key: false,
       api_key_location: null,
       api_key_header: null,

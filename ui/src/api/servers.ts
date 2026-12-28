@@ -35,7 +35,6 @@ export type ServerStatus =
 
 /** Secret-free auth summary returned in place of `auth_config`. */
 export interface AuthSummary {
-  auth_mode: AuthMode;
   has_api_key: boolean;
   api_key_location: ApiKeyLocation | null;
   api_key_header: string | null;
@@ -233,43 +232,6 @@ export interface EditServerForms {
   hasOauthClientId: boolean;
   envKeys: string[];
   headerNames: string[];
-}
-
-/** Badge colour family for a status (plan 04 role colours). */
-export type BadgeVariant = "green" | "yellow" | "red" | "gray";
-
-/** Map a supervisor status to its badge colour. */
-export function badgeVariant(status: ServerStatus): BadgeVariant {
-  switch (status.status) {
-    case "connected":
-      return "green";
-    case "reconnecting":
-    case "connecting":
-      return "yellow";
-    case "needs_reauth":
-    case "failed":
-      return "red";
-    case "disabled":
-      return "gray";
-  }
-}
-
-/** Human label for a status, carrying the diagnostic detail that matters. */
-export function statusLabel(status: ServerStatus): string {
-  switch (status.status) {
-    case "connected":
-      return `Connected (${status.tools} tools)`;
-    case "reconnecting":
-      return `Reconnecting (attempt ${status.attempt})`;
-    case "needs_reauth":
-      return "Needs re-auth";
-    case "failed":
-      return `Failed: ${status.last_error}`;
-    case "connecting":
-      return "Connecting";
-    case "disabled":
-      return "Disabled";
-  }
 }
 
 /**
@@ -582,14 +544,21 @@ export interface ServerToolDef {
   description?: string | null;
 }
 
-/** Layer-1 tool cache snapshot (Tools action + picker source). */
-export function useServerTools(id: string | null) {
-  return useQuery({
+/** Layer-1 tool cache snapshot for one server: key and fetch, no hook. */
+export function serverToolsQuery(id: string) {
+  return {
     queryKey: ["mcp-server-tools", id] as const,
     queryFn: () =>
       api<{ server_id: string; tools: ServerToolDef[]; fetched_at: string; stale: boolean }>(
-        `/api/mcp-servers/${encodeURIComponent(id ?? "")}/tools`,
+        `/api/mcp-servers/${encodeURIComponent(id)}/tools`,
       ),
+  };
+}
+
+/** Layer-1 tool cache snapshot (Tools action + picker source). */
+export function useServerTools(id: string | null) {
+  return useQuery({
+    ...serverToolsQuery(id ?? ""),
     enabled: id !== null,
   });
 }

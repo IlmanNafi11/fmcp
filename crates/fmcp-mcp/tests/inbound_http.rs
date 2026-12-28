@@ -20,8 +20,8 @@ use fmcp_mcp::auth::{InMemoryBackend, OAuthFlow, PendingAuthRegistry};
 use fmcp_mcp::fixture::spawn_echo_http;
 use fmcp_mcp::fixture::test_support;
 use fmcp_mcp::inbound::{
-    InboundDeps, InboundHandler, ResolvedScope, SlugScopeTarget, SseInbound, SseInboundDeps,
-    streamable_service_reaping,
+    InboundDeps, InboundHandler, ResolvedScope, SessionsActive, SlugScopeTarget, SseInbound,
+    SseInboundDeps, streamable_service_reaping,
 };
 use fmcp_mcp::manager::{ServerRepo, UpstreamManager};
 use fmcp_mcp::types::{AuthConfig, AuthMode, McpServerRecord, Transport};
@@ -176,15 +176,10 @@ async fn wait_for_tools<R: ServerRepo>(manager: &UpstreamManager<R>, server_id: 
 }
 
 fn deps(fx: &Fixture, scope: ResolvedScope) -> InboundDeps<fmcp_store::McpServersRepo> {
-    let grants = scope.grants().to_vec();
-    let vmcp_rules = scope.rules().to_vec();
     InboundDeps {
         upstreams: fx.manager.clone(),
-        grants,
-        vmcp_rules,
         scope,
         sessions_active: None,
-        slug: None,
         gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
     }
 }
@@ -428,6 +423,48 @@ async fn per_slug_lists_vmcp_tools() {
     );
 }
 
+/// H1: a streamable session that calls a tool registers a layer-2 token
+/// in the manager's session table; closing the session (DELETE, the same
+/// funnel a transport error uses) must purge it. Before the fix the only
+/// remover was `InboundHandler::close()`, which streamable never calls.
+#[tokio::test]
+async fn streamable_session_close_deregisters_its_layer2_sessions() {
+    let fx = fixture().await;
+    let scope = scope_for(&fx, None).await;
+    let url = spawn_streamable(&fx, scope).await;
+    let client = reqwest::Client::new();
+    let sessions = || fx.manager.debug_session_count("id-echo1");
+
+    let (sid, datas) = rpc(
+        &client,
+        &url,
+        &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "__echo1__echo", "arguments": {"text": "hi"}}}),
+    )
+    .await;
+    assert_eq!(datas[0]["result"]["content"][0]["text"], "hi", "{datas:?}");
+    assert_eq!(sessions(), 1, "the call opened one layer-2 session");
+
+    let res = client
+        .delete(&url)
+        .header("mcp-session-id", &sid)
+        .header("accept", ACCEPT)
+        .send()
+        .await
+        .expect("DELETE session");
+    assert_eq!(res.status(), 202, "rmcp answers 202 on close");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while sessions() != 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "layer-2 session survived the streamable close: {} left",
+            sessions()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test]
 async fn call_unlisted_tool_is_method_not_found() {
     let fx = fixture().await;
@@ -498,7 +535,7 @@ fn parse_events(buf: &str) -> Vec<(String, String)> {
 async fn sse_endpoint_event_then_message_works() {
     let fx = fixture().await;
     let scope = scope_for(&fx, None).await;
-    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = SessionsActive::new();
     let inbound = SseInbound::new(
         SseInboundDeps {
             upstreams: fx.manager.clone(),
@@ -560,18 +597,14 @@ async fn sse_endpoint_event_then_message_works() {
     );
 
     // Session shows active while connected.
-    assert_eq!(
-        counter.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "one SSE session active"
-    );
+    assert_eq!(counter.load(), 1, "one SSE session active");
     drop(stream);
     drop(client);
 
     // Disconnect closes the session promptly.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
-        if counter.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        if counter.load() == 0 {
             break;
         }
         assert!(
@@ -582,6 +615,96 @@ async fn sse_endpoint_event_then_message_works() {
     }
 }
 
+/// M2: a session ended by the server (not by the client hanging up)
+/// must release the response body and the watcher task, not just the
+/// session row. The watcher holds its own sender clone, so without the
+/// abort the body never terminates and one task plus one response leak
+/// per ended session.
+#[tokio::test]
+async fn sse_session_ended_server_side_leaves_nothing_behind() {
+    let fx = fixture().await;
+    let scope = scope_for(&fx, None).await;
+    let counter = SessionsActive::new();
+    let inbound = SseInbound::new(
+        SseInboundDeps {
+            upstreams: fx.manager.clone(),
+            scope,
+            sessions_active: counter.clone(),
+            gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
+        },
+        "/mcp",
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ct = fx.ct.clone();
+    // The router shares the inbound's state, so the test keeps the
+    // handle and ends the session from the server side.
+    let router = inbound.router();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move { ct.cancelled_owned().await })
+            .await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .get(format!("{base}/mcp/sse"))
+        .header("accept", "text/event-stream")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let mut stream = Box::pin(resp.bytes_stream());
+    let mut buf = String::new();
+    let (_ev, endpoint) = next_event(&mut stream, &mut buf, |ev, _| ev == "endpoint")
+        .await
+        .expect("endpoint event");
+    let session_id = endpoint
+        .trim()
+        .rsplit_once("sessionId=")
+        .map(|(_, id)| id.to_owned())
+        .unwrap_or_else(|| panic!("endpoint carries no sessionId: {endpoint}"));
+    assert_eq!(counter.load(), 1, "one SSE session active");
+
+    assert!(
+        inbound.end_session(&session_id).await,
+        "the server-side end must find the live session"
+    );
+
+    // The counter returns to 0: the transport loop ended and the
+    // handler closed its relay.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while counter.load() != 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "sessions_active never returned to 0 after a server-side end"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // ... and the body terminates: the watcher no longer holds a
+    // sender, so axum ends the response instead of keep-aliving it.
+    let ended = tokio::time::timeout(
+        Duration::from_secs(2),
+        futures_util::StreamExt::next(&mut stream),
+    )
+    .await;
+    assert!(
+        matches!(ended, Ok(None)),
+        "SSE body stayed open after a server-side end: {ended:?}"
+    );
+    // The POST path finds no session row either.
+    let post = client
+        .post(format!("{base}/mcp/messages?sessionId={session_id}"))
+        .header("content-type", "application/json")
+        .body(init_body(2).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post.status().as_u16(), 404, "ended session must be gone");
+}
+
 #[tokio::test]
 async fn owner_binding_roundtrip_and_unbind_cleanup() {
     // /ship test gap: the session-owner map must not leak bindings —
@@ -589,7 +712,7 @@ async fn owner_binding_roundtrip_and_unbind_cleanup() {
     // session is a no-op (idempotent cleanup on session end).
     let fx = fixture().await;
     let scope = scope_for(&fx, None).await;
-    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = SessionsActive::new();
     let inbound = SseInbound::new(
         SseInboundDeps {
             upstreams: fx.manager.clone(),
@@ -624,7 +747,7 @@ async fn owner_binding_roundtrip_and_unbind_cleanup() {
 async fn sse_disconnect_closes_session() {
     let fx = fixture().await;
     let scope = scope_for(&fx, None).await;
-    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = SessionsActive::new();
     let inbound = SseInbound::new(
         SseInboundDeps {
             upstreams: fx.manager.clone(),
@@ -657,12 +780,12 @@ async fn sse_disconnect_closes_session() {
     let _ = next_event(&mut stream, &mut buf, |ev, _| ev == "endpoint")
         .await
         .expect("endpoint event");
-    assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(counter.load(), 1);
 
     drop(stream);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
-        if counter.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        if counter.load() == 0 {
             break;
         }
         assert!(
@@ -716,11 +839,8 @@ async fn tools_list_db_error_fails_closed_not_empty() {
     };
     let deps = InboundDeps {
         upstreams: manager.clone(),
-        grants: scope.grants().to_vec(),
-        vmcp_rules: Vec::new(),
         scope,
         sessions_active: None,
-        slug: None,
         gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
     };
     let d = Arc::new(deps);

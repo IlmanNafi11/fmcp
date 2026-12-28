@@ -1,8 +1,9 @@
 import { useMemo, useState } from "react";
-import { Grid2x2, Plus, Search } from "lucide-react";
+import { Grid2x2, Plus } from "lucide-react";
 import type { CatalogEntry } from "../../../api/servers";
 import { ServerIcon } from "./ServerIcon";
 import { Button } from "@/components/ui/button";
+import { SearchField } from "@/components/SearchField";
 import { cn } from "@/lib/utils";
 
 const CATEGORY_ORDER = ["all", "code", "docs", "design", "issues", "search"] as const;
@@ -155,21 +156,14 @@ export function CatalogBody({
 
   return (
     <div className={cn("flex min-h-0 flex-1 flex-col", className)}>
-      <div className="relative shrink-0">
-        <Search
-          className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-faint"
-          aria-hidden="true"
-        />
-        <input
-          type="search"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          data-testid="catalog-search"
-          aria-label="Search catalog"
-          placeholder={`Search ${catalog.length} servers`}
-          className="h-10 w-full rounded-lg border border-line bg-glass pl-9 pr-3 text-[13px] text-ink placeholder:text-faint focus-visible:border-white/24 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 sm:h-9"
-        />
-      </div>
+      <SearchField
+        variant="dialog"
+        value={query}
+        onChange={setQuery}
+        testId="catalog-search"
+        ariaLabel="Search catalog"
+        placeholder={`Search ${catalog.length} servers`}
+      />
 
       <div className="mt-3 hidden flex-wrap gap-1.5 sm:flex" role="group" aria-label="Category">
         {CATEGORY_ORDER.filter((key) => key === "all" || (counts[key] ?? 0) > 0).map((key) => {

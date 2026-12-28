@@ -25,6 +25,9 @@ use fmcp_store::Store;
 use fmcp_store::r#virtual::{NewKey, NewVmcp, RuleMode, VirtualRepo, VmcpToolRule};
 use tokio_util::sync::CancellationToken;
 
+#[path = "support/query_log.rs"]
+mod query_log;
+
 const EMAIL: &str = "a@b.c";
 const PASSWORD: &str = "password1234";
 
@@ -235,6 +238,7 @@ fn gateway_events_today(n: i64, errors: i64) -> Vec<fmcp_core::events::NewEvent>
 
 #[tokio::test]
 async fn unauthenticated_dashboard_summary_is_401() {
+    let _serial = query_log::serial().await;
     let fx = test_state().await;
     let resp = fx
         .admin
@@ -254,6 +258,7 @@ async fn unauthenticated_dashboard_summary_is_401() {
 
 #[tokio::test]
 async fn empty_install_returns_zero_cards_and_null_p95() {
+    let _serial = query_log::serial().await;
     let fx = test_state().await;
     let (status, body) = fx.get("/api/dashboard/summary").await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
@@ -270,6 +275,7 @@ async fn empty_install_returns_zero_cards_and_null_p95() {
 
 #[tokio::test]
 async fn dashboard_cards_agree_with_list_endpoints_and_today_metrics() {
+    let _serial = query_log::serial().await;
     let fx = test_state().await;
     let ct = CancellationToken::new();
 
@@ -462,5 +468,223 @@ async fn dashboard_cards_agree_with_list_endpoints_and_today_metrics() {
     assert!(
         (rate - 0.1).abs() < 1e-9,
         "error_rate 2/20 = 0.1, got {rate}"
+    );
+}
+
+/// (H3) The polled summary reads the day's metrics with bounded SQL, not one
+/// row buffer per gateway request. (M6) the log envelope's key labels are one
+/// newest-row-per-key query, not a scan of every keyed row.
+#[tokio::test]
+async fn polled_reads_issue_bounded_event_queries() {
+    let _serial = query_log::exclusive().await;
+    let fx = test_state().await;
+    let day = fmcp_store::events::current_utc_day();
+    let rows = gateway_events_today(20, 2);
+    fx.state.events.append_gateway_batch(&rows).await.unwrap();
+    // Two keys, oldest row labelled aaaa, newest row labelled cccc.
+    for (hour, key, label) in [
+        ("01", "key-1", "fmk_…aaaa"),
+        ("02", "key-2", "fmk_…bbbb"),
+        ("03", "key-1", "fmk_…cccc"),
+    ] {
+        sqlx::query(
+            "INSERT INTO events (at, level, kind, endpoint, virtual_key_id, \
+             virtual_key_display_id, duration_ms, outcome, message) \
+             VALUES (?, 'info', 'gateway', 'union', ?, ?, 5, 'ok', ?)",
+        )
+        .bind(format!("{day}T{hour}:00:00Z"))
+        .bind(key)
+        .bind(label)
+        .bind(format!("keyed-{hour}"))
+        .execute(fx.state.store.pool())
+        .await
+        .unwrap();
+    }
+
+    // Summary: two aggregate/scalar queries over `events`, no row fetch.
+    // Drain first: the seeding statements log asynchronously on worker threads.
+    query_log::log().settled_count("").await;
+    query_log::log().clear();
+    let (status, body) = fx.get("/api/dashboard/summary").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["requests_today"]["total"], 23);
+    assert_eq!(body["requests_today"]["errors"], 2);
+    assert_eq!(body["requests_today"]["p95_ms"], 19);
+    let summary_queries = query_log::log().settled_count("FROM events").await;
+    assert!(
+        summary_queries <= 2,
+        "summary must not scan the day's event rows, ran {summary_queries}: {:?}",
+        query_log::log().sql()
+    );
+    let summary_rows = query_log::log()
+        .entries()
+        .iter()
+        .filter(|(sql, _)| sql.contains("FROM events"))
+        .map(|(_, rows)| *rows)
+        .max()
+        .unwrap_or(0);
+    assert!(
+        summary_rows <= 1,
+        "summary read {summary_rows} event rows at once; it must aggregate in SQL: {:?}",
+        query_log::log().sql()
+    );
+
+    // Log envelope: exactly one key-label query (the MAX(id) subquery).
+    query_log::log().settled_count("").await;
+    query_log::log().clear();
+    let (status, body) = fx.get("/api/events").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let keys: Vec<(&str, &str)> = body["facets"]["virtual_key"]
+        .as_array()
+        .expect("virtual_key facet array")
+        .iter()
+        .map(|f| (f["id"].as_str().unwrap(), f["display_id"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            ("key-1", "fmk_…cccc"),
+            ("key-2", "fmk_…bbbb"),
+            ("key-dash", "fmk_…d999"),
+        ],
+        "key-1 keeps its newest row's label, not the older one"
+    );
+    let label_queries = query_log::log().settled_count("MAX(id)").await;
+    assert_eq!(
+        label_queries,
+        1,
+        "labels must come from one newest-row-per-key query: {:?}",
+        query_log::log().sql()
+    );
+}
+
+/// (N3) The polled dashboard costs a constant number of statements however
+/// many VMCPs and member servers exist: rules and servers are read once, not
+/// per VMCP.
+#[tokio::test]
+async fn summary_costs_constant_statements_per_vmcp_count() {
+    let _serial = query_log::exclusive().await;
+    let fx = test_state().await;
+    let mut rules = Vec::new();
+    for slug in ["m-one", "m-two", "m-three", "m-four", "m-five"] {
+        let id = add_disabled_server(&fx, slug).await;
+        rules.push(json!({ "server_id": id, "tool_pattern": "*", "mode": "include" }));
+    }
+
+    let (status, body) = fx
+        .post(
+            "/api/virtual-mcp",
+            json!({ "slug": "vmcp-0", "name": "0", "tools": rules }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {body}");
+
+    query_log::log().settled_count("").await;
+    query_log::log().clear();
+    let (status, body) = fx.get("/api/dashboard/summary").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let one_vmcp = query_log::log().settled_count("SELECT").await;
+
+    for i in 1..20 {
+        let (status, body) = fx
+            .post(
+                "/api/virtual-mcp",
+                json!({
+                    "slug": format!("vmcp-{i}"),
+                    "name": format!("{i}"),
+                    "tools": rules
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "body: {body}");
+    }
+
+    query_log::log().settled_count("").await;
+    query_log::log().clear();
+    let (status, body) = fx.get("/api/dashboard/summary").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["virtual_mcp"]["total"], 20);
+    let twenty_vmcps = query_log::log().settled_count("SELECT").await;
+
+    assert_eq!(
+        twenty_vmcps,
+        one_vmcp,
+        "20 VMCPs x 5 members must cost the same as 1 x 5: {:?}",
+        query_log::log().sql()
+    );
+    assert!(
+        one_vmcp <= 10,
+        "GET /api/dashboard/summary ran {one_vmcp} statements: {:?}",
+        query_log::log().sql()
+    );
+}
+
+/// O5/N1+N2 measured: on the audit's representative 20 VMCPs x 5 members
+/// shape, the polled summary issues a query count independent of VMCP
+/// count. Before the N1/N3 fix the shape was `4 + 2E + sum(S)`, i.e. 144
+/// statements for 20 enabled VMCPs with 5 members each; the fixed path
+/// reads VMCPs, rules and servers in three indexed reads and then works
+/// from memory.
+///
+/// The number is printed so the audit's O5 claim cites a command, not an
+/// argument: `cargo test -p fmcp-server --test dashboard_routes
+/// dashboard_query_count_is_constant -- --nocapture`.
+#[tokio::test]
+async fn dashboard_query_count_is_constant_in_vmcp_count() {
+    let _serial = query_log::exclusive().await;
+    let fx = test_state().await;
+
+    // 5 disabled member servers: enabled=false keeps the supervisor from
+    // dialling `127.0.0.1:1`, and `breakdown` only needs the record.
+    let mut member_ids = Vec::new();
+    for n in 0..5 {
+        member_ids.push(add_disabled_server(&fx, &format!("member-{n}")).await);
+    }
+
+    // 20 enabled VMCPs, each attached to all 5 members.
+    let vrepo = VirtualRepo::new(fx.state.store.pool().clone());
+    for n in 0..20 {
+        let rules: Vec<VmcpToolRule> = member_ids
+            .iter()
+            .map(|id| VmcpToolRule {
+                server_id: id.clone(),
+                tool_pattern: "*".into(),
+                mode: RuleMode::Include,
+            })
+            .collect();
+        vrepo
+            .create_vmcp(
+                &NewVmcp {
+                    slug: format!("vmcp-{n}"),
+                    name: format!("VMCP {n}"),
+                    description: None,
+                    enabled: true,
+                },
+                Some(&rules),
+            )
+            .await
+            .unwrap();
+    }
+
+    // Seeding is done; drain the worker-thread events before counting.
+    query_log::log().settled_count("").await;
+    query_log::log().clear();
+
+    let (status, body) = fx.get("/api/dashboard/summary").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["virtual_mcp"]["total"], 20);
+    assert_eq!(body["virtual_mcp"]["upstreams"], 5);
+
+    let total = query_log::log().settled_count("").await;
+    println!("dashboard/summary on 20 VMCPs x 5 members: {total} statements");
+    // 4 reads (servers, vmcp list, rules, keys) + today's event aggregate
+    // and a handful of supervisor/status reads. The bound is what matters:
+    // it must not grow with VMCP count, which the pre-fix `4 + 2E + sum(S)`
+    // (= 144) would.
+    assert!(
+        total <= 20,
+        "summary ran {total} statements on 20 VMCPs x 5 members; the pre-fix \
+         shape was 4 + 2E + sum(S) = 144: {:?}",
+        query_log::log().sql()
     );
 }

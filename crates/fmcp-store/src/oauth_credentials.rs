@@ -37,26 +37,35 @@ impl OAuthCredentialRepo {
     /// decrypt failure propagates — boot must stop rather than serve
     /// unreadable credentials silently.
     pub async fn migrate_legacy_secrets(&self) -> Result<u64, FmcpError> {
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT server_id, credentials_enc FROM oauth_credentials \
-             WHERE credentials_enc LIKE 'v1:%'",
-        )
-        .fetch_all(&self.pool)
+        // One transaction for the whole pass (see `McpServersRepo`): boot
+        // either serves fully resealed credentials or fails having written
+        // nothing.
+        crate::immediate_tx(self.pool(), async |tx| {
+            let rows: Vec<(String, String)> = sqlx::query_as(
+                "SELECT server_id, credentials_enc FROM oauth_credentials \
+                 WHERE credentials_enc LIKE 'v1:%'",
+            )
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(FmcpError::Database)?;
+            let mut updates = Vec::with_capacity(rows.len());
+            for (server_id, enc) in rows {
+                let json = self.crypto.decrypt_ctx(&enc, "")?;
+                updates.push((
+                    server_id.clone(),
+                    vec![Some(
+                        self.crypto.encrypt_ctx(&json, &Self::context(&server_id))?,
+                    )],
+                ));
+            }
+            crate::reseal::reseal_and_update(
+                tx,
+                "UPDATE oauth_credentials SET credentials_enc = ? WHERE server_id = ?",
+                &updates,
+            )
+            .await
+        })
         .await
-        .map_err(FmcpError::Database)?;
-        let mut migrated = 0u64;
-        for (server_id, enc) in rows {
-            let json = self.crypto.decrypt_ctx(&enc, "")?;
-            let resealed = self.crypto.encrypt_ctx(&json, &Self::context(&server_id))?;
-            sqlx::query("UPDATE oauth_credentials SET credentials_enc = ? WHERE server_id = ?")
-                .bind(&resealed)
-                .bind(&server_id)
-                .execute(&self.pool)
-                .await
-                .map_err(FmcpError::Database)?;
-            migrated += 1;
-        }
-        Ok(migrated)
     }
 
     pub async fn load(&self, server_id: &str) -> Result<Option<StoredCredentials>, FmcpError> {

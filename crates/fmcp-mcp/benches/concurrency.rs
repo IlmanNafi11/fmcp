@@ -320,15 +320,10 @@ async fn bench_fixture() -> BenchFixture {
 }
 
 fn deps_for(fx: &BenchFixture, scope: ResolvedScope) -> InboundDeps<fmcp_store::McpServersRepo> {
-    let grants = scope.grants().to_vec();
-    let vmcp_rules = scope.rules().to_vec();
     InboundDeps {
         upstreams: fx.manager.clone(),
-        grants,
-        vmcp_rules,
         scope,
         sessions_active: None,
-        slug: None,
         gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
     }
 }

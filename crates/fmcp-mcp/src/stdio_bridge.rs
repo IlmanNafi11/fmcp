@@ -16,7 +16,7 @@
 use std::time::Duration;
 
 use fmcp_core::error::FmcpError;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt};
 
 /// Defaults for the bridge HTTP calls.
 pub struct StdioBridge {
@@ -74,6 +74,13 @@ impl StdioBridge {
     /// Run the proxy until stdin EOF. Stdout is the MCP channel: diagnostics
     /// go to stderr only (via the caller's tracing), nothing else is written.
     pub async fn run(self) -> Result<(), FmcpError> {
+        self.run_with_stdin(tokio::io::stdin()).await
+    }
+
+    /// `run` with the input stream supplied by the caller, so a test never
+    /// blocks on the ambient terminal stdin. EOF ends the loop and sends
+    /// `DELETE` for the session (when one exists).
+    async fn run_with_stdin<R: AsyncRead + Unpin>(self, input: R) -> Result<(), FmcpError> {
         // SEC-A5: same guarded client as every production path — redirects
         // disabled (the bridge talks to FMCP directly; a redirect would
         // only leak the dial elsewhere) and the SEC-01 resolver applied,
@@ -101,8 +108,7 @@ impl StdioBridge {
             run_get_stream(get_client, &get_url, &get_key, get_session, get_stdout).await
         });
 
-        let stdin = tokio::io::stdin();
-        let mut lines = tokio::io::BufReader::new(stdin).lines();
+        let mut lines = tokio::io::BufReader::new(input).lines();
         let mut result: Result<(), FmcpError> = Ok(());
         while let Ok(Some(line)) = lines.next_line().await {
             let line = line.trim_end();
@@ -405,7 +411,7 @@ mod tests {
         // against the policy up front — this is that gate.)
         let lan = StdioBridge::new("http://10.255.255.1:8080", "fmk_test", None).unwrap();
         let err = lan
-            .run()
+            .run_with_stdin(tokio::io::empty())
             .await
             .expect_err("LAN origin without allowlist must be refused pre-dial");
         let msg = err.to_string();
@@ -415,13 +421,14 @@ mod tests {
         );
 
         // With the LAN CIDR allowlisted the origin passes validation;
-        // run() then sees immediate stdin EOF in the test harness and
-        // exits cleanly — no guard refusal.
+        // an empty input stream is immediate EOF, so the loop exits
+        // cleanly without reading the test process's real stdin — which
+        // under a terminal never reaches EOF and would hang the suite.
         let lan_ok = StdioBridge::new("http://10.255.255.1:8080", "fmk_test", None)
             .unwrap()
             .with_allow_cidrs(vec![("10.0.0.0".parse().unwrap(), 8)]);
         lan_ok
-            .run()
+            .run_with_stdin(tokio::io::empty())
             .await
             .expect("allowlisted LAN origin must pass pre-dial validation");
     }

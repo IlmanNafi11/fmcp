@@ -1,7 +1,6 @@
 //! Connectors (plan 02 task 3): three transports each list and call tools
 //! against in-process upstreams; STDIO child death maps to
-//! `UpstreamError::Unavailable` within 2 s; `RelayHandle` exposes the
-//! server-initiated methods relay needs.
+//! `UpstreamError::Unavailable` within 2 s.
 //!
 //! JSON-own types: `rmcp` types never leave `fmcp-mcp`.
 
@@ -292,55 +291,6 @@ async fn stdio_child_death_is_unavailable() {
     );
 
     conn.close().await;
-}
-
-/// `RelayHandle` exposes the server-initiated surface (plan 03): sampling,
-/// elicitation, roots, notifications. With no inbound peer installed the
-/// calls fail cleanly (`client does not support sampling`) — never a hang.
-#[tokio::test]
-async fn relay_handle_surface_exists() {
-    let ct = CancellationToken::new();
-    let url = spawn_streamable_upstream(ct.clone()).await;
-
-    let rec = record(Transport::StreamableHttp, url);
-    let conn = connect_host_only(&rec, &AuthSecrets::default(), CancellationToken::new(), &[])
-        .await
-        .expect("connect");
-
-    let relay = conn.relay();
-
-    let result = tokio::time::timeout(Duration::from_secs(5), async {
-        let err = relay
-            .create_message(serde_json::json!({
-                "messages": [{"role": "user", "content": {"type": "text", "text": "hi"}}],
-                "maxTokens": 10,
-            }))
-            .await
-            .expect_err("no inbound peer installed");
-        assert_eq!(err.code.0, -32603, "got: {err:?}");
-        assert_eq!(err.message.as_ref(), "client does not support sampling");
-        // M-4: elicitation without an inbound peer fails through the
-        // same `inbound()` gate — clean error, never a hang.
-        let elicit_err = relay
-            .create_elicitation(serde_json::json!({
-                "message": "need input",
-                "requestedSchema": {"type": "object", "properties": {}}
-            }))
-            .await
-            .expect_err("elicitation without inbound peer");
-        assert_eq!(elicit_err.code.0, -32603, "got: {elicit_err:?}");
-        assert_eq!(
-            elicit_err.message.as_ref(),
-            "client does not support sampling"
-        );
-        let roots_err = relay.list_roots().await.expect_err("no inbound peer");
-        assert_eq!(roots_err.code.0, -32603);
-    })
-    .await;
-    assert!(result.is_ok(), "relay methods must not hang");
-
-    conn.close().await;
-    ct.cancel();
 }
 
 /// M-3: upstream dies mid-call. `hang` never replies; cancelling the

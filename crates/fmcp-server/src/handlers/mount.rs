@@ -9,11 +9,9 @@
 //! VMCP so the matcher can compose union views.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 
 use axum::Router;
 use axum::extract::{Extension, FromRequestParts, Path, Request, State};
-use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::Response;
 use fmcp_auth::virtual_key::AuthenticatedKey;
@@ -24,23 +22,16 @@ use fmcp_core::grants::{
     GrantMode as CoreMode, GrantTarget as CoreTarget, ResolvedGrant, ResolvedVmcpRule,
 };
 use fmcp_mcp::inbound::{
-    InboundDeps, InboundHandler, ResolvedScope, SlugScopeTarget, SseInbound, SseInboundDeps,
-    streamable_service_reaping,
+    InboundDeps, InboundHandler, ResolvedScope, SessionsActive, SlugScopeTarget, SseInbound,
+    SseInboundDeps, streamable_service_reaping,
 };
+use fmcp_store::SlugRegistryRepo;
 use fmcp_store::slug_registry::TargetKind as StoreKind;
 use fmcp_store::r#virtual::{GrantTarget as StoreTarget, VmcpToolRule};
-use fmcp_store::{SlugRegistryRepo, VirtualRepo};
 
-use crate::api_error::ApiError;
+use crate::api_error::{ApiError, forbidden};
 use crate::middleware::AuthedVirtualKey;
 use crate::state::AppState;
-
-/// Shared `sessions_active` counter for inbound sessions.
-pub type SessionsActive = Arc<AtomicUsize>;
-
-fn vrepo(state: &AppState) -> VirtualRepo {
-    VirtualRepo::new(state.store.pool().clone())
-}
 
 fn core_grants(grants: Vec<fmcp_store::r#virtual::Grant>) -> Vec<ResolvedGrant> {
     grants
@@ -82,7 +73,7 @@ async fn union_rules(
     state: &AppState,
     key: &AuthenticatedKey,
 ) -> Result<Vec<ResolvedVmcpRule>, ApiError> {
-    let repo = vrepo(state);
+    let repo = state.virtual_repo();
     let mut out: Vec<ResolvedVmcpRule> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     for g in &key.grants {
@@ -100,10 +91,6 @@ async fn union_rules(
         }
     }
     Ok(out)
-}
-
-fn forbidden() -> ApiError {
-    ApiError::new(StatusCode::FORBIDDEN, "forbidden", "Forbidden.")
 }
 
 /// Emit the one `warn` gateway row for a post-auth `403 forbidden`
@@ -146,11 +133,7 @@ fn host_allowed(state: &AppState, req: &Request) -> bool {
     let Ok(host) = host.to_str() else {
         return false;
     };
-    crate::middleware::host_str_allowed(
-        state.cfg.http_listen.ip(),
-        host,
-        &state.cfg.trusted_host_allowlist(),
-    )
+    crate::middleware::host_str_allowed(state.cfg.http_listen.ip(), host, &state.trusted_hosts)
 }
 
 /// Request `Parts` carrying only the headers, for the
@@ -165,33 +148,23 @@ fn auth_parts(req: &Request) -> axum::http::request::Parts {
     parts
 }
 
-async fn union_middleware(
-    State(state): State<AppState>,
-    Extension(owners): Extension<OwnerBinder>,
+/// Shared tail of both auth middlewares (DR5): the three extension
+/// inserts, the handler call and the `mcp-session-id` → owner binding.
+/// The session-owner contract lives here once, so the union and slug
+/// mounts cannot drift apart.
+async fn finish_inbound(
     mut req: Request,
+    authenticated: AuthenticatedKey,
+    scope: ResolvedScope,
+    ctx: GatewayContext,
     next: Next,
+    owners: &OwnerBinder,
 ) -> Result<Response, ApiError> {
-    if !host_allowed(&state, &req) {
-        return Err(forbidden());
-    }
-    let mut parts = auth_parts(&req);
-    let key = AuthedVirtualKey::from_request_parts(&mut parts, &state).await?;
-    let authenticated = key.0;
-    let rules = union_rules(&state, &authenticated).await?;
     let key_id = authenticated.key_id.clone();
     req.extensions_mut()
         .insert(fmcp_mcp::inbound::sse::SessionOwnerKey(key_id.clone()));
-    req.extensions_mut().insert(ResolvedScope::Union {
-        grants: core_grants(authenticated.grants.clone()),
-        rules,
-    });
-    req.extensions_mut().insert(GatewayContext {
-        endpoint: EndpointKind::Union,
-        server_id: None,
-        vmcp_id: None,
-        key_id: key_id.clone(),
-        key_display_id: authenticated.display_id.clone(),
-    });
+    req.extensions_mut().insert(scope);
+    req.extensions_mut().insert(ctx);
     let resp = next.run(req).await;
     if let Some(sid) = resp
         .headers()
@@ -201,6 +174,33 @@ async fn union_middleware(
         owners.bind(sid, &key_id).await;
     }
     Ok(resp)
+}
+
+async fn union_middleware(
+    State(state): State<AppState>,
+    Extension(owners): Extension<OwnerBinder>,
+    req: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    if !host_allowed(&state, &req) {
+        return Err(forbidden());
+    }
+    let mut parts = auth_parts(&req);
+    let key = AuthedVirtualKey::from_request_parts(&mut parts, &state).await?;
+    let authenticated = key.0;
+    let rules = union_rules(&state, &authenticated).await?;
+    let scope = ResolvedScope::Union {
+        grants: core_grants(authenticated.grants.clone()),
+        rules,
+    };
+    let ctx = GatewayContext {
+        endpoint: EndpointKind::Union,
+        server_id: None,
+        vmcp_id: None,
+        key_id: authenticated.key_id.clone(),
+        key_display_id: authenticated.display_id.clone(),
+    };
+    finish_inbound(req, authenticated, scope, ctx, next, &owners).await
 }
 
 /// Both SSE transports' owner binders, delivered to the auth
@@ -281,7 +281,7 @@ async fn slug_middleware(
     State(state): State<AppState>,
     Path(slug): Path<String>,
     Extension(owners): Extension<OwnerBinder>,
-    mut req: Request,
+    req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
     let started = std::time::Instant::now();
@@ -303,7 +303,7 @@ async fn slug_middleware(
         );
         return Err(forbidden());
     };
-    let repo = vrepo(&state);
+    let repo = state.virtual_repo();
     let (scope_target, rules) = match target.kind {
         // A server slug needs the key's direct grant for that server and
         // serves only its own tools.
@@ -363,34 +363,23 @@ async fn slug_middleware(
             )
         }
     };
-    let key_id = authenticated.key_id.clone();
     let (ctx_endpoint, ctx_server_id, ctx_vmcp_id) = match &scope_target {
         SlugScopeTarget::Server(id) => (EndpointKind::Server, Some(id.clone()), None),
         SlugScopeTarget::Vmcp(id) => (EndpointKind::Vmcp, None, Some(id.clone())),
     };
-    req.extensions_mut()
-        .insert(fmcp_mcp::inbound::sse::SessionOwnerKey(key_id.clone()));
-    req.extensions_mut().insert(ResolvedScope::Slug {
+    let scope = ResolvedScope::Slug {
         target: scope_target,
         grants: core_grants(authenticated.grants.clone()),
         rules,
-    });
-    req.extensions_mut().insert(GatewayContext {
+    };
+    let ctx = GatewayContext {
         endpoint: ctx_endpoint,
         server_id: ctx_server_id,
         vmcp_id: ctx_vmcp_id,
-        key_id: key_id.clone(),
+        key_id: authenticated.key_id.clone(),
         key_display_id: authenticated.display_id.clone(),
-    });
-    let resp = next.run(req).await;
-    if let Some(sid) = resp
-        .headers()
-        .get("mcp-session-id")
-        .and_then(|v| v.to_str().ok())
-    {
-        owners.bind(sid, &key_id).await;
-    }
-    Ok(resp)
+    };
+    finish_inbound(req, authenticated, scope, ctx, next, &owners).await
 }
 
 /// Static deps for factory-built handlers: empty scope (the real scope
@@ -401,14 +390,11 @@ fn factory_deps(
 ) -> InboundDeps<fmcp_store::McpServersRepo> {
     InboundDeps {
         upstreams: state.upstreams.clone(),
-        grants: Vec::new(),
-        vmcp_rules: Vec::new(),
         scope: ResolvedScope::Union {
             grants: Vec::new(),
             rules: Vec::new(),
         },
         sessions_active: Some(sessions_active),
-        slug: None,
         gateway_sink: Arc::clone(&state.telemetry) as Arc<dyn GatewaySink>,
     }
 }
@@ -417,7 +403,8 @@ fn factory_deps(
 /// - `ANY /mcp` union streamable; `GET /mcp/sse`, `POST /mcp/messages`
 /// - `ANY /mcp/{slug}` per-slug streamable; `GET /mcp/{slug}/sse`,
 ///   `POST /mcp/{slug}/messages`
-pub fn inbound_router(state: AppState, sessions_active: SessionsActive) -> Router {
+pub fn inbound_router(state: AppState) -> Router {
+    let sessions_active = SessionsActive::new();
     let deps = Arc::new(factory_deps(&state, sessions_active.clone()));
 
     // Owner check (below) wraps each streamable service. Layer order per
@@ -505,9 +492,4 @@ pub fn inbound_router(state: AppState, sessions_active: SessionsActive) -> Route
         ));
 
     union.merge(slug).layer(Extension(owners))
-}
-
-/// Sessions counter shared by one inbound router instance.
-pub fn new_sessions_active() -> SessionsActive {
-    Arc::new(AtomicUsize::new(0))
 }

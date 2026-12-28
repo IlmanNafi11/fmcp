@@ -17,6 +17,7 @@ use fmcp_mcp::types::{
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
+use crate::map_db_error;
 use crate::server_icons::IconChange;
 use crate::slug_registry::TargetKind;
 
@@ -41,9 +42,9 @@ pub struct McpServerSummary {
 }
 
 /// Secret-free view of `AuthConfig`: booleans and names only, never values.
+/// `auth_mode` lives once on `McpServerSummary`, not duplicated here (D14).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthSummary {
-    pub auth_mode: AuthMode,
     pub has_api_key: bool,
     pub api_key_location: Option<ApiKeyLocation>,
     pub api_key_header: Option<String>,
@@ -103,49 +104,39 @@ impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for Row {
     }
 }
 
-fn wire_to_transport(wire: &str) -> Result<fmcp_mcp::types::Transport, FmcpError> {
+/// Deserialize one string-valued wire enum from the DB (DR14). `label` names
+/// the enum in both error messages.
+fn from_wire<T: serde::de::DeserializeOwned>(wire: &str, label: &str) -> Result<T, FmcpError> {
     serde_json::from_value(serde_json::Value::String(wire.to_string()))
-        .map_err(|_| FmcpError::Storage(format!("unknown transport in DB: {wire}")))
+        .map_err(|_| FmcpError::Storage(format!("unknown {label} in DB: {wire}")))
+}
+
+/// Serialize one string-valued wire enum for the DB (DR14). `label` names the
+/// enum in the error message.
+fn to_wire<T: Serialize>(value: T, label: &str) -> Result<String, FmcpError> {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| match v {
+            serde_json::Value::String(s) => Some(s),
+            _ => None,
+        })
+        .ok_or_else(|| FmcpError::Internal(format!("{label} serialization failed")))
+}
+
+fn wire_to_transport(wire: &str) -> Result<fmcp_mcp::types::Transport, FmcpError> {
+    from_wire(wire, "transport")
 }
 
 fn wire_to_auth_mode(wire: &str) -> Result<AuthMode, FmcpError> {
-    serde_json::from_value(serde_json::Value::String(wire.to_string()))
-        .map_err(|_| FmcpError::Storage(format!("unknown auth mode in DB: {wire}")))
+    from_wire(wire, "auth mode")
 }
 
 fn transport_to_wire(t: fmcp_mcp::types::Transport) -> Result<String, FmcpError> {
-    serde_json::to_value(t)
-        .ok()
-        .and_then(|v| {
-            if let serde_json::Value::String(s) = v {
-                Some(s)
-            } else {
-                None
-            }
-        })
-        .ok_or_else(|| FmcpError::Internal("transport serialization failed".into()))
+    to_wire(t, "transport")
 }
 
 fn auth_mode_to_wire(a: AuthMode) -> Result<String, FmcpError> {
-    serde_json::to_value(a)
-        .ok()
-        .and_then(|v| {
-            if let serde_json::Value::String(s) = v {
-                Some(s)
-            } else {
-                None
-            }
-        })
-        .ok_or_else(|| FmcpError::Internal("auth mode serialization failed".into()))
-}
-
-fn map_db_error(e: sqlx::Error) -> FmcpError {
-    if let sqlx::Error::Database(db) = &e
-        && db.is_unique_violation()
-    {
-        return FmcpError::Conflict(db.to_string());
-    }
-    FmcpError::Database(e)
+    to_wire(a, "auth mode")
 }
 
 impl McpServersRepo {
@@ -180,6 +171,16 @@ impl McpServersRepo {
         let json = self.crypto.decrypt_ctx(token, context)?;
         serde_json::from_str(&json)
             .map_err(|e| FmcpError::Storage(format!("stored secret payload malformed: {e}")))
+    }
+
+    /// The three sealed/serialised columns every `mcp_servers` write
+    /// needs (DR13): auth ciphertext, env ciphertext and the args JSON.
+    fn sealed_row(&self, rec: &McpServerRecord) -> Result<(String, String, String), FmcpError> {
+        let auth_enc = self.seal_json_ctx(&rec.auth_config, &Self::auth_context(&rec.id))?;
+        let env_enc = self.seal_json_ctx(&rec.env, &Self::env_context(&rec.id))?;
+        let args_json = serde_json::to_string(&rec.args)
+            .map_err(|e| FmcpError::Internal(format!("args serialization failed: {e}")))?;
+        Ok((auth_enc, env_enc, args_json))
     }
 
     fn auth_context(id: &str) -> String {
@@ -232,31 +233,38 @@ impl McpServersRepo {
     /// Any decrypt failure propagates — boot must stop rather than serve
     /// unreadable secrets silently.
     pub async fn migrate_legacy_secrets(&self) -> Result<u64, FmcpError> {
-        let rows: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT id, auth_config_enc, env_enc FROM mcp_servers \
-             WHERE auth_config_enc LIKE 'v1:%' OR env_enc LIKE 'v1:%'",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(FmcpError::Database)?;
-        let mut migrated = 0u64;
-        for (id, auth_enc, env_enc) in rows {
-            let new_auth = self.reseal_legacy(&auth_enc, &Self::auth_context(&id))?;
-            let new_env = self.reseal_legacy(&env_enc, &Self::env_context(&id))?;
-            sqlx::query(
+        // One transaction for the whole pass: boot either serves a fully
+        // resealed fleet or (on an undecryptable row) fails without having
+        // touched a single row. `immediate_tx` takes the write lock up front
+        // because the pass reads and then writes.
+        crate::immediate_tx(self.pool(), async |tx| {
+            let rows: Vec<(String, String, String)> = sqlx::query_as(
+                "SELECT id, auth_config_enc, env_enc FROM mcp_servers \
+                 WHERE auth_config_enc LIKE 'v1:%' OR env_enc LIKE 'v1:%'",
+            )
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(FmcpError::Database)?;
+            let mut updates = Vec::with_capacity(rows.len());
+            for (id, auth_enc, env_enc) in rows {
+                updates.push((
+                    id.clone(),
+                    vec![
+                        self.reseal_legacy(&auth_enc, &Self::auth_context(&id))?,
+                        self.reseal_legacy(&env_enc, &Self::env_context(&id))?,
+                    ],
+                ));
+            }
+            crate::reseal::reseal_and_update(
+                tx,
                 "UPDATE mcp_servers SET \
                  auth_config_enc = COALESCE(?, auth_config_enc), \
                  env_enc = COALESCE(?, env_enc) WHERE id = ?",
+                &updates,
             )
-            .bind(&new_auth)
-            .bind(&new_env)
-            .bind(&id)
-            .execute(&self.pool)
             .await
-            .map_err(FmcpError::Database)?;
-            migrated += 1;
-        }
-        Ok(migrated)
+        })
+        .await
     }
 
     /// Insert a new record without an icon.
@@ -276,41 +284,37 @@ impl McpServersRepo {
         if !is_valid_slug(&rec.slug) {
             return Err(FmcpError::Storage(format!("invalid slug: {}", rec.slug)));
         }
-        let auth_enc = self.seal_json_ctx(&rec.auth_config, &Self::auth_context(&rec.id))?;
-        let env_enc = self.seal_json_ctx(&rec.env, &Self::env_context(&rec.id))?;
-        let args_json = serde_json::to_string(&rec.args)
-            .map_err(|e| FmcpError::Internal(format!("args serialization failed: {e}")))?;
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
+        let (auth_enc, env_enc, args_json) = self.sealed_row(rec)?;
+        let transport = transport_to_wire(rec.transport)?;
+        let auth_mode = auth_mode_to_wire(rec.auth_mode)?;
+        crate::immediate_tx(self.pool(), async |tx| {
+            sqlx::query(
+                "INSERT INTO mcp_servers (id, slug, name, transport, url, command, args_json, \
+                 env_enc, auth_mode, auth_config_enc, enabled, created_at, updated_at, verified_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&rec.id)
+            .bind(&rec.slug)
+            .bind(&rec.name)
+            .bind(&transport)
+            .bind(&rec.url)
+            .bind(&rec.command)
+            .bind(&args_json)
+            .bind(&env_enc)
+            .bind(&auth_mode)
+            .bind(&auth_enc)
+            .bind(i64::from(rec.enabled))
+            .bind(&rec.created_at)
+            .bind(&rec.updated_at)
+            .bind(&rec.verified_at)
+            .execute(&mut **tx)
             .await
-            .map_err(FmcpError::Database)?;
-        sqlx::query(
-            "INSERT INTO mcp_servers (id, slug, name, transport, url, command, args_json, \
-             env_enc, auth_mode, auth_config_enc, enabled, created_at, updated_at, verified_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(&rec.id)
-        .bind(&rec.slug)
-        .bind(&rec.name)
-        .bind(transport_to_wire(rec.transport)?)
-        .bind(&rec.url)
-        .bind(&rec.command)
-        .bind(&args_json)
-        .bind(&env_enc)
-        .bind(auth_mode_to_wire(rec.auth_mode)?)
-        .bind(&auth_enc)
-        .bind(i64::from(rec.enabled))
-        .bind(&rec.created_at)
-        .bind(&rec.updated_at)
-        .bind(&rec.verified_at)
-        .execute(&mut *tx)
+            .map_err(map_db_error)?;
+            crate::slug_registry::claim(tx, &rec.slug, TargetKind::Server, &rec.id).await?;
+            crate::server_icons::write(tx, &rec.id, icon).await?;
+            Ok(())
+        })
         .await
-        .map_err(map_db_error)?;
-        crate::slug_registry::claim(&mut tx, &rec.slug, TargetKind::Server, &rec.id).await?;
-        crate::server_icons::write(&mut tx, &rec.id, icon).await?;
-        tx.commit().await.map_err(FmcpError::Database)?;
-        Ok(())
     }
 
     /// Overwrite an existing record by `id` without touching its icon;
@@ -359,43 +363,45 @@ impl McpServersRepo {
                 rec.id
             )));
         }
-        let auth_enc = self.seal_json_ctx(&rec.auth_config, &Self::auth_context(&rec.id))?;
-        let env_enc = self.seal_json_ctx(&rec.env, &Self::env_context(&rec.id))?;
-        let args_json = serde_json::to_string(&rec.args)
-            .map_err(|e| FmcpError::Internal(format!("args serialization failed: {e}")))?;
+        let (auth_enc, env_enc, args_json) = self.sealed_row(rec)?;
+        let transport = transport_to_wire(rec.transport)?;
+        let auth_mode = auth_mode_to_wire(rec.auth_mode)?;
         // Row write and slug claim share one transaction: a rename onto a
         // taken slug rolls both back, keeping the previous slug live.
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
+        let updated = crate::immediate_tx(self.pool(), async |tx| {
+            let result = sqlx::query(
+                "UPDATE mcp_servers SET slug = ?, name = ?, transport = ?, url = ?, command = ?, \
+                 args_json = ?, env_enc = ?, auth_mode = ?, auth_config_enc = ?, enabled = ?, \
+                 updated_at = ?, verified_at = ? WHERE id = ? AND auth_config_enc = ?",
+            )
+            .bind(&rec.slug)
+            .bind(&rec.name)
+            .bind(&transport)
+            .bind(&rec.url)
+            .bind(&rec.command)
+            .bind(&args_json)
+            .bind(&env_enc)
+            .bind(&auth_mode)
+            .bind(&auth_enc)
+            .bind(i64::from(rec.enabled))
+            .bind(&rec.updated_at)
+            .bind(&rec.verified_at)
+            .bind(&rec.id)
+            .bind(&current_auth_enc)
+            .execute(&mut **tx)
             .await
-            .map_err(FmcpError::Database)?;
-        let result = sqlx::query(
-            "UPDATE mcp_servers SET slug = ?, name = ?, transport = ?, url = ?, command = ?, \
-             args_json = ?, env_enc = ?, auth_mode = ?, auth_config_enc = ?, enabled = ?, \
-             updated_at = ?, verified_at = ? WHERE id = ? AND auth_config_enc = ?",
-        )
-        .bind(&rec.slug)
-        .bind(&rec.name)
-        .bind(transport_to_wire(rec.transport)?)
-        .bind(&rec.url)
-        .bind(&rec.command)
-        .bind(&args_json)
-        .bind(&env_enc)
-        .bind(auth_mode_to_wire(rec.auth_mode)?)
-        .bind(&auth_enc)
-        .bind(i64::from(rec.enabled))
-        .bind(&rec.updated_at)
-        .bind(&rec.verified_at)
-        .bind(&rec.id)
-        .bind(current_auth_enc)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_db_error)?;
-        if result.rows_affected() == 0 {
-            // Release the write lock before the read below; nothing was
-            // written, so no slug may be claimed either.
-            tx.rollback().await.map_err(FmcpError::Database)?;
+            .map_err(map_db_error)?;
+            if result.rows_affected() == 0 {
+                return Ok(false);
+            }
+            crate::slug_registry::rename(tx, &rec.slug, TargetKind::Server, &rec.id).await?;
+            crate::server_icons::write(tx, &rec.id, icon).await?;
+            Ok(true)
+        })
+        .await?;
+        if !updated {
+            // Nothing was written, so no slug may be claimed either. The
+            // transaction is already closed; the read below runs on the pool.
             let exists: bool =
                 sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mcp_servers WHERE id = ?)")
                     .bind(&rec.id)
@@ -410,28 +416,22 @@ impl McpServersRepo {
             }
             return Err(FmcpError::NotFound(format!("mcp server {}", rec.id)));
         }
-        crate::slug_registry::rename(&mut tx, &rec.slug, TargetKind::Server, &rec.id).await?;
-        crate::server_icons::write(&mut tx, &rec.id, icon).await?;
-        tx.commit().await.map_err(FmcpError::Database)?;
         Ok(())
     }
 
     pub async fn delete(&self, id: &str) -> Result<(), FmcpError> {
         // The registry row goes with the target so the word becomes
         // reusable in the same transaction.
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(FmcpError::Database)?;
-        sqlx::query("DELETE FROM mcp_servers WHERE id = ?")
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .map_err(FmcpError::Database)?;
-        crate::slug_registry::release(&mut tx, TargetKind::Server, id).await?;
-        tx.commit().await.map_err(FmcpError::Database)?;
-        Ok(())
+        crate::immediate_tx(self.pool(), async |tx| {
+            sqlx::query("DELETE FROM mcp_servers WHERE id = ?")
+                .bind(id)
+                .execute(&mut **tx)
+                .await
+                .map_err(FmcpError::Database)?;
+            crate::slug_registry::release(tx, TargetKind::Server, id).await?;
+            Ok(())
+        })
+        .await
     }
 
     pub async fn get(&self, id: &str) -> Result<Option<McpServerRecord>, FmcpError> {
@@ -442,6 +442,37 @@ impl McpServersRepo {
             .await
             .map_err(FmcpError::Database)?;
         row.map(|r| self.row_to_record(&r)).transpose()
+    }
+
+    /// Records for `ids`, keyed by id, one `IN (...)` query (chunked so a
+    /// large union key cannot exceed SQLite's bind-variable limit).
+    /// Unknown ids are absent from the map.
+    pub async fn get_many(
+        &self,
+        ids: &[String],
+    ) -> Result<std::collections::HashMap<String, McpServerRecord>, FmcpError> {
+        /// Conservative bind-variable budget (SQLite's floor is 999).
+        const CHUNK: usize = 500;
+        let mut out = std::collections::HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(CHUNK) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!("SELECT {COLUMNS} FROM mcp_servers WHERE id IN ({placeholders})");
+            let mut query = sqlx::query_as::<_, Row>(&sql);
+            for id in chunk {
+                query = query.bind(id);
+            }
+            let rows = query
+                .fetch_all(&self.pool)
+                .await
+                .map_err(FmcpError::Database)?;
+            for row in &rows {
+                let rec = self.row_to_record(row)?;
+                out.insert(rec.id.clone(), rec);
+            }
+        }
+        Ok(out)
     }
 
     pub async fn get_by_slug(&self, slug: &str) -> Result<Option<McpServerRecord>, FmcpError> {
@@ -455,7 +486,20 @@ impl McpServersRepo {
     }
 
     pub async fn list(&self) -> Result<Vec<McpServerRecord>, FmcpError> {
-        let sql = format!("SELECT {COLUMNS} FROM mcp_servers ORDER BY created_at, slug");
+        self.list_where(false).await
+    }
+
+    /// `list()` with an optional SQL-level `enabled = 1` filter. The boot
+    /// path uses it so disabled rows' sealed columns are never decrypted
+    /// (D15); filtering in Rust after `list()` would pay two AES-GCM
+    /// decrypts per disabled row.
+    async fn list_where(&self, enabled_only: bool) -> Result<Vec<McpServerRecord>, FmcpError> {
+        let filter = if enabled_only {
+            " WHERE enabled = 1"
+        } else {
+            ""
+        };
+        let sql = format!("SELECT {COLUMNS} FROM mcp_servers{filter} ORDER BY created_at, slug");
         let rows: Vec<Row> = sqlx::query_as(&sql)
             .fetch_all(&self.pool)
             .await
@@ -485,7 +529,6 @@ impl McpServersRepo {
             env_keys,
             auth_mode: rec.auth_mode,
             auth: AuthSummary {
-                auth_mode: rec.auth_mode,
                 has_api_key,
                 api_key_location,
                 api_key_header,
@@ -503,11 +546,6 @@ impl McpServersRepo {
         }
     }
 
-    /// Secret-free view of many records.
-    pub fn redacted_all(recs: &[McpServerRecord]) -> Vec<McpServerSummary> {
-        recs.iter().map(Self::redacted).collect()
-    }
-
     /// Decrypted secrets for a connector (`ServerRepo::secrets`).
     /// API key value + custom header values; never logged.
     pub async fn secrets_for(
@@ -518,6 +556,54 @@ impl McpServersRepo {
             api_key: rec.auth_config.api_key.as_ref().map(|k| k.value.clone()),
             headers: rec.auth_config.headers.clone(),
         })
+    }
+
+    /// Compare-and-swap the encrypted auth config: read the row, let
+    /// `merge` turn the caller's `oauth` plus the stored block into the
+    /// new oauth2 block, seal, and write only when the ciphertext is
+    /// unchanged. Retries are bounded so a constantly-mutated row fails
+    /// loudly (DR12).
+    async fn cas_oauth2(
+        &self,
+        server_id: &str,
+        oauth: &OAuth2Auth,
+        merge: impl Fn(
+            &mut OAuth2Auth,
+            Option<&OAuth2Auth>,
+        ) -> Result<(), fmcp_mcp::error::UpstreamError>,
+    ) -> Result<OAuth2Auth, fmcp_mcp::error::UpstreamError> {
+        for _ in 0..SAVE_OAUTH2_MAX_ATTEMPTS {
+            let row: Option<Row> =
+                sqlx::query_as(&format!("SELECT {COLUMNS} FROM mcp_servers WHERE id = ?"))
+                    .bind(server_id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(|_| client_config_unavailable())?;
+            let row = row.ok_or_else(client_config_unavailable)?;
+            let previous_ciphertext = row.auth_config_enc.clone();
+            let mut rec = self
+                .row_to_record(&row)
+                .map_err(|_| client_config_unavailable())?;
+            let mut merged = oauth.clone();
+            merge(&mut merged, rec.auth_config.oauth2.as_ref())?;
+            rec.auth_config.oauth2 = Some(merged.clone());
+            let (auth_enc, _, _) = self
+                .sealed_row(&rec)
+                .map_err(|_| client_config_unavailable())?;
+            let result = sqlx::query(
+                "UPDATE mcp_servers SET auth_config_enc = ? WHERE id = ? AND auth_config_enc = ?",
+            )
+            .bind(auth_enc)
+            .bind(server_id)
+            .bind(previous_ciphertext)
+            .execute(&self.pool)
+            .await
+            .map_err(|_| client_config_unavailable())?;
+            if result.rows_affected() == 1 {
+                return Ok(merged);
+            }
+        }
+        Err(client_config_conflict())
     }
 }
 
@@ -553,24 +639,11 @@ impl fmcp_mcp::auth::ClientConfigBackend for McpServersRepo {
         server_id: &str,
         oauth: &OAuth2Auth,
     ) -> Result<OAuth2Auth, fmcp_mcp::error::UpstreamError> {
-        // Compare-and-swap the ciphertext read with the write. A concurrent
-        // settings update wins the first CAS; retry against its latest value
-        // so DCR cannot overwrite a manual client or unrelated auth fields.
-        // Retries are bounded so a constantly-mutated row fails loudly.
-        for _ in 0..SAVE_OAUTH2_MAX_ATTEMPTS {
-            let row: Option<Row> =
-                sqlx::query_as(&format!("SELECT {COLUMNS} FROM mcp_servers WHERE id = ?"))
-                    .bind(server_id)
-                    .fetch_optional(&self.pool)
-                    .await
-                    .map_err(|_| client_config_unavailable())?;
-            let row = row.ok_or_else(client_config_unavailable)?;
-            let previous_ciphertext = row.auth_config_enc.clone();
-            let mut rec = self
-                .row_to_record(&row)
-                .map_err(|_| client_config_unavailable())?;
-            let mut merged = oauth.clone();
-            if let Some(existing) = rec.auth_config.oauth2.as_ref() {
+        // A concurrent settings update wins the first CAS; retry against
+        // its latest value so DCR cannot overwrite a manual client or
+        // unrelated auth fields.
+        self.cas_oauth2(server_id, oauth, |merged, existing| {
+            if let Some(existing) = existing {
                 if !existing.client_id.trim().is_empty() {
                     merged.client_id.clone_from(&existing.client_id);
                     merged.client_secret.clone_from(&existing.client_secret);
@@ -585,24 +658,9 @@ impl fmcp_mcp::auth::ClientConfigBackend for McpServersRepo {
                     merged.scopes.clone_from(&existing.scopes);
                 }
             }
-            rec.auth_config.oauth2 = Some(merged.clone());
-            let auth_enc = self
-                .seal_json_ctx(&rec.auth_config, &Self::auth_context(server_id))
-                .map_err(|_| client_config_unavailable())?;
-            let result = sqlx::query(
-                "UPDATE mcp_servers SET auth_config_enc = ? WHERE id = ? AND auth_config_enc = ?",
-            )
-            .bind(auth_enc)
-            .bind(server_id)
-            .bind(previous_ciphertext)
-            .execute(&self.pool)
-            .await
-            .map_err(|_| client_config_unavailable())?;
-            if result.rows_affected() == 1 {
-                return Ok(merged);
-            }
-        }
-        Err(client_config_conflict())
+            Ok(())
+        })
+        .await
     }
 
     async fn replace_oauth2(
@@ -616,54 +674,25 @@ impl fmcp_mcp::auth::ClientConfigBackend for McpServersRepo {
         // compared inside the CAS window, so a concurrent manual edit
         // wins and this cannot silently overwrite a client the admin
         // just entered.
-        for _ in 0..SAVE_OAUTH2_MAX_ATTEMPTS {
-            let row: Option<Row> =
-                sqlx::query_as(&format!("SELECT {COLUMNS} FROM mcp_servers WHERE id = ?"))
-                    .bind(server_id)
-                    .fetch_optional(&self.pool)
-                    .await
-                    .map_err(|_| client_config_unavailable())?;
-            let row = row.ok_or_else(client_config_unavailable)?;
-            let previous_ciphertext = row.auth_config_enc.clone();
-            let mut rec = self
-                .row_to_record(&row)
-                .map_err(|_| client_config_unavailable())?;
-            let mut merged = oauth.clone();
-            match rec.auth_config.oauth2.as_ref() {
-                Some(existing) if existing.client_id != expected_client_id => {
-                    return Err(client_config_conflict());
-                }
-                Some(existing) => {
-                    if merged.authorize_url.is_none() {
-                        merged.authorize_url.clone_from(&existing.authorize_url);
-                    }
-                    if merged.token_url.is_none() {
-                        merged.token_url.clone_from(&existing.token_url);
-                    }
-                    if merged.scopes.is_empty() {
-                        merged.scopes.clone_from(&existing.scopes);
-                    }
-                }
-                None => return Err(client_config_conflict()),
+        self.cas_oauth2(server_id, oauth, |merged, existing| match existing {
+            Some(existing) if existing.client_id != expected_client_id => {
+                Err(client_config_conflict())
             }
-            rec.auth_config.oauth2 = Some(merged.clone());
-            let auth_enc = self
-                .seal_json_ctx(&rec.auth_config, &Self::auth_context(server_id))
-                .map_err(|_| client_config_unavailable())?;
-            let result = sqlx::query(
-                "UPDATE mcp_servers SET auth_config_enc = ? WHERE id = ? AND auth_config_enc = ?",
-            )
-            .bind(auth_enc)
-            .bind(server_id)
-            .bind(previous_ciphertext)
-            .execute(&self.pool)
-            .await
-            .map_err(|_| client_config_unavailable())?;
-            if result.rows_affected() == 1 {
-                return Ok(merged);
+            Some(existing) => {
+                if merged.authorize_url.is_none() {
+                    merged.authorize_url.clone_from(&existing.authorize_url);
+                }
+                if merged.token_url.is_none() {
+                    merged.token_url.clone_from(&existing.token_url);
+                }
+                if merged.scopes.is_empty() {
+                    merged.scopes.clone_from(&existing.scopes);
+                }
+                Ok(())
             }
-        }
-        Err(client_config_conflict())
+            None => Err(client_config_conflict()),
+        })
+        .await
     }
 }
 
@@ -671,13 +700,15 @@ impl fmcp_mcp::manager::ServerRepo for McpServersRepo {
     async fn get(&self, id: &str) -> Result<Option<McpServerRecord>, FmcpError> {
         McpServersRepo::get(self, id).await
     }
+    async fn get_many(
+        &self,
+        ids: &[String],
+    ) -> Result<std::collections::HashMap<String, McpServerRecord>, FmcpError> {
+        McpServersRepo::get_many(self, ids).await
+    }
 
     async fn enabled(&self) -> Result<Vec<McpServerRecord>, FmcpError> {
-        Ok(McpServersRepo::list(self)
-            .await?
-            .into_iter()
-            .filter(|r| r.enabled)
-            .collect())
+        McpServersRepo::list_where(self, true).await
     }
 
     async fn secrets(
@@ -754,6 +785,35 @@ mod tests {
     ];
 
     #[tokio::test]
+    async fn enabled_filters_disabled_rows_before_unsealing() {
+        let crypto = test_crypto();
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::open(&dir.path().join("test.db"))
+            .await
+            .unwrap();
+        let repo = McpServersRepo::new(store.pool.clone(), crypto.clone());
+        for i in 0..4 {
+            let mut rec = sample_record(&format!("off-{i}"), &format!("off-{i}"));
+            rec.enabled = false;
+            repo.insert(&rec).await.unwrap();
+        }
+        let on = sample_record("on-1", "on-1");
+        repo.insert(&on).await.unwrap();
+        assert_eq!(crypto.decrypt_count(), 0, "inserts only seal");
+
+        let enabled = fmcp_mcp::manager::ServerRepo::enabled(&repo).await.unwrap();
+        assert_eq!(enabled, vec![on.clone()]);
+        assert_eq!(
+            crypto.decrypt_count(),
+            2,
+            "only the enabled row is unsealed (auth_config + env)"
+        );
+
+        assert_eq!(repo.list().await.unwrap().len(), 5);
+        assert_eq!(crypto.decrypt_count(), 12, "list() still unseals every row");
+    }
+
+    #[tokio::test]
     async fn full_roundtrip_preserves_all_fields() {
         let (_d, repo) = open_repo().await;
         let rec = sample_record("id-1", "echo");
@@ -777,6 +837,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_many_reads_the_whole_set_including_a_chunk_boundary() {
+        let (_d, repo) = open_repo().await;
+        // 501 records: the second chunk holds exactly one id.
+        for i in 0..501 {
+            repo.insert(&sample_record(&format!("id-{i}"), &format!("slug-{i}")))
+                .await
+                .unwrap();
+        }
+        let ids: Vec<String> = (0..501)
+            .map(|i| format!("id-{i}"))
+            .chain(["missing".to_string()])
+            .collect();
+        let got = repo.get_many(&ids).await.unwrap();
+        assert_eq!(
+            got.len(),
+            501,
+            "unknown id must be absent, known ones whole"
+        );
+        assert_eq!(got.get("id-500").unwrap().name, "Echo");
+        assert!(
+            got.get("id-500")
+                .unwrap()
+                .auth_config
+                .api_key
+                .as_ref()
+                .is_some_and(|k| k.value == "sk-super-secret-123"),
+            "records come back decrypted"
+        );
+        assert!(repo.get_many(&[]).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn redacted_never_carries_secret_values() {
         let (_d, repo) = open_repo().await;
         let rec = sample_record("id-1", "echo");
@@ -791,6 +883,11 @@ mod tests {
         for secret in SECRETS {
             assert!(!json.contains(secret), "json leaked {secret}");
         }
+        let value = serde_json::to_value(&summary).unwrap();
+        assert!(
+            value["auth"].get("auth_mode").is_none(),
+            "auth_mode lives once at the top level, not duplicated under auth: {value}"
+        );
 
         assert!(summary.auth.has_api_key);
         assert_eq!(

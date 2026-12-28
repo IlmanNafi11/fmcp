@@ -4,6 +4,7 @@ import { CopyEndpointButton } from "../servers/CopyEndpointButton";
 import { shortEndpoint } from "../servers/display";
 import { ActionsMenu } from "./ActionsMenu";
 import { Button } from "@/components/ui/button";
+import { EmptyState } from "@/components/EmptyState";
 import { cn } from "@/lib/utils";
 
 export interface VmcpRowHandlers {
@@ -313,36 +314,39 @@ export function VmcpCard({
  */
 export function VirtualMcpEmpty({ onCreate }: { onCreate: () => void }) {
   return (
-    <div
-      className="flex flex-1 flex-col items-center justify-center px-4 py-12 text-center sm:py-16"
+    <EmptyState
+      layout="margins"
       data-testid="vmcps-empty"
-    >
-      <div className="flex size-16 flex-col items-center justify-center gap-1.5 rounded-2xl border border-line bg-glass">
-        <span className="h-2 w-7 rounded-full bg-muted" aria-hidden="true" />
-        <span
-          className="h-2 w-7 rounded-full border border-dashed border-white/18"
-          aria-hidden="true"
-        />
-      </div>
-      <h2 className="mt-5 text-base/[24px] font-semibold text-ink">No virtual MCPs yet</h2>
-      <p className="mt-2 w-[300px] max-w-full text-[13px]/[20px] text-muted">
-        Compose upstream servers under one endpoint, pick which tools it exposes, and turn it off
-        without touching its grants.
-      </p>
-      <Button
-        type="button"
-        onClick={onCreate}
-        data-testid="vmcps-empty-add"
-        className="mt-6 h-10 rounded-lg px-4 text-[13px] font-medium sm:h-9"
-      >
-        <Plus className="size-3" aria-hidden="true" />
-        Create a virtual MCP
-      </Button>
-      <p className="mt-4 flex items-center gap-1.5 text-xs/[16px] text-faint">
-        <Info className="size-3 shrink-0" aria-hidden="true" />
-        Virtual MCPs added here become available to every virtual key.
-      </p>
-    </div>
+      tileClassName="flex-col"
+      icon={
+        <>
+          <span className="h-2 w-7 rounded-full bg-muted" aria-hidden="true" />
+          <span
+            className="h-2 w-7 rounded-full border border-dashed border-white/18"
+            aria-hidden="true"
+          />
+        </>
+      }
+      title="No virtual MCPs yet"
+      description="Compose upstream servers under one endpoint, pick which tools it exposes, and turn it off without touching its grants."
+      action={
+        <Button
+          type="button"
+          onClick={onCreate}
+          data-testid="vmcps-empty-add"
+          className="mt-6 h-10 rounded-lg px-4 text-[13px] font-medium sm:h-9"
+        >
+          <Plus className="size-3" aria-hidden="true" />
+          Create a virtual MCP
+        </Button>
+      }
+      hint={
+        <>
+          <Info className="size-3 shrink-0" aria-hidden="true" />
+          Virtual MCPs added here become available to every virtual key.
+        </>
+      }
+    />
   );
 }
 

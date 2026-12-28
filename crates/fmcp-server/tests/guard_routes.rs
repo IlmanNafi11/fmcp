@@ -104,6 +104,36 @@ async fn send_raw(
     (status, headers, bytes.to_vec())
 }
 
+/// K3: the leak-proof seam is a feature build, never the default one.
+/// Compiled without `test-fixtures`, the route must not exist at all
+/// (404, not 401 — nothing is mounted behind the guard); compiled with
+/// it, it is an admin-authenticated `/api` route. The default
+/// `cargo test --workspace` exercises the first half; the feature run
+/// (`cargo test -p fmcp-server --features test-fixtures --test guard_routes`)
+/// exercises the second.
+#[tokio::test]
+async fn debug_upstreams_route_only_exists_under_test_fixtures() {
+    let (_dir, router) = test_router().await;
+    let (status, body) = send(
+        router,
+        "GET",
+        "/api/debug/upstreams",
+        Some("localhost:4321"),
+        None,
+    )
+    .await;
+    #[cfg(not(feature = "test-fixtures"))]
+    {
+        assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
+        assert_eq!(body["error"]["code"], "not_found");
+    }
+    #[cfg(feature = "test-fixtures")]
+    {
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
+        assert_eq!(body["error"]["code"], "invalid_credentials");
+    }
+}
+
 #[tokio::test]
 async fn evil_host_on_api_me_is_403() {
     let (_dir, router) = test_router().await;
