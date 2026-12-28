@@ -732,7 +732,7 @@ Covered in D1/C4. Listing it separately because the fix is "make the dead primit
 
 ### O2 — Trusted-host allowlist is rebuilt on every request
 
-**status:** closed — U47, PENDING
+**status:** closed — U47, 0be53af
 - **evidence:** `crates/fmcp-server/src/middleware.rs:162` and `crates/fmcp-server/src/handlers/mount.rs:152`; `crates/fmcp-core/src/config.rs:301-312` clones the `Vec` and re-parses `host_of_url`.
 - **mechanism:** an immutable per-process list is cloned and re-parsed on every `/api/*` and every `/mcp` request.
 - **remedy:** compute once on `AppState` (or `OnceLock` on `Config`), pass `&[String]`.
@@ -758,7 +758,7 @@ Covered in D3; `ensure_runtime` has 30+ test call sites and 0 production ones.
 
 ### O5 — The `[INFERENCE]`-tagged items this audit could not run
 
-**status:** closed — U48, PENDING
+**status:** closed — U48, 0be53af
 
 Two claims were reasoned from code and not executed by this audit. Both are now measured by integration tests added with the fixes:
 

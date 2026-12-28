@@ -821,7 +821,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Result:** both claims are now executed, and the audit's O5 plus the H1/N1 evidence blocks carry the numbers and the commands. `session_table_growth_is_sessions_times_servers_then_zero` (`tests/manager.rs`) prints `4` layer-2 sessions for 4 inbounds x 1 server and `0` after each inbound is deregistered; the end-to-end streamable path was already proven by `inbound_http::streamable_session_close_deregisters_its_layer2_sessions` (DELETE -> 0), which is the level that owns the purge (`SessionRelayInner::drop`), so the new test measures the growth shape rather than re-asserting the handler. `dashboard_query_count_is_constant_in_vmcp_count` (`tests/dashboard_routes.rs`) prints `7` statements for `GET /api/dashboard/summary` on 20 VMCPs x 5 members, against the pre-fix `4 + 2E + sum(S)` = 144, using the existing `query_log` harness. Both tests print their number, so the audit cites a command rather than an argument. `cargo test -p fmcp-mcp --test manager` and `cargo test -p fmcp-server --test dashboard_routes` green.
 
-- [ ] U49: Audit document closed with unit, commit and proof per item
+- [x] U49: Audit document closed with unit, commit and proof per item
 
   **Audit:** closure
 
@@ -834,3 +834,5 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `docs/audits/2026-12-27-code-quality-audit.md`, `CHANGELOG.md`
 
   **Depends on:** U48
+
+  **Result:** all 69 findings carry `**status:** closed — U<n>, <sha>`, and every named commit is an ancestor of `audit-code-1` (checked with `git merge-base --is-ancestor` over all 69). The header gained a closed-count row ("Closed: 69 of 69"); "Suggested order" is replaced by a pointer to `tasks/plan.md` and `tasks/todo.md`; `CHANGELOG.md` records the two user-visible fixes (O4's misclassification and C5's concurrent-reset failure). `rg -c '\*\*status:\*\* closed' docs/audits/2026-12-27-code-quality-audit.md` = 69.
