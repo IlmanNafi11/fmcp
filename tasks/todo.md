@@ -755,7 +755,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
 **Checkpoint:** `bash scripts/verify.sh`.
 
-- [ ] U45: `validate_wiring` takes the record
+- [x] U45: `validate_wiring` takes the record
 
   **Audit:** C3
 
@@ -768,6 +768,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `crates/fmcp-server/src/handlers/mcp_servers.rs`
 
   **Depends on:** U44
+
+  **Result:** `validate_wiring(&McpServerRecord, allow_cidrs)` reads `rec.transport`/`rec.url`/`rec.command` directly; `wiring_input` and its eight `.clone()`s are deleted, and `rg -n 'wiring_input' crates/fmcp-server/src` returns nothing. Both `create` and `update` now validate the record they are about to store, which also removes the latent trap the audit named: a partial PUT that leaves `url`/`command` unset in the DTO but unchanged in the record is now checked against the merged values rather than `None`. Validation still precedes every write on both paths (checked at the call sites). The two unit tests now build a `wiring_record(..)` fixture instead of a `ServerInput`. `cargo test -p fmcp-server` all suites green (`mcp_servers_routes` 30/30); clippy `-p fmcp-server --all-targets -- -D warnings` clean.
 
 - [ ] U46: `visible_tools` allocates only on insert
 

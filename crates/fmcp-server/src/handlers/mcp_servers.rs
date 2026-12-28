@@ -248,42 +248,32 @@ fn server_view_with_dirs(
 }
 
 /// Transport + wiring cross-checks (plan 02 Task 6 validation rules).
+///
+/// Takes the record, not the DTO: both `create` and `update` validate the
+/// merged values they are about to store, so a partial PUT cannot be
+/// checked against a DTO that still carries `None` for unchanged fields.
 fn validate_wiring(
-    input: &ServerInput,
-    transport: Transport,
+    rec: &McpServerRecord,
     allow_cidrs: &[(std::net::IpAddr, u8)],
 ) -> Result<(), ApiError> {
-    match transport {
+    match rec.transport {
         Transport::Stdio => {
-            let has_command = input
-                .command
-                .as_ref()
-                .is_some_and(|c| c.as_deref().is_some_and(|c| !c.trim().is_empty()));
+            let has_command = rec.command.as_deref().is_some_and(|c| !c.trim().is_empty());
             if !has_command {
                 return Err(validation("command", "stdio transport requires a command"));
             }
-            if input.url.as_ref().is_some_and(|u| u.is_some()) {
+            if rec.url.is_some() {
                 return Err(validation("url", "stdio transport must not carry a url"));
             }
         }
         Transport::StreamableHttp | Transport::Sse => {
-            let url = input
-                .url
-                .as_ref()
-                .and_then(|u| u.as_deref())
-                .filter(|u| !u.trim().is_empty());
+            let url = rec.url.as_deref().filter(|u| !u.trim().is_empty());
             let Some(url) = url else {
                 return Err(validation("url", "http(s) transport requires a url"));
             };
             validate_upstream_url(url, allow_cidrs)?;
-            // Partial PUTs carry `command: Some(None)` when the record has
-            // none; only a non-empty command is a contradiction.
-            if input
-                .command
-                .as_ref()
-                .and_then(|c| c.as_deref())
-                .is_some_and(|c| !c.trim().is_empty())
-            {
+            // Only a non-empty command contradicts an http(s) transport.
+            if rec.command.as_deref().is_some_and(|c| !c.trim().is_empty()) {
                 return Err(validation(
                     "command",
                     "http(s) transport must not carry a command",
@@ -469,7 +459,6 @@ pub async fn create(
         return Err(validation("clear_oauth2", "only valid on update"));
     }
     let auth = input.auth.clone().unwrap_or_default();
-    validate_wiring(&input, transport, &state.cfg.upstream_allow_cidrs)?;
     validate_auth(&state, auth_mode, &auth)?;
     // On create, absent and explicit null both mean "no icon".
     let icon = input
@@ -496,6 +485,7 @@ pub async fn create(
         updated_at: now,
         verified_at: None,
     };
+    validate_wiring(&rec, &state.cfg.upstream_allow_cidrs)?;
     let id = rec.id.clone();
     let icon_change = match &icon {
         Some(icon) => IconChange::Set(icon),
@@ -581,21 +571,6 @@ pub async fn update(
         Some(Some(input_icon)) => IconChange::Set(&icon::parse(input_icon)?),
     };
 
-    let wiring_input = ServerInput {
-        slug: Some(slug.clone()),
-        name: Some(name.clone()),
-        transport: Some(transport),
-        url: Some(url.clone()),
-        command: Some(command.clone()),
-        args: Some(args.clone()),
-        env: Some(env.clone()),
-        auth_mode: Some(auth_mode),
-        auth: Some(auth.clone()),
-        clear_oauth2: None,
-        enabled: Some(enabled),
-        icon: None,
-    };
-    validate_wiring(&wiring_input, transport, &state.cfg.upstream_allow_cidrs)?;
     validate_auth(&state, auth_mode, &auth)?;
 
     let now = fmcp_core::datetime::now_rfc3339();
@@ -615,6 +590,7 @@ pub async fn update(
         updated_at: now,
         verified_at: existing.verified_at,
     };
+    validate_wiring(&rec, &state.cfg.upstream_allow_cidrs)?;
     state
         .mcp_servers_repo()
         .update_with_expected_auth_and_icon(&rec, &existing.auth_config, icon_change)
@@ -900,37 +876,39 @@ pub async fn icon(
 mod tests {
     use super::*;
 
-    fn wiring_input(
+    fn wiring_record(
         transport: Transport,
         url: Option<String>,
         command: Option<String>,
-    ) -> ServerInput {
-        ServerInput {
-            slug: Some("s".into()),
-            name: Some("n".into()),
-            transport: Some(transport),
-            url: Some(url),
-            command: Some(command),
-            args: None,
-            env: None,
-            auth_mode: Some(AuthMode::None),
-            auth: None,
-            clear_oauth2: None,
-            enabled: Some(false),
-            icon: None,
+    ) -> McpServerRecord {
+        McpServerRecord {
+            id: "id".into(),
+            slug: "s".into(),
+            name: "n".into(),
+            transport,
+            url,
+            command,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            auth_mode: AuthMode::None,
+            auth_config: AuthConfig::default(),
+            enabled: false,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            verified_at: None,
         }
     }
 
     #[test]
     fn stdio_requires_command() {
-        let input = wiring_input(Transport::Stdio, None, None);
-        assert!(validate_wiring(&input, Transport::Stdio, &[]).is_err());
+        let rec = wiring_record(Transport::Stdio, None, None);
+        assert!(validate_wiring(&rec, &[]).is_err());
     }
 
     #[test]
     fn http_requires_url() {
-        let input = wiring_input(Transport::StreamableHttp, None, None);
-        assert!(validate_wiring(&input, Transport::StreamableHttp, &[]).is_err());
+        let rec = wiring_record(Transport::StreamableHttp, None, None);
+        assert!(validate_wiring(&rec, &[]).is_err());
     }
 
     #[test]
