@@ -54,7 +54,26 @@ pub trait ServerRepo: Send + Sync + 'static {
         &self,
         id: &str,
     ) -> impl Future<Output = Result<Option<McpServerRecord>, FmcpError>> + Send;
+    /// Full records for `ids`, keyed by id, in one round trip where the
+    /// backend can (default: one `get` per id). An unknown id is simply
+    /// absent from the map.
+    fn get_many(
+        &self,
+        ids: &[String],
+    ) -> impl Future<Output = Result<HashMap<String, McpServerRecord>, FmcpError>> + Send {
+        async move {
+            let mut out = HashMap::with_capacity(ids.len());
+            for id in ids {
+                if let Some(rec) = self.get(id).await? {
+                    out.insert(id.clone(), rec);
+                }
+            }
+            Ok(out)
+        }
+    }
     /// All enabled servers (boot set for [`UpstreamManager::start_all`]).
+    /// Backends should exclude disabled rows in storage so their sealed
+    /// secrets are never decrypted (D15).
     fn enabled(&self) -> impl Future<Output = Result<Vec<McpServerRecord>, FmcpError>> + Send;
     /// Decrypt the secrets for a record (api key value + custom headers).
     fn secrets(
@@ -144,6 +163,10 @@ pub struct UpstreamManager<R: ServerRepo> {
     /// Serializes `apply_change` mutations (teardown + respawn) so two
     /// concurrent changes can never double-spawn a supervisor.
     apply_lock: tokio::sync::Mutex<()>,
+    /// Bound [`Self::teardown`] waits for a supervisor to exit before
+    /// aborting it. `None` means [`QUIESCE_BOUND`]; the
+    /// `test-fixtures` seam `set_teardown_bound` injects a shorter one.
+    teardown_bound: std::sync::Mutex<Option<Duration>>,
     root_ct: CancellationToken,
     /// Lifecycle event sink (connect/disconnect/reconnect/needs_reauth/
     /// refresh-tools); defaults to [`NoopSink`] until wired to the store
@@ -170,10 +193,6 @@ pub struct UpstreamManager<R: ServerRepo> {
     /// bypassing config for injected managers. Clone the Arc out
     /// via `runtime()`; never hold the read lock across await.
     runtime: std::sync::RwLock<Arc<crate::connect::runtime::RuntimeService>>,
-}
-
-fn now_rfc3339() -> String {
-    fmcp_core::datetime::now_rfc3339()
 }
 
 /// Build the pooled static client through the fail-closed SEC-01
@@ -206,6 +225,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
             tool_versions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             clients: std::sync::Mutex::new(HashMap::new()),
             apply_lock: tokio::sync::Mutex::new(()),
+            teardown_bound: std::sync::Mutex::new(None),
             root_ct: CancellationToken::new(),
             event_sink: Arc::new(NoopSink),
             health_interval: DEFAULT_HEALTH_INTERVAL,
@@ -382,8 +402,16 @@ impl<R: ServerRepo> UpstreamManager<R> {
             }
         };
         for rec in servers {
-            if let Err(e) = self.spawn_supervisor(&rec, ct.clone()).await {
-                tracing::error!(server_id = %rec.id, error = %e, "supervisor spawn failed");
+            let server_id = rec.id.clone();
+            let secrets = match self.repo.secrets(&rec).await {
+                Ok(secrets) => secrets,
+                Err(e) => {
+                    tracing::error!(server_id = %server_id, error = %e, "supervisor spawn failed");
+                    continue;
+                }
+            };
+            if let Err(e) = self.spawn_supervisor_with(rec, secrets, ct.clone()).await {
+                tracing::error!(server_id = %server_id, error = %e, "supervisor spawn failed");
             }
         }
     }
@@ -395,21 +423,27 @@ impl<R: ServerRepo> UpstreamManager<R> {
             .ok_or_else(|| FmcpError::NotFound(format!("mcp server {server_id}")))
     }
 
-    /// Full record for the inbound handler (slug needed for exposed
-    /// names): `Ok(None)` is an unknown server, `Err(..)` is a DB
-    /// failure the caller MUST surface (never silently degrade to
-    /// "unknown").
-    pub async fn record_result(
+    /// Full records for the inbound handler (slug needed for exposed
+    /// names), one read for the whole set: an unknown id is absent from
+    /// the map, `Err(..)` is a DB failure the caller MUST surface (never
+    /// silently degrade to "unknown").
+    pub async fn record_results(
         &self,
-        server_id: &str,
-    ) -> Result<Option<McpServerRecord>, FmcpError> {
-        self.repo.get(server_id).await
+        ids: &[String],
+    ) -> Result<HashMap<String, McpServerRecord>, FmcpError> {
+        self.repo.get_many(ids).await
     }
 
     /// Forget every layer-2 session registered under `inbound_id`
     /// (called when an inbound session ends, so the session table cannot
     /// leak tokens for dead inbound sessions).
     pub async fn deregister_session(&self, inbound_id: &str) {
+        self.deregister_session_sync(inbound_id);
+    }
+
+    /// The synchronous body of [`Self::deregister_session`]: inbound
+    /// session ends are signalled from a `Drop`, which cannot await.
+    pub fn deregister_session_sync(&self, inbound_id: &str) {
         let tokens: Vec<CancellationToken> = {
             let mut guard = lock_recover(&self.sessions);
             let mut out = Vec::new();
@@ -426,23 +460,50 @@ impl<R: ServerRepo> UpstreamManager<R> {
         }
     }
 
-    async fn spawn_supervisor(
+    /// One server's observable runtime state for the verify harness:
+    /// registered layer-2 sessions and whether the stdio home exists.
+    #[cfg(feature = "test-fixtures")]
+    pub fn debug_server_state(&self, server_id: &str) -> (usize, bool) {
+        let sessions = lock_recover(&self.sessions)
+            .get(server_id)
+            .map_or(0, HashMap::len);
+        let stdio_home = self
+            .runtime()
+            .per_server_home(server_id)
+            .is_some_and(|home| home.is_dir());
+        (sessions, stdio_home)
+    }
+
+    /// Size of the pooled static-auth client cache.
+    #[cfg(feature = "test-fixtures")]
+    pub fn debug_client_count(&self) -> usize {
+        lock_recover(&self.clients).len()
+    }
+
+    /// Registered layer-2 session tokens for one server.
+    #[cfg(feature = "test-fixtures")]
+    pub fn debug_session_count(&self, server_id: &str) -> usize {
+        lock_recover(&self.sessions)
+            .get(server_id)
+            .map_or(0, HashMap::len)
+    }
+
+    /// Spawn the supervisor for a record the caller already read (and
+    /// whose secrets it already decrypted): boot and every registry
+    /// change cost one record read, not two.
+    async fn spawn_supervisor_with(
         &self,
-        rec: &McpServerRecord,
+        fresh: McpServerRecord,
+        secrets: AuthSecrets,
         ct: CancellationToken,
     ) -> Result<(), FmcpError> {
-        let fresh = match self.repo.get(&rec.id).await? {
-            Some(r) => r,
-            None => return Err(FmcpError::NotFound(format!("mcp server {}", rec.id))),
-        };
         self.refresh_view_stamp(&fresh);
         if !fresh.enabled {
             return Ok(());
         }
         // All fallible preparation happens BEFORE the handle is inserted:
-        // a failed secrets/client build must not leave an orphan
-        // `ServerHandle` with no supervisor behind it.
-        let secrets = self.repo.secrets(&fresh).await?;
+        // a failed client build must not leave an orphan `ServerHandle`
+        // with no supervisor behind it.
         let client = self.client_for_static(&fresh, &secrets)?;
         let snapshots = self.snapshots.clone();
         let tool_versions = self.tool_versions.clone();
@@ -535,10 +596,24 @@ impl<R: ServerRepo> UpstreamManager<R> {
         // can never linger as a stale cached view (/ship R3).
         lock_recover(&self.view_stamps).remove(server_id);
         match action {
-            Change::Removed | Change::Disabled => {
+            Change::Removed => {
                 self.teardown(server_id).await;
-                lock_recover(&self.snapshots).remove(server_id);
-                lock_recover(&self.tool_versions).remove(server_id);
+                // The record is gone for good: reclaim the managed stdio
+                // home (HOME/TMPDIR caches and credentials) it owned. A
+                // disabled server keeps its home, since re-enabling must
+                // reuse the same caches. Off the async worker: the tree
+                // can hold thousands of entries.
+                let runtime = self.runtime();
+                let id = server_id.to_owned();
+                let swept =
+                    tokio::task::spawn_blocking(move || runtime.remove_server_home(&id)).await;
+                if let Err(e) = swept {
+                    tracing::warn!(server_id, error = %e, "stdio home reclaim task failed");
+                }
+                return Ok(());
+            }
+            Change::Disabled => {
+                self.teardown(server_id).await;
                 return Ok(());
             }
             _ => {}
@@ -556,8 +631,6 @@ impl<R: ServerRepo> UpstreamManager<R> {
                 }
             }
             self.teardown(server_id).await;
-            lock_recover(&self.snapshots).remove(server_id);
-            lock_recover(&self.tool_versions).remove(server_id);
             return Ok(());
         }
         let old = lock_recover(&self.servers).remove(server_id);
@@ -565,7 +638,9 @@ impl<R: ServerRepo> UpstreamManager<R> {
             old.ct.cancel();
         }
         self.close_sessions(server_id).await;
-        self.spawn_supervisor(&rec, self.root_ct.clone()).await
+        let secrets = self.repo.secrets(&rec).await?;
+        self.spawn_supervisor_with(rec, secrets, self.root_ct.clone())
+            .await
     }
 
     /// Ask the live supervisor for `server_id` to reconnect and wait
@@ -593,6 +668,14 @@ impl<R: ServerRepo> UpstreamManager<R> {
         self.quiesce_bounded(server_id, bound).await;
     }
 
+    /// Registry-change bound for [`Self::teardown`], injectable so a
+    /// test can prove the disable/remove path aborts a supervisor that
+    /// ignores cancellation without waiting out the production bound.
+    #[cfg(feature = "test-fixtures")]
+    pub fn set_teardown_bound(&self, bound: Duration) {
+        *lock_recover(&self.teardown_bound) = Some(bound);
+    }
+
     pub async fn quiesce(&self, server_id: &str) {
         self.quiesce_bounded(server_id, QUIESCE_BOUND).await;
     }
@@ -612,13 +695,27 @@ impl<R: ServerRepo> UpstreamManager<R> {
         self.close_sessions(server_id).await;
     }
 
+    /// Disable/remove path: quiesce the supervisor under the same bound
+    /// `quiesce` uses (cancel, wait, abort), then purge. Routing through
+    /// `quiesce_bounded` is what keeps a supervisor that ignores its
+    /// cancellation token from surviving its server; the old body only
+    /// cancelled and walked away.
     async fn teardown(&self, server_id: &str) {
         lock_recover(&self.view_stamps).remove(server_id);
-        let old = lock_recover(&self.servers).remove(server_id);
-        if let Some(h) = old {
-            h.ct.cancel();
-        }
-        self.close_sessions(server_id).await;
+        let bound = lock_recover(&self.teardown_bound).unwrap_or(QUIESCE_BOUND);
+        self.quiesce_bounded(server_id, bound).await;
+        self.purge_server(server_id);
+    }
+
+    /// Drop every per-server cache entry: the view fingerprint, the
+    /// tool snapshot, its version and the pooled client that carries
+    /// the record's decrypted static secrets. One home for the purge so
+    /// a new per-server cache cannot be added without landing here.
+    fn purge_server(&self, server_id: &str) {
+        lock_recover(&self.view_stamps).remove(server_id);
+        lock_recover(&self.snapshots).remove(server_id);
+        lock_recover(&self.tool_versions).remove(server_id);
+        lock_recover(&self.clients).remove(server_id);
     }
 
     /// Close every layer-2 session for one server (Updated/Removed/Disabled).
@@ -1176,7 +1273,7 @@ async fn supervisor_loop(
                 let tool_count = tools.len();
                 status_tx.send_replace(ServerStatus::Connected {
                     tools: tool_count,
-                    since: now_rfc3339(),
+                    since: fmcp_core::datetime::now_rfc3339(),
                 });
                 publish_to(&snapshots, &tool_versions, &rec.id, tools);
                 emit(
@@ -1287,7 +1384,7 @@ fn publish_to(
         ToolSnapshot {
             server_id: server_id.to_string(),
             tools,
-            fetched_at: now_rfc3339(),
+            fetched_at: fmcp_core::datetime::now_rfc3339(),
             stale: false,
         },
     );
@@ -1390,7 +1487,7 @@ async fn watch_phase(conn: &UpstreamConnection, args: WatchArgs<'_>) -> Watch {
                             publish_to(snapshots, tool_versions, rec_id, tools);
                             status_tx.send_replace(ServerStatus::Connected {
                                 tools: tool_count,
-                                since: now_rfc3339(),
+                                since: fmcp_core::datetime::now_rfc3339(),
                             });
                             emit(
                                 event_sink,
@@ -1591,6 +1688,29 @@ mod client_stamp_tests {
         m.client_for_static(&rec, &s3).unwrap();
         let stamp3 = lock_recover(&m.clients).get("srv-static").unwrap().0;
         assert_ne!(stamp2, stamp3, "header removal must flip the cache stamp");
+    }
+
+    /// M1: removing a server must purge the pooled client carrying its
+    /// decrypted api key. The teardown path removed the view stamp,
+    /// snapshot and version but not this cache entry, so the secret
+    /// lived on in the manager after the record was gone.
+    #[tokio::test]
+    async fn removed_server_purges_its_pooled_client() {
+        let m = manager();
+        let rec = rec_with_key("key-one");
+        let s = AuthSecrets {
+            api_key: Some("key-one".into()),
+            headers: BTreeMap::new(),
+        };
+        m.client_for_static(&rec, &s).unwrap();
+        assert_eq!(lock_recover(&m.clients).len(), 1, "client cached");
+
+        m.apply_change("srv-static", Change::Removed).await.unwrap();
+
+        assert!(
+            lock_recover(&m.clients).is_empty(),
+            "removed server kept its decrypted-secret client"
+        );
     }
 
     /// Q3: `status_stamp` folds discriminants only — a Failed message
@@ -1889,5 +2009,104 @@ mod client_stamp_tests {
             "must wait the bound then abort, took {took:?}"
         );
         assert!(m.status("srv-stuck").is_none());
+    }
+}
+
+#[cfg(all(test, feature = "test-fixtures"))]
+mod teardown_bound_tests {
+    use super::*;
+    use crate::connect::AuthSecrets;
+    use crate::fixture::test_support;
+
+    /// `Change::Disabled` returns before any repo read, so the stub
+    /// never needs a record.
+    struct StubRepo;
+
+    impl ServerRepo for StubRepo {
+        async fn get(
+            &self,
+            _id: &str,
+        ) -> Result<Option<McpServerRecord>, fmcp_core::error::FmcpError> {
+            Ok(None)
+        }
+        async fn enabled(&self) -> Result<Vec<McpServerRecord>, fmcp_core::error::FmcpError> {
+            Ok(Vec::new())
+        }
+        async fn secrets(
+            &self,
+            _rec: &McpServerRecord,
+        ) -> Result<AuthSecrets, fmcp_core::error::FmcpError> {
+            Ok(AuthSecrets {
+                api_key: None,
+                headers: Default::default(),
+            })
+        }
+    }
+
+    fn manager() -> UpstreamManager<StubRepo> {
+        test_support::upstream_manager(
+            StubRepo,
+            Arc::new(fmcp_core::crypto::Crypto::from_raw_key([6u8; 32])),
+            Arc::new(crate::fixture::test_support::oauth_flow_from_backend(
+                Arc::new(crate::auth::InMemoryBackend::default()),
+                crate::auth::PendingAuthRegistry::new(),
+                None,
+            )),
+        )
+    }
+
+    /// Insert a supervisor task that ignores cancellation, exactly the
+    /// shape a download stuck inside a connect holds.
+    fn stuck_handle(m: &UpstreamManager<StubRepo>) {
+        let task = tokio::spawn(std::future::pending::<()>());
+        let (cmd_tx, _cmd_rx) = mpsc::channel(1);
+        let (status_tx, status_rx) = watch::channel(ServerStatus::Connecting);
+        lock_recover(&m.servers).insert(
+            "srv-stuck".into(),
+            ServerHandle {
+                cmd_tx,
+                status_tx,
+                status_rx,
+                ct: CancellationToken::new(),
+                last_seen: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
+                task,
+            },
+        );
+    }
+
+    /// H2: the disable/remove path must abort a supervisor that ignores
+    /// its cancellation token at the bound. The old `teardown` only
+    /// cancelled and walked away, so the task outlived its server.
+    #[tokio::test]
+    async fn disabled_server_aborts_a_never_acking_supervisor_at_the_bound() {
+        let m = manager();
+        m.set_teardown_bound(Duration::from_millis(100));
+        stuck_handle(&m);
+        let task = lock_recover(&m.servers)
+            .get("srv-stuck")
+            .expect("handle inserted")
+            .task
+            .abort_handle();
+        assert!(!task.is_finished(), "task is pending before teardown");
+
+        let started = std::time::Instant::now();
+        m.apply_change("srv-stuck", Change::Disabled).await.unwrap();
+        let took = started.elapsed();
+
+        assert!(
+            took >= Duration::from_millis(100) && took < Duration::from_secs(2),
+            "must wait the bound then abort, took {took:?}"
+        );
+        assert!(m.status("srv-stuck").is_none(), "handle removed");
+        // The abort is observed through the task, not just the map: a
+        // teardown that cancelled and walked away would leave it pending.
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while !task.is_finished() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "supervisor task survived its server"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }

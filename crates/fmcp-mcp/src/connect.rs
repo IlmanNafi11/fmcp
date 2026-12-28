@@ -271,6 +271,7 @@ fn client_or_guarded_fallback(
 /// Map a client-initialize failure from any transport onto
 /// `UpstreamError`. `status_hint` is used when the transport's inner
 /// reqwest error carries an HTTP status (401 → auth-required).
+/// A failure with no status is `Unavailable`: see [`transport_failure`].
 pub(crate) fn map_init_error(
     e: &rmcp::service::ClientInitializeError,
     status_hint: Option<u16>,
@@ -286,12 +287,7 @@ pub(crate) fn map_init_error(
             if let Some(status) = downcast_http_error(&*error.error) {
                 return classify_http_status(status, format!("{error}"));
             }
-            let msg = format!("{error}");
-            if msg.contains("401") || msg.contains("Unauthorized") {
-                UpstreamError::AuthRequired(msg)
-            } else {
-                UpstreamError::Unavailable(msg)
-            }
+            transport_failure(format!("{error}"))
         }
         other => UpstreamError::Protocol(format!("{other}")),
     }
@@ -424,6 +420,14 @@ impl RelaySink {
     /// Forget a client progress token (request completed).
     pub fn forget_progress_token(&self, token: &serde_json::Value) {
         lock_recover(&self.progress_tokens).remove(token);
+    }
+
+    /// Number of client progress tokens still registered (test seam: M3
+    /// pins that a finished call leaves none behind, even when its
+    /// session disappears mid-call).
+    #[cfg(feature = "test-fixtures")]
+    pub fn registered_progress_tokens(&self) -> usize {
+        lock_recover(&self.progress_tokens).len()
     }
 
     fn spawn_progress(&self, params: ProgressNotificationParam) {
@@ -670,13 +674,12 @@ impl ClientHandler for RelayClient {
 }
 
 /// Server-initiated relay handle over a live upstream session. Wraps the
-/// upstream peer (client→server notifications) and — once the inbound
-/// session installs it — the inbound client peer, which is what actually
-/// carries sampling/elicitation/roots to the real client (plan 03 task 6).
+/// upstream peer (client→server notifications: progress, cancellation,
+/// sampling/elicitation/roots requests are answered by `RelayClient`
+/// through the installed delegate).
 #[derive(Clone)]
 pub struct RelayHandle {
     upstream: Peer<RoleClient>,
-    inbound: Arc<std::sync::Mutex<Option<Peer<rmcp::RoleServer>>>>,
     ct: CancellationToken,
     relay_client: RelayClient,
 }
@@ -685,7 +688,6 @@ impl RelayHandle {
     fn new(upstream: Peer<RoleClient>, ct: CancellationToken, relay_client: RelayClient) -> Self {
         Self {
             upstream,
-            inbound: Arc::new(std::sync::Mutex::new(None)),
             ct,
             relay_client,
         }
@@ -694,51 +696,6 @@ impl RelayHandle {
     /// The `RelayClient` driving this session (delegate/sink installs).
     pub fn relay_client(&self) -> &RelayClient {
         &self.relay_client
-    }
-
-    /// Install the inbound client peer for this session (plan 03).
-    pub fn set_inbound_peer(&self, peer: Peer<rmcp::RoleServer>) {
-        *lock_recover(&self.inbound) = Some(peer);
-    }
-
-    fn inbound(&self) -> Result<Peer<rmcp::RoleServer>, McpError> {
-        lock_recover(&self.inbound)
-            .clone()
-            .ok_or_else(|| McpError::internal_error("client does not support sampling", None))
-    }
-
-    /// Ask the inbound client to sample (server → client, plan 03).
-    pub async fn create_message(
-        &self,
-        params: serde_json::Value,
-    ) -> Result<CreateMessageResult, McpError> {
-        let parsed: CreateMessageRequestParam = serde_json::from_value(params)
-            .map_err(|e| McpError::internal_error(format!("bad params: {e}"), None))?;
-        self.inbound()?
-            .create_message(parsed)
-            .await
-            .map_err(service_error_to_mcp)
-    }
-
-    /// Ask the inbound client for interactive input (server → client).
-    pub async fn create_elicitation(
-        &self,
-        params: serde_json::Value,
-    ) -> Result<CreateElicitationResult, McpError> {
-        let parsed: CreateElicitationRequestParam = serde_json::from_value(params)
-            .map_err(|e| McpError::internal_error(format!("bad params: {e}"), None))?;
-        self.inbound()?
-            .create_elicitation(parsed)
-            .await
-            .map_err(service_error_to_mcp)
-    }
-
-    /// Ask the inbound client for its roots (server → client).
-    pub async fn list_roots(&self) -> Result<ListRootsResult, McpError> {
-        self.inbound()?
-            .list_roots()
-            .await
-            .map_err(service_error_to_mcp)
     }
 
     /// Forward a progress notification upstream (original token preserved).
@@ -1160,9 +1117,96 @@ impl Connector {
     }
 }
 
+/// A transport failure carries no status when the connection never got a
+/// response (refused, reset, timeout). `401`/`403` in free text is not
+/// evidence of one: a closed port whose number contains `401`
+/// (`127.0.0.1:37401`) or a proxy body mentioning "401" must not be read
+/// as an auth failure, because that parks a merely-dead server in
+/// `NeedsReauth` where no reconnect can ever heal it.
+pub(crate) fn transport_failure(msg: String) -> UpstreamError {
+    UpstreamError::Unavailable(msg)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A dead upstream (no HTTP response at all) is `Unavailable` whatever
+    /// the text says, and a real 401/403 still is not. The failure that
+    /// started this: a refused connection to a port whose number contains
+    /// `401` (e.g. `127.0.0.1:37401`) was read as an auth failure, parking
+    /// a merely-dead server in `NeedsReauth`.
+    #[tokio::test]
+    async fn dead_port_is_unavailable_even_when_its_number_looks_like_401() {
+        // Pick a port whose number contains "401" by binding the candidates
+        // directly (never by hoping the ephemeral allocator hands one out),
+        // then drop the listener so the port is refused when dialed.
+        let mut addr = None;
+        for port in 40100..40200 {
+            if let Ok(l) = tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+                addr = Some(l.local_addr().unwrap());
+                drop(l);
+                break;
+            }
+        }
+        let addr = addr.expect("one port in 40100..40200 must be free in a test");
+        let url = format!("http://{addr}/mcp");
+        assert!(
+            addr.port().to_string().contains("401"),
+            "fixture must contain 401 in the port: {url}"
+        );
+        let rec = crate::types::McpServerRecord {
+            id: "srv-1".into(),
+            slug: "echo".into(),
+            name: "Echo".into(),
+            transport: crate::types::Transport::StreamableHttp,
+            url: Some(url.clone()),
+            command: None,
+            args: vec![],
+            env: Default::default(),
+            auth_mode: crate::types::AuthMode::None,
+            auth_config: crate::types::AuthConfig::default(),
+            enabled: true,
+            created_at: "2026-12-09T00:00:00Z".into(),
+            updated_at: "2026-12-09T00:00:00Z".into(),
+            verified_at: None,
+        };
+        let secrets = AuthSecrets {
+            api_key: None,
+            headers: BTreeMap::new(),
+        };
+        let out = Connector::connect_with(
+            &rec,
+            &secrets,
+            tokio_util::sync::CancellationToken::new(),
+            RelayClient::new(),
+            None,
+            &[],
+            None,
+        )
+        .await;
+        assert!(
+            matches!(out, Err(UpstreamError::Unavailable(_))),
+            "dead port must be unavailable: {out:?}"
+        );
+        assert!(matches!(
+            classify_http_status(401, "x".into()),
+            UpstreamError::AuthRequired(_)
+        ));
+        assert!(matches!(
+            classify_http_status(403, "x".into()),
+            UpstreamError::AuthRequired(_)
+        ));
+        assert!(matches!(
+            classify_http_status(500, "x".into()),
+            UpstreamError::Unavailable(_)
+        ));
+        // Text-only evidence is never auth: that is what misread the port.
+        assert!(matches!(
+            transport_failure(format!("error sending request for url ({url})")),
+            UpstreamError::Unavailable(_)
+        ));
+    }
 
     /// Ship#3 coverage: `GuardedResolver` Debug shows allowlist +
     /// base presence, never resolves or leaks resolver internals.

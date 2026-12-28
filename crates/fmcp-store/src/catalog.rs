@@ -209,6 +209,12 @@ impl CatalogReader {
         }
     }
 
+    /// Every slug currently owned by an MCP server or virtual MCP, read in
+    /// one statement (audit N4/N15).
+    pub async fn claimed_slugs(&self) -> Result<std::collections::HashSet<String>, FmcpError> {
+        self.slugs.claimed_slugs().await
+    }
+
     /// True when any MCP server or virtual MCP currently owns this slug.
     pub async fn slug_configured(&self, slug: &str) -> Result<bool, FmcpError> {
         self.slugs.is_claimed(slug).await

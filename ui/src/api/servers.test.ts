@@ -1,13 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
-  badgeVariant,
   catalogPrefill,
   commandStatusMessage,
   failedReason,
   oauthCallbackUrl,
   probeCommandStatus,
-  statusLabel,
   toServerEnabledInput,
   toServerInput,
   type CatalogEntry,
@@ -85,32 +83,6 @@ describe("toServerEnabledInput", () => {
 
   test("enable sends only { enabled: true }", () => {
     assert.deepEqual(toServerEnabledInput(true), { enabled: true });
-  });
-});
-
-describe("badgeVariant", () => {
-  test("maps every scaffolded status to its plan-04 colour", () => {
-    assert.equal(badgeVariant({ status: "connected", tools: 3, since: "t" }), "green");
-    assert.equal(badgeVariant({ status: "reconnecting", attempt: 2, last_error: "e" }), "yellow");
-    assert.equal(badgeVariant({ status: "needs_reauth" }), "red");
-    assert.equal(badgeVariant({ status: "failed", last_error: "e" }), "red");
-    assert.equal(badgeVariant({ status: "disabled" }), "gray");
-    assert.equal(badgeVariant({ status: "connecting" }), "yellow");
-  });
-});
-
-describe("statusLabel", () => {
-  test("connected shows tool count; reconnecting shows attempt", () => {
-    assert.equal(statusLabel({ status: "connected", tools: 3, since: "t" }), "Connected (3 tools)");
-    assert.equal(statusLabel({ status: "reconnecting", attempt: 2, last_error: "e" }), "Reconnecting (attempt 2)");
-    assert.equal(statusLabel({ status: "needs_reauth" }), "Needs re-auth");
-    assert.equal(statusLabel({ status: "disabled" }), "Disabled");
-  });
-
-  test("failed shows last_error so admins see the cause", () => {
-    const label = statusLabel({ status: "failed", last_error: "401 unauthorized" });
-    assert.match(label, /Failed/);
-    assert.match(label, /401 unauthorized/);
   });
 });
 

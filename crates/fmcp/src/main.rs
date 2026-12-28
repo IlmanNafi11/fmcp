@@ -12,7 +12,7 @@ use clap::Parser;
 use fmcp_core::config::Config;
 use fmcp_core::crypto::Crypto;
 use fmcp_core::error::FmcpError;
-use fmcp_server::{AppState, AppStateBuilder};
+use fmcp_server::AppState;
 use fmcp_store::Store;
 use tracing_subscriber::EnvFilter;
 
@@ -78,18 +78,7 @@ async fn stdio_bridge(
 /// shutdown signal (SIGINT/SIGTERM) arrives.
 async fn serve(config_path: Option<&std::path::Path>) -> Result<(), FmcpError> {
     let cfg = Arc::new(Config::load(config_path)?);
-    let crypto = Arc::new(Crypto::resolve(cfg.secret_key.as_ref(), &cfg.data_dir)?);
-    std::fs::create_dir_all(&cfg.data_dir)
-        .map_err(|e| FmcpError::Config(format!("cannot create {}: {e}", cfg.data_dir.display())))?;
-    let store = Store::open(&cfg.data_dir.join("fmcp.db")).await?;
-    let state = Arc::new(
-        AppStateBuilder::new()
-            .config(Arc::clone(&cfg))
-            .crypto(crypto)
-            .store(store)
-            .session_ttl(SESSION_TTL)
-            .build()?,
-    );
+    let state = Arc::new(open_state(&cfg).await?);
     fmcp_server::boot::run_boot(&state).await?;
 
     // Supervisors were spawned by `run_boot` under the manager's own
@@ -162,7 +151,7 @@ async fn open_state(cfg: &Config) -> Result<AppState, FmcpError> {
     std::fs::create_dir_all(&cfg.data_dir)
         .map_err(|e| FmcpError::Config(format!("cannot create {}: {e}", cfg.data_dir.display())))?;
     let store = Store::open(&cfg.data_dir.join("fmcp.db")).await?;
-    AppStateBuilder::new()
+    fmcp_server::AppStateBuilder::new()
         .config(Arc::new(cfg.clone()))
         .crypto(crypto)
         .store(store)

@@ -159,7 +159,7 @@ pub async fn admin_host_origin_guard(
         return Ok(next.run(req).await);
     }
     let listen_ip = state.cfg.http_listen.ip();
-    let trusted = state.cfg.trusted_host_allowlist();
+    let trusted = &state.trusted_hosts;
     let request_host = req
         .headers()
         .get(HOST)
@@ -169,7 +169,7 @@ pub async fn admin_host_origin_guard(
     let Some(host) = request_host else {
         return Err(forbidden_host());
     };
-    if !host_str_allowed(listen_ip, host, &trusted) {
+    if !host_str_allowed(listen_ip, host, trusted) {
         return Err(forbidden_host());
     }
     // Unspecified listener (Docker default): any IP-literal Host is
@@ -199,7 +199,7 @@ pub async fn admin_host_origin_guard(
         let oh = origin_host(origin.trim());
         let ok = match (&oh, request_host) {
             (Some(o), Some(rh)) if bare_host(o) == bare_host(rh) => true,
-            (Some(o), _) => host_str_allowed(listen_ip, o, &trusted),
+            (Some(o), _) => host_str_allowed(listen_ip, o, trusted),
             (None, _) => false,
         };
         if !ok {

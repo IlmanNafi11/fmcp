@@ -9,9 +9,9 @@
  * once and exits 1 below the threshold (COV_THRESHOLD, default 80).
  *
  * Coverable lines are those present in the lcov DA records for the file;
- * branch lines (BRDA), non-Rust files, and test/bench sources are ignored
- * (test files are never instrumented themselves — they are validated by
- * running, and benches are measured by perf runs, not coverage). A changed
+ * branch lines (BRDA), non-Rust files, and test/bench/example sources are
+ * ignored (test files are never instrumented themselves — they are validated
+ * by running, and benches are measured by perf runs, not coverage). A changed
  * production Rust file ABSENT from the lcov report is a hard failure when
  * it adds executable lines: it means the new code was never instrumented
  * (missing tests, wrong build), not merely uncovered. An absent file whose
@@ -159,12 +159,18 @@ function changedRustLines(base, head) {
  * (default `--tests` run) never instruments the test files themselves
  * or benches, so they are structurally absent from the report. Their
  * correctness is enforced by *running* them, not by measuring them.
- * Exclude them from the denominator entirely; production code under
- * `src/` (including `src/fixture.rs`-style test helpers compiled into
- * the lib) stays in scope whenever it has DA records.
+ * Exclude them from the denominator entirely, mirroring cargo-llvm-cov's
+ * default ignore patterns so an absent entry is expected rather than a
+ * failure: directory segments `tests/`, `benches/`, `examples/`, and
+ * files named `tests.rs` or `*_tests.rs` / `*-tests.rs` (an inline
+ * `#[cfg(test)] mod tests;` extracted to its own file). Production code
+ * under `src/` (including `src/fixture.rs`-style test helpers compiled
+ * into the lib) stays in scope whenever it has DA records.
  */
 function isTestOrBenchFile(file) {
-  return /(^|\/)(tests|benches)\//.test(file);
+  if (/(^|\/)(tests|benches|examples)\//.test(file)) return true;
+  const base = file.slice(file.lastIndexOf("/") + 1);
+  return base === "tests.rs" || /^[0-9a-zA-Z_-]+[_-]tests\.rs$/.test(base);
 }
 
 /**

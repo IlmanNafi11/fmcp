@@ -108,6 +108,13 @@ mod reset_tests {
         assert_eq!(generate_reset_token().len(), 43);
     }
 
+    #[test]
+    fn expiry_helpers_add_the_fixed_durations() {
+        let base = "2026-12-23T00:00:00Z";
+        assert_eq!(reset_expiry(base).unwrap(), "2026-12-23T00:30:00Z");
+        assert_eq!(cooldown_until(base).unwrap(), "2026-12-23T00:00:45Z");
+    }
+
     #[tokio::test]
     async fn request_issues_token_and_enforces_cooldown() {
         let (_d, auth) = setup().await;

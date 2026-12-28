@@ -1,6 +1,4 @@
-// Interaction tests for the Login password-visibility wiring and the
-// ToolPicker parent batch handlers (the stale-closure fix lives in the
-// parents).
+// Interaction tests for the Login password-visibility wiring.
 // bun + happy-dom harness (see dom-harness.tsx). Components are
 // imported dynamically AFTER the DOM is installed; only type
 // imports are static.
@@ -41,51 +39,6 @@ async function settle(): Promise<void> {
     await new Promise((r) => setTimeout(r, 10));
   });
 }
-
-describe("ToolPicker parent batch handlers (stale-closure regression)", () => {
-  // Mirrors the parent-side toggleTools in VmcpForm:
-  // one batched state update per select-all/clear. The pre-fix shape
-  // looped single toggles over the render-time snapshot, so under
-  // React 19 batching only the last toggle survived.
-  test("select-all through a parent accumulates every visible tool", async () => {
-    const { useState } = await import("react");
-    const { ToolPicker } = await import("./ToolPicker.tsx");
-    const seen: string[][] = [];
-    function Harness() {
-      const [active, setActive] = useState<string[]>(["existing"]);
-      seen.push([...active]);
-      const toggleTool = (name: string) =>
-        setActive(active.includes(name) ? active.filter((p) => p !== name) : [...active, name]);
-      const toggleTools = (names: string[], checked: boolean) =>
-        setActive(
-          checked
-            ? [...active, ...names.filter((n) => !active.includes(n))]
-            : active.filter((p) => !names.includes(p)),
-        );
-      return (
-        <div>
-          <ToolPicker
-            tools={[{ name: "alpha" }, { name: "beta" }, { name: "gamma" }]}
-            selected={new Set(active)}
-            onToggle={toggleTool}
-            onToggleMany={toggleTools}
-            chips={[]}
-            onRemoveChip={() => {}}
-            testId="parent-picker"
-          />
-          <span data-testid="parent-active">{active.join(",")}</span>
-        </div>
-      );
-    }
-    await render(mounted, <Harness />);
-    (document.querySelector('[data-testid="parent-picker-select-all"]') as HTMLElement).click();
-    await settle();
-    expect(byTestId("parent-active").textContent).toBe("existing,alpha,beta,gamma");
-    (document.querySelector('[data-testid="parent-picker-clear"]') as HTMLElement).click();
-    await settle();
-    expect(byTestId("parent-active").textContent).toBe("existing");
-  });
-});
 
 describe("Login password visibility wiring", () => {
   test("toggle flips input type and aria-pressed together", async () => {

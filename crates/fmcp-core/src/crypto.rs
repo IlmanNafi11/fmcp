@@ -28,6 +28,10 @@ use crate::error::FmcpError;
 /// 256-bit AES-GCM cipher bound to a resolved secret key.
 pub struct Crypto {
     cipher: Aes256Gcm,
+    /// Decrypt-attempt counter for boot-cost fixtures. Compiled out of
+    /// production builds (test seam under `test-fixtures`).
+    #[cfg(any(test, feature = "test-fixtures"))]
+    decrypts: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Debug for Crypto {
@@ -43,7 +47,16 @@ impl Crypto {
     pub fn from_raw_key(key: [u8; 32]) -> Self {
         Self {
             cipher: Aes256Gcm::new_from_slice(&key).expect("32-byte key is valid for AES-256"),
+            #[cfg(any(test, feature = "test-fixtures"))]
+            decrypts: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Number of decrypt attempts made with this key (test seam; compiled
+    /// out of production builds).
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn decrypt_count(&self) -> usize {
+        self.decrypts.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Resolve the key: an explicit value (env or inline base64), an existing key
@@ -125,6 +138,9 @@ impl Crypto {
     /// that pass a context to re-seal migrated values instead of silently
     /// accepting an unbound token.
     pub fn decrypt_ctx(&self, token: &str, context: &str) -> Result<String, FmcpError> {
+        #[cfg(any(test, feature = "test-fixtures"))]
+        self.decrypts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut parts = token.split(':');
         let (Some(version), Some(nonce_b64), Some(ct_b64), None) =
             (parts.next(), parts.next(), parts.next(), parts.next())

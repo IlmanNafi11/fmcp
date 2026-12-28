@@ -15,31 +15,16 @@ use time::format_description::well_known::Rfc3339;
 
 use fmcp_core::error::FmcpError;
 use fmcp_core::grants::Pattern;
+use fmcp_mcp::types::McpServerRecord;
 use fmcp_store::VirtualRepo;
 use fmcp_store::r#virtual::{
     Grant, GrantMode, GrantTarget, GrantsSummary, KeyStatus, NewKeyWithGrants, UpdateKey,
-    VirtualKey,
+    VirtualKey, Vmcp,
 };
 
-use crate::api_error::ApiError;
+use crate::api_error::{ApiError, not_found, validation};
 use crate::middleware::AuthedAdmin;
 use crate::state::AppState;
-
-fn repo(state: &AppState) -> VirtualRepo {
-    VirtualRepo::new(state.store.pool().clone())
-}
-
-fn validation(field: &str, reason: &str) -> ApiError {
-    ApiError::new(
-        StatusCode::BAD_REQUEST,
-        "validation_error",
-        format!("validation error: {field}: {reason}"),
-    )
-}
-
-fn not_found(what: &str) -> ApiError {
-    ApiError::from(FmcpError::NotFound(format!("{what} not found")))
-}
 
 /// The one `409 key_not_active` body (contracts §20/§21).
 fn key_not_active() -> ApiError {
@@ -301,7 +286,7 @@ pub async fn list(
     _admin: AuthedAdmin,
 ) -> Result<Json<Vec<VirtualKeyView>>, ApiError> {
     let now = OffsetDateTime::now_utc();
-    let rows = repo(&state).list_keys_with_summary().await?;
+    let rows = state.virtual_repo().list_keys_with_summary().await?;
     Ok(Json(
         rows.into_iter()
             .map(|row| VirtualKeyView::new(&row.key, row.summary, now))
@@ -329,7 +314,7 @@ pub async fn create(
         .ok_or_else(|| validation("expiry_preset", "required"))?
         .to_owned();
     let expires_at = preset_expires_at(&preset, OffsetDateTime::now_utc())?;
-    let vrepo = repo(&state);
+    let vrepo = state.virtual_repo();
     let raw_grants = input.grants.as_ref();
     let grants = match raw_grants {
         Some(raw) => validate_grants(&state, &vrepo, raw).await?,
@@ -365,7 +350,7 @@ pub async fn get(
     _admin: AuthedAdmin,
     Path(id): Path<String>,
 ) -> Result<Json<KeyDetail>, ApiError> {
-    let vrepo = repo(&state);
+    let vrepo = state.virtual_repo();
     let key = vrepo
         .get_key(&id)
         .await?
@@ -418,41 +403,63 @@ pub async fn view(
     _admin: AuthedAdmin,
     Path(id): Path<String>,
 ) -> Result<Json<KeyViewResponse>, ApiError> {
-    let vrepo = repo(&state);
+    let vrepo = state.virtual_repo();
     let key = vrepo
         .get_key(&id)
         .await?
         .ok_or_else(|| not_found("virtual key"))?;
     let grants = vrepo.grants_for_key(&id).await?;
     let summary = GrantsSummary::from_grants(&grants);
-    let servers_repo = state.mcp_servers_repo();
+    // Target names come from two list reads, not one `get` per distinct
+    // target, and the grant loop indexes the targets instead of scanning
+    // them (audit N5).
+    let servers: std::collections::HashMap<String, McpServerRecord> = state
+        .mcp_servers_repo()
+        .list()
+        .await?
+        .into_iter()
+        .map(|rec| (rec.id.clone(), rec))
+        .collect();
+    let vmcps: std::collections::HashMap<String, Vmcp> = vrepo
+        .list_vmcps()
+        .await?
+        .into_iter()
+        .map(|vmcp| (vmcp.id.clone(), vmcp))
+        .collect();
     let mut server_targets: Vec<ViewTarget> = Vec::new();
     let mut vmcp_targets: Vec<ViewTarget> = Vec::new();
+    let mut server_index: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut vmcp_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for grant in &grants {
         let (kind, target_id) = match &grant.target {
             GrantTarget::Server(id) => ("server", id.as_str()),
             GrantTarget::Vmcp(id) => ("vmcp", id.as_str()),
         };
-        let list = if kind == "server" {
-            &mut server_targets
+        let (targets, index) = if kind == "server" {
+            (&mut server_targets, &mut server_index)
         } else {
-            &mut vmcp_targets
+            (&mut vmcp_targets, &mut vmcp_index)
         };
-        let entry = match list.iter_mut().find(|t| t.id == target_id) {
-            Some(entry) => entry,
+        let at = match index.get(target_id) {
+            Some(at) => *at,
             None => {
                 let (name, slug, enabled) = if kind == "server" {
-                    match servers_repo.get(target_id).await? {
-                        Some(rec) => (Some(rec.name), Some(rec.slug), rec.enabled),
+                    match servers.get(target_id) {
+                        Some(rec) => (Some(rec.name.clone()), Some(rec.slug.clone()), rec.enabled),
                         None => (None, None, false),
                     }
                 } else {
-                    match vrepo.get_vmcp(target_id).await? {
-                        Some(vmcp) => (Some(vmcp.name), Some(vmcp.slug), vmcp.enabled),
+                    match vmcps.get(target_id) {
+                        Some(vmcp) => (
+                            Some(vmcp.name.clone()),
+                            Some(vmcp.slug.clone()),
+                            vmcp.enabled,
+                        ),
                         None => (None, None, false),
                     }
                 };
-                list.push(ViewTarget {
+                targets.push(ViewTarget {
                     id: target_id.to_owned(),
                     name,
                     slug,
@@ -463,9 +470,11 @@ pub async fn view(
                         exclude: Vec::new(),
                     },
                 });
-                list.last_mut().expect("just pushed")
+                index.insert(target_id.to_owned(), targets.len() - 1);
+                targets.len() - 1
             }
         };
+        let entry = &mut targets[at];
         match grant.mode {
             GrantMode::All => {
                 if grant.tool_pattern.is_none() {
@@ -531,7 +540,7 @@ pub async fn update(
         }
         None => None,
     };
-    let vrepo = repo(&state);
+    let vrepo = state.virtual_repo();
     let grants = match &input.grants {
         Some(raw) => Some(validate_grants(&state, &vrepo, raw).await?),
         None => None,
@@ -572,7 +581,7 @@ pub async fn rotate(
     admin: AuthedAdmin,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let vrepo = repo(&state);
+    let vrepo = state.virtual_repo();
     let (replacement, token) = vrepo
         .rotate_key(&id, Some(&admin.email.to_lowercase()))
         .await
@@ -591,6 +600,6 @@ pub async fn revoke(
     _admin: AuthedAdmin,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    repo(&state).revoke_key(&id).await?;
+    state.virtual_repo().revoke_key(&id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

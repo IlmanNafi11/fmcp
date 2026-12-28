@@ -1,6 +1,9 @@
 import { useMemo, useRef, useState } from "react";
-import { ListTree, Search, SearchX } from "lucide-react";
+import { ListTree, SearchX } from "lucide-react";
 import type { EventFacets, EventsEnvelope, EventView } from "../../../api/events";
+import { EmptyState } from "@/components/EmptyState";
+import { PageHeader } from "@/components/PageHeader";
+import { SearchField } from "@/components/SearchField";
 import { cn } from "@/lib/utils";
 import { LogLevelBadge } from "./LogLevelBadge";
 import { LogFilterMenu, type FilterAxis } from "./LogFilterMenu";
@@ -321,42 +324,25 @@ export function LogsList({
 
   return (
     <div className="flex h-[calc(100vh-4rem)] flex-col" data-testid="logs-page">
-      <header
+      <PageHeader
         className="flex h-[54px] shrink-0 items-center justify-between gap-3 border-b border-line px-4 sm:h-16 sm:px-8"
         data-testid="logs-top-bar"
+        title="Logs"
+        count={countText}
+        countTestId="logs-count"
+        countAriaLive="off"
       >
-        <div className="flex min-w-0 items-baseline gap-2.5">
-          <h1 className="text-lg/[24px] font-semibold tracking-[-0.2px] text-ink sm:text-xl/[28px] sm:tracking-[-0.3px]">
-            Logs
-          </h1>
-          <span
-            className="text-[13px]/[18px] text-faint"
-            data-testid="logs-count"
-            aria-live="off"
-          >
-            {countText}
-          </span>
-        </div>
-        <div className="flex items-center gap-2 sm:gap-3">
-          <div className="relative hidden sm:block">
-            <Search
-              className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-faint"
-              aria-hidden="true"
-            />
-            <input
-              ref={searchRef}
-              type="search"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              data-testid="logs-search"
-              aria-label="Search messages"
-              placeholder="Search messages…"
-              className="h-9 w-[240px] rounded-lg border border-line bg-glass pl-9 pr-3 text-[13px]/[18px] text-ink placeholder:text-faint focus-visible:border-white/24 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
-            />
-          </div>
-          <LiveToggle live={live} onChange={onLiveChange} className="hidden h-9 px-2.5 sm:inline-flex" />
-        </div>
-      </header>
+        <SearchField
+          value={query}
+          onChange={setQuery}
+          testId="logs-search"
+          ariaLabel="Search messages"
+          placeholder="Search messages…"
+          leadingClassName="text-[13px]/[18px]"
+          inputRef={searchRef}
+        />
+        <LiveToggle live={live} onChange={onLiveChange} className="hidden h-9 px-2.5 sm:inline-flex" />
+      </PageHeader>
 
       <div className="flex min-h-0 flex-1 flex-col gap-3 px-3.5 py-3.5 sm:p-8">
         <section
@@ -426,24 +412,15 @@ export function LogsList({
               </p>
             </div>
           ) : total === 0 ? (
-            <div
-              className="flex flex-1 flex-col items-center px-4 pb-11 pt-11 text-center sm:justify-center sm:py-10"
+            <EmptyState
+              className="pt-11"
               data-testid="logs-empty"
-            >
-              <div className="flex size-16 shrink-0 items-center justify-center rounded-2xl border border-line bg-glass">
-                <ListTree className="size-7 text-faint" strokeWidth={1.6} aria-hidden="true" />
-              </div>
-              <div className="h-5 shrink-0" aria-hidden="true" />
-              <h2 className="text-base/[24px] font-semibold text-ink">No events yet</h2>
-              <div className="h-2 shrink-0" aria-hidden="true" />
-              <p className="max-w-[300px] text-[13px]/[20px] text-muted sm:max-w-[360px]">
-                Time, level, server, message and virtual key appear here as events arrive.
-              </p>
-              <div className="h-6 shrink-0" aria-hidden="true" />
-              <p className="text-[11px]/[16px] text-faint">
-                Logs are kept for 30 days, then dropped.
-              </p>
-            </div>
+              icon={<ListTree className="size-7 text-faint" strokeWidth={1.6} aria-hidden="true" />}
+              title="No events yet"
+              description="Time, level, server, message and virtual key appear here as events arrive."
+              hint="Logs are kept for 30 days, then dropped."
+              hintClassName="text-[11px]/[16px]"
+            />
           ) : shown.length === 0 ? (
             <div
               className="flex flex-1 flex-col items-center px-4 pb-11 pt-11 text-center sm:justify-center sm:py-10"

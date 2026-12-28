@@ -4,6 +4,12 @@ version.workspace = true
 license.workspace = true
 edition.workspace = true
 
+[features]
+# Gates test-only store helpers that another crate's integration tests call
+# (e.g. `VirtualRepo::set_vmcp_enabled` in fmcp-server/tests/inbound_slug.rs).
+# Enable only from a dependent crate's dev-dependencies, never in production.
+test-fixtures = []
+
 [dependencies]
 fmcp-core = { workspace = true }
 fmcp-mcp = { workspace = true }

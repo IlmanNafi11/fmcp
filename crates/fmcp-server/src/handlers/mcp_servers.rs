@@ -19,10 +19,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use fmcp_core::error::FmcpError;
-use fmcp_mcp::types::{AuthConfig, AuthMode, McpServerRecord, Transport, is_valid_slug};
+use fmcp_mcp::types::{AuthConfig, AuthMode, McpServerRecord, Transport};
 use fmcp_store::{IconChange, IconMeta, McpServerSummary, McpServersRepo};
 
-use crate::api_error::ApiError;
+use crate::api_error::{ApiError, validate_slug, validation};
 use crate::middleware::AuthedAdmin;
 use crate::state::AppState;
 
@@ -31,13 +31,6 @@ pub mod oauth;
 
 pub use icon::IconInput;
 pub use oauth::{oauth_authorize, oauth_callback, oauth_complete};
-
-/// RFC3339 timestamp for `created_at`/`updated_at` (core batch:
-/// `fmcp_core::datetime::now_rfc3339`); kept as a local alias so handler
-/// bodies stay unchanged.
-pub(crate) fn now_rfc3339() -> Result<String, FmcpError> {
-    Ok(fmcp_core::datetime::now_rfc3339())
-}
 
 /// Full upstream-URL policy (SEC-01 + SEC-02): scheme must be http(s);
 /// plain http only for loopback hosts; IP-literal hosts must be global
@@ -205,6 +198,21 @@ fn icon_url(id: &str, icon: Option<&IconMeta>) -> Option<String> {
     ))
 }
 
+/// Effective status for a record: the manager's live status, or the
+/// enabled→Connecting / disabled→Disabled fallback when no supervisor
+/// holds it (DR7). The list, get, create, update, disconnect and
+/// dashboard paths all go through this one definition.
+pub(crate) fn effective_status(
+    state: &AppState,
+    rec: &McpServerRecord,
+) -> fmcp_mcp::types::ServerStatus {
+    state.upstreams.status(&rec.id).unwrap_or(if rec.enabled {
+        fmcp_mcp::types::ServerStatus::Connecting
+    } else {
+        fmcp_mcp::types::ServerStatus::Disabled
+    })
+}
+
 fn server_view(
     state: &AppState,
     rec: &McpServerRecord,
@@ -239,51 +247,33 @@ fn server_view_with_dirs(
     }
 }
 
-fn validation(field: &str, reason: &str) -> ApiError {
-    ApiError::new(
-        StatusCode::BAD_REQUEST,
-        "validation_error",
-        format!("validation error: {field}: {reason}"),
-    )
-}
-
 /// Transport + wiring cross-checks (plan 02 Task 6 validation rules).
+///
+/// Takes the record, not the DTO: both `create` and `update` validate the
+/// merged values they are about to store, so a partial PUT cannot be
+/// checked against a DTO that still carries `None` for unchanged fields.
 fn validate_wiring(
-    input: &ServerInput,
-    transport: Transport,
+    rec: &McpServerRecord,
     allow_cidrs: &[(std::net::IpAddr, u8)],
 ) -> Result<(), ApiError> {
-    match transport {
+    match rec.transport {
         Transport::Stdio => {
-            let has_command = input
-                .command
-                .as_ref()
-                .is_some_and(|c| c.as_deref().is_some_and(|c| !c.trim().is_empty()));
+            let has_command = rec.command.as_deref().is_some_and(|c| !c.trim().is_empty());
             if !has_command {
                 return Err(validation("command", "stdio transport requires a command"));
             }
-            if input.url.as_ref().is_some_and(|u| u.is_some()) {
+            if rec.url.is_some() {
                 return Err(validation("url", "stdio transport must not carry a url"));
             }
         }
         Transport::StreamableHttp | Transport::Sse => {
-            let url = input
-                .url
-                .as_ref()
-                .and_then(|u| u.as_deref())
-                .filter(|u| !u.trim().is_empty());
+            let url = rec.url.as_deref().filter(|u| !u.trim().is_empty());
             let Some(url) = url else {
                 return Err(validation("url", "http(s) transport requires a url"));
             };
             validate_upstream_url(url, allow_cidrs)?;
-            // Partial PUTs carry `command: Some(None)` when the record has
-            // none; only a non-empty command is a contradiction.
-            if input
-                .command
-                .as_ref()
-                .and_then(|c| c.as_deref())
-                .is_some_and(|c| !c.trim().is_empty())
-            {
+            // Only a non-empty command contradicts an http(s) transport.
+            if rec.command.as_deref().is_some_and(|c| !c.trim().is_empty()) {
                 return Err(validation(
                     "command",
                     "http(s) transport must not carry a command",
@@ -379,12 +369,6 @@ fn validate_auth(state: &AppState, auth_mode: AuthMode, auth: &AuthConfig) -> Re
     }
 }
 
-fn repo(state: &AppState) -> McpServersRepo {
-    // The manager already holds a repo; build a cheap handle for handler
-    // writes over the same pool + crypto.
-    state.mcp_servers_repo()
-}
-
 /// Notify the supervisor; DB writes persist even when this fails, so the
 /// failure is reported as `saved_not_applied` (500) instead of a silent
 /// divergence.
@@ -411,7 +395,7 @@ pub async fn list(
     State(state): State<AppState>,
     _admin: AuthedAdmin,
 ) -> Result<Json<Vec<ServerView>>, ApiError> {
-    let records = repo(&state).list().await?;
+    let records = state.mcp_servers_repo().list().await?;
     // One PATH snapshot for the whole list: probing each record must
     // not re-split the process PATH per row. Icons load in one metadata
     // query that never reads the BLOBs.
@@ -423,11 +407,7 @@ pub async fn list(
             server_view_with_dirs(
                 &state,
                 rec,
-                state.upstreams.status(&rec.id).unwrap_or(if rec.enabled {
-                    fmcp_mcp::types::ServerStatus::Connecting
-                } else {
-                    fmcp_mcp::types::ServerStatus::Disabled
-                }),
+                effective_status(&state, rec),
                 &dirs,
                 icons.get(&rec.id),
             )
@@ -441,15 +421,12 @@ pub async fn get(
     _admin: AuthedAdmin,
     Path(id): Path<String>,
 ) -> Result<Json<ServerView>, ApiError> {
-    let rec = repo(&state)
+    let rec = state
+        .mcp_servers_repo()
         .get(&id)
         .await?
         .ok_or_else(|| ApiError::from(FmcpError::NotFound(format!("mcp server {id}"))))?;
-    let status = state.upstreams.status(&id).unwrap_or(if rec.enabled {
-        fmcp_mcp::types::ServerStatus::Connecting
-    } else {
-        fmcp_mcp::types::ServerStatus::Disabled
-    });
+    let status = effective_status(&state, &rec);
     let icons = state.server_icons_repo().meta_all().await?;
     Ok(Json(server_view(&state, &rec, status, icons.get(&id))))
 }
@@ -465,12 +442,7 @@ pub async fn create(
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| validation("slug", "required"))?
         .to_owned();
-    if !is_valid_slug(&slug) {
-        return Err(validation(
-            "slug",
-            "must be [a-z0-9-]{1,40}, no double hyphen",
-        ));
-    }
+    validate_slug(&slug)?;
     let name = input
         .name
         .as_deref()
@@ -487,7 +459,6 @@ pub async fn create(
         return Err(validation("clear_oauth2", "only valid on update"));
     }
     let auth = input.auth.clone().unwrap_or_default();
-    validate_wiring(&input, transport, &state.cfg.upstream_allow_cidrs)?;
     validate_auth(&state, auth_mode, &auth)?;
     // On create, absent and explicit null both mean "no icon".
     let icon = input
@@ -497,7 +468,7 @@ pub async fn create(
         .map(icon::parse)
         .transpose()?;
 
-    let now = now_rfc3339()?;
+    let now = fmcp_core::datetime::now_rfc3339();
     let rec = McpServerRecord {
         id: Uuid::new_v4().to_string(),
         slug,
@@ -514,14 +485,19 @@ pub async fn create(
         updated_at: now,
         verified_at: None,
     };
+    validate_wiring(&rec, &state.cfg.upstream_allow_cidrs)?;
     let id = rec.id.clone();
     let icon_change = match &icon {
         Some(icon) => IconChange::Set(icon),
         None => IconChange::Keep,
     };
-    repo(&state).insert_with_icon(&rec, icon_change).await?;
+    state
+        .mcp_servers_repo()
+        .insert_with_icon(&rec, icon_change)
+        .await?;
     apply_change(&state, &id, fmcp_mcp::manager::Change::Added).await?;
-    let stored = repo(&state)
+    let stored = state
+        .mcp_servers_repo()
         .get(&id)
         .await?
         .ok_or_else(|| FmcpError::Internal("record vanished after insert".into()))?;
@@ -531,10 +507,7 @@ pub async fn create(
         Json(server_view(
             &state,
             &stored,
-            state
-                .upstreams
-                .status(&id)
-                .unwrap_or(fmcp_mcp::types::ServerStatus::Connecting),
+            effective_status(&state, &stored),
             meta.as_ref(),
         )),
     )
@@ -552,19 +525,15 @@ pub async fn update(
     Path(id): Path<String>,
     Json(input): Json<ServerInput>,
 ) -> Result<Json<ServerView>, ApiError> {
-    let existing = repo(&state)
+    let existing = state
+        .mcp_servers_repo()
         .get(&id)
         .await?
         .ok_or_else(|| ApiError::from(FmcpError::NotFound(format!("mcp server {id}"))))?;
 
     let slug = match &input.slug {
         Some(s) => {
-            if !is_valid_slug(s) {
-                return Err(validation(
-                    "slug",
-                    "must be [a-z0-9-]{1,40}, no double hyphen",
-                ));
-            }
+            validate_slug(s)?;
             s.clone()
         }
         None => existing.slug.clone(),
@@ -602,24 +571,9 @@ pub async fn update(
         Some(Some(input_icon)) => IconChange::Set(&icon::parse(input_icon)?),
     };
 
-    let wiring_input = ServerInput {
-        slug: Some(slug.clone()),
-        name: Some(name.clone()),
-        transport: Some(transport),
-        url: Some(url.clone()),
-        command: Some(command.clone()),
-        args: Some(args.clone()),
-        env: Some(env.clone()),
-        auth_mode: Some(auth_mode),
-        auth: Some(auth.clone()),
-        clear_oauth2: None,
-        enabled: Some(enabled),
-        icon: None,
-    };
-    validate_wiring(&wiring_input, transport, &state.cfg.upstream_allow_cidrs)?;
     validate_auth(&state, auth_mode, &auth)?;
 
-    let now = now_rfc3339()?;
+    let now = fmcp_core::datetime::now_rfc3339();
     let rec = McpServerRecord {
         id: id.clone(),
         slug,
@@ -636,11 +590,14 @@ pub async fn update(
         updated_at: now,
         verified_at: existing.verified_at,
     };
-    repo(&state)
+    validate_wiring(&rec, &state.cfg.upstream_allow_cidrs)?;
+    state
+        .mcp_servers_repo()
         .update_with_expected_auth_and_icon(&rec, &existing.auth_config, icon_change)
         .await?;
     apply_change(&state, &id, fmcp_mcp::manager::Change::Updated).await?;
-    let stored = repo(&state)
+    let stored = state
+        .mcp_servers_repo()
         .get(&id)
         .await?
         .ok_or_else(|| FmcpError::Internal("record vanished after update".into()))?;
@@ -648,11 +605,7 @@ pub async fn update(
     Ok(Json(server_view(
         &state,
         &stored,
-        state.upstreams.status(&id).unwrap_or(if stored.enabled {
-            fmcp_mcp::types::ServerStatus::Connecting
-        } else {
-            fmcp_mcp::types::ServerStatus::Disabled
-        }),
+        effective_status(&state, &stored),
         meta.as_ref(),
     )))
 }
@@ -666,7 +619,8 @@ pub async fn update_by_slug(
     Path(slug): Path<String>,
     input: Json<ServerInput>,
 ) -> Result<Json<ServerView>, ApiError> {
-    let existing = repo(&state)
+    let existing = state
+        .mcp_servers_repo()
         .get_by_slug(&slug)
         .await?
         .ok_or_else(|| ApiError::from(FmcpError::NotFound(format!("mcp server {slug}"))))?;
@@ -710,11 +664,12 @@ pub async fn delete(
     _admin: AuthedAdmin,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let existing = repo(&state)
+    let existing = state
+        .mcp_servers_repo()
         .get(&id)
         .await?
         .ok_or_else(|| ApiError::from(FmcpError::NotFound(format!("mcp server {id}"))))?;
-    repo(&state).delete(&id).await?;
+    state.mcp_servers_repo().delete(&id).await?;
     apply_change(&state, &existing.id, fmcp_mcp::manager::Change::Removed).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -732,7 +687,8 @@ pub async fn disconnect(
     _admin: AuthedAdmin,
     Path(id): Path<String>,
 ) -> Result<Json<ServerView>, ApiError> {
-    let existing = repo(&state)
+    let existing = state
+        .mcp_servers_repo()
         .get(&id)
         .await?
         .ok_or_else(|| ApiError::from(FmcpError::NotFound(format!("mcp server {id}"))))?;
@@ -760,8 +716,9 @@ pub async fn disconnect(
         AuthMode::ApiKey => {
             let mut cleared = existing.clone();
             cleared.auth_config.api_key = None;
-            cleared.updated_at = now_rfc3339()?;
-            repo(&state)
+            cleared.updated_at = fmcp_core::datetime::now_rfc3339();
+            state
+                .mcp_servers_repo()
                 .update_with_expected_auth(&cleared, &existing.auth_config)
                 .await?;
         }
@@ -778,15 +735,12 @@ pub async fn disconnect(
             .ack_reconnect(&id, DISCONNECT_ACK_TIMEOUT)
             .await;
     }
-    let stored = repo(&state)
+    let stored = state
+        .mcp_servers_repo()
         .get(&id)
         .await?
         .ok_or_else(|| FmcpError::Internal("record vanished after disconnect".into()))?;
-    let status = state.upstreams.status(&id).unwrap_or(if stored.enabled {
-        fmcp_mcp::types::ServerStatus::Connecting
-    } else {
-        fmcp_mcp::types::ServerStatus::Disabled
-    });
+    let status = effective_status(&state, &stored);
     let meta = icon_meta(&state, &id).await?;
     Ok(Json(server_view(&state, &stored, status, meta.as_ref())))
 }
@@ -797,7 +751,8 @@ pub async fn test_connection(
     _admin: AuthedAdmin,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let rec = repo(&state)
+    let rec = state
+        .mcp_servers_repo()
         .get(&id)
         .await?
         .ok_or_else(|| ApiError::from(FmcpError::NotFound(format!("mcp server {id}"))))?;
@@ -830,7 +785,9 @@ pub async fn test_connection(
         status = state.upstreams.status(&id);
     }
     let tools_count = state.upstreams.tools(&id).map(|s| s.tools.len());
-    let status = status.unwrap_or(fmcp_mcp::types::ServerStatus::Connecting);
+    // `rec.enabled` is true here (checked above), so the helper only
+    // supplies `Connecting` when the poll saw no published status.
+    let status = status.unwrap_or_else(|| effective_status(&state, &rec));
     let tools = tools_count.unwrap_or(match &status {
         fmcp_mcp::types::ServerStatus::Connected { tools, .. } => *tools,
         _ => 0,
@@ -848,7 +805,7 @@ pub async fn tools(
     _admin: AuthedAdmin,
     Path(id): Path<String>,
 ) -> Result<Json<fmcp_mcp::types::ToolSnapshot>, ApiError> {
-    if repo(&state).get(&id).await?.is_none() {
+    if state.mcp_servers_repo().get(&id).await?.is_none() {
         return Err(ApiError::from(FmcpError::NotFound(format!(
             "mcp server {id}"
         ))));
@@ -919,37 +876,39 @@ pub async fn icon(
 mod tests {
     use super::*;
 
-    fn wiring_input(
+    fn wiring_record(
         transport: Transport,
         url: Option<String>,
         command: Option<String>,
-    ) -> ServerInput {
-        ServerInput {
-            slug: Some("s".into()),
-            name: Some("n".into()),
-            transport: Some(transport),
-            url: Some(url),
-            command: Some(command),
-            args: None,
-            env: None,
-            auth_mode: Some(AuthMode::None),
-            auth: None,
-            clear_oauth2: None,
-            enabled: Some(false),
-            icon: None,
+    ) -> McpServerRecord {
+        McpServerRecord {
+            id: "id".into(),
+            slug: "s".into(),
+            name: "n".into(),
+            transport,
+            url,
+            command,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            auth_mode: AuthMode::None,
+            auth_config: AuthConfig::default(),
+            enabled: false,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            verified_at: None,
         }
     }
 
     #[test]
     fn stdio_requires_command() {
-        let input = wiring_input(Transport::Stdio, None, None);
-        assert!(validate_wiring(&input, Transport::Stdio, &[]).is_err());
+        let rec = wiring_record(Transport::Stdio, None, None);
+        assert!(validate_wiring(&rec, &[]).is_err());
     }
 
     #[test]
     fn http_requires_url() {
-        let input = wiring_input(Transport::StreamableHttp, None, None);
-        assert!(validate_wiring(&input, Transport::StreamableHttp, &[]).is_err());
+        let rec = wiring_record(Transport::StreamableHttp, None, None);
+        assert!(validate_wiring(&rec, &[]).is_err());
     }
 
     #[test]

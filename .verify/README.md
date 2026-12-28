@@ -49,7 +49,7 @@ Feature-map harness:
 ```bash
 mise exec -- cargo build -p fmcp                 # without UI
 (cd ui && npm run build)                         # ui/dist for embed-ui
-mise exec -- cargo build -p fmcp --features embed-ui   # UI in the binary
+mise exec -- cargo build -p fmcp --features embed-ui,test-fixtures   # UI + /api/debug/upstreams seam
 mise exec -- cargo build -p fmcp-mcp --features test-fixtures --bin fmcp-test-echo-mcp
 bash .verify/lib/launch.sh
 ```

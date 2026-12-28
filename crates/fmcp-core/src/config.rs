@@ -84,6 +84,44 @@ enum SecretKeyValueFile {
     Tagged { file: PathBuf },
 }
 
+/// How many times one [`Config`]'s `trusted_host_allowlist()` ran.
+///
+/// Test seam only, compiled out of production builds (like `Crypto`'s
+/// decrypt counter). Equality ignores the count so the derived `Config`
+/// comparison stays about configuration; a clone starts a fresh counter.
+#[cfg(any(test, feature = "test-fixtures"))]
+#[derive(Debug, Default)]
+pub struct AllowlistBuilds(std::sync::atomic::AtomicUsize);
+
+#[cfg(any(test, feature = "test-fixtures"))]
+impl AllowlistBuilds {
+    /// Calls recorded so far.
+    pub fn count(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn bump(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(any(test, feature = "test-fixtures"))]
+impl Clone for AllowlistBuilds {
+    fn clone(&self) -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(self.count()))
+    }
+}
+
+#[cfg(any(test, feature = "test-fixtures"))]
+impl PartialEq for AllowlistBuilds {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+#[cfg(any(test, feature = "test-fixtures"))]
+impl Eq for AllowlistBuilds {}
+
 /// Fully resolved runtime configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -132,6 +170,11 @@ pub struct Config {
     pub resend_api_key: Option<SecretString>,
     /// Sender address for reset emails.
     pub reset_from_email: Option<String>,
+    /// Test seam (compiled out of production builds): how often this
+    /// config's `trusted_host_allowlist()` ran. The startup builder must be
+    /// its only caller; the state test asserts exactly that.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub trusted_host_allowlist_builds: AllowlistBuilds,
 }
 
 impl Config {
@@ -181,6 +224,8 @@ impl Config {
             google_client_secret: None,
             resend_api_key: None,
             reset_from_email: None,
+            #[cfg(any(test, feature = "test-fixtures"))]
+            trusted_host_allowlist_builds: AllowlistBuilds::default(),
         };
 
         let path = explicit_path.map_or_else(|| Path::new("fmcp.toml"), Path::new);
@@ -299,6 +344,8 @@ impl Config {
     /// TLS-terminating proxy forwards it as the request `Host` — without
     /// this, proxied deployments would 403 on every request.
     pub fn trusted_host_allowlist(&self) -> Vec<String> {
+        #[cfg(any(test, feature = "test-fixtures"))]
+        self.trusted_host_allowlist_builds.bump();
         let mut out = self.trusted_hosts.clone();
         if let Some(host) = self
             .public_base_url
@@ -401,23 +448,7 @@ pub fn parse_cidrs(list: &[impl AsRef<str>]) -> Result<Vec<(IpAddr, u8)>, FmcpEr
 
 /// True for plain-`http://` loopback URLs (`localhost`, `127.0.0.0/8`, `::1`).
 fn url_is_loopback_http(url: &str) -> bool {
-    let url = url.trim();
-    let scheme_ok = url
-        .split_once("://")
-        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("http"));
-    if !scheme_ok {
-        return false;
-    }
-    let Some(bare) = crate::net::host_of_url(url) else {
-        return false;
-    };
-    bare == "localhost"
-        || bare == "[::1]"
-        || bare == "::1"
-        || bare
-            .trim_matches(['[', ']'])
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
+    crate::net::url_scheme_is_http(url) && crate::net::is_loopback_host_of(url)
 }
 
 #[cfg(test)]

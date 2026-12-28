@@ -19,7 +19,8 @@ pub mod reset_tokens;
 pub mod server_icons;
 pub mod slug_registry;
 pub mod r#virtual;
-pub mod virtual_keys;
+
+mod reseal;
 pub use events::EventsRepo;
 pub use mcp_servers::{AuthSummary, McpServerSummary, McpServersRepo};
 pub use oauth_credentials::{OAuthCredentialRepo, StoredCredentials};
@@ -74,6 +75,40 @@ pub(crate) fn map_db_error(e: sqlx::Error) -> FmcpError {
     FmcpError::Database(e)
 }
 
+/// One place states which mode a transaction opens in, so the write-first
+/// rule cannot be missed at one site. `BEGIN IMMEDIATE` takes the RESERVED
+/// (write) lock up front: a transaction that reads first and upgrades to a
+/// write later can fail with `SQLITE_BUSY_SNAPSHOT` when another writer
+/// commits in between, and `busy_timeout` does not retry that error. Every
+/// write transaction in this crate opens here; the body commits on `Ok`
+/// and rolls back on `Err`.
+pub(crate) async fn immediate_tx<T>(
+    pool: &sqlx::SqlitePool,
+    f: impl AsyncFnOnce(&mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<T, FmcpError>,
+) -> Result<T, FmcpError> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(FmcpError::Database)?;
+    let out = f(&mut tx).await?;
+    tx.commit().await.map_err(FmcpError::Database)?;
+    Ok(out)
+}
+
+/// Read-only snapshot transaction: several SELECTs that must see one
+/// consistent database state (e.g. totals and their facets). No write
+/// happens, so a deferred BEGIN cannot hit the upgrade hazard; use
+/// [`immediate_tx`] for anything that writes.
+pub(crate) async fn read_tx<T>(
+    pool: &sqlx::SqlitePool,
+    f: impl AsyncFnOnce(&mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<T, FmcpError>,
+) -> Result<T, FmcpError> {
+    let mut tx = pool.begin().await.map_err(FmcpError::Database)?;
+    let out = f(&mut tx).await?;
+    tx.commit().await.map_err(FmcpError::Database)?;
+    Ok(out)
+}
+
 pub(crate) fn now_rfc3339() -> Result<String, FmcpError> {
     // Delegates to the single core implementation; the Result wrapper keeps
     // existing store-internal call sites (`now_rfc3339()?`) unchanged.
@@ -108,27 +143,6 @@ impl Store {
             .await
             .map_err(|e| FmcpError::Storage(format!("migration failed: {e}")))?;
         Ok(Self { pool })
-    }
-
-    pub async fn get_meta(&self, key: &str) -> Result<Option<String>, FmcpError> {
-        sqlx::query_scalar("SELECT value FROM app_meta WHERE key = ?")
-            .bind(key)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(FmcpError::Database)
-    }
-
-    pub async fn set_meta(&self, key: &str, value: &str) -> Result<(), FmcpError> {
-        sqlx::query(
-            "INSERT INTO app_meta (key, value) VALUES (?, ?) \
-             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-        )
-        .bind(key)
-        .bind(value)
-        .execute(&self.pool)
-        .await
-        .map_err(FmcpError::Database)?;
-        Ok(())
     }
 
     pub async fn count_admins(&self) -> Result<i64, FmcpError> {
@@ -183,6 +197,7 @@ impl Store {
         .map_err(FmcpError::Database)
     }
 
+    #[cfg(test)]
     pub async fn list_admins(&self) -> Result<Vec<AdminUser>, FmcpError> {
         sqlx::query_as::<_, AdminUser>(
             "SELECT id, email, password_hash, created_at FROM admin_users \
@@ -296,15 +311,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn meta_roundtrip() {
-        let (_d, s) = open_store().await;
-        assert_eq!(s.get_meta("boot_count").await.unwrap(), None);
-        s.set_meta("boot_count", "1").await.unwrap();
-        s.set_meta("boot_count", "2").await.unwrap();
-        assert_eq!(s.get_meta("boot_count").await.unwrap(), Some("2".into()));
-    }
-
-    #[tokio::test]
     async fn admin_crud_helpers() {
         let (_d, s) = open_store().await;
         assert_eq!(s.count_admins().await.unwrap(), 0);
@@ -361,7 +367,7 @@ mod tests {
             handles.push(tokio::spawn(async move {
                 for i in 0..20 {
                     store
-                        .set_meta(&format!("k-{task}-{i}"), &format!("v-{i}"))
+                        .insert_admin(&format!("w-{task}-{i}@example.test"), "h")
                         .await
                         .unwrap_or_else(|e| panic!("writer {task} iter {i} failed: {e:?}"));
                 }
@@ -370,7 +376,76 @@ mod tests {
         for h in handles {
             h.await.unwrap();
         }
-        assert_eq!(s.get_meta("k-3-7").await.unwrap(), Some("v-7".into()));
+        assert_eq!(s.count_admins().await.unwrap(), 160);
+    }
+
+    #[tokio::test]
+    async fn migration_0017_drops_app_meta_and_keeps_every_other_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pre-0017.db");
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=rwc", path.display()))
+            .await
+            .unwrap();
+
+        // Apply 0001-0016 only, then seed one row per core table.
+        let mut pre = sqlx::migrate!("./migrations");
+        pre.migrations = std::borrow::Cow::Owned(
+            pre.migrations
+                .iter()
+                .filter(|m| m.version <= 16)
+                .cloned()
+                .collect(),
+        );
+        pre.run(&pool).await.unwrap();
+
+        for sql in [
+            "INSERT INTO app_meta (key, value) VALUES ('boot_count', '3')",
+            "INSERT INTO admin_users (id, email, password_hash, created_at) \
+             VALUES ('a1', 'a@x.test', 'h', '2026-01-01T00:00:00Z')",
+            "INSERT INTO sessions (id, admin_id, expires_at) \
+             VALUES ('s1', 'a1', '2999-01-01T00:00:00Z')",
+            "INSERT INTO virtual_keys (id, name, token_hash, display_id, created_at) \
+             VALUES ('k1', 'k', 'hash', 'fmk_…k1', '2026-01-01T00:00:00Z')",
+            "INSERT INTO events (at, level, message) \
+             VALUES ('2026-01-01T00:00:00Z', 'info', 'boot')",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        let tables_before: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert!(tables_before.iter().any(|t| t == "app_meta"));
+        pool.close().await;
+
+        // Boot through Store::open: 0017 drops app_meta.
+        let store = Store::open(&path).await.unwrap();
+        let tables_after: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+                .fetch_all(store.pool())
+                .await
+                .unwrap();
+        let mut expected = tables_before.clone();
+        expected.retain(|t| t != "app_meta");
+        assert_eq!(tables_after, expected, "only app_meta is dropped");
+        assert!(store.get_admin_by_id("a1").await.unwrap().is_some());
+        assert!(store.get_session("s1").await.unwrap().is_some());
+        let keys: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM virtual_keys")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(keys, 1);
+        let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(events, 1);
+        let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(version, 17);
     }
 
     #[test]

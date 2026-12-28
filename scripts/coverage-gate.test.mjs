@@ -256,3 +256,38 @@ test("changes under tests/ are excluded, not treated as absent", () => {
   assert.equal(status, 0, out);
   assert.match(out, /no changed coverable Rust lines/);
 });
+
+test("standalone Rust test-module files are excluded, not treated as absent", () => {
+  // cargo-llvm-cov's default ignore drops `tests.rs` and `*_tests.rs`
+  // modules wherever they live (including inline test modules split into
+  // their own files), so an absent report entry there is expected.
+  for (const relPath of [
+    "src/connect/runtime/tests.rs",
+    "src/virtual/foo_tests.rs",
+    "src/module/foo-tests.rs",
+    "src/tests/helper.rs",
+  ]) {
+    const fx = fixtureFile(relPath, ["pub fn helper() {}"]);
+    const lcov = writeLcov(fx.dir, [
+      { file: "src/other.rs", da: new Map([[1, 1]]) },
+    ]);
+    const { status, out } = runGate({ dir: fx.dir, lcov, env: { BASE_REF: fx.base } });
+    assert.equal(status, 0, `${relPath}: ${out}`);
+    assert.match(out, /no changed coverable Rust lines/, relPath);
+  }
+});
+
+test("similarly named non-test files still fail when absent", () => {
+  // `foo_test.rs` and `foo_tests_helper.rs` are not cargo-llvm-cov test
+  // module patterns and stay in the changed-line denominator.
+  for (const relPath of ["src/foo_test.rs", "src/foo_tests_helper.rs"]) {
+    const fx = fixtureFile(relPath, ["pub fn helper() {}"]);
+    const lcov = writeLcov(fx.dir, [
+      { file: "src/other.rs", da: new Map([[1, 1]]) },
+    ]);
+    const { status, out } = runGate({ dir: fx.dir, lcov, env: { BASE_REF: fx.base } });
+    assert.equal(status, 1, `${relPath}: ${out}`);
+    assert.match(out, /absent from the lcov report/, relPath);
+    assert.match(out, new RegExp(relPath.replace(/[.]/g, "\\.")), relPath);
+  }
+});

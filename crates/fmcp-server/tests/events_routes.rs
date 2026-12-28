@@ -535,7 +535,7 @@ mod telemetry_drive {
     use fmcp_core::config::Config;
     use fmcp_core::crypto::Crypto;
     use fmcp_mcp::auth::{InMemoryBackend, PendingAuthRegistry};
-    use fmcp_mcp::fixture::{spawn_echo_http, test_support};
+    use fmcp_mcp::fixture::{GatedEcho, test_support};
     use fmcp_server::telemetry::Telemetry;
     use fmcp_server::{AppState, AppStateBuilder, router};
     use fmcp_store::r#virtual::{
@@ -556,7 +556,7 @@ mod telemetry_drive {
         admin: axum::Router,
         cookie: String,
         base: String,
-        upstream_ct: CancellationToken,
+        upstream: GatedEcho,
         token: String,
         token_vmcp: String,
         key_id: String,
@@ -585,8 +585,8 @@ mod telemetry_drive {
             crypto.clone(),
             oauth,
         ));
-        let upstream_ct = CancellationToken::new();
-        let url = spawn_echo_http(upstream_ct.clone(), None).await;
+        let upstream = GatedEcho::start().await;
+        let url = upstream.url().to_string();
         let rec = fmcp_mcp::types::McpServerRecord {
             id: "srv-echo1".into(),
             slug: "echo1".into(),
@@ -614,7 +614,7 @@ mod telemetry_drive {
             builder = builder.telemetry(telemetry);
         }
         let state = builder.build().unwrap();
-        state.upstreams.start_all(upstream_ct.clone()).await;
+        state.upstreams.start_all(CancellationToken::new()).await;
         let deadline = Instant::now() + Duration::from_secs(10);
         while state
             .upstreams
@@ -707,7 +707,7 @@ mod telemetry_drive {
             admin,
             cookie,
             base: format!("http://{addr}"),
-            upstream_ct,
+            upstream,
             token,
             token_vmcp,
             key_id: key.id,
@@ -1005,9 +1005,9 @@ mod telemetry_drive {
             Some(&sid),
         )
         .await;
-        // Kill the upstream: the next tools/call fails unavailable.
-        fx.upstream_ct.cancel();
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Stop the upstream: accept-then-close, so the next tools/call fails
+        // unavailable on immediate EOF (no cancel-mid-flight race).
+        fx.upstream.stop();
         let (_, _, datas, _) = post_rpc(
             &client,
             &url,

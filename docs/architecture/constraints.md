@@ -128,6 +128,10 @@ Resolved 2026-12-23 by owner: Google sign-in uses direct Google OpenID Connect (
 | Logs are kept for 30 days by event age, then dropped; the 10,000-row count cap is retired. Empty-state copy names 30 days. | Technical / budget | Straye `specs/logs.md` → Empty state + ADR-011 | A row-count cap that evicts same-day traffic, or a retention window shorter than the copy promises |
 | Out of scope for this pass: visual redesign of Login, Servers, Virtual MCP and Virtual Keys; edits to Straye/design-project; implementation code; changing `public_base_url` server-side origin resolution or its config name. | Organizational | User issue "Out off Scope" | Implementing code or redesigning other pages in this pass |
 
+### Upstream failure classification (2026-12-27)
+
+- **A transport failure with no HTTP response is `Unavailable`, never `AuthRequired`.** Auth is decided only by observed evidence: an HTTP status of 401 or 403 (downcast from the transport's typed error, or the `status_hint`), or the transport's own auth error variant. The text of a transport message is not evidence: a refused connection to a port whose number contains `401` used to be read as an auth failure, parking a merely-dead server in `NeedsReauth` where no reconnect can heal it. `AuthRequired` means "an operator must re-authorize"; a dead port means "retry".
+
 ### Resolved questions (owner, 2026-12-25)
 
 - **Telemetry source:** add gateway request events at `/mcp` and `/mcp/<slug>` (key, target, level, message, duration, outcome); keep lifecycle events; Logs and Dashboard read the same persisted data (Owner answer 2026-12-25: `telemetry: gateway_events_and_metrics`, ADR-011).

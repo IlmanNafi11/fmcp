@@ -104,28 +104,6 @@ export interface VmcpToolInput {
   mode: VmcpRuleMode;
 }
 
-/** One `GET /api/virtual-mcp/:id/preview-tools` tool row. */
-export interface PreviewTool {
-  exposed_name: string;
-  server_slug: string;
-  /** Originating upstream server id (D2) — group tools by this, never by slug. */
-  server_id: string;
-  tool: string;
-  /** Origin snapshot is stale (server not connected); drives the Stale badge. */
-  stale: boolean;
-}
-
-/**
- * `GET /api/virtual-mcp/:id/preview-tools` envelope: visible tools plus
- * per-server staleness for EVERY member server named by a rule —
- * including servers contributing zero rows, which the per-tool flag
- * cannot represent.
- */
-export interface PreviewResponse {
-  tools: PreviewTool[];
-  stale_by_server: Record<string, boolean>;
-}
-
 /** Server-computed key status (contracts §16); never recomputed in the UI. */
 export type VirtualKeyStatus = "active" | "expired" | "revoked";
 
@@ -267,16 +245,6 @@ export interface StoredGrant {
 }
 
 /**
- * Editor unit for VMCP rules: VMCP rules are always scoped to one
- * upstream server, so a group is one server's include/exclude sets.
- */
-export interface VmcpGroup {
-  serverId: string;
-  include: string[];
-  exclude: string[];
-}
-
-/**
  * Editor VMCP form → wire input. Create mode requires slug+name
  * (`required` on the inputs enforces that client-side); edit mode omits
  * blank slug/name so unchanged fields survive, and omits a blank
@@ -304,69 +272,15 @@ export function toVmcpInput(
  * checkbox-vs-chip: exact names can be checkboxes, anything else
  * (legacy globs, `*`, names absent from the snapshot) is a chip.
  */
+/**
+ * True iff `pattern` names exactly one tool: non-blank and free of
+ * glob metacharacters (`*`, `?`, `[`). The picker uses this to decide
+ * checkbox-vs-chip: exact names can be checkboxes, anything else
+ * (legacy globs, `*`, names absent from the snapshot) is a chip.
+ */
 export function isExactToolName(pattern: string): boolean {
   const trimmed = pattern.trim();
   return trimmed.length > 0 && !/\*|\?|\[/.test(trimmed);
-}
-
-/** Push `pattern` onto `set` trimmed, de-duplicated, blanks dropped. */
-function pushPattern(set: string[], pattern: string | null | undefined): void {
-  if (pattern === null || pattern === undefined) return;
-  const trimmed = pattern.trim();
-  if (trimmed.length === 0 || set.includes(trimmed)) return;
-  set.push(trimmed);
-}
-
-/**
- * Stored VMCP rules → editor groups, one per upstream server in
- * first-seen order. VMCP rules are server-scoped by construction, so
- * grouping only merges rows that share a `server_id`.
- */
-export function rulesToGroups(rules: VmcpToolRule[]): VmcpGroup[] {
-  const groups: VmcpGroup[] = [];
-  const byServer = new Map<string, VmcpGroup>();
-  for (const rule of rules) {
-    const serverId = rule.server_id.trim();
-    if (serverId.length === 0) continue;
-    let group = byServer.get(serverId);
-    if (group === undefined) {
-      group = { serverId, include: [], exclude: [] };
-      byServer.set(serverId, group);
-      groups.push(group);
-    }
-    if (rule.mode === "include") {
-      pushPattern(group.include, rule.tool_pattern);
-    } else {
-      pushPattern(group.exclude, rule.tool_pattern);
-    }
-  }
-  return groups;
-}
-
-/**
- * Editor VMCP groups → PUT tool inputs. Blank servers/patterns are
- * dropped (the server rejects both and would fail the whole
- * replace); duplicates are de-duplicated, include rows precede
- * exclude rows within a group.
- */
-export function groupsToVmcpInputs(groups: VmcpGroup[]): VmcpToolInput[] {
-  const inputs: VmcpToolInput[] = [];
-  for (const group of groups) {
-    const serverId = group.serverId.trim();
-    if (serverId.length === 0) continue;
-    const seen = new Set<string>();
-    const emit = (patterns: string[], mode: VmcpRuleMode): void => {
-      for (const raw of patterns) {
-        const pattern = raw.trim();
-        if (pattern.length === 0 || seen.has(pattern)) continue;
-        seen.add(pattern);
-        inputs.push({ server_id: serverId, tool_pattern: pattern, mode });
-      }
-    };
-    emit(group.include, "include");
-    emit(group.exclude, "exclude");
-  }
-  return inputs;
 }
 
 export const VMCPS_QUERY_KEY = ["virtual-mcp"] as const;
@@ -426,16 +340,6 @@ export function useToggleVmcp() {
 }
 
 
-/** VMCP-only tool preview (same matcher as the inbound MCP path). */
-export function useVmcpPreview(id: string | null) {
-  return useQuery<PreviewResponse>({
-    queryKey: ["virtual-mcp-preview", id] as const,
-    queryFn: () =>
-      api<PreviewResponse>(`/api/virtual-mcp/${encodeURIComponent(id ?? "")}/preview-tools`),
-    enabled: id !== null,
-  });
-}
-
 export function useCreateVmcp() {
   const queryClient = useQueryClient();
   return useMutation({
@@ -468,22 +372,6 @@ export function useDeleteVmcp() {
       api<unknown>(`/api/virtual-mcp/${encodeURIComponent(id)}`, { method: "DELETE" }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: VMCPS_QUERY_KEY });
-    },
-  });
-}
-
-/** Replace a VMCP's rule set. */
-export function useSetVmcpTools() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: ({ id, input }: { id: string; input: { tools: VmcpToolInput[] } }) =>
-      api<VmcpView>(`/api/virtual-mcp/${encodeURIComponent(id)}/tools`, {
-        method: "PUT",
-        body: JSON.stringify(input),
-      }),
-    onSuccess: (_data, variables) => {
-      void queryClient.invalidateQueries({ queryKey: VMCPS_QUERY_KEY });
-      void queryClient.invalidateQueries({ queryKey: ["virtual-mcp-preview", variables.id] });
     },
   });
 }

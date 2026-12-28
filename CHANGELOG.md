@@ -9,6 +9,59 @@ Release channels and promotion (`dev` → `staging` → `main`) are described in
 tag (`vX.Y.Z`); unreleased work accumulates under **Unreleased**.
 
 ## [Unreleased]
+- **A dead upstream is reported as unavailable, not "authorization
+  required" (audit O4)**: an upstream that stops answering used to be
+  classified `AuthRequired` whenever the transport failed before any
+  HTTP status was observed, so clients saw "authorization required"
+  for a server that was simply down. `AuthRequired` now requires an
+  observed 401/403; a dead transport is `Unavailable`. The three
+  fixtures that raced on this (and made `verify.sh` fail about one run
+  in six) are deterministic, and the 100-iteration classification check
+  is recorded in `docs/architecture/constraints.md` as K1.
+- **Password reset is safe under concurrent traffic (audit C5)**: the
+  reset-token consume path read and then wrote inside a deferred
+  transaction, which could fail with `SQLITE_BUSY_SNAPSHOT` (not
+  retried by `busy_timeout`) when another request wrote in between, so
+  a reset could intermittently fail. It now opens `BEGIN IMMEDIATE`
+  through the crate's one transaction helper, so the write-first rule
+  has a single home (audit C6).
+- **One empty-state body for the console lists (audit C4, O1)**: the
+  `EmptyState` component, dead since it was added, now carries the
+  anatomy all four lists hand-rolled: a 64px rounded tile with the page's
+  glyph, a 24px title, a 13px body capped at 300px (360px from `sm`), an
+  optional action and hint, the spec's 20/8/24/16 spacers, and the 390px
+  top-aligned variant, plus the centred margins layout Servers and
+  Virtual MCP use. Logs', Servers', Virtual MCP and Virtual Keys empty
+  states are moved onto it, pixel-identical to before at 1440×900 and
+  390×844. The no-match states follow in later units of the same
+  audit pass.
+- **One top bar for the five console pages (audit C4, O1)**:
+  `PageHeader` carries the title (the four compact pages' shared type,
+  or Servers' 28px one), an optional plain count beside it and the
+  search/action slot on the right, on each page's own bar class string
+  (Servers `h-16 md:px-8`, Virtual MCP `h-[54px] sm:h-16 md:px-8`,
+  Dashboard, Logs and Virtual Keys `h-[54px] sm:h-16 sm:px-8`). The
+  five headers are moved onto it, pixel-identical to before at
+  1440×900 and 390×844.
+- **One search field for the console (audit C4)**: `SearchField` owns
+  the Search icon and the 13px glass input the top bars and the server
+  catalog dialog hand-rolled. Header fields are the 240×36 box hidden
+  below `sm`, with the 13px/18px leading Dashboard, Logs and Virtual
+  Keys use; the catalog dialog field fills its column at 40px on
+  mobile and 36px from `sm`. All six call sites are moved onto it with
+  their class tokens preserved, pixel-identical to before at 1440×900
+  and 390×844.
+- **Removed the dead UI surface from the code-quality audit (K4)**: the
+  `ToolPicker` component, `ServerStatusBadge` and its duplicate
+  `badgeVariant`/`statusLabel` status map (the live one is
+  `servers/display.ts`), the unused `ui/table` and `ui/card` primitives,
+  the orphaned `useVmcpPreview`/`useSetVmcpTools` hooks,
+  `rulesToGroups`/`groupsToVmcpInputs`, `buildConnectSnippets` and the
+  `LOG_LEVEL_LABELS`/`LOG_LEVEL_STYLES` re-exports. The backing
+  endpoints `GET /api/virtual-mcp/:id/preview-tools` and
+  `PUT /api/virtual-mcp/:id/tools` stay (route-tested API surface):
+  wiring a second tools editor into the View dialog is new product
+  scope, not part of this cleanup.
 - **Dashboard page**: `/workspace` is now the Dashboard, out of the app
   shell's placeholder: a 64px top bar (240×36 search, `Add server`) and
   four stat cards fed by `GET /api/dashboard/summary` every 10 s — servers

@@ -6,8 +6,9 @@ edition.workspace = true
 
 [features]
 default = []
-# Test-only assets (echo fixture binary + in-process fixture module).
-# Pulls in schemars/anyhow so production builds never compile them.
+# Test-only assets (echo fixture binary + in-process fixture module + the
+# inbound sessions_active counter seam). Pulls in schemars/anyhow so
+# production builds never compile them.
 test-fixtures = ["dep:schemars", "dep:anyhow", "dep:clap"]
 
 # Test fixture: in-process STDIO echo upstream used by connector tests.
@@ -66,6 +67,7 @@ harness = false
 
 [dev-dependencies]
 tracing-subscriber = { workspace = true }
+fmcp-core = { workspace = true, features = ["test-fixtures"] }
 fmcp-store = { workspace = true }
 sqlx = { workspace = true }
 tempfile = { workspace = true }

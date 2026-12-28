@@ -23,8 +23,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::{apply_change, repo};
-use crate::api_error::ApiError;
+use super::apply_change;
+use crate::api_error::{ApiError, forbidden, validation};
 use crate::middleware::{AuthedAdmin, resolve_admin_from_cookie};
 use crate::state::AppState;
 
@@ -119,6 +119,7 @@ impl OAuthAttemptThrottle {
         }
     }
 
+    #[cfg(test)]
     pub fn is_limited(&self, admin_id: &str) -> bool {
         let mut map = self.failures.lock().unwrap_or_else(|p| p.into_inner());
         let now = self.now();
@@ -138,18 +139,6 @@ impl OAuthAttemptThrottle {
             .unwrap_or_else(|p| p.into_inner())
             .len()
     }
-}
-
-fn validation(field: &str, reason: &str) -> ApiError {
-    ApiError::new(
-        StatusCode::BAD_REQUEST,
-        "validation_error",
-        format!("validation error: {field}: {reason}"),
-    )
-}
-
-fn forbidden() -> ApiError {
-    ApiError::new(StatusCode::FORBIDDEN, "forbidden", "Forbidden.")
 }
 
 /// Safe completion failure for the paste endpoint: never reveals
@@ -193,7 +182,8 @@ pub async fn oauth_authorize(
     admin: AuthedAdmin,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let rec = repo(&state)
+    let rec = state
+        .mcp_servers_repo()
         .get(&id)
         .await?
         .ok_or_else(|| ApiError::from(FmcpError::NotFound(format!("mcp server {id}"))))?;
@@ -229,7 +219,8 @@ async fn complete_and_apply(
         .complete_code_flow_by_state(admin_id, code, flow_state)
         .await
         .map_err(FmcpError::from)?;
-    let enabled = repo(state)
+    let enabled = state
+        .mcp_servers_repo()
         .get(&server_id)
         .await?
         .map(|rec| rec.enabled)

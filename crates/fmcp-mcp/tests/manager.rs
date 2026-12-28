@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use fmcp_core::crypto::Crypto;
 use fmcp_core::events::{EventLevel, EventSink, NewEvent};
 use fmcp_mcp::auth::{CredentialBackend as _, InMemoryBackend, OAuthFlow, PendingAuthRegistry};
-use fmcp_mcp::connect::RelayClient;
+use fmcp_mcp::connect::{AuthSecrets, RelayClient};
 use fmcp_mcp::fixture::test_support;
 use fmcp_mcp::manager::{Change, ServerRepo, UpstreamManager};
 use fmcp_mcp::types::{
@@ -227,100 +227,48 @@ impl ServerRepo for MemRepo {
     }
 }
 
-/// Upstream bound on an ephemeral port; `stop()` drops the listener so the
-/// client sees connection refused, `restart()` rebinds the same port.
+/// Upstream bound on an ephemeral port behind the shared gated listener
+/// (O4/K2): `stop()` closes live connections and accept-then-closes new
+/// ones (no cancel-mid-flight, no refused-connect race); `restart()` resumes
+/// serving on the same bound listener.
 struct ToggleUpstream {
     url: String,
-    addr: std::net::SocketAddr,
-    ct: Arc<std::sync::Mutex<CancellationToken>>,
     handler: Echo,
+    gate: fmcp_mcp::fixture::Gate,
     open_ports: Arc<AtomicUsize>,
 }
 
 impl ToggleUpstream {
     async fn start() -> Self {
         let handler = Echo::new();
-        let open_ports = Arc::new(AtomicUsize::new(0));
-        let ct = CancellationToken::new();
-        let addr = spawn(&handler, open_ports.clone(), ct.clone()).await;
+        let handler_for_service = handler.clone();
+        let service: StreamableHttpService<Echo, LocalSessionManager> = StreamableHttpService::new(
+            move || Ok(handler_for_service.clone()),
+            Default::default(),
+            StreamableHttpServerConfig {
+                stateful_mode: true,
+                sse_keep_alive: Some(Duration::from_secs(15)),
+            },
+        );
+        let router = axum::Router::new().nest_service("/mcp", service);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open_ports = Arc::new(AtomicUsize::new(1));
+        let gate = fmcp_mcp::fixture::serve_gated_at(listener, router);
         Self {
-            url: format!("http://{addr}/mcp"),
-            addr,
-            ct: Arc::new(std::sync::Mutex::new(ct)),
+            url: format!("http://{}/mcp", gate.addr()),
             handler,
+            gate,
             open_ports,
         }
     }
 
     fn stop(&self) {
-        self.ct.lock().expect("ct lock").cancel();
-        self.open_ports.store(0, Ordering::SeqCst);
+        self.gate.stop();
     }
 
-    async fn restart(&self) {
-        self.ct.lock().expect("ct lock").cancel();
-        // Wait until the port is actually free before rebinding: graceful
-        // shutdown is async, and TIME_WAIT + the accept loop need a moment.
-        // Probe with a connect attempt until we get ECONNREFUSED.
-        for _ in 0..200 {
-            match tokio::net::TcpListener::bind(self.addr).await {
-                Ok(l) => {
-                    drop(l);
-                    break;
-                }
-                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
-            }
-        }
-        let new_ct = CancellationToken::new();
-        *self.ct.lock().expect("ct lock") = new_ct.clone();
-        let addr = spawn_at(self.addr, &self.handler, self.open_ports.clone(), new_ct).await;
-        assert_eq!(addr, self.addr, "same port");
+    fn restart(&self) {
+        self.gate.resume();
     }
-}
-
-async fn spawn_at(
-    addr: std::net::SocketAddr,
-    handler: &Echo,
-    open_ports: Arc<AtomicUsize>,
-    ct: CancellationToken,
-) -> std::net::SocketAddr {
-    let handler = handler.clone();
-    let service: StreamableHttpService<Echo, LocalSessionManager> = StreamableHttpService::new(
-        move || Ok(handler.clone()),
-        Default::default(),
-        StreamableHttpServerConfig {
-            stateful_mode: true,
-            sse_keep_alive: Some(Duration::from_secs(15)),
-        },
-    );
-    let router = axum::Router::new().nest_service("/mcp", service);
-    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-    open_ports.fetch_add(1, Ordering::SeqCst);
-    tokio::spawn(async move {
-        let _ = axio_serve(listener, router, ct).await;
-    });
-    addr
-}
-
-async fn spawn(
-    handler: &Echo,
-    open_ports: Arc<AtomicUsize>,
-    ct: CancellationToken,
-) -> std::net::SocketAddr {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-    spawn_at(addr, handler, open_ports, ct).await
-}
-
-async fn axio_serve(
-    listener: tokio::net::TcpListener,
-    router: axum::Router,
-    ct: CancellationToken,
-) -> std::io::Result<()> {
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async move { ct.cancelled_owned().await })
-        .await
 }
 
 async fn wait_for(timeout: Duration, mut probe: impl FnMut() -> bool) -> bool {
@@ -380,7 +328,7 @@ async fn health_ping_detects_dead_upstream_without_reconnect_now() {
     );
 
     // It comes back on the same port and the supervisor recovers.
-    up.restart().await;
+    up.restart();
     assert!(
         wait_for(Duration::from_secs(15), || {
             matches!(mgr.status("srv-1"), Some(ServerStatus::Connected { .. }))
@@ -420,7 +368,7 @@ async fn status_transitions_connect_and_reconnect() {
     );
 
     // Bring it back on the same port: back to Connected, attempt reset.
-    up.restart().await;
+    up.restart();
     assert!(
         wait_for(Duration::from_secs(15), || {
             matches!(mgr.status("srv-1"), Some(ServerStatus::Connected { .. }))
@@ -436,7 +384,13 @@ async fn status_transitions_connect_and_reconnect() {
 #[tokio::test]
 async fn only_one_discovery_connection_per_server() {
     let up = ToggleUpstream::start().await;
-    let mgr = manager_with(record(up.url.clone())).await;
+    // Short ping cadence so each stop is observed inside the test budget
+    // (production default is `DEFAULT_HEALTH_INTERVAL` = 30 s).
+    let mgr =
+        test_support::upstream_manager(MemRepo::with(record(up.url.clone())), crypto(), oauth())
+            .with_health_interval(Duration::from_millis(150));
+    let ct = CancellationToken::new();
+    mgr.start_all(ct).await;
     assert!(
         wait_for(Duration::from_secs(10), || {
             matches!(mgr.status("srv-1"), Some(ServerStatus::Connected { .. }))
@@ -445,18 +399,20 @@ async fn only_one_discovery_connection_per_server() {
     );
 
     // Three drop/rise cycles; the supervisor loop must reuse its single
-    // layer-1 discovery slot (no connection pile-up).
-    // NOTE: `stop()` only cancels the listener; existing pooled HTTP
-    // connections can keep `ping` succeeding briefly, so `Reconnecting`
-    // may be missed between cycles. The supervisor's guarantee is checked
-    // via the Connected-after-restart assertion + open_ports count below.
+    // layer-1 discovery slot (no connection pile-up). `stop()` closes live
+    // connections and accept-then-closes new ones, so the supervisor's
+    // ping observes the loss deterministically.
     for _ in 0..3 {
         up.stop();
-        let _ = wait_for(Duration::from_secs(3), || {
-            matches!(mgr.status("srv-1"), Some(ServerStatus::Reconnecting { .. }))
-        })
-        .await;
-        up.restart().await;
+        assert!(
+            wait_for(Duration::from_secs(3), || {
+                matches!(mgr.status("srv-1"), Some(ServerStatus::Reconnecting { .. }))
+            })
+            .await,
+            "never reconnecting: {:?}",
+            mgr.status("srv-1")
+        );
+        up.restart();
         assert!(
             wait_for(Duration::from_secs(15), || {
                 matches!(mgr.status("srv-1"), Some(ServerStatus::Connected { .. }))
@@ -489,14 +445,17 @@ async fn tools_served_from_cache_while_down() {
 
     up.stop();
     mgr.reconnect_now("srv-1").await.expect("reconnect request");
-    // One connect attempt against the dead upstream can spend the
-    // transport's 10 s timeout; the wait must span more than one
-    // attempt or loaded CI runners flake here.
+    // `stop()` closes live connections and accept-then-closes new ones, so
+    // the supervisor's reconnect attempt fails on immediate EOF instead of
+    // spending the transport's 10 s timeout; a 3 s wait would already pass,
+    // 5 s keeps headroom on loaded CI runners.
     assert!(
-        wait_for(Duration::from_secs(25), || {
+        wait_for(Duration::from_secs(5), || {
             matches!(mgr.status("srv-1"), Some(ServerStatus::Reconnecting { .. }))
         })
-        .await
+        .await,
+        "never reconnecting: {:?}",
+        mgr.status("srv-1")
     );
 
     // Cache stays available while down, flagged stale.
@@ -519,6 +478,51 @@ async fn tools_served_from_cache_while_down() {
         matches!(err, fmcp_mcp::error::UpstreamError::Unavailable(_)),
         "got: {err:?}"
     );
+}
+
+/// O4/K2: a stopped upstream must classify as `Unavailable` on every one
+/// of 100 in-process repetitions, and must serve again after `resume()` on
+/// the same listener. Before the fixture rework the stop was a mid-flight
+/// cancel, and under load that race surfaced as `AuthRequired`; running the
+/// stop/resume/connect cycle 100 times in one test binary is the rerun the
+/// audit asked for.
+#[tokio::test]
+async fn dead_upstream_is_unavailable_across_100_stops() {
+    let up = fmcp_mcp::fixture::GatedEcho::start().await;
+    let rec = record(up.url().to_string());
+    let secrets = AuthSecrets::default();
+    let runtime = fmcp_mcp::connect::runtime::RuntimeService::host_only();
+    // A fresh token per attempt: `UpstreamConnection::close` cancels the
+    // token the connect was given.
+    let connect = || {
+        fmcp_mcp::connect::Connector::connect_with(
+            &rec,
+            &secrets,
+            CancellationToken::new(),
+            RelayClient::new(),
+            None,
+            &[],
+            Some(&runtime),
+        )
+    };
+    for i in 0..100 {
+        up.stop();
+        match connect().await {
+            Err(fmcp_mcp::error::UpstreamError::Unavailable(_)) => {}
+            Err(other) => {
+                panic!("iteration {i}: stopped upstream must be Unavailable, got {other:?}")
+            }
+            Ok(conn) => {
+                conn.close().await;
+                panic!("iteration {i}: stopped upstream accepted a session");
+            }
+        }
+        up.resume();
+        let conn = connect()
+            .await
+            .unwrap_or_else(|e| panic!("iteration {i}: resume must serve again: {e:?}"));
+        conn.close().await;
+    }
 }
 
 #[tokio::test]
@@ -798,10 +802,10 @@ impl ServerRepo for FailingRepo {
 }
 
 #[tokio::test]
-async fn record_result_propagates_db_error() {
+async fn record_results_propagates_db_error() {
     let mgr = test_support::upstream_manager(FailingRepo, crypto(), oauth());
     let err = mgr
-        .record_result("srv-1")
+        .record_results(&["srv-1".into()])
         .await
         .expect_err("DB failure must propagate, not degrade to unknown");
     assert!(
@@ -811,8 +815,139 @@ async fn record_result_propagates_db_error() {
 
     // And the healthy path distinguishes known vs unknown.
     let mgr = manager_with(record("http://127.0.0.1:1/mcp".into())).await;
-    assert!(mgr.record_result("srv-1").await.unwrap().is_some());
-    assert!(mgr.record_result("nope").await.unwrap().is_none());
+    let got = mgr
+        .record_results(&["srv-1".into(), "nope".into()])
+        .await
+        .unwrap();
+    assert!(got.contains_key("srv-1"));
+    assert!(!got.contains_key("nope"));
+}
+
+/// Boot must cost ONE record read for the whole enabled set and one
+/// secrets read per server (N7): the supervisor used to re-read the
+/// record it was just handed, making `start_all` 1 + 2N.
+#[tokio::test]
+async fn start_all_reads_records_once_and_secrets_per_server() {
+    #[derive(Default)]
+    struct Counters {
+        gets: AtomicUsize,
+        enabled: AtomicUsize,
+        secrets: AtomicUsize,
+    }
+
+    struct CountingBootRepo {
+        recs: Vec<McpServerRecord>,
+        counters: Arc<Counters>,
+    }
+
+    impl ServerRepo for CountingBootRepo {
+        async fn get(
+            &self,
+            id: &str,
+        ) -> Result<Option<McpServerRecord>, fmcp_core::error::FmcpError> {
+            self.counters.gets.fetch_add(1, Ordering::SeqCst);
+            Ok(self.recs.iter().find(|r| r.id == id).cloned())
+        }
+
+        async fn enabled(&self) -> Result<Vec<McpServerRecord>, fmcp_core::error::FmcpError> {
+            self.counters.enabled.fetch_add(1, Ordering::SeqCst);
+            Ok(self.recs.clone())
+        }
+
+        async fn secrets(
+            &self,
+            _rec: &McpServerRecord,
+        ) -> Result<fmcp_mcp::connect::AuthSecrets, fmcp_core::error::FmcpError> {
+            self.counters.secrets.fetch_add(1, Ordering::SeqCst);
+            Ok(fmcp_mcp::connect::AuthSecrets::default())
+        }
+    }
+
+    let mut first = record("http://127.0.0.1:1/mcp".into());
+    let mut second = first.clone();
+    second.id = "srv-2".into();
+    second.slug = "echo2".into();
+    first.enabled = true;
+    let counters = Arc::new(Counters::default());
+    let mgr = test_support::upstream_manager(
+        CountingBootRepo {
+            recs: vec![first, second],
+            counters: counters.clone(),
+        },
+        crypto(),
+        oauth(),
+    );
+    mgr.start_all(CancellationToken::new()).await;
+
+    assert_eq!(counters.enabled.load(Ordering::SeqCst), 1, "one boot query");
+    assert_eq!(
+        counters.gets.load(Ordering::SeqCst),
+        0,
+        "the spawn must use the record it was handed, not re-read it"
+    );
+    assert_eq!(
+        counters.secrets.load(Ordering::SeqCst),
+        2,
+        "one secrets read per server"
+    );
+}
+
+/// Boot over D disabled servers reads only the enabled rows: one query
+/// with `WHERE enabled = 1` and no decrypts for the disabled rows (D15).
+#[tokio::test]
+async fn start_all_unseals_only_enabled_servers() {
+    let dir = tempfile::tempdir().unwrap();
+    let crypto = crypto();
+    let store = fmcp_store::Store::open(&dir.path().join("fmcp.sqlite"))
+        .await
+        .unwrap();
+    let repo = fmcp_store::McpServersRepo::new(store.pool().clone(), crypto.clone());
+    for i in 0..5u8 {
+        let mut rec = record("http://127.0.0.1:1/mcp".into());
+        rec.id = format!("srv-disabled-{i}");
+        rec.slug = format!("disabled-{i}");
+        rec.enabled = false;
+        repo.insert(&rec).await.unwrap();
+    }
+    let mut on = record("http://127.0.0.1:1/mcp".into());
+    on.id = "srv-enabled".into();
+    on.slug = "enabled".into();
+    repo.insert(&on).await.unwrap();
+    assert_eq!(crypto.decrypt_count(), 0, "inserts only seal");
+
+    let mgr = test_support::upstream_manager(repo, crypto.clone(), oauth());
+    let before = logged();
+    let ct = CancellationToken::new();
+    mgr.start_all(ct.clone()).await;
+
+    assert_eq!(
+        crypto.decrypt_count(),
+        2,
+        "only the enabled row's two sealed columns are unsealed"
+    );
+    assert!(
+        mgr.status("srv-disabled-0").is_none(),
+        "disabled servers get no supervisor"
+    );
+    let mut delta = logged();
+    for _ in 0..50 {
+        if delta.len() > before.len() && delta[before.len()..].contains("FROM mcp_servers") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        delta = logged();
+    }
+    let delta = &delta[before.len()..];
+    assert_eq!(
+        delta.matches("FROM mcp_servers").count(),
+        1,
+        "boot issues one query for the enabled set: {delta}"
+    );
+    assert!(
+        delta.contains("WHERE enabled = 1"),
+        "enabled filter runs in SQL, not in Rust: {delta}"
+    );
+    ct.cancel();
 }
 
 #[tokio::test]
@@ -1621,6 +1756,79 @@ async fn transient_runtime_fetch_backs_off_instead_of_parking() {
     );
 }
 
+#[tokio::test]
+async fn removed_server_reclaims_its_stdio_home_without_following_links() {
+    // M4: the managed home holds the child's HOME/TMPDIR caches and
+    // credentials, so a deleted record must not leave it behind. The
+    // home is planted exactly where `managed_env` would create it
+    // (a sibling of the runtime root), with an outside directory
+    // reachable only through a symlink: the reclaim must delete the
+    // home, never follow the link, and leave the target alone.
+    let dir = tempfile::tempdir().unwrap();
+    // Nested root so `stdio-homes/<id>` stays inside this test's own
+    // tempdir: a root at the tempdir itself would put the shared name
+    // under `/tmp` and collide with any other run.
+    let root = dir.path().join("runtimes");
+    let runtime = fmcp_mcp::connect::runtime::RuntimeService::for_test_enabled(&root)
+        .with_path_dirs(Vec::new());
+    let rec = stdio_record("/nonexistent/echo-fixture");
+    let home = runtime
+        .per_server_home(&rec.id)
+        .expect("runtime root gives a per-server home");
+    assert!(
+        home.starts_with(dir.path()),
+        "home must stay in the tempdir"
+    );
+    let outside = tempfile::tempdir().unwrap();
+    let outside_file = outside.path().join("keep-me");
+    std::fs::write(&outside_file, b"outside the home").unwrap();
+    #[cfg(unix)]
+    {
+        // A home that is itself a symlink is refused outright: the
+        // record's own directory is never a link, so this can only be
+        // planted, and deleting through it would reach outside.
+        std::fs::create_dir_all(home.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &home).unwrap();
+        runtime.remove_server_home(&rec.id);
+        let link = std::fs::symlink_metadata(&home).expect("symlinked home stays");
+        assert!(link.file_type().is_symlink(), "the planted link is refused");
+        assert!(outside_file.is_file(), "the link target is untouched");
+        std::fs::remove_file(&home).unwrap();
+    }
+    std::fs::create_dir_all(home.join("tmp/cache")).unwrap();
+    std::fs::write(home.join("tmp/cache/entry"), b"home payload").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.path(), home.join("escape")).unwrap();
+
+    let mgr = test_support::upstream_manager(MemRepo::with(rec.clone()), crypto(), oauth())
+        .with_runtime(runtime);
+    assert_eq!(
+        mgr.debug_server_state(&rec.id),
+        (0, true),
+        "the planted home must be visible to the debug seam before removal"
+    );
+    mgr.apply_change(&rec.id, fmcp_mcp::manager::Change::Disabled)
+        .await
+        .unwrap();
+    assert!(
+        home.is_dir(),
+        "a disabled server keeps its home (re-enabling reuses the caches)"
+    );
+    mgr.apply_change(&rec.id, fmcp_mcp::manager::Change::Removed)
+        .await
+        .unwrap();
+    assert!(
+        std::fs::symlink_metadata(&home).is_err(),
+        "the removed server's home must be gone: {}",
+        home.display()
+    );
+    assert!(
+        outside_file.is_file(),
+        "the reclaim must never write or delete through a symlink"
+    );
+    assert_eq!(mgr.debug_server_state(&rec.id), (0, false));
+}
+
 /// Fetcher that announces entry, then blocks until its future is
 /// dropped — recording that the probe deadline's cancellation
 /// (ct.cancel() before deadline.abort()) actually tore the
@@ -1992,4 +2200,52 @@ async fn probe_disabled_server_is_unavailable() {
         "disabled probe must be Unavailable, got {err:?}"
     );
     assert!(err.detail().contains("disabled"), "{}", err.detail());
+}
+
+/// O5/H1 measured: the layer-2 session table grows by one token per
+/// (inbound session, upstream server) pair, and `deregister_session` -- the
+/// funnel both the SSE `close()` and the streamable relay's `Drop` call --
+/// returns it to zero.
+///
+/// The audit recorded this rate as arithmetic from `manager.rs`
+/// (`[INFERENCE]`). This executes it on the real manager: two inbounds
+/// touching one server leave 2 tokens, and deregistering each inbound
+/// leaves 0. The end-to-end streamable-close path is covered separately by
+/// `inbound_http::streamable_session_close_deregisters_its_layer2_sessions`.
+///
+/// Printed so the audit's O5 cites a command:
+/// `cargo test -p fmcp-mcp --test manager session_table_growth -- --nocapture`.
+#[tokio::test]
+async fn session_table_growth_is_sessions_times_servers_then_zero() {
+    let up = ToggleUpstream::start().await;
+    let mgr = manager_with(record(up.url.clone())).await;
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            matches!(mgr.status("srv-1"), Some(ServerStatus::Connected { .. }))
+        })
+        .await,
+        "never connected: {:?}",
+        mgr.status("srv-1")
+    );
+
+    const SESSIONS: usize = 4;
+    for n in 0..SESSIONS {
+        mgr.session(&format!("in-{n}"), "srv-1", RelayClient::new())
+            .await
+            .expect("session");
+    }
+
+    let grown = mgr.debug_session_count("srv-1");
+    println!("layer-2 sessions after {SESSIONS} inbounds x 1 server: {grown}");
+    assert_eq!(grown, SESSIONS, "one token per (inbound, server) pair");
+
+    // Deregistering one inbound removes exactly its token.
+    mgr.deregister_session("in-0").await;
+    assert_eq!(mgr.debug_session_count("srv-1"), SESSIONS - 1);
+    for n in 1..SESSIONS {
+        mgr.deregister_session(&format!("in-{n}")).await;
+    }
+    let after = mgr.debug_session_count("srv-1");
+    println!("layer-2 sessions after every inbound deregistered: {after}");
+    assert_eq!(after, 0, "deregistering an inbound must purge its token");
 }

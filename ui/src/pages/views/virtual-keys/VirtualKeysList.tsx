@@ -4,12 +4,14 @@ import {
   KeyRound,
   Lock,
   Plus,
-  Search,
 } from "lucide-react";
 import type { VirtualKeyView } from "../../../api/virtual";
 import { keyMask } from "../../../api/virtual";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { EmptyState } from "@/components/EmptyState";
+import { PageHeader } from "@/components/PageHeader";
+import { SearchField } from "@/components/SearchField";
 import { cn } from "@/lib/utils";
 import { ActionsMenu } from "./ActionsMenu";
 import { chipFit } from "./chips";
@@ -490,36 +492,29 @@ export function VirtualKeyCard({
  */
 export function VirtualKeysEmpty({ onCreate }: { onCreate: () => void }) {
   return (
-    <div
-      className="flex flex-1 flex-col items-center px-4 pb-11 pt-12 text-center sm:justify-center sm:py-10"
+    <EmptyState
       data-testid="virtual-keys-empty"
-    >
-      <div className="flex size-16 shrink-0 items-center justify-center rounded-2xl border border-line bg-glass">
-        <KeyRound className="size-7 text-faint" strokeWidth={1.6} aria-hidden="true" />
-      </div>
-      <div className="h-5 shrink-0" aria-hidden="true" />
-      <h2 className="text-base/[24px] font-semibold text-ink">No virtual keys yet</h2>
-      <div className="h-2 shrink-0" aria-hidden="true" />
-      <p className="max-w-[300px] text-[13px]/[20px] text-muted sm:max-w-[360px]">
-        Create a key to call your endpoints from Claude Code, Cursor, VS Code or Codex. Each key
-        decides which servers and which virtual MCPs it can reach.
-      </p>
-      <div className="h-6 shrink-0" aria-hidden="true" />
-      <Button
-        type="button"
-        onClick={onCreate}
-        data-testid="virtual-keys-empty-add"
-        className="h-10 rounded-[10px] px-4 text-[13px]/[18px] font-medium sm:h-9 sm:rounded-lg sm:px-3.5"
-      >
-        <Plus className="size-3" aria-hidden="true" />
-        Create your first key
-      </Button>
-      <div className="h-4 shrink-0" aria-hidden="true" />
-      <p className="flex items-center gap-1.5 text-xs/[16px] text-faint">
-        <Lock className="size-3 shrink-0" aria-hidden="true" />
-        A key is shown once, right after you create it.
-      </p>
-    </div>
+      icon={<KeyRound className="size-7 text-faint" strokeWidth={1.6} aria-hidden="true" />}
+      title="No virtual keys yet"
+      description="Create a key to call your endpoints from Claude Code, Cursor, VS Code or Codex. Each key decides which servers and which virtual MCPs it can reach."
+      action={
+        <Button
+          type="button"
+          onClick={onCreate}
+          data-testid="virtual-keys-empty-add"
+          className="h-10 rounded-[10px] px-4 text-[13px]/[18px] font-medium sm:h-9 sm:rounded-lg sm:px-3.5"
+        >
+          <Plus className="size-3" aria-hidden="true" />
+          Create your first key
+        </Button>
+      }
+      hint={
+        <>
+          <Lock className="size-3 shrink-0" aria-hidden="true" />
+          A key is shown once, right after you create it.
+        </>
+      }
+    />
   );
 }
 
@@ -587,42 +582,30 @@ export function VirtualKeysList({
   const shown = keys.filter((row) => keyMatchesQuery(row, query));
   return (
     <div className="flex h-[calc(100vh-4rem)] flex-col">
-      <header className="flex h-[54px] shrink-0 items-center justify-between gap-3 border-b border-line px-4 sm:h-16 sm:px-8">
-        <div className="flex min-w-0 items-baseline gap-2.5">
-          <h1 className="text-lg/[24px] font-semibold tracking-[-0.2px] text-ink sm:text-xl/[28px] sm:tracking-[-0.3px]">
-            Virtual Keys
-          </h1>
-          <span className="text-[13px]/[18px] text-faint" data-testid="virtual-keys-count">
-            {shown.length} of {total}
-          </span>
-        </div>
-        <div className="flex items-center gap-2 sm:gap-3">
-          <div className="relative hidden sm:block">
-            <Search
-              className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-faint"
-              aria-hidden="true"
-            />
-            <input
-              type="search"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              data-testid="virtual-keys-search"
-              aria-label="Search keys"
-              placeholder="Search keys…"
-              className="h-9 w-[240px] rounded-lg border border-line bg-glass pl-9 pr-3 text-[13px]/[18px] text-ink placeholder:text-faint focus-visible:border-white/24 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
-            />
-          </div>
-          <button
-            type="button"
-            data-testid="virtual-keys-add"
-            onClick={handlers.onCreate}
-            className="console-glass inline-flex h-11 items-center gap-1.5 rounded-[10px] px-3.5 text-[13px]/[18px] font-medium text-white transition-colors hover:[background-image:linear-gradient(180deg,rgb(255_255_255/0.16)_0%,rgb(255_255_255/0.07)_100%)] sm:h-9 sm:rounded-lg"
-          >
-            <Plus className="size-3" aria-hidden="true" />
-            New key
-          </button>
-        </div>
-      </header>
+      <PageHeader
+        className="flex h-[54px] shrink-0 items-center justify-between gap-3 border-b border-line px-4 sm:h-16 sm:px-8"
+        title="Virtual Keys"
+        count={`${shown.length} of ${total}`}
+        countTestId="virtual-keys-count"
+      >
+        <SearchField
+          value={query}
+          onChange={setQuery}
+          testId="virtual-keys-search"
+          ariaLabel="Search keys"
+          placeholder="Search keys…"
+          leadingClassName="text-[13px]/[18px]"
+        />
+        <button
+          type="button"
+          data-testid="virtual-keys-add"
+          onClick={handlers.onCreate}
+          className="console-glass inline-flex h-11 items-center gap-1.5 rounded-[10px] px-3.5 text-[13px]/[18px] font-medium text-white transition-colors hover:[background-image:linear-gradient(180deg,rgb(255_255_255/0.16)_0%,rgb(255_255_255/0.07)_100%)] sm:h-9 sm:rounded-lg"
+        >
+          <Plus className="size-3" aria-hidden="true" />
+          New key
+        </button>
+      </PageHeader>
 
       <div className="flex min-h-0 flex-1 flex-col gap-3 px-3.5 py-3.5 sm:p-8">
         {actionError !== null ? (

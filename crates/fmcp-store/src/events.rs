@@ -192,16 +192,22 @@ pub fn retention_cutoff_rfc3339() -> String {
         .unwrap_or_default()
 }
 
+/// Zero-based offset of the nearest-rank p95 (`ceil(0.95 * n) - 1`) in an
+/// ascending list of `n` values, or `None` for an empty list. Stated once so
+/// the in-memory helper and the SQL `LIMIT 1 OFFSET` agree.
+pub fn nearest_rank(n: usize) -> Option<usize> {
+    if n == 0 {
+        return None;
+    }
+    Some((95 * n).div_ceil(100).max(1) - 1)
+}
+
 /// Nearest-rank p95: sort ascending, take the 1-based element at
 /// `ceil(0.95 * n)`. `None` for an empty list.
 pub fn nearest_rank_p95(durations: &mut [i64]) -> Option<i64> {
-    if durations.is_empty() {
-        return None;
-    }
+    let offset = nearest_rank(durations.len())?;
     durations.sort_unstable();
-    let n = durations.len();
-    let rank = (95 * n).div_ceil(100).max(1);
-    Some(durations[rank - 1])
+    Some(durations[offset])
 }
 
 fn event_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Event, FmcpError> {
@@ -329,26 +335,46 @@ impl EventsRepo {
             return Ok(0);
         }
         let at = crate::now_rfc3339()?;
-        let mut tx = self.pool.begin().await.map_err(FmcpError::Database)?;
-        for event in events {
-            sqlx::query(INSERT_EVENT_SQL)
-                .bind(&at)
-                .bind(event.level.as_str())
-                .bind(event.kind.as_str())
-                .bind(&event.server_id)
-                .bind(&event.vmcp_id)
-                .bind(event.endpoint.map(|e| e.as_str()))
-                .bind(&event.virtual_key_id)
-                .bind(&event.virtual_key_display_id)
-                .bind(event.duration_ms)
-                .bind(event.outcome.map(|o| o.as_str()))
-                .bind(&event.message)
-                .bind(&event.detail)
-                .execute(&mut *tx)
+        // One statement for the whole tick: a row per `sqlx::query` meant one
+        // autocommit write (and one WAL frame batch) per gateway event.
+        // Twelve bound columns per row keeps a full batch far under SQLite's
+        // 32 766 bind-variable limit.
+        let mut sql = String::with_capacity(INSERT_EVENT_SQL.len() + events.len() * 32);
+        sql.push_str(
+            "INSERT INTO events \
+             (at, level, kind, server_id, vmcp_id, endpoint, virtual_key_id, \
+              virtual_key_display_id, duration_ms, outcome, message, detail) VALUES ",
+        );
+        for (i, _) in events.iter().enumerate() {
+            if i > 0 {
+                sql.push(',');
+            }
+            sql.push_str("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+        }
+        crate::immediate_tx(self.pool(), async |tx| {
+            let mut query = sqlx::query(&sql);
+            for event in events {
+                query = query
+                    .bind(&at)
+                    .bind(event.level.as_str())
+                    .bind(event.kind.as_str())
+                    .bind(&event.server_id)
+                    .bind(&event.vmcp_id)
+                    .bind(event.endpoint.map(|e| e.as_str()))
+                    .bind(&event.virtual_key_id)
+                    .bind(&event.virtual_key_display_id)
+                    .bind(event.duration_ms)
+                    .bind(event.outcome.map(|o| o.as_str()))
+                    .bind(&event.message)
+                    .bind(&event.detail);
+            }
+            query
+                .execute(&mut **tx)
                 .await
                 .map_err(FmcpError::Database)?;
-        }
-        tx.commit().await.map_err(FmcpError::Database)?;
+            Ok(())
+        })
+        .await?;
         let written = events.len();
         self.appends.fetch_add(written as u64, Ordering::Relaxed);
         if self.appends.load(Ordering::Relaxed) >= PRUNE_EVERY {
@@ -368,218 +394,232 @@ impl EventsRepo {
         let level = filter.level.map(|l| l.as_str());
         let source = filter.source.as_ref().map(EventSource::bucket);
         let key = filter.virtual_key_id.as_deref();
-        let mut tx = self.pool.begin().await.map_err(FmcpError::Database)?;
+        crate::read_tx(self.pool(), async |tx| {
+            let items_sql = format!(
+                "SELECT id, at, level, kind, server_id, vmcp_id, endpoint, \
+                        virtual_key_id, virtual_key_display_id, duration_ms, outcome, \
+                        message, detail \
+                 FROM events \
+                 WHERE at >= ?1 AND at < ?2 \
+                   AND (?3 IS NULL OR level = ?3) \
+                   AND (?4 IS NULL OR ({SOURCE_BUCKET}) = ?4) \
+                   AND (?5 IS NULL OR virtual_key_id = ?5) \
+                 ORDER BY at DESC, id DESC LIMIT ?6"
+            );
+            let items = sqlx::query(&items_sql)
+                .bind(&start)
+                .bind(&end)
+                .bind(level)
+                .bind(source.as_deref())
+                .bind(key)
+                .bind(i64::from(filter.limit))
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(FmcpError::Database)?
+                .iter()
+                .map(event_from_row)
+                .collect::<Result<Vec<_>, _>>()?;
 
-        let items_sql = format!(
-            "SELECT id, at, level, kind, server_id, vmcp_id, endpoint, \
-                    virtual_key_id, virtual_key_display_id, duration_ms, outcome, \
-                    message, detail \
-             FROM events \
-             WHERE at >= ?1 AND at < ?2 \
-               AND (?3 IS NULL OR level = ?3) \
-               AND (?4 IS NULL OR ({SOURCE_BUCKET}) = ?4) \
-               AND (?5 IS NULL OR virtual_key_id = ?5) \
-             ORDER BY at DESC, id DESC LIMIT ?6"
-        );
-        let items = sqlx::query(&items_sql)
-            .bind(&start)
-            .bind(&end)
-            .bind(level)
-            .bind(source.as_deref())
-            .bind(key)
-            .bind(i64::from(filter.limit))
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(FmcpError::Database)?
-            .iter()
-            .map(event_from_row)
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let counts_sql = format!(
-            "SELECT COUNT(*) AS total, \
-                    COALESCE(SUM(CASE WHEN (?3 IS NULL OR level = ?3) \
-                                       AND (?4 IS NULL OR ({SOURCE_BUCKET}) = ?4) \
-                                       AND (?5 IS NULL OR virtual_key_id = ?5) \
-                                      THEN 1 ELSE 0 END), 0) AS filtered \
-             FROM events WHERE at >= ?1 AND at < ?2"
-        );
-        let counts = sqlx::query(&counts_sql)
-            .bind(&start)
-            .bind(&end)
-            .bind(level)
-            .bind(source.as_deref())
-            .bind(key)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(FmcpError::Database)?;
-        let total: i64 = counts.try_get("total").map_err(FmcpError::Database)?;
-        let filtered_total: i64 = counts.try_get("filtered").map_err(FmcpError::Database)?;
-
-        // Level facet: ignores the level filter, respects source + key.
-        let level_sql = format!(
-            "SELECT level, COUNT(*) AS count FROM events \
-             WHERE at >= ?1 AND at < ?2 \
-               AND (?3 IS NULL OR ({SOURCE_BUCKET}) = ?3) \
-               AND (?4 IS NULL OR virtual_key_id = ?4) \
-             GROUP BY level"
-        );
-        let mut levels = LevelFacets::default();
-        for row in sqlx::query(&level_sql)
-            .bind(&start)
-            .bind(&end)
-            .bind(source.as_deref())
-            .bind(key)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(FmcpError::Database)?
-        {
-            let level_text: String = row.try_get("level").map_err(FmcpError::Database)?;
-            let level: EventLevel = level_text.parse().map_err(|_| {
-                FmcpError::Storage(format!("event row has unknown level: {level_text}"))
-            })?;
-            let count: i64 = row.try_get("count").map_err(FmcpError::Database)?;
-            levels.add(level, count);
-        }
-
-        // Source facet: options are every source present in the day; counts
-        // ignore the source filter but respect level + key.
-        let source_options_sql = format!(
-            "SELECT DISTINCT ({SOURCE_BUCKET}) AS source FROM events \
-             WHERE at >= ?1 AND at < ?2"
-        );
-        let source_counts_sql = format!(
-            "SELECT ({SOURCE_BUCKET}) AS source, COUNT(*) AS count FROM events \
-             WHERE at >= ?1 AND at < ?2 \
-               AND (?3 IS NULL OR level = ?3) \
-               AND (?4 IS NULL OR virtual_key_id = ?4) \
-             GROUP BY ({SOURCE_BUCKET})"
-        );
-        let mut source_buckets: BTreeMap<String, i64> = BTreeMap::new();
-        for row in sqlx::query(&source_options_sql)
-            .bind(&start)
-            .bind(&end)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(FmcpError::Database)?
-        {
-            let bucket: String = row.try_get("source").map_err(FmcpError::Database)?;
-            source_buckets.insert(bucket, 0);
-        }
-        for row in sqlx::query(&source_counts_sql)
-            .bind(&start)
-            .bind(&end)
-            .bind(level)
-            .bind(key)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(FmcpError::Database)?
-        {
-            let bucket: String = row.try_get("source").map_err(FmcpError::Database)?;
-            let count: i64 = row.try_get("count").map_err(FmcpError::Database)?;
-            source_buckets.insert(bucket, count);
-        }
-        let source_facets: Vec<SourceFacet> = source_buckets
-            .into_iter()
-            .map(|(source, count)| SourceFacet { source, count })
-            .collect();
-
-        // Virtual-key facet: options are every key id present in the day
-        // with the newest row's display snapshot; counts ignore the key
-        // filter but respect level + source.
-        let key_options_sql = "SELECT virtual_key_id, virtual_key_display_id FROM events \
-             WHERE at >= ?1 AND at < ?2 AND virtual_key_id IS NOT NULL \
-             ORDER BY at ASC, id ASC";
-        let key_counts_sql = format!(
-            "SELECT virtual_key_id, COUNT(*) AS count FROM events \
-             WHERE at >= ?1 AND at < ?2 AND virtual_key_id IS NOT NULL \
-               AND (?3 IS NULL OR level = ?3) \
-               AND (?4 IS NULL OR ({SOURCE_BUCKET}) = ?4) \
-             GROUP BY virtual_key_id"
-        );
-        let mut key_labels: BTreeMap<String, String> = BTreeMap::new();
-        for row in sqlx::query(key_options_sql)
-            .bind(&start)
-            .bind(&end)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(FmcpError::Database)?
-        {
-            let id: String = row.try_get("virtual_key_id").map_err(FmcpError::Database)?;
-            let label: Option<String> = row
-                .try_get("virtual_key_display_id")
+            let counts_sql = format!(
+                "SELECT COUNT(*) AS total, \
+                        COALESCE(SUM(CASE WHEN (?3 IS NULL OR level = ?3) \
+                                           AND (?4 IS NULL OR ({SOURCE_BUCKET}) = ?4) \
+                                           AND (?5 IS NULL OR virtual_key_id = ?5) \
+                                          THEN 1 ELSE 0 END), 0) AS filtered \
+                 FROM events WHERE at >= ?1 AND at < ?2"
+            );
+            let counts = sqlx::query(&counts_sql)
+                .bind(&start)
+                .bind(&end)
+                .bind(level)
+                .bind(source.as_deref())
+                .bind(key)
+                .fetch_one(&mut **tx)
+                .await
                 .map_err(FmcpError::Database)?;
-            if let Some(label) = label {
-                key_labels.insert(id, label);
-            }
-        }
-        let mut key_counts: BTreeMap<String, i64> = BTreeMap::new();
-        for row in sqlx::query(&key_counts_sql)
-            .bind(&start)
-            .bind(&end)
-            .bind(level)
-            .bind(source.as_deref())
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(FmcpError::Database)?
-        {
-            let id: String = row.try_get("virtual_key_id").map_err(FmcpError::Database)?;
-            let count: i64 = row.try_get("count").map_err(FmcpError::Database)?;
-            key_counts.insert(id, count);
-        }
-        let virtual_keys: Vec<VirtualKeyFacet> = key_labels
-            .into_iter()
-            .map(|(id, display_id)| {
-                let count = key_counts.get(&id).copied().unwrap_or(0);
-                VirtualKeyFacet {
-                    id,
-                    display_id,
-                    count,
-                }
-            })
-            .collect();
+            let total: i64 = counts.try_get("total").map_err(FmcpError::Database)?;
+            let filtered_total: i64 = counts.try_get("filtered").map_err(FmcpError::Database)?;
 
-        tx.commit().await.map_err(FmcpError::Database)?;
-        Ok(EventList {
-            day: filter.day.clone(),
-            total,
-            filtered_total,
-            items,
-            facets: EventFacets {
-                level: levels,
-                source: source_facets,
-                virtual_key: virtual_keys,
-            },
+            // Level facet: ignores the level filter, respects source + key.
+            let level_sql = format!(
+                "SELECT level, COUNT(*) AS count FROM events \
+                 WHERE at >= ?1 AND at < ?2 \
+                   AND (?3 IS NULL OR ({SOURCE_BUCKET}) = ?3) \
+                   AND (?4 IS NULL OR virtual_key_id = ?4) \
+                 GROUP BY level"
+            );
+            let mut levels = LevelFacets::default();
+            for row in sqlx::query(&level_sql)
+                .bind(&start)
+                .bind(&end)
+                .bind(source.as_deref())
+                .bind(key)
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(FmcpError::Database)?
+            {
+                let level_text: String = row.try_get("level").map_err(FmcpError::Database)?;
+                let level: EventLevel = level_text.parse().map_err(|_| {
+                    FmcpError::Storage(format!("event row has unknown level: {level_text}"))
+                })?;
+                let count: i64 = row.try_get("count").map_err(FmcpError::Database)?;
+                levels.add(level, count);
+            }
+
+            // Source facet: options are every source present in the day; counts
+            // ignore the source filter but respect level + key.
+            let source_options_sql = format!(
+                "SELECT DISTINCT ({SOURCE_BUCKET}) AS source FROM events \
+                 WHERE at >= ?1 AND at < ?2"
+            );
+            let source_counts_sql = format!(
+                "SELECT ({SOURCE_BUCKET}) AS source, COUNT(*) AS count FROM events \
+                 WHERE at >= ?1 AND at < ?2 \
+                   AND (?3 IS NULL OR level = ?3) \
+                   AND (?4 IS NULL OR virtual_key_id = ?4) \
+                 GROUP BY ({SOURCE_BUCKET})"
+            );
+            let mut source_buckets: BTreeMap<String, i64> = BTreeMap::new();
+            for row in sqlx::query(&source_options_sql)
+                .bind(&start)
+                .bind(&end)
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(FmcpError::Database)?
+            {
+                let bucket: String = row.try_get("source").map_err(FmcpError::Database)?;
+                source_buckets.insert(bucket, 0);
+            }
+            for row in sqlx::query(&source_counts_sql)
+                .bind(&start)
+                .bind(&end)
+                .bind(level)
+                .bind(key)
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(FmcpError::Database)?
+            {
+                let bucket: String = row.try_get("source").map_err(FmcpError::Database)?;
+                let count: i64 = row.try_get("count").map_err(FmcpError::Database)?;
+                source_buckets.insert(bucket, count);
+            }
+            let source_facets: Vec<SourceFacet> = source_buckets
+                .into_iter()
+                .map(|(source, count)| SourceFacet { source, count })
+                .collect();
+
+            // Virtual-key facet: options are every key id present in the day
+            // with the newest row's display snapshot; counts ignore the key
+            // filter but respect level + source.
+            let key_options_sql = "SELECT virtual_key_id, virtual_key_display_id FROM events \
+                 WHERE id IN (SELECT MAX(id) FROM events \
+                              WHERE at >= ?1 AND at < ?2 AND virtual_key_id IS NOT NULL \
+                              GROUP BY virtual_key_id)";
+            let key_counts_sql = format!(
+                "SELECT virtual_key_id, COUNT(*) AS count FROM events \
+                 WHERE at >= ?1 AND at < ?2 AND virtual_key_id IS NOT NULL \
+                   AND (?3 IS NULL OR level = ?3) \
+                   AND (?4 IS NULL OR ({SOURCE_BUCKET}) = ?4) \
+                 GROUP BY virtual_key_id"
+            );
+            // One row per key: `id IN (MAX(id) GROUP BY key)` picks the newest
+            // row per key without reading the day's other keyed rows.
+            let mut key_labels: BTreeMap<String, String> = BTreeMap::new();
+            for row in sqlx::query(key_options_sql)
+                .bind(&start)
+                .bind(&end)
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(FmcpError::Database)?
+            {
+                let id: String = row.try_get("virtual_key_id").map_err(FmcpError::Database)?;
+                let label: Option<String> = row
+                    .try_get("virtual_key_display_id")
+                    .map_err(FmcpError::Database)?;
+                if let Some(label) = label {
+                    key_labels.insert(id, label);
+                }
+            }
+            let mut key_counts: BTreeMap<String, i64> = BTreeMap::new();
+            for row in sqlx::query(&key_counts_sql)
+                .bind(&start)
+                .bind(&end)
+                .bind(level)
+                .bind(source.as_deref())
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(FmcpError::Database)?
+            {
+                let id: String = row.try_get("virtual_key_id").map_err(FmcpError::Database)?;
+                let count: i64 = row.try_get("count").map_err(FmcpError::Database)?;
+                key_counts.insert(id, count);
+            }
+            let virtual_keys: Vec<VirtualKeyFacet> = key_labels
+                .into_iter()
+                .map(|(id, display_id)| {
+                    let count = key_counts.get(&id).copied().unwrap_or(0);
+                    VirtualKeyFacet {
+                        id,
+                        display_id,
+                        count,
+                    }
+                })
+                .collect();
+
+            Ok(EventList {
+                day: filter.day.clone(),
+                total,
+                filtered_total,
+                items,
+                facets: EventFacets {
+                    level: levels,
+                    source: source_facets,
+                    virtual_key: virtual_keys,
+                },
+            })
         })
+        .await
     }
 
     /// Gateway request metrics for one UTC day (contracts §24). Lifecycle
     /// rows are excluded; p95 is nearest-rank over the day's durations.
+    /// Both counters and the rank come from SQL, so a busy day costs two
+    /// scalars instead of one row buffer per gateway request.
     pub async fn today_summary(&self, day: &str) -> Result<TodaySummary, FmcpError> {
         let (start, end) = day_bounds(day)?;
-        let rows = sqlx::query(
-            "SELECT duration_ms, outcome FROM events \
-             WHERE kind = 'gateway' AND at >= ?1 AND at < ?2",
+        let counts = sqlx::query(
+            "SELECT COUNT(*) AS total, \
+                    COALESCE(SUM(outcome = 'error'), 0) AS errors, \
+                    COUNT(duration_ms) AS timed \
+             FROM events WHERE kind = 'gateway' AND at >= ?1 AND at < ?2",
         )
         .bind(&start)
         .bind(&end)
-        .fetch_all(&self.pool)
+        .fetch_one(&self.pool)
         .await
         .map_err(FmcpError::Database)?;
-        let mut durations: Vec<i64> = Vec::with_capacity(rows.len());
-        let mut errors = 0i64;
-        for row in &rows {
-            let duration: Option<i64> = row.try_get("duration_ms").map_err(FmcpError::Database)?;
-            if let Some(d) = duration {
-                durations.push(d);
-            }
-            let outcome: Option<String> = row.try_get("outcome").map_err(FmcpError::Database)?;
-            if outcome.as_deref() == Some("error") {
-                errors += 1;
-            }
-        }
+        let total: i64 = counts.try_get("total").map_err(FmcpError::Database)?;
+        let errors: i64 = counts.try_get("errors").map_err(FmcpError::Database)?;
+        let timed: i64 = counts.try_get("timed").map_err(FmcpError::Database)?;
+        let rank = nearest_rank(usize::try_from(timed).unwrap_or(usize::MAX));
+        let p95_ms = match rank {
+            Some(offset) => sqlx::query_scalar::<_, i64>(
+                "SELECT duration_ms FROM events \
+                 WHERE kind = 'gateway' AND at >= ?1 AND at < ?2 \
+                   AND duration_ms IS NOT NULL \
+                 ORDER BY duration_ms ASC LIMIT 1 OFFSET ?3",
+            )
+            .bind(&start)
+            .bind(&end)
+            .bind(i64::try_from(offset).unwrap_or(i64::MAX))
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(FmcpError::Database)?,
+            None => None,
+        };
         Ok(TodaySummary {
-            total: rows.len() as i64,
-            p95_ms: nearest_rank_p95(&mut durations),
+            total,
+            p95_ms,
             errors,
         })
     }

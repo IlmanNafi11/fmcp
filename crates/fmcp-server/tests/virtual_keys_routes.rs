@@ -25,6 +25,9 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
+#[path = "support/query_log.rs"]
+mod query_log;
+
 const EMAIL: &str = "a@b.c";
 const PASSWORD: &str = "password1234";
 
@@ -217,6 +220,7 @@ async fn force_expire(state: &AppState, key_id: &str) {
 /// responses; list/get never carry it; VirtualKeyAuth accepts it afterwards.
 #[tokio::test]
 async fn create_key_token_only_in_create_response() {
+    let _serial = query_log::serial().await;
     let (_dir, state, admin, _probe) = test_state().await;
     let cookie = login(&admin).await;
     insert_server(&state, "srv-ci", "cisvc", "CI Svc", true).await;
@@ -277,6 +281,7 @@ async fn create_key_token_only_in_create_response() {
 /// the identical 401 `invalid_api_key` body.
 #[tokio::test]
 async fn header_extraction_and_identical_401s() {
+    let _serial = query_log::serial().await;
     let (_dir, state, admin, probe) = test_state().await;
     let cookie = login(&admin).await;
     insert_server(&state, "srv-main", "mainsvc", "Main Svc", true).await;
@@ -391,6 +396,7 @@ async fn header_extraction_and_identical_401s() {
 /// authenticator; unknown targets/modes are validation errors.
 #[tokio::test]
 async fn grants_persist_and_read_back() {
+    let _serial = query_log::serial().await;
     let (_dir, state, admin, probe) = test_state().await;
     let cookie = login(&admin).await;
 
@@ -541,6 +547,7 @@ async fn grants_persist_and_read_back() {
 /// writing; unknown key → 404 on both.
 #[tokio::test]
 async fn get_key_detail_and_view_return_stored_scoped_grants() {
+    let _serial = query_log::serial().await;
     let (_dir, state, admin, _probe) = test_state().await;
     let cookie = login(&admin).await;
 
@@ -657,6 +664,7 @@ async fn get_key_detail_and_view_return_stored_scoped_grants() {
 /// scoped to a different server is likewise rejected.
 #[tokio::test]
 async fn scoped_grants_validate_against_targets() {
+    let _serial = query_log::serial().await;
     let (_dir, state, admin, _probe) = test_state().await;
     let cookie = login(&admin).await;
     let vrepo = virtual_repo(&state);
@@ -770,13 +778,14 @@ async fn wait_for_echo_tool(admin: &axum::Router, cookie: &str, server_id: &str)
 /// snapshot and contributes no preview rows.
 #[tokio::test]
 async fn preview_stale_flag_tracks_snapshot_presence() {
+    let _serial = query_log::serial().await;
     let (_dir, state, admin, _probe) = test_state().await;
     let cookie = login(&admin).await;
 
-    // Server A: real echo upstream with a published snapshot. The
-    // listener token is kept so the test can kill the upstream later.
-    let upstream_ct = CancellationToken::new();
-    let url = fmcp_mcp::fixture::spawn_echo_http(upstream_ct.clone(), None).await;
+    // Server A: real echo upstream with a published snapshot, behind the
+    // gated listener so the kill is accept-then-close (no cancel race).
+    let upstream = fmcp_mcp::fixture::GatedEcho::start().await;
+    let url = upstream.url().to_string();
     let (status, created_a) = req_json(
         &admin,
         &cookie,
@@ -875,14 +884,12 @@ async fn preview_stale_flag_tracks_snapshot_presence() {
         "server A must be Connected for the stale=false pin"
     );
 
-    // Kill the upstream and force an immediate reconnect cycle: the
-    // supervisor leaves Connected (Reconnecting against the dead
-    // listener) while the layer-1 snapshot keeps serving — the same
-    // row must now read stale=true. Poll the manager status (not the
-    // preview) so the flip is observed deterministically; the wait
-    // spans a dead-connect attempt, which can spend the transport's
-    // 10 s timeout (same bound as the manager-layer pin).
-    upstream_ct.cancel();
+    // Stop the upstream and force an immediate reconnect cycle: the
+    // supervisor leaves Connected (Reconnecting against the accept-then-
+    // closed listener) while the layer-1 snapshot keeps serving — the
+    // same row must now read stale=true. Poll the manager status (not the
+    // preview) so the flip is observed deterministically.
+    upstream.stop();
     state
         .upstreams
         .reconnect_now(&server_a)
@@ -936,6 +943,7 @@ async fn preview_stale_flag_tracks_snapshot_presence() {
 /// `visible_tools` matcher the MCP path will use (VMCP rules only).
 #[tokio::test]
 async fn vmcp_crud_and_preview_tools() {
+    let _serial = query_log::serial().await;
     let (_dir, _state, admin, _probe) = test_state().await;
     let cookie = login(&admin).await;
 
@@ -1112,6 +1120,7 @@ async fn vmcp_crud_and_preview_tools() {
 /// first failing grant.
 #[tokio::test]
 async fn existence_cache_keeps_per_target_verdicts_and_precedence() {
+    let _serial = query_log::serial().await;
     let (_dir, state, admin, _probe) = test_state().await;
     let cookie = login(&admin).await;
     let vrepo = virtual_repo(&state);
@@ -1212,6 +1221,7 @@ async fn existence_cache_keeps_per_target_verdicts_and_precedence() {
 /// `Cache-Control: no-store`.
 #[tokio::test]
 async fn credential_responses_carry_no_store() {
+    let _serial = query_log::serial().await;
     let (_dir, state, admin, _probe) = test_state().await;
     insert_server(&state, "srv-nostore", "nostoresvc", "NoStore", true).await;
 
@@ -1309,6 +1319,7 @@ async fn credential_responses_carry_no_store() {
 /// Admin routes stay behind admin session auth.
 #[tokio::test]
 async fn admin_routes_require_session() {
+    let _serial = query_log::serial().await;
     let (_dir, _state, admin, _probe) = test_state().await;
     for uri in ["/api/virtual-keys", "/api/virtual-mcp"] {
         let resp = admin
@@ -1332,6 +1343,7 @@ async fn admin_routes_require_session() {
 /// list returns the exact 400 body and writes nothing.
 #[tokio::test]
 async fn create_with_server_and_vmcp_grants_and_empty_rejection() {
+    let _serial = query_log::serial().await;
     let (_dir, state, admin, _probe) = test_state().await;
     let cookie = login(&admin).await;
     insert_server(&state, "srv-a", "srva", "Server A", true).await;
@@ -1464,6 +1476,7 @@ async fn preset_maps_to_the_right_expires_at() {
 /// the contract `409 key_not_active` body with nothing changed.
 #[tokio::test]
 async fn put_same_preset_keeps_expiry_and_expired_key_is_409() {
+    let _serial = query_log::serial().await;
     let (_dir, state, admin, _probe) = test_state().await;
     let cookie = login(&admin).await;
     insert_server(&state, "srv-p", "srvp", "P", true).await;
@@ -1577,6 +1590,7 @@ async fn put_same_preset_keeps_expiry_and_expired_key_is_409() {
 /// preset, absolute `expires_at` and grants, and a second rotate is 409.
 #[tokio::test]
 async fn rotate_replaces_old_token_and_second_rotate_is_409() {
+    let _serial = query_log::serial().await;
     let (_dir, state, admin, probe) = test_state().await;
     let cookie = login(&admin).await;
     insert_server(&state, "srv-r", "srvr", "R", true).await;
@@ -1703,6 +1717,7 @@ async fn rotate_replaces_old_token_and_second_rotate_is_409() {
 /// grant reads tools.all true with empty include/exclude.
 #[tokio::test]
 async fn view_keeps_deleted_target_with_nulls() {
+    let _serial = query_log::serial().await;
     let (_dir, state, admin, _probe) = test_state().await;
     let cookie = login(&admin).await;
     insert_server(&state, "srv-v", "srvv", "Gone Soon", true).await;
@@ -1738,4 +1753,173 @@ async fn view_keeps_deleted_target_with_nulls() {
     assert_eq!(stale["name"], Value::Null);
     assert_eq!(stale["slug"], Value::Null);
     assert_eq!(stale["enabled"], false);
+}
+
+/// (N5) GET /api/virtual-keys/{id}/view resolves every grant target from
+/// one server list and one VMCP list, so its statement count does not grow
+/// with the number of distinct targets.
+#[tokio::test]
+async fn key_view_costs_constant_statements_per_target_count() {
+    let _serial = query_log::exclusive().await;
+    let (_dir, state, admin, _probe) = test_state().await;
+    let cookie = login(&admin).await;
+    for i in 0..5 {
+        insert_server(
+            &state,
+            &format!("srv-n5-{i}"),
+            &format!("srv-n5-{i}"),
+            &format!("Srv {i}"),
+            true,
+        )
+        .await;
+    }
+    let vrepo = virtual_repo(&state);
+    let mut vmcp_ids = Vec::new();
+    for i in 0..10 {
+        let vmcp = vrepo
+            .create_vmcp(
+                &fmcp_store::r#virtual::NewVmcp {
+                    slug: format!("vmcp-n5-{i}"),
+                    name: format!("Vmcp {i}"),
+                    description: None,
+                    enabled: true,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        vmcp_ids.push(vmcp.id);
+    }
+
+    let (key_id, _token, _created) = create_key(&admin, &cookie, "n5", "srv-n5-0").await;
+    let measure = || async {
+        query_log::log().settled_count("").await;
+        query_log::log().clear();
+        let (status, body) = req_json(
+            &admin,
+            &cookie,
+            "GET",
+            &format!("/api/virtual-keys/{key_id}/view"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let queries = query_log::log().settled_count("SELECT").await;
+        (body, queries)
+    };
+    let (one, one_queries) = measure().await;
+    assert_eq!(one["servers"].as_array().map(Vec::len), Some(1));
+
+    let mut grants: Vec<Value> = (0..5)
+        .map(|i| {
+            json!({
+                "target_kind": "server",
+                "target_id": format!("srv-n5-{i}"),
+                "mode": "all"
+            })
+        })
+        .collect();
+    for id in &vmcp_ids {
+        grants.push(json!({
+            "target_kind": "vmcp",
+            "target_id": id,
+            "mode": "all"
+        }));
+    }
+    let (status, body) = req_json(
+        &admin,
+        &cookie,
+        "PUT",
+        &format!("/api/virtual-keys/{key_id}"),
+        Some(json!({ "grants": grants })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+
+    let (many, many_queries) = measure().await;
+    assert_eq!(many["servers"].as_array().map(Vec::len), Some(5));
+    assert_eq!(many["vmcps"].as_array().map(Vec::len), Some(10));
+    assert_eq!(
+        many_queries,
+        one_queries,
+        "15 distinct targets must cost the same as 1: {:?}",
+        query_log::log().sql()
+    );
+    assert!(
+        one_queries <= 7,
+        "GET /api/virtual-keys/{{id}}/view ran {one_queries} statements: {:?}",
+        query_log::log().sql()
+    );
+}
+
+/// (N13) A 50-grant save costs TWO grant statements — one DELETE plus one
+/// multi-row INSERT — not one INSERT per grant. Every grant save is an admin
+/// form submit carrying the whole set, so the per-row write made a large key
+/// slow to save on a WAL-checkpointing SQLite.
+#[tokio::test]
+async fn grant_save_costs_one_insert_however_many_grants() {
+    let _serial = query_log::exclusive().await;
+    let (_dir, state, admin, _probe) = test_state().await;
+    let cookie = login(&admin).await;
+    let mut grants = Vec::new();
+    for i in 0..50 {
+        let id = format!("srv-n13-{i}");
+        insert_server(&state, &id, &id, &format!("Srv {i}"), true).await;
+        grants.push(json!({ "target_kind": "server", "target_id": id, "mode": "all" }));
+    }
+    let (key_id, _token, _created) = create_key(&admin, &cookie, "n13", "srv-n13-0").await;
+
+    query_log::log().settled_count("").await;
+    query_log::log().clear();
+    // Statements logged before this save (by other tests sharing the
+    // process-wide log) are not part of the measurement.
+    let window_start = query_log::log().entries().len();
+    let (status, body) = req_json(
+        &admin,
+        &cookie,
+        "PUT",
+        &format!("/api/virtual-keys/{key_id}"),
+        Some(json!({ "grants": grants })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    query_log::log().settled_count("").await;
+    let writes: Vec<String> = query_log::log().entries()[window_start..]
+        .iter()
+        .map(|(sql, _)| sql.clone())
+        .filter(|q| {
+            q.contains("INSERT INTO virtual_key_grants")
+                || q.contains("DELETE FROM virtual_key_grants")
+        })
+        .collect();
+    assert_eq!(
+        writes.len(),
+        2,
+        "50 grants must be one DELETE + one multi-row INSERT: {writes:?}"
+    );
+    assert!(
+        writes[0].contains("DELETE FROM virtual_key_grants"),
+        "delete first: {writes:?}"
+    );
+    assert_eq!(
+        writes[1].matches("(?, ?, ?, ?, ?, ?, ?)").count(),
+        50,
+        "the single INSERT carries all 50 grant tuples: {}",
+        writes[1]
+    );
+
+    // The same set reads back whole, in submitted order.
+    let (status, body) = req_json(
+        &admin,
+        &cookie,
+        "GET",
+        &format!("/api/virtual-keys/{key_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let stored = body["grants"].as_array().expect("grants array");
+    assert_eq!(stored.len(), 50, "every grant persisted");
+    assert_eq!(stored[0]["target"], json!({ "Server": "srv-n13-0" }));
+    assert_eq!(stored[49]["target"], json!({ "Server": "srv-n13-49" }));
 }

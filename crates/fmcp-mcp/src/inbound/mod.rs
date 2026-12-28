@@ -16,9 +16,10 @@ pub mod handler;
 pub mod relay;
 pub mod sse;
 
-use fmcp_core::events::{GatewaySink, NoopGatewaySink};
+use fmcp_core::events::GatewaySink;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+#[cfg(feature = "test-fixtures")]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use fmcp_core::grants::{ResolvedGrant, ResolvedVmcpRule};
@@ -100,35 +101,62 @@ impl ResolvedScope {
     }
 }
 
+/// Shared counter of live inbound sessions.
+///
+/// `test-fixtures` seam: the atomic and its RMW sites exist only when
+/// the feature is enabled (the `.verify` harness and the inbound tests
+/// read it to prove sessions return to zero). Without the feature this
+/// is a zero-sized no-op, so a release binary carries no counter and
+/// no allocation.
+#[derive(Clone, Debug, Default)]
+pub struct SessionsActive {
+    #[cfg(feature = "test-fixtures")]
+    count: Arc<AtomicUsize>,
+}
+
+/// Compile-time proof that a release build carries no counter state.
+#[cfg(not(feature = "test-fixtures"))]
+const _: () = assert!(std::mem::size_of::<SessionsActive>() == 0);
+
+impl SessionsActive {
+    pub fn new() -> Self {
+        Self {
+            #[cfg(feature = "test-fixtures")]
+            count: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Current number of live inbound sessions (test seam).
+    #[cfg(feature = "test-fixtures")]
+    pub fn load(&self) -> usize {
+        self.count.load(Ordering::SeqCst)
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn inc(&self) {
+        self.count.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn dec(&self) {
+        self.count.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Dependencies shared by every inbound session handler.
 pub struct InboundDeps<R: ServerRepo> {
     pub upstreams: Arc<UpstreamManager<R>>,
-    pub grants: Vec<ResolvedGrant>,
-    pub vmcp_rules: Vec<ResolvedVmcpRule>,
     pub scope: ResolvedScope,
-    pub sessions_active: Option<Arc<AtomicUsize>>,
-    pub slug: Option<String>,
+    pub sessions_active: Option<SessionsActive>,
     pub gateway_sink: Arc<dyn GatewaySink>,
-}
-
-impl<R: ServerRepo> InboundDeps<R> {
-    /// Dependencies with a no-op telemetry sink (tests and embedders that
-    /// do not record gateway events).
-    pub fn with_noop_sink(mut self) -> Self {
-        self.gateway_sink = Arc::new(NoopGatewaySink);
-        self
-    }
 }
 
 impl<R: ServerRepo> Clone for InboundDeps<R> {
     fn clone(&self) -> Self {
         Self {
             upstreams: self.upstreams.clone(),
-            grants: self.grants.clone(),
-            vmcp_rules: self.vmcp_rules.clone(),
             scope: self.scope.clone(),
             sessions_active: self.sessions_active.clone(),
-            slug: self.slug.clone(),
             gateway_sink: self.gateway_sink.clone(),
         }
     }

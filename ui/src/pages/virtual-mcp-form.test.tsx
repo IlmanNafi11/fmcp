@@ -97,7 +97,6 @@ function serverView(id: string, slug: string, name: string): Record<string, unkn
     env_keys: [],
     auth_mode: "none",
     auth: {
-      auth_mode: "none",
       has_api_key: false,
       api_key_location: null,
       api_key_header: null,
@@ -145,6 +144,8 @@ const TOOLS: Record<string, string[]> = {
 interface Calls {
   creates: unknown[];
   updates: { url: string; body: unknown }[];
+  /** `/api/mcp-servers/<id>/tools` requests, in issue order. */
+  toolRequests: string[];
 }
 
 function stubFetch(options: {
@@ -152,7 +153,7 @@ function stubFetch(options: {
   createStatus?: number;
   createBody?: unknown;
 }): Calls {
-  const calls: Calls = { creates: [], updates: [] };
+  const calls: Calls = { creates: [], updates: [], toolRequests: [] };
   const fetchStub = async (input: unknown, init?: RequestInit) => {
     const url = typeof input === "string" ? input : "";
     const method = init?.method ?? "GET";
@@ -165,6 +166,7 @@ function stubFetch(options: {
     }
     if (url.startsWith("/api/mcp-servers") && url.endsWith("/tools")) {
       const serverId = url.match(/\/api\/mcp-servers\/([^/]+)\/tools/)?.[1] ?? "";
+      calls.toolRequests.push(serverId);
       return {
         status: 200,
         ok: true,
@@ -220,12 +222,16 @@ function stubFetch(options: {
   return calls;
 }
 
+/** The client the last mounted page renders with; reads its cache per test. */
+let pageClient: QueryClient;
+
 async function mountPage(options: Parameters<typeof stubFetch>[0]): Promise<Calls> {
   const calls = stubFetch(options);
+  pageClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const { VirtualMcp } = await import("./VirtualMcp.tsx");
   await render(
     mounted,
-    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+    <QueryClientProvider client={pageClient}>
       <MemoryRouter initialEntries={["/virtual-mcp"]}>
         <VirtualMcp />
       </MemoryRouter>
@@ -301,6 +307,34 @@ describe("Virtual MCP Create/Update dialog", () => {
     // Notion group is independent and still counts its full list.
     expect(byTestId("vmcp-group-selected-srv-notion")?.textContent).toContain("2 selected");
     expect(byTestId("vmcp-form-summary")?.textContent).toBe("5 of 5 selected");
+  });
+
+  test("each attached server is queried once for the row count and the group's tools", async () => {
+    const calls = await mountPage({ vmcps: [] });
+    await click("vmcps-empty-add");
+    expect(await waitFor(() => byTestId("vmcp-form-name") !== null)).toBe(true);
+
+    await pickServer("srv-canva");
+    await pickServer("srv-notion");
+    expect(await waitFor(() => byTestId("vmcp-tool-group-srv-notion") !== null)).toBe(true);
+    // The row count and the group's tool list both wait on the snapshot.
+    expect(
+      await waitFor(
+        () => byTestId("vmcp-attached-srv-notion")?.textContent?.includes("2 tools") ?? false,
+      ),
+    ).toBe(true);
+    expect(byTestId("vmcp-form-summary")?.textContent).toBe("5 of 5 selected");
+    // One subscription per server: a second hook in the other component
+    // would subscribe twice (two observers, two fetches once stale).
+    const toolQueries = ["srv-canva", "srv-notion"].map(
+      (serverId) =>
+        pageClient
+          .getQueryCache()
+          .find({ queryKey: ["mcp-server-tools", serverId], exact: true })
+          ?.getObserversCount() ?? 0,
+    );
+    expect(toolQueries).toEqual([1, 1]);
+    expect([...calls.toolRequests].sort()).toEqual(["srv-canva", "srv-notion"]);
   });
 
   test("the add-server picker stays selectable after every server is attached and one is removed", async () => {

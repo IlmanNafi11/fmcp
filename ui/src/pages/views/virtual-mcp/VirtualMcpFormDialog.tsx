@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
+import { useQueries } from "@tanstack/react-query";
 import { X } from "lucide-react";
 import type { VmcpServerOption, VmcpToolInput, VmcpView } from "../../../api/virtual";
 import { isExactToolName } from "../../../api/virtual";
-import { useServerTools } from "../../../api/servers";
+import { serverToolsQuery, type ServerToolDef } from "../../../api/servers";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
@@ -37,6 +38,14 @@ export interface AttachedServerState {
   serverId: string;
   /** Checked tool names; empty = every tool of this server. */
   selected: string[];
+}
+
+/** One attached server's snapshot, as the dialog loads it. */
+interface ServerToolsEntry {
+  names: string[];
+  tools: ServerToolDef[];
+  loading: boolean;
+  error: boolean;
 }
 
 export interface VmcpFormValues {
@@ -173,17 +182,18 @@ function Field({
 /** One attached server row: 24px mark, name, `<n> tools`, remove. */
 function AttachedServerRow({
   server,
+  count,
   disabled,
   canRemove,
   onRemove,
 }: {
   server: VmcpServerOption;
+  /** Snapshot tool count; `undefined` while the snapshot loads. */
+  count: number | undefined;
   disabled: boolean;
   canRemove: boolean;
   onRemove: () => void;
 }) {
-  const toolsQuery = useServerTools(server.id);
-  const count = toolsQuery.data?.tools.length;
   return (
     <li
       className="flex h-10 items-center gap-2.5 rounded-lg border border-line bg-glass px-2.5"
@@ -208,36 +218,28 @@ function AttachedServerRow({
   );
 }
 
-/** One attached server's ToolGroup, fed by the server's tool snapshot. */
+/** One attached server's ToolGroup, fed by the dialog's one snapshot. */
 function AttachedServerGroup({
   server,
+  entry,
   selected,
   disabled,
   onChange,
-  onKnownTools,
 }: {
   server: VmcpServerOption;
+  entry: ServerToolsEntry;
   selected: string[];
   disabled: boolean;
   onChange: (next: string[]) => void;
-  onKnownTools: (serverId: string, names: string[]) => void;
 }) {
-  const toolsQuery = useServerTools(server.id);
-  const tools = useMemo(() => toolsQuery.data?.tools ?? [], [toolsQuery.data]);
-  useEffect(() => {
-    onKnownTools(
-      server.id,
-      tools.map((tool) => tool.name),
-    );
-  }, [server.id, tools, onKnownTools]);
   return (
     <ToolGroup
       serverId={server.id}
       serverName={server.name}
       serverSlug={server.slug}
-      tools={tools}
-      loading={toolsQuery.isPending}
-      error={toolsQuery.isError}
+      tools={entry.tools}
+      loading={entry.loading}
+      error={entry.error}
       selected={selected}
       disabled={disabled}
       onChange={onChange}
@@ -269,7 +271,6 @@ export function VirtualMcpFormDialog({
 }) {
   const [values, setValues] = useState<VmcpFormValues>(initial);
   const [slugTouched, setSlugTouched] = useState(mode === "edit");
-  const [knownTools, setKnownTools] = useState<Record<string, string[]>>({});
   const [localError, setLocalError] = useState<string | null>(null);
 
   const serverById = useMemo(() => {
@@ -277,6 +278,28 @@ export function VirtualMcpFormDialog({
     for (const server of servers) map.set(server.id, server);
     return map;
   }, [servers]);
+
+  // One query per attached server, read by both the row's count and the
+  // group's tool list. The observer indexes move with the attach list, so
+  // a removed server drops its subscription and a re-attached one reuses
+  // the same cache entry.
+  const toolsQueries = useQueries({
+    queries: values.attached.map((entry) => serverToolsQuery(entry.serverId)),
+  });
+  const serverTools = new Map<string, ServerToolsEntry>();
+  values.attached.forEach((entry, index) => {
+    const query = toolsQueries[index];
+    if (query === undefined) return;
+    const tools = query.data?.tools ?? [];
+    serverTools.set(entry.serverId, {
+      names: tools.map((tool) => tool.name),
+      tools,
+      loading: query.isPending,
+      error: query.isError,
+    });
+  });
+  const knownTools: Record<string, string[]> = {};
+  for (const [serverId, entry] of serverTools) knownTools[serverId] = entry.names;
 
   const attachedIds = new Set(values.attached.map((entry) => entry.serverId));
   // The picker lists connected servers not yet attached; a server with no
@@ -317,20 +340,6 @@ export function VirtualMcpFormDialog({
       attached: prev.attached.filter((entry) => entry.serverId !== serverId),
     }));
   }
-
-  const reportKnownTools = useCallback((serverId: string, names: string[]) => {
-    setKnownTools((prev) => {
-      const existing = prev[serverId];
-      if (
-        existing !== undefined &&
-        existing.length === names.length &&
-        existing.every((name, index) => name === names[index])
-      ) {
-        return prev;
-      }
-      return { ...prev, [serverId]: names };
-    });
-  }, []);
 
   function setSelected(serverId: string, selected: string[]): void {
     setValues((prev) => ({
@@ -464,6 +473,7 @@ export function VirtualMcpFormDialog({
                   <AttachedServerRow
                     key={entry.serverId}
                     server={server}
+                    count={serverTools.get(entry.serverId)?.names.length}
                     disabled={pending}
                     canRemove={values.attached.length > 1}
                     onRemove={() => removeServer(entry.serverId)}
@@ -525,15 +535,16 @@ export function VirtualMcpFormDialog({
           <div className="mt-2 flex flex-col gap-2" data-testid="vmcp-form-groups">
             {values.attached.map((entry) => {
               const server = serverById.get(entry.serverId);
-              if (server === undefined) return null;
+              const tools = serverTools.get(entry.serverId);
+              if (server === undefined || tools === undefined) return null;
               return (
                 <AttachedServerGroup
                   key={entry.serverId}
                   server={server}
+                  entry={tools}
                   selected={entry.selected}
                   disabled={pending}
                   onChange={(next) => setSelected(entry.serverId, next)}
-                  onKnownTools={reportKnownTools}
                 />
               );
             })}

@@ -59,6 +59,3 @@ export function LogLevelBadge({
     </span>
   );
 }
-
-export const LOG_LEVEL_LABELS = LEVEL_LABELS;
-export const LOG_LEVEL_STYLES = LEVEL_STYLES;
