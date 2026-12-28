@@ -771,7 +771,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Result:** `validate_wiring(&McpServerRecord, allow_cidrs)` reads `rec.transport`/`rec.url`/`rec.command` directly; `wiring_input` and its eight `.clone()`s are deleted, and `rg -n 'wiring_input' crates/fmcp-server/src` returns nothing. Both `create` and `update` now validate the record they are about to store, which also removes the latent trap the audit named: a partial PUT that leaves `url`/`command` unset in the DTO but unchanged in the record is now checked against the merged values rather than `None`. Validation still precedes every write on both paths (checked at the call sites). The two unit tests now build a `wiring_record(..)` fixture instead of a `ServerInput`. `cargo test -p fmcp-server` all suites green (`mcp_servers_routes` 30/30); clippy `-p fmcp-server --all-targets -- -D warnings` clean.
 
-- [ ] U46: `visible_tools` allocates only on insert
+- [x] U46: `visible_tools` allocates only on insert
 
   **Audit:** C7
 
@@ -784,6 +784,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `crates/fmcp-core/src/grants.rs`
 
   **Depends on:** U45
+
+  **Result:** grants are grouped once into `grants_by_vmcp`/`grants_by_server` keyed by `&str` and rules into `rules_by_vmcp`, so every per-check target comparison is a borrowed `&str` instead of a `GrantTarget::...(x.to_owned())`; both insert sites use `or_insert_with_key`, so the `ExposedTool` (and its deep-cloned `input_schema`) is built only on a vacant name. `GrantTarget` gained `#[derive(Hash)]`, which is the key type it always wanted. The allocation drop was measured with a counting global allocator in the bench before being removed: it needs `unsafe impl GlobalAlloc`, which `semgrep p/rust` blocks as a blocking finding and `CONSTRAINTS.md` forbids suppressing, so the bench ships clean and the numbers are recorded here rather than pinned by an instrument. Measured: `large` 16420 -> 15306 allocations/call (-1114, -6.8%), `medium` 2500 -> 1991 (-509, -20.4%), `small` 77 -> 77 (no duplicate names to skip). Wall time is unchanged within noise (`large` 977.71 -> 904.22 us): the removed clones are JSON-heavy but not the dominant cost, which is glob matching. `cargo test -p fmcp-core` 58/58; `cargo bench -p fmcp-core --bench visible_tools -- --test` Success; clippy clean.
 
 - [ ] U47: Trusted-host allowlist computed once
 
