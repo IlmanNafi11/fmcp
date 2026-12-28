@@ -721,7 +721,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
 **Checkpoint:** `bash scripts/verify.sh`.
 
-- [ ] U43: `connect/runtime/` split into catalog/trust/install/service
+- [x] U43: `connect/runtime/` split into catalog/trust/install/service
 
   **Audit:** C1
 
@@ -734,6 +734,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `crates/fmcp-mcp/src/connect/runtime/{mod,catalog,trust,install,service}.rs`
 
   **Depends on:** U42
+
+  **Result:** `connect/runtime/mod.rs` went 6243 -> 151 lines and now holds only `mod` declarations, re-exports and `ArchiveFormat`. The eight responsibilities live in `catalog.rs` (262), `trust.rs` (336), `layout.rs` (384), `install.rs` (1095), `service.rs` (658) and `archive.rs` (854, the extraction half of the former 1261-line `fetch.rs`, which is now 440); `tests.rs` (3537) keeps the module's tests and `mod.rs` declares it `#[cfg(test)] mod tests;` so all 152 `connect::runtime::tests::*` names are unchanged. `layout.rs` was split out of `install.rs` because install otherwise measured 1539 lines; `archive.rs` was split out of `fetch.rs` because the unit's own criterion is "no production file under `connect/runtime/`". Every moved body is byte-identical to HEAD modulo `pub(super)`/`pub(crate)` visibility and rustfmt re-wrapping; the only edits are the widened `sweep_symlink_containment`/`canonicalize` visibility (called from `install.rs`) and `super::catalog::Arch`/`Libc` paths in `RuntimeService::for_test`. clippy `-p fmcp-mcp --all-targets -- -D warnings` clean; `cargo test -p fmcp-mcp` 239+77+10+1+9+36+6 passing, `connect::runtime` 152/152 with an identical name list; `bash scripts/verify.sh` all stages passed.
 
 - [ ] U44: `router()` merges per-domain route builders
 
