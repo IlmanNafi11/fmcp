@@ -25,6 +25,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Depends on:** —
 
+  **Result:** classification is evidence-only (`connect.rs` maps `AuthRequired` from an observed 401/403, downcast status or the transport's auth variant), and the three fixtures no longer cancel a listener mid-flight. `fixture::Gate`/`serve_gated_at` serve an already-bound listener, `stop()` cancels live connections and accept-then-closes new ones, `resume()` serves again on the same port; `GatedEcho` wraps it. `manager.rs` `ToggleUpstream`, the virtual_keys preview fixture and the telemetry drive all use it. `dead_upstream_is_unavailable_across_100_stops` runs stop/connect/resume 100 times in one binary and requires `Unavailable` every iteration; `status_transitions_connect_and_reconnect` and `tools_served_from_cache_while_down` now assert `Reconnecting` rather than tolerating it. `cargo test -p fmcp-mcp --test manager -- --test-threads=1` 38/38; `cargo test --workspace` 10 consecutive runs, each logged (proof below).
+
 - [x] U1: `consume_reset_token` writes first; one `immediate_tx` helper
 
   **Audit:** C5, C6

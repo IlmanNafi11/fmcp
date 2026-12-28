@@ -673,7 +673,7 @@ pub fn as_str(&self) -> &'static str {
 
 ### C4 — `StatCards`-style page header, search field, and empty state are hand-rolled per page
 
-**status:** closed — U19, 0bff1da
+**status:** closed — U19, 0bff1da (visual evidence: 0a1a4cf)
 - **evidence:** the identical `size-16 … rounded-2xl border border-line bg-glass` tile at `ServerList.tsx:341`, `VirtualMcpList.tsx:320`, `VirtualKeysList.tsx:497`, `LogsList.tsx:433,452`; the search input literal in Dashboard, `LogsList.tsx:354`, `VirtualKeysList.tsx:612`.
 - **remedy:** extend the (currently dead, D1) `EmptyState` with an icon slot and a 390px variant, and add one `PageHeader`/`SearchField`; pass the pages through them. This is the one change in this report that could move pixels, so it needs a visual diff, not a unit test.
 - **note:** normalizing spacing (`h-5` spacer divs in `VirtualKeysEmpty` vs `mt-5` elsewhere) changes layout. Treat as a separate, design-reviewed change.
@@ -732,7 +732,7 @@ Covered in D1/C4. Listing it separately because the fix is "make the dead primit
 
 ### O2 — Trusted-host allowlist is rebuilt on every request
 
-**status:** closed — U47, 0be53af
+**status:** closed — U47, 0be53af (build-count assertion: 7a22b12)
 - **evidence:** `crates/fmcp-server/src/middleware.rs:162` and `crates/fmcp-server/src/handlers/mount.rs:152`; `crates/fmcp-core/src/config.rs:301-312` clones the `Vec` and re-parses `host_of_url`.
 - **mechanism:** an immutable per-process list is cloned and re-parsed on every `/api/*` and every `/mcp` request.
 - **remedy:** compute once on `AppState` (or `OnceLock` on `Config`), pass `&[String]`.
@@ -744,7 +744,7 @@ Covered in D3; `ensure_runtime` has 30+ test call sites and 0 production ones.
 
 ### O4 — A dead upstream intermittently surfaces as `AuthRequired`, failing three tests under load
 
-**status:** closed — U0, a747692
+**status:** closed — U0, a747692 (deterministic fixtures: 02d7529)
 - **axis:** test reliability, with a user-facing symptom
 - **evidence:** three tests that all stop an upstream and then assert on the resulting error class:
   - `crates/fmcp-mcp/tests/manager.rs:413` (`status_transitions_connect_and_reconnect`) expects `Reconnecting`, observed `NeedsReauth`.
