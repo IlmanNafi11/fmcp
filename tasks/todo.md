@@ -15,9 +15,9 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Audit:** O4
 
-  **Does:** proves the O4 mechanism (100-iteration loop over `connect_with_oauth` against a closed port that counts `AuthRequired` outcomes), records K1 in `docs/architecture/constraints.md`, makes `map_init_error`/`classify_http_status` require an observed 401/403 before `AuthRequired`, and replaces cancel-mid-flight in the three fixtures with accept-then-close listeners re-run 100× in-test (`crates/fmcp-mcp/tests/manager.rs:413`, `:495`, `crates/fmcp-server/tests/events_routes.rs:1032`).
+  **Does:** records K1 in `docs/architecture/constraints.md`, makes `map_init_error`/`classify_http_status` require an observed 401/403 before `AuthRequired`, proves the closed-port classification (a connect against a dropped port whose number contains `401` must classify `Unavailable`, `crates/fmcp-mcp/src/connect.rs:1140`), and replaces cancel-mid-flight in the three fixtures with accept-then-close listeners (`fixture::Gate`) re-run 100× in-test as stop/connect/resume cycles (`dead_upstream_is_unavailable_across_100_stops`, `crates/fmcp-mcp/tests/manager.rs:487`; `crates/fmcp-server/tests/events_routes.rs:1032`). Plan note: the original K1 wording (a 100× loop over `connect_with_oauth` against a closed port) shipped as the single closed-port connect plus the 100× gate cycle, because after the fixture rework a closed port no longer models the race the unit was proving.
 
-  **Done when:** no `AuthRequired` outcome from a closed port across 100 iterations; `telemetry_upstream_failure_is_error_with_stable_category_only` observes `upstream unavailable`; both `manager.rs` tests reach `Reconnecting` without the re-auth status; `for i in $(seq 10); do cargo test --workspace; done` exits zero.
+  **Done when:** the closed-port connect classifies `Unavailable` (`connect.rs:1140`); `telemetry_upstream_failure_is_error_with_stable_category_only` observes `upstream unavailable`; both `manager.rs` tests reach `Reconnecting` without the re-auth status; `dead_upstream_is_unavailable_across_100_stops` never sees a non-`Unavailable` across its 100 cycles; `for i in $(seq 10); do cargo test --workspace; done` exits zero.
 
   **Proof:** `for i in $(seq 10); do cargo test --workspace || exit 1; done; echo "o4: 10/10 green"`
 

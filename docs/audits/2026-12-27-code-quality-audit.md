@@ -673,7 +673,7 @@ pub fn as_str(&self) -> &'static str {
 
 ### C4 — `StatCards`-style page header, search field, and empty state are hand-rolled per page
 
-**status:** closed — U19, 0bff1da (visual evidence: 0a1a4cf)
+**status:** closed — U19, 0bff1da (visual evidence: `.verify/evidence/audit-u19/diff.txt`, helpers committed in 0a1a4cf)
 - **evidence:** the identical `size-16 … rounded-2xl border border-line bg-glass` tile at `ServerList.tsx:341`, `VirtualMcpList.tsx:320`, `VirtualKeysList.tsx:497`, `LogsList.tsx:433,452`; the search input literal in Dashboard, `LogsList.tsx:354`, `VirtualKeysList.tsx:612`.
 - **remedy:** extend the (currently dead, D1) `EmptyState` with an icon slot and a 390px variant, and add one `PageHeader`/`SearchField`; pass the pages through them. This is the one change in this report that could move pixels, so it needs a visual diff, not a unit test.
 - **note:** normalizing spacing (`h-5` spacer divs in `VirtualKeysEmpty` vs `mt-5` elsewhere) changes layout. Treat as a separate, design-reviewed change.
