@@ -142,7 +142,7 @@ struct GateShared {
     next_id: AtomicU64,
 }
 
-/// Handle to a listener served under a gate (see [`serve_gated`]).
+/// Handle to a listener served under a gate (see [`serve_gated_at`]).
 ///
 /// `stop()` makes the accept loop accept-then-close: every connection it
 /// accepts while stopped is dropped immediately, so a client sees an
