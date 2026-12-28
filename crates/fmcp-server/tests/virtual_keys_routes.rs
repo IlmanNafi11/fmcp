@@ -1343,6 +1343,7 @@ async fn admin_routes_require_session() {
 /// list returns the exact 400 body and writes nothing.
 #[tokio::test]
 async fn create_with_server_and_vmcp_grants_and_empty_rejection() {
+    let _serial = query_log::serial().await;
     let (_dir, state, admin, _probe) = test_state().await;
     let cookie = login(&admin).await;
     insert_server(&state, "srv-a", "srva", "Server A", true).await;
@@ -1475,6 +1476,7 @@ async fn preset_maps_to_the_right_expires_at() {
 /// the contract `409 key_not_active` body with nothing changed.
 #[tokio::test]
 async fn put_same_preset_keeps_expiry_and_expired_key_is_409() {
+    let _serial = query_log::serial().await;
     let (_dir, state, admin, _probe) = test_state().await;
     let cookie = login(&admin).await;
     insert_server(&state, "srv-p", "srvp", "P", true).await;
@@ -1588,6 +1590,7 @@ async fn put_same_preset_keeps_expiry_and_expired_key_is_409() {
 /// preset, absolute `expires_at` and grants, and a second rotate is 409.
 #[tokio::test]
 async fn rotate_replaces_old_token_and_second_rotate_is_409() {
+    let _serial = query_log::serial().await;
     let (_dir, state, admin, probe) = test_state().await;
     let cookie = login(&admin).await;
     insert_server(&state, "srv-r", "srvr", "R", true).await;
@@ -1714,6 +1717,7 @@ async fn rotate_replaces_old_token_and_second_rotate_is_409() {
 /// grant reads tools.all true with empty include/exclude.
 #[tokio::test]
 async fn view_keeps_deleted_target_with_nulls() {
+    let _serial = query_log::serial().await;
     let (_dir, state, admin, _probe) = test_state().await;
     let cookie = login(&admin).await;
     insert_server(&state, "srv-v", "srvv", "Gone Soon", true).await;
