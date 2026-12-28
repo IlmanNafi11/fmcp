@@ -782,10 +782,10 @@ async fn preview_stale_flag_tracks_snapshot_presence() {
     let (_dir, state, admin, _probe) = test_state().await;
     let cookie = login(&admin).await;
 
-    // Server A: real echo upstream with a published snapshot. The
-    // listener token is kept so the test can kill the upstream later.
-    let upstream_ct = CancellationToken::new();
-    let url = fmcp_mcp::fixture::spawn_echo_http(upstream_ct.clone(), None).await;
+    // Server A: real echo upstream with a published snapshot, behind the
+    // gated listener so the kill is accept-then-close (no cancel race).
+    let upstream = fmcp_mcp::fixture::GatedEcho::start().await;
+    let url = upstream.url().to_string();
     let (status, created_a) = req_json(
         &admin,
         &cookie,
@@ -884,14 +884,12 @@ async fn preview_stale_flag_tracks_snapshot_presence() {
         "server A must be Connected for the stale=false pin"
     );
 
-    // Kill the upstream and force an immediate reconnect cycle: the
-    // supervisor leaves Connected (Reconnecting against the dead
-    // listener) while the layer-1 snapshot keeps serving — the same
-    // row must now read stale=true. Poll the manager status (not the
-    // preview) so the flip is observed deterministically; the wait
-    // spans a dead-connect attempt, which can spend the transport's
-    // 10 s timeout (same bound as the manager-layer pin).
-    upstream_ct.cancel();
+    // Stop the upstream and force an immediate reconnect cycle: the
+    // supervisor leaves Connected (Reconnecting against the accept-then-
+    // closed listener) while the layer-1 snapshot keeps serving — the
+    // same row must now read stale=true. Poll the manager status (not the
+    // preview) so the flip is observed deterministically.
+    upstream.stop();
     state
         .upstreams
         .reconnect_now(&server_a)

@@ -4,14 +4,18 @@
 //! and a cancellation token. The optional required header lets tests verify
 //! that stored API keys are actually sent (401 → `needs_reauth`).
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::serve::ListenerExt;
+use axum::serve::{Listener, ListenerExt};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
     CallToolRequestParam, CallToolResult, Content, CreateMessageRequestParam, ErrorData,
@@ -23,7 +27,9 @@ use rmcp::transport::streamable_http_server::{
 };
 use rmcp::{Peer, RoleServer, tool, tool_router};
 use serde::{Deserialize, Serialize};
-use tokio_util::sync::CancellationToken;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 /// Echo upstream whose served tool set is exactly `echo`.
 #[derive(Clone)]
@@ -94,15 +100,7 @@ pub async fn spawn_echo_http(
     ct: CancellationToken,
     required_header: Option<(String, String)>,
 ) -> String {
-    let service: StreamableHttpService<Echo, LocalSessionManager> = StreamableHttpService::new(
-        || Ok(Echo::new()),
-        Default::default(),
-        StreamableHttpServerConfig {
-            stateful_mode: true,
-            sse_keep_alive: Some(Duration::from_secs(15)),
-        },
-    );
-    let mut router = axum::Router::new().nest_service("/mcp", service);
+    let mut router = echo_router();
     if let Some((name, value)) = required_header {
         router = router.layer(axum::middleware::from_fn_with_state(
             (name, value),
@@ -121,6 +119,271 @@ pub async fn spawn_echo_http(
             .await;
     });
     format!("http://{addr}/mcp")
+}
+
+/// Stateful Streamable HTTP router serving the shared [`Echo`] handler.
+fn echo_router() -> axum::Router {
+    let service: StreamableHttpService<Echo, LocalSessionManager> = StreamableHttpService::new(
+        || Ok(Echo::new()),
+        Default::default(),
+        StreamableHttpServerConfig {
+            stateful_mode: true,
+            sse_keep_alive: Some(Duration::from_secs(15)),
+        },
+    );
+    axum::Router::new().nest_service("/mcp", service)
+}
+
+/// Shared state behind a [`Gate`]: whether the listener is serving, and the
+/// cancellation token of every connection accepted while it was.
+struct GateShared {
+    running: AtomicBool,
+    conns: Mutex<HashMap<u64, CancellationToken>>,
+    next_id: AtomicU64,
+}
+
+/// Handle to a listener served under a gate (see [`serve_gated`]).
+///
+/// `stop()` makes the accept loop accept-then-close: every connection it
+/// accepts while stopped is dropped immediately, so a client sees an
+/// immediate EOF (never a refused connect and never a mid-flight cancel).
+/// Live connections are closed at the same time. `resume()` accepts
+/// normally again on the same bound port — no rebind, no listener churn.
+pub struct Gate {
+    shared: Arc<GateShared>,
+    addr: std::net::SocketAddr,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Gate {
+    /// Close live connections and accept-then-close new ones.
+    pub fn stop(&self) {
+        let tokens: Vec<CancellationToken> = {
+            let mut conns = self.shared.conns.lock().expect("gate conns lock");
+            self.shared.running.store(false, Ordering::SeqCst);
+            conns.drain().map(|(_, ct)| ct).collect()
+        };
+        for ct in tokens {
+            ct.cancel();
+        }
+    }
+
+    /// Accept normally again on the same listener.
+    pub fn resume(&self) {
+        let _conns = self.shared.conns.lock().expect("gate conns lock");
+        self.shared.running.store(true, Ordering::SeqCst);
+    }
+
+    /// Bound loopback address of the listener.
+    pub fn addr(&self) -> std::net::SocketAddr {
+        self.addr
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.stop();
+        self.task.abort();
+    }
+}
+
+/// Accepted connection behind a [`Gate`]. Once its token is cancelled,
+/// reads return EOF and writes fail with `BrokenPipe`, so an in-flight
+/// client request fails fast with a transport error (never hangs).
+struct GatedIo {
+    inner: TcpStream,
+    cancel: Pin<Box<WaitForCancellationFutureOwned>>,
+    closed: bool,
+    id: u64,
+    shared: Arc<GateShared>,
+}
+
+impl Drop for GatedIo {
+    fn drop(&mut self) {
+        self.shared
+            .conns
+            .lock()
+            .expect("gate conns lock")
+            .remove(&self.id);
+    }
+}
+
+impl AsyncRead for GatedIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.closed {
+            return Poll::Ready(Ok(()));
+        }
+        if this.cancel.as_mut().poll(cx).is_ready() {
+            this.closed = true;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for GatedIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        if this.closed || this.cancel.as_mut().poll(cx).is_ready() {
+            this.closed = true;
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "gated listener stopped",
+            )));
+        }
+        Pin::new(&mut this.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.closed {
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        if this.closed || this.cancel.as_mut().poll(cx).is_ready() {
+            this.closed = true;
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "gated listener stopped",
+            )));
+        }
+        Pin::new(&mut this.inner).poll_write_vectored(cx, bufs)
+    }
+}
+
+/// `axum::serve` listener that consults a [`Gate`] before serving each
+/// accepted connection.
+struct GatedListener {
+    listener: TcpListener,
+    shared: Arc<GateShared>,
+}
+
+impl Listener for GatedListener {
+    type Io = GatedIo;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.listener.accept().await {
+                Ok((stream, addr)) => {
+                    let _ = stream.set_nodelay(true);
+                    let mut conns = self.shared.conns.lock().expect("gate conns lock");
+                    if !self.shared.running.load(Ordering::SeqCst) {
+                        drop(conns);
+                        // Accept-then-close: the client's connect succeeds
+                        // and the request fails on immediate EOF.
+                        drop(stream);
+                        continue;
+                    }
+                    let id = self.shared.next_id.fetch_add(1, Ordering::SeqCst);
+                    let ct = CancellationToken::new();
+                    conns.insert(id, ct.clone());
+                    drop(conns);
+                    return (
+                        GatedIo {
+                            inner: stream,
+                            cancel: Box::pin(ct.cancelled_owned()),
+                            closed: false,
+                            id,
+                            shared: self.shared.clone(),
+                        },
+                        addr,
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "gated listener accept failed");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.listener.local_addr()
+    }
+}
+
+/// Serve `router` under a [`Gate`] on an already-bound listener.
+pub fn serve_gated_at(listener: TcpListener, router: axum::Router) -> Gate {
+    let addr = listener
+        .local_addr()
+        .expect("bound listener has an address");
+    let shared = Arc::new(GateShared {
+        running: AtomicBool::new(true),
+        conns: Mutex::new(HashMap::new()),
+        next_id: AtomicU64::new(0),
+    });
+    let listener = GatedListener {
+        listener,
+        shared: shared.clone(),
+    };
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    Gate { shared, addr, task }
+}
+
+/// Echo upstream behind a [`Gate`] on an ephemeral loopback port.
+/// `stop()` accepts-then-closes; `resume()` serves again on the same port.
+pub struct GatedEcho {
+    url: String,
+    gate: Gate,
+}
+
+impl GatedEcho {
+    /// Bind an ephemeral port and start serving.
+    pub async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gate = serve_gated_at(listener, echo_router());
+        let url = format!("http://{}/mcp", gate.addr());
+        Self { url, gate }
+    }
+
+    /// The `/mcp` endpoint URL.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Bound loopback address.
+    pub fn addr(&self) -> std::net::SocketAddr {
+        self.gate.addr()
+    }
+
+    /// Stop serving accept-then-close (see [`Gate::stop`]).
+    pub fn stop(&self) {
+        self.gate.stop();
+    }
+
+    /// Resume serving on the same listener.
+    pub fn resume(&self) {
+        self.gate.resume();
+    }
 }
 
 /// Echo upstream serving a fixed set of tool names (bench scale);
