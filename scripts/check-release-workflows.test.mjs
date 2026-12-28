@@ -86,6 +86,13 @@ const GOOD = {
     "    steps:",
     "      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2",
     "      - uses: jdx/mise-action@v2.0.0",
+    "  coverage:",
+    "    steps:",
+    "      - name: Changed-line coverage gate (>= 80%)",
+    "        env:",
+    "          BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}",
+    "          HEAD_REF: ${{ github.event.pull_request.head.sha || github.event.after || github.sha }}",
+    "        run: node scripts/coverage-gate.mjs",
     "",
   ].join("\n"),
   "docs/release.md": "# Release\nstaging beta stable vX.Y.Z GHCR breaking\n",
@@ -257,6 +264,28 @@ test("fails when an action is unpinned in ci.yml", () => {
   });
   assert.equal(status, 1);
   assert.match(out, /unpinned action 'jdx\/mise-action@main'/);
+});
+
+test("fails when ci.yml coverage BASE_REF puts event.before ahead of pull_request.base.sha", () => {
+  const { status, out } = runGuard((f) => {
+    f[".github/workflows/ci.yml"] = f[".github/workflows/ci.yml"].replace(
+      "BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}",
+      "BASE_REF: ${{ github.event.before || github.event.pull_request.base.sha }}",
+    );
+  });
+  assert.equal(status, 1);
+  assert.match(out, /BASE_REF must prefer pull_request\.base\.sha/);
+});
+
+test("fails when ci.yml coverage HEAD_REF stops preferring pull_request.head.sha", () => {
+  const { status, out } = runGuard((f) => {
+    f[".github/workflows/ci.yml"] = f[".github/workflows/ci.yml"].replace(
+      "HEAD_REF: ${{ github.event.pull_request.head.sha || github.event.after || github.sha }}",
+      "HEAD_REF: ${{ github.event.after || github.event.pull_request.head.sha || github.sha }}",
+    );
+  });
+  assert.equal(status, 1);
+  assert.match(out, /HEAD_REF must prefer pull_request\.head\.sha/);
 });
 
 test("fails when the digest file keeps the sha256: prefix (colon in path)", () => {

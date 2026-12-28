@@ -115,6 +115,9 @@ jobs:
       - name: Changed-line coverage gate (>= 80%)
         if: github.event_name == 'push' || github.event_name == 'pull_request'
         env:
-          BASE_REF: ${{ github.event.before || github.event.pull_request.base.sha }}
-          HEAD_REF: ${{ github.event.after || github.event.pull_request.head.sha || github.sha }}
+          # On a pull_request synchronize event github.event.before is the
+          # previous PR head, not the base: before it, the gate diffed one
+          # commit and passed with "no changed coverable Rust lines".
+          BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_REF: ${{ github.event.pull_request.head.sha || github.event.after || github.sha }}
         run: node scripts/coverage-gate.mjs
