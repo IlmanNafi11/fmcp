@@ -618,3 +618,73 @@ async fn summary_costs_constant_statements_per_vmcp_count() {
         query_log::log().sql()
     );
 }
+
+/// O5/N1+N2 measured: on the audit's representative 20 VMCPs x 5 members
+/// shape, the polled summary issues a query count independent of VMCP
+/// count. Before the N1/N3 fix the shape was `4 + 2E + sum(S)`, i.e. 144
+/// statements for 20 enabled VMCPs with 5 members each; the fixed path
+/// reads VMCPs, rules and servers in three indexed reads and then works
+/// from memory.
+///
+/// The number is printed so the audit's O5 claim cites a command, not an
+/// argument: `cargo test -p fmcp-server --test dashboard_routes
+/// dashboard_query_count_is_constant -- --nocapture`.
+#[tokio::test]
+async fn dashboard_query_count_is_constant_in_vmcp_count() {
+    let _serial = query_log::exclusive().await;
+    let fx = test_state().await;
+
+    // 5 disabled member servers: enabled=false keeps the supervisor from
+    // dialling `127.0.0.1:1`, and `breakdown` only needs the record.
+    let mut member_ids = Vec::new();
+    for n in 0..5 {
+        member_ids.push(add_disabled_server(&fx, &format!("member-{n}")).await);
+    }
+
+    // 20 enabled VMCPs, each attached to all 5 members.
+    let vrepo = VirtualRepo::new(fx.state.store.pool().clone());
+    for n in 0..20 {
+        let rules: Vec<VmcpToolRule> = member_ids
+            .iter()
+            .map(|id| VmcpToolRule {
+                server_id: id.clone(),
+                tool_pattern: "*".into(),
+                mode: RuleMode::Include,
+            })
+            .collect();
+        vrepo
+            .create_vmcp(
+                &NewVmcp {
+                    slug: format!("vmcp-{n}"),
+                    name: format!("VMCP {n}"),
+                    description: None,
+                    enabled: true,
+                },
+                Some(&rules),
+            )
+            .await
+            .unwrap();
+    }
+
+    // Seeding is done; drain the worker-thread events before counting.
+    query_log::log().settled_count("").await;
+    query_log::log().clear();
+
+    let (status, body) = fx.get("/api/dashboard/summary").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["virtual_mcp"]["total"], 20);
+    assert_eq!(body["virtual_mcp"]["upstreams"], 5);
+
+    let total = query_log::log().settled_count("").await;
+    println!("dashboard/summary on 20 VMCPs x 5 members: {total} statements");
+    // 4 reads (servers, vmcp list, rules, keys) + today's event aggregate
+    // and a handful of supervisor/status reads. The bound is what matters:
+    // it must not grow with VMCP count, which the pre-fix `4 + 2E + sum(S)`
+    // (= 144) would.
+    assert!(
+        total <= 20,
+        "summary ran {total} statements on 20 VMCPs x 5 members; the pre-fix \
+         shape was 4 + 2E + sum(S) = 144: {:?}",
+        query_log::log().sql()
+    );
+}

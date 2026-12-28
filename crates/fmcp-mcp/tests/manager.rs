@@ -2197,3 +2197,51 @@ async fn probe_disabled_server_is_unavailable() {
     );
     assert!(err.detail().contains("disabled"), "{}", err.detail());
 }
+
+/// O5/H1 measured: the layer-2 session table grows by one token per
+/// (inbound session, upstream server) pair, and `deregister_session` -- the
+/// funnel both the SSE `close()` and the streamable relay's `Drop` call --
+/// returns it to zero.
+///
+/// The audit recorded this rate as arithmetic from `manager.rs`
+/// (`[INFERENCE]`). This executes it on the real manager: two inbounds
+/// touching one server leave 2 tokens, and deregistering each inbound
+/// leaves 0. The end-to-end streamable-close path is covered separately by
+/// `inbound_http::streamable_session_close_deregisters_its_layer2_sessions`.
+///
+/// Printed so the audit's O5 cites a command:
+/// `cargo test -p fmcp-mcp --test manager session_table_growth -- --nocapture`.
+#[tokio::test]
+async fn session_table_growth_is_sessions_times_servers_then_zero() {
+    let up = ToggleUpstream::start().await;
+    let mgr = manager_with(record(up.url.clone())).await;
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            matches!(mgr.status("srv-1"), Some(ServerStatus::Connected { .. }))
+        })
+        .await,
+        "never connected: {:?}",
+        mgr.status("srv-1")
+    );
+
+    const SESSIONS: usize = 4;
+    for n in 0..SESSIONS {
+        mgr.session(&format!("in-{n}"), "srv-1", RelayClient::new())
+            .await
+            .expect("session");
+    }
+
+    let grown = mgr.debug_session_count("srv-1");
+    println!("layer-2 sessions after {SESSIONS} inbounds x 1 server: {grown}");
+    assert_eq!(grown, SESSIONS, "one token per (inbound, server) pair");
+
+    // Deregistering one inbound removes exactly its token.
+    mgr.deregister_session("in-0").await;
+    assert_eq!(mgr.debug_session_count("srv-1"), SESSIONS - 1);
+    for n in 1..SESSIONS {
+        mgr.deregister_session(&format!("in-{n}")).await;
+    }
+    let after = mgr.debug_session_count("srv-1");
+    println!("layer-2 sessions after every inbound deregistered: {after}");
+    assert_eq!(after, 0, "deregistering an inbound must purge its token");
+}

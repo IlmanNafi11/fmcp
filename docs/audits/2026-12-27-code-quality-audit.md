@@ -17,6 +17,8 @@
 
 **69 findings total.** Grouped by the section they appear in: 3 high, 37 medium, 28 low.
 
+**Closed:** 69 of 69 — one unit and one commit per finding, recorded in `tasks/plan.md` and `decisions.tsv`; each finding carries a `**status:**` line naming its unit and commit.
+
 Three severity corrections the section headings do not show:
 
 - **C5** is a user-visible bug: a deferred-`BEGIN` snapshot upgrade in the password-reset path that fails under concurrency. It is counted in the 28 low only because it sits in the complexity section; treat it as high.
@@ -46,6 +48,8 @@ Corrections made during the audit, recorded because they change the remedy:
 ## High
 
 ### H1 — Streamable sessions never deregister from `UpstreamManager::sessions`
+
+**status:** closed — U11, 7324cac
 - **axis:** leak
 - **evidence:** `crates/fmcp-mcp/src/manager.rs:730-733` inserts; the only production remover is `InboundHandler::close()` (`crates/fmcp-mcp/src/inbound/handler.rs:679`).
 ```rust
@@ -59,8 +63,11 @@ lock_recover(&self.sessions)
 - **measured:** `rg -n 'deregister_session|\.close\(\)\.await' crates/fmcp-mcp/src crates/fmcp-server/src` → `close()` in production only at `sse.rs:245`; `deregister_session` defined at `manager.rs:412`, called only from `handler.rs:679`.
 - **remedy:** make the streamable close path call the same teardown the SSE path uses. Cheapest correct move: key `sessions` by the relay's session id and purge it in `Drop for SessionRelayInner` (so cancellation and error paths are covered too), or have `close_session` call `deregister_session` with the session id it already holds.
 - **user impact:** none. This is a slow RSS climb proportional to sessions × servers touched, invisible until the process is restarted.
+- **measured (U48):** `cargo test -p fmcp-mcp --test manager session_table_growth -- --nocapture` → `4` sessions for 4 inbounds × 1 server, `0` after deregistering each inbound; the streamable close path is proven end to end by `inbound_http::streamable_session_close_deregisters_its_layer2_sessions` (DELETE → 0).
 
 ### H2 — `apply_change` and `teardown` detach the supervisor instead of bounding it
+
+**status:** closed — U13, fd373cf
 - **axis:** leak
 - **evidence:** `crates/fmcp-mcp/src/manager.rs:601-611` (`quiesce_bounded`, correct) vs `:563-566` and `:615-621` (drop only).
 ```rust
@@ -78,6 +85,8 @@ if let Some(h) = old { h.ct.cancel(); }
 - **user impact:** none visible. A wedged task holds its snapshot/status state and its share of memory until restart.
 
 ### H3 — `today_summary` materialises every gateway row of the day on a polled endpoint
+
+**status:** closed — U2, 2c10eac
 - **axis:** performance (memory per request)
 - **evidence:** `crates/fmcp-store/src/events.rs:557-584`
 ```rust
@@ -97,6 +106,8 @@ let mut durations: Vec<i64> = Vec::with_capacity(rows.len());
 ## Medium — leaks
 
 ### M1 — `clients` cache is never purged; a removed server keeps its decrypted-secret HTTP client
+
+**status:** closed — U12, 6b3609e
 - **axis:** leak
 - **evidence:** `crates/fmcp-mcp/src/manager.rs:143` (field), `:363-372` (insert-only).
 ```rust
@@ -110,6 +121,8 @@ cache.insert(rec.id.clone(), (stamp, client.clone()));
 - **user impact:** none visible. It is a secret-lifetime and memory issue, not a functional one.
 
 ### M2 — SSE disconnect watcher's own sender clone keeps the response open after the session ends
+
+**status:** closed — U12, 6b3609e
 - **axis:** leak
 - **evidence:** `crates/fmcp-mcp/src/inbound/sse.rs:222` (`watch_tx = server_tx.clone()`) and `:230` (serve task ends at `:245`).
 - **mechanism:** the serve task drops `PollSender(server_tx)` when `handler_for_spawn.close()` runs, but the watcher still owns `watch_tx`, so `server_rx` never yields `None`. The `Sse` body therefore never terminates and keeps sending keep-alives while the watcher waits for a receiver drop that can only come from the client disconnecting. Any server-side session end leaves one task and one HTTP response held until the client gives up. The code's own comment covers only the client-disconnect direction.
@@ -117,6 +130,8 @@ cache.insert(rec.id.clone(), (stamp, client.clone()));
 - **user impact:** none visible; a held response and task per server-ended session.
 
 ### M3 — `RelaySink::progress_tokens` can leak an entry when the session disappears mid-call
+
+**status:** closed — U14, 1c481a1
 - **axis:** leak
 - **evidence:** `crates/fmcp-mcp/src/inbound/handler.rs:904-914`.
 ```rust
@@ -130,6 +145,8 @@ if let Some(value) = &client_token_value
 - **user impact:** none visible; bounded by the number of cancelled calls in a long session.
 
 ### M4 — `stdio-homes/<server_id>` trees are never reclaimed on delete
+
+**status:** closed — U15, 7f53eb5
 - **axis:** leak
 - **evidence:** created at `crates/fmcp-mcp/src/connect/stdio.rs:116-127` (0700 chain + `tmp`); path from `runtime/mod.rs:2138-2155`; delete path `crates/fmcp-server/src/handlers/mcp_servers.rs:708-721` removes the DB row and the supervisor entry only.
 - **mechanism:** every managed stdio server gets `<data_dir>/stdio-homes/<id>/{,tmp}` on each spawn, holding its HOME/TMPDIR caches and credentials. Nothing removes it on delete, disable, or startup.
@@ -138,6 +155,8 @@ if let Some(value) = &client_token_value
 - **user impact:** none; disk growth proportional to deleted stdio servers.
 
 ### M5 — Full telemetry queue logs one `warn!` per dropped event
+
+**status:** closed — U10, 3f10ab4
 - **axis:** leak (log amplification)
 - **evidence:** `crates/fmcp-server/src/telemetry.rs:103-114`; capacity 1024 (`:24`), batch 256 (`:26`), 50 ms retry (`:29`).
 - **mechanism:** while SQLite is slow or erroring, every inbound MCP request past 1024 queued events emits a full `warn!` line. A sustained 1k rps against a stalled writer produces ~1k log lines/s, during the exact incident telemetry exists to record.
@@ -145,6 +164,8 @@ if let Some(value) = &client_token_value
 - **user impact:** log volume and disk pressure during an incident.
 
 ### M6 — The log-list key facet scans every keyed row of the day to keep one label each
+
+**status:** closed — U2, 2c10eac
 - **axis:** leak (memory per request)
 - **evidence:** `crates/fmcp-store/src/events.rs:489-513`
 ```rust
@@ -165,57 +186,80 @@ key_labels.insert(id, label);                        // last write wins -> only 
 The batch helpers needed for all of these already exist: `list_vmcp_rules` (`virtual.rs:448`, one query for every VMCP's rules) and `McpServersRepo::list` (`mcp_servers.rs`). Three separate handler paths loop per-id instead.
 
 ### N1 — `GET /api/virtual-mcp` runs 1 + Σ(2 + S) queries for V VMCPs with S members each
+
+**status:** closed — U3, a67c631
 - **evidence:** `crates/fmcp-server/src/handlers/virtual_mcp.rs:421-428`, `:384-386`, `:255-295`.
 - **mechanism:** `list_vmcps` is one query. Each VMCP then costs `tools_for_vmcp` = `get_vmcp` SELECT + rules SELECT (`crates/fmcp-store/src/virtual.rs:498-511`), plus one `registry.get` per **distinct** member server inside `breakdown` (`virtual_mcp.rs:269`; deduplicated by `seen` at `:265`). So the total is `1 + Σ(2 + Sᵢ)` = `1 + 2V + ΣS`. For 20 VMCPs × 5 members that is **141 queries per call**, and the page polls every 5 s (`ui/src/pages/VirtualMcp.tsx:66`) → ~28 queries/s at idle.
 - **the bulk path exists and is unused:** `list_vmcp_rules` is called only by its own test (`virtual.rs:884`), and its doc comment says "so the list endpoint never issues an N+1".
 - **remedy:** one `list_vmcps()` + one `list_vmcp_rules()` (map by VMCP id) + one `McpServersRepo::list()` into a map; pass both maps into `breakdown`; drop the `get_vmcp` pre-check in `tools_for_vmcp` for the list path.
+- **measured after the fix (U48):** `cargo test -p fmcp-server --test dashboard_routes dashboard_query_count_is_constant -- --nocapture` → `7` statements on 20 VMCPs × 5 members, against the pre-fix `4 + 2E + ΣS` = 144.
 
 ### N2 — `GET /api/dashboard/summary` repeats N1 on a 10 s poll
+
+**status:** closed — U3, a67c631
 - **evidence:** `crates/fmcp-server/src/handlers/dashboard.rs:96-104`; poll at `ui/src/api/dashboard.ts:42-49` (`DASHBOARD_POLL_MS = 10_000`).
 - **mechanism:** identical shape to N1, but only for **enabled** VMCPs (E of them), plus `list_keys` and `today_summary`: `4 + 2E + ΣS` queries per poll (the `4` is `list_vmcps`, `list_keys`, `today_summary`, and the server-list read). At 10 s intervals with 20 enabled VMCPs × 5 members that is ~144 queries per poll, ~14 queries/s at idle.
 - **remedy:** same maps as N1; `breakdown` takes the pre-loaded server map.
 
 ### N3 — `breakdown` re-queries every member server per call
+
+**status:** closed — U3, a67c631
 - **evidence:** `crates/fmcp-server/src/handlers/virtual_mcp.rs:259-270` — `registry.get(&rule.server_id).await?` per distinct member, on every `get`, `view_detail`, `create`, `update`, and `set_tools` response.
 - **mechanism:** one `SELECT … WHERE id = ?` per member where one `list()` would serve all of them.
 - **remedy:** `breakdown` takes `&HashMap<String, McpServerRecord>`; callers load the map once.
 
 ### N4 — `GET /api/catalog` runs 8 `SELECT EXISTS` per request
+
+**status:** closed — U4, 5eda3e9
 - **evidence:** `crates/fmcp-server/src/handlers/catalog.rs:50-51`; `crates/fmcp-store/src/slug_registry.rs:87-92`; `CATALOG.len() == 8` (`crates/fmcp-store/src/catalog.rs:255`).
 - **mechanism:** the catalog is static; 8 round trips per request for a fixed list, on every Servers page visit.
 - **remedy:** `claimed_slugs() -> HashSet<String>` (one `SELECT slug FROM endpoint_slugs`), mark entries from the set.
 
 ### N5 — `GET /api/virtual-keys/{id}/view` resolves each grant target with its own query
+
+**status:** closed — U5, 149f2a1
 - **evidence:** `crates/fmcp-server/src/handlers/virtual_keys.rs:434-451`.
 - **mechanism:** one `get`/`get_vmcp` per distinct target (N+M queries), plus `list.iter_mut().find` making target resolution O(grants²).
 - **remedy:** pre-load `McpServersRepo::list()` and `list_vmcps()` into maps; replace the `Vec`+`find` with a `HashMap<&str, usize>` index.
 
 ### N6 — `visible_for` slow path issues one `repo.get` per granted server
+
+**status:** closed — U6, 6081efd
 - **evidence:** `crates/fmcp-mcp/src/inbound/handler.rs:509-519`.
 - **mechanism:** a union key over N servers costs N sequential round trips for one `tools/list`, and each streamable session starts with an empty `view_cache` (`handler.rs:193`), so every new session pays N again.
 - **remedy:** `ServerRepo::get_many(&[String])` returning a map in one `IN (...)` query.
 
 ### N7 — Boot and every change re-read the same record
+
+**status:** closed — U6, 6081efd
 - **evidence:** `crates/fmcp-mcp/src/manager.rs:376-388` then `:434` (`spawn_supervisor` re-reads by id) and `:452` (`secrets`).
 - **mechanism:** `start_all` costs 1 + 2N instead of 1 + N; `apply_change` reads the record at `:546` then again inside `spawn_supervisor`.
 - **remedy:** `spawn_supervisor_with(rec, secrets, ct)` so callers pass the record they hold.
 
 ### N8 — `check_write_target`/`check_write_parent` canonicalize the same paths twice per archive entry
+
+**status:** closed — U16, fc13274
 - **evidence:** `crates/fmcp-mcp/src/connect/runtime/fetch.rs:917-977`.
 - **mechanism:** `check_write_target` calls `check_write_parent` (which canonicalizes dest and parent) and then canonicalizes both again; each archive entry makes 3 such calls (`:585,592,601,612,678,687`), so ~12 realpath walks per entry where 2 suffice. A Node archive ships thousands of files.
 - **remedy:** canonicalize dest once per archive in `extract_archive`, pass it in, and delete the duplicate block from `check_write_target`. `sweep_symlink_containment` (`:1054-1078`) already has the right shape.
 
 ### N9 — Zip extraction opens and validates every entry twice
+
+**status:** closed — U16, fc13274
 - **evidence:** `crates/fmcp-mcp/src/connect/runtime/fetch.rs:738-861` — pass 1 `:750-786`, pass 2 `:787-861`.
 - **mechanism:** `read_zip_symlink_body` (`:765` and `:802`) and `check_link_target` (`:766` and `:803`) run twice per symlink entry; the second pass re-does validation the first already performed, and the two copies can drift.
 - **remedy:** carry `(name, is_symlink, body, size, mode)` from pass 1 (bodies are capped at 4 KiB), so pass 2 never reopens for validation.
 
 ### N10 — `VirtualMcpFormDialog` issues one `/tools` request per attached server
+
+**status:** closed — U18, e0d7554
 - **evidence:** `ui/src/pages/views/virtual-mcp/VirtualMcpFormDialog.tsx:185` and `:225`, both calling `useServerTools(server.id)`; rendered per entry at `:464` and `:530`; hook at `ui/src/api/servers.ts:586-594`.
 - **mechanism:** with N attached servers the dialog issues N unique `/api/mcp-servers/{id}/tools` requests. react-query dedupes by key, so it is N requests, not 2N — but the list payload already carries `toolCount`, and the group at `:225` computes the same `tools.length` the row at `:185` needs.
 - **remedy:** query once per server and pass `tools` down to both `AttachedServerRow` and `AttachedServerGroup`; delete the second hook call and the `onKnownTools` round trip it feeds.
 
 ### N11 — Telemetry writes up to 256 single-row `INSERT`s per transaction
+
+**status:** closed — U10, 3f10ab4
 - **evidence:** `crates/fmcp-server/src/telemetry.rs:26` (`BATCH_MAX = 256`) → `crates/fmcp-store/src/events.rs:327-350`.
 ```rust
 for event in events {
@@ -226,11 +270,15 @@ for event in events {
 - **remedy:** build one `INSERT` with a values list of length `events.len()`, bound in a loop; keep the single transaction.
 
 ### N12 — `VirtualRepo` is 2085 lines with three responsibilities
+
+**status:** closed — U7, 75d94a0
 - **evidence:** `crates/fmcp-store/src/virtual.rs` — VMCP CRUD (`:317-544`), key/grants (`:100-200`, `virtual_keys.rs` 362+), and rule management.
 - **mechanism:** one `impl VirtualRepo` holds three table families; `list_vmcp_rules` and `tools_for_vmcp` sit 50 lines apart and are the pair N1/N2 need.
 - **remedy:** split `vmcp.rs`, `keys.rs`, `rules.rs` under a `virtual/` module, as `connect/` already does.
 
 ### N13 — Grant and rule writes are 1 + |G| statements inside one transaction
+
+**status:** closed — U8, c306c2c
 - **evidence:** `crates/fmcp-store/src/virtual_keys.rs:52-59`, `:210-212`, `:344-346`; `crates/fmcp-store/src/virtual.rs:553-566`
 ```rust
 sqlx::query("DELETE FROM virtual_key_grants WHERE key_id = ?")
@@ -243,6 +291,8 @@ for grant in grants {
 - **user impact:** a slow save on a key with many grants; worse on a WAL-checkpointing SQLite.
 
 ### N14 — Boot reseal runs one autocommit `UPDATE` per legacy row
+
+**status:** closed — U9, c6b108a
 - **evidence:** `crates/fmcp-store/src/mcp_servers.rs:243-256`; `crates/fmcp-store/src/oauth_credentials.rs:48-56`; both called from `crates/fmcp-server/src/boot.rs:22`
 ```rust
 for (id, auth_enc, env_enc) in rows {
@@ -255,6 +305,8 @@ for (id, auth_enc, env_enc) in rows {
 - **user impact:** boot time proportional to row count during the migration window.
 
 ### N15 — `GET /api/catalog` issues one `EXISTS` per catalog entry
+
+**status:** closed — U4, 5eda3e9
 - **evidence:** `crates/fmcp-server/src/handlers/catalog.rs:48-51`; `crates/fmcp-store/src/catalog.rs:213-215`
 ```rust
 for entry in fmcp_store::catalog::CATALOG {
@@ -265,6 +317,8 @@ for entry in fmcp_store::catalog::CATALOG {
 - **user impact:** a small fixed cost on a rarely-loaded page.
 
 ### N16 — `tools_for_vmcp` re-reads the VMCP row its caller already holds
+
+**status:** closed — U3, a67c631
 - **evidence:** `crates/fmcp-store/src/virtual.rs:498-507`; callers at `handlers/mount.rs:94→97`, `handlers/virtual_mcp.rs:384-385`, `handlers/dashboard.rs:93→100`
 ```rust
 pub async fn tools_for_vmcp(&self, vmcp_id: &str) -> Result<Vec<VmcpToolRule>, FmcpError> {
@@ -281,6 +335,8 @@ pub async fn tools_for_vmcp(&self, vmcp_id: &str) -> Result<Vec<VmcpToolRule>, F
 ## Medium — dead code
 
 ### D1 — 14 UI symbols across 9 module areas are unreachable from any screen
+
+**status:** closed — U17, 966abe4
 Each name appears only in its own defining file (or only in tests):
 
 | Symbol | File | Reachable from |
@@ -299,64 +355,88 @@ Each name appears only in its own defining file (or only in tests):
 - **remedy:** delete them and their test cases. Note `useVmcpPreview`/`useSetVmcpTools` back live endpoints (`GET /preview-tools`, `PUT /tools`) — either wire them into `VirtualMcpViewDialog` or remove them with the endpoint decision recorded.
 
 ### D2 — `FetchError::is_transient` has no caller
+
+**status:** closed — U20, 700cbf4
 - **evidence:** `crates/fmcp-mcp/src/connect/runtime/fetch.rs:83-85`. `mod.rs` classifies with an exhaustive `match` at `:1905-1915`.
 - **proof:** `rg -n 'FetchError::is_transient|\.is_transient\(\)' crates --type rust` → only `InstallError::is_transient` (`mod.rs:388`, a real caller at `:2303`) and an unrelated test name.
 - **remedy:** delete it; keep `InstallError::is_transient`.
 
 ### D3 — `RuntimeService::resolve_command_scoped` has zero callers
+
+**status:** closed — U20, 700cbf4
 - **evidence:** `crates/fmcp-mcp/src/connect/runtime/mod.rs:2168-2176`.
 - **proof:** `rg -n 'resolve_command_scoped\b' crates --type rust` → definition and a doc link only. Production uses `resolve_command_scoped_ct`.
 - **remedy:** delete.
 
 ### D4 — `RelayHandle`'s inbound-peer half is unreachable
+
+**status:** closed — U21, b499571
 - **evidence:** `crates/fmcp-mcp/src/connect.rs:700-743` (`set_inbound_peer`, `inbound()`, `create_message`, `create_elicitation`, `list_roots`) and the `inbound: Arc<Mutex<Option<Peer>>>` field.
 - **mechanism:** `set_inbound_peer` has **zero** callers workspace-wide, so `inbound` is always `None`; the four methods can only return `internal_error("client does not support sampling")`. The only exercise is `tests/connect.rs:297-336` asserting exactly that error. Sampling/elicitation/roots actually travel `inbound/handler.rs:593`.
 - **proof:** `rg -n 'set_inbound_peer' crates --type rust` → definition only.
 - **remedy:** delete the five methods and the field; keep `notify_progress`/`notify_cancelled`/`cancel`, which are live (`handler.rs:967`).
 
 ### D5 — `InboundDeps.grants`/`.vmcp_rules`/`.slug` are never read; cloned per session
+
+**status:** closed — U22, 43dba60
 - **evidence:** `crates/fmcp-mcp/src/inbound/mod.rs:104-131`; `visible_for` reads only `self.deps.scope` (`handler.rs:414`).
 - **mechanism:** the fields duplicate `scope`'s contents and are re-filled from it (`sse.rs:159-160`), so every `InboundDeps::clone()` deep-copies two vectors nothing consults. `with_noop_sink` (`mod.rs:117`) has zero callers.
 - **proof:** `rg -n 'deps\.grants|deps\.vmcp_rules|with_noop_sink' crates --type rust` → definition only.
 - **remedy:** delete the three fields, their clones, the `sse.rs` fills, the mount.rs literals, and `with_noop_sink`.
 
 ### D6 — `SessionRelayInner.progress_tokens` is write-only
+
+**status:** closed — U14, 1c481a1
 - **evidence:** `crates/fmcp-mcp/src/inbound/handler.rs:96,275,282` — inserted at `:884`, removed at `:907`, never read. The real filter is `RelaySink`'s set (`connect.rs:403-434`).
 - **proof:** `rg -n 'progress_tokens' crates/fmcp-mcp/src` → those lines only.
 - **remedy:** delete the field, both methods, and the two call sites. This also removes the leak path in M3's sibling map.
 
 ### D7 — `list_vmcp_rules` is the intended N+1 fix and is itself dead
+
+**status:** closed — U3, a67c631
 - **evidence:** `crates/fmcp-store/src/virtual.rs:448-469`.
 - **proof:** `rg -n 'list_vmcp_rules' crates/ ui/` → definition and its own test (`virtual.rs:884`).
 - **remedy:** wiring it into N1/N2 makes this live. Do that rather than deleting it.
 
 ### D8 — `mcp_errormap` is a facade only a test imports
+
+**status:** closed — U23, e665948
 - **evidence:** `crates/fmcp-server/src/handlers/mcp_errormap.rs:8`; `handlers.rs:9`. No handler in `src/` calls `client_rpc_error` (real callers are `fmcp-mcp/src/inbound/handler.rs:773,833,930`).
 - **proof:** `rg -n 'client_rpc_error' crates/fmcp-server/src` → the facade line only.
 - **remedy:** delete the module and point `tests/mcp_error_abstraction.rs:19` at `fmcp_mcp::inbound::errormap::client_rpc_error`. Note the test also scans `fmcp-server/src/**` for direct construction, so the invariant survives the move.
 
 ### D9 — `OAuthAttemptThrottle::is_limited` is test-only
+
+**status:** closed — U24, 2df611c
 - **evidence:** `crates/fmcp-server/src/handlers/mcp_servers/oauth.rs:122-133`; all 9 uses are at line ≥ 415 inside `#[cfg(test)] mod tests`.
 - **proof:** `rg -n 'is_limited' crates --type rust` → definition at 122, uses at 415+.
 - **remedy:** move it under `#[cfg(test)]`, or assert via `begin_attempt` returning `false`.
 
 ### D10 — `SessionsActive` ships an atomic nothing in production reads
+
+**status:** closed — U24, 2df611c
 - **evidence:** `crates/fmcp-server/src/lib.rs:137`; writers `crates/fmcp-mcp/src/inbound/handler.rs:233,247,337`.
 - **mechanism:** every inbound session does two `SeqCst` RMWs on a counter whose only readers are `crates/fmcp-mcp/tests/inbound_http.rs:506-670`. It is a test seam compiled into the release binary.
 - **remedy:** gate it behind the existing `test-fixtures` feature (the pattern `auth.rs:683,1695` already uses), or expose it on a stats route if it was meant for observability. Do not delete it — the tests depend on it.
 
 ### D11 — `AppState.oauth_flow` is both a `pub` field and an accessor
+
+**status:** closed — U25, 23658a2
 - **evidence:** `crates/fmcp-server/src/state.rs:28` (field) and `:71-74` (method returning `&Arc<…>`).
 - **mechanism:** two public paths to one value in different shapes; 22 references split across both forms.
 - **remedy:** pick one — private field plus accessor, or drop the accessor.
 
 ### D12 — `app_meta` table and both its accessors have no production reader or writer
+
+**status:** closed — U26, 0a6d099
 - **evidence:** `crates/fmcp-store/src/lib.rs:113-132`; table created in `crates/fmcp-store/migrations/0001_init.sql`.
 - **mechanism:** `get_meta`/`set_meta` are only called by their own tests (`lib.rs:301-304,364-373`, `virtual.rs:1216`), so the table, the migration, and two public methods exist to exercise themselves.
 - **proof:** `rg -n 'app_meta|get_meta|set_meta' --type rust` → definition sites and tests only.
 - **remedy:** delete both methods and drop the table in a new migration.
 
 ### D13 — A cluster of public store APIs has only test callers
+
+**status:** closed — U27, 456816c
 - **evidence:** `crates/fmcp-store/src/reset_tokens.rs:88-102`, `:219-233`; `lib.rs:186-194`; `mcp_servers.rs:507-509`; `virtual_keys.rs:453-461`; `virtual.rs:399-412`
 ```
 insert_reset_token(...)        // reset_tokens.rs:261,270,398,412 - all inside mod tests
@@ -373,12 +453,16 @@ set_vmcp_enabled(...)          // tests only
 - **remedy:** move test-only ones under `#[cfg(test)]` (or the existing `test-support` feature); delete `redacted_all` and `Store::now_rfc3339` outright.
 
 ### D14 — `AuthSummary.auth_mode` is written, serialized, and never read
+
+**status:** closed — U28, 5423123
 - **evidence:** `crates/fmcp-store/src/mcp_servers.rs:486-488`; field declared at `:45-46`.
 - **mechanism:** the same value is emitted twice in one JSON object (`auth_mode` and `auth.auth_mode`); `auth.auth_mode` has zero Rust reads and zero UI reads (`ui/src/api/servers.ts:38` declares the type but no component reads it), while `Server.auth_mode` is the field the UI actually uses.
 - **proof:** `rg -n 'auth\.auth_mode' --type rust ui/src` → 0 hits.
 - **remedy:** drop `AuthSummary.auth_mode` (field, initializer, UI type).
 
 ### D15 — `enabled()` decrypts every row and discards the disabled ones in Rust
+
+**status:** closed — U28, 5423123
 - **evidence:** `crates/fmcp-store/src/mcp_servers.rs:675-681` and `:457-463`; boot caller `crates/fmcp-mcp/src/manager.rs:377`
 ```rust
 async fn enabled(&self) -> Result<Vec<McpServerRecord>, FmcpError> {
@@ -395,24 +479,32 @@ async fn enabled(&self) -> Result<Vec<McpServerRecord>, FmcpError> {
 ## Low — duplication
 
 ### DR1 — `map_db_error` is byte-identical three times in one crate
+
+**status:** closed — U29, a0a40ed
 - **evidence:** `crates/fmcp-store/src/lib.rs:68-75`, `mcp_servers.rs:142-149`, `virtual.rs:289-296` — the same 8-line body.
 - **mechanism:** `lib.rs` already exports a `pub(crate)` version; the other two shadow it, so a change to unique-violation mapping has to land in three places.
 - **proof:** `rg -c 'map_db_error' crates/fmcp-store/src/*.rs` → call sites in `lib.rs`, `mcp_servers.rs`, `virtual.rs`, `reset_tokens.rs`, `virtual_keys.rs`.
 - **remedy:** delete the two local copies; use `crate::map_db_error`.
 
 ### DR2 — `now_rfc3339` is wrapped four times, and one of the four has no caller
+
+**status:** closed — U27, 456816c
 - **evidence:** `crates/fmcp-core/src/datetime.rs:9` (the real one), `crates/fmcp-store/src/lib.rs:77-85` (fallible wrapper), `virtual.rs:298-300` (delegates to the `lib.rs` wrapper), `crates/fmcp-server/src/handlers/mcp_servers.rs:38-40` (`Ok(fmcp_core::datetime::now_rfc3339())`), `crates/fmcp-mcp/src/manager.rs:175-177` (infallible).
 - **mechanism:** three pass-through wrappers around one function, and a fourth in `impl Store` (`reset_tokens.rs:231-233`) with zero callers anywhere. `virtual.rs:298`'s body is a single delegation, and the `lib.rs` comment admits the wrapper exists only to avoid touching call sites.
 - **proof:** `rg -n 'Store::now_rfc3339' --type rust` → 0 hits.
 - **remedy:** call `fmcp_core::datetime::now_rfc3339` directly at those sites; keep at most one fallible wrapper and delete the dead `impl Store` one.
 
 ### DR3 — `validation`/`not_found`/`forbidden`/`repo` redefined per handler module
+
+**status:** closed — U30, 4851b58
 - **evidence:** `validation` at `handlers/mcp_servers.rs:242`, `handlers/mcp_servers/oauth.rs:143`, `handlers/password_reset.rs:134`, `handlers/virtual_keys.rs:32`, `handlers/virtual_mcp.rs:31`; `not_found` at `virtual_keys.rs:40` and `virtual_mcp.rs:39`; `forbidden` at `oauth.rs:151` and `mount.rs:105`; `repo`/`vrepo` at `virtual_keys.rs:28`, `virtual_mcp.rs:27`, `mount.rs:41`.
 - **mechanism:** five modules must change together to alter the `validation_error` wire message.
 - **proof:** `rg -n 'fn validation\(' crates/fmcp-server/src` → 5.
 - **remedy:** one `pub(crate) fn validation` and `forbidden` in `api_error.rs`, one `not_found` in a handler util, and `AppState::virtual_repo()` beside the existing `mcp_servers_repo()`.
 
 ### DR4 — The status→label map exists twice with different formats
+
+**status:** closed — U17, 966abe4
 - **evidence:** `ui/src/api/servers.ts:242-273` (`badgeVariant`, `statusLabel`) vs `ui/src/pages/views/servers/display.ts:35-66` (`statusText`, `statusTone`).
 ```ts
 // servers.ts:258
@@ -426,44 +518,60 @@ case "failed":    return "Failed";
 - **remedy:** keep `display.ts` (the spec wording), delete `badgeVariant`/`statusLabel` and `ServerStatusBadge.tsx`.
 
 ### DR5 — Inbound middleware auth + owner-binding tail is hand-written twice
+
+**status:** closed — U31, 5e6b399
 - **evidence:** `crates/fmcp-server/src/handlers/mount.rs:177-203` (`union_middleware`) vs `:371-393` (`slug_middleware`).
 - **mechanism:** ~15 identical lines: three extension inserts, `next.run`, and the `mcp-session-id` → `owners.bind` tail (`:195-202` == `:385-392`). The session-owner contract is enforced in two places that can drift.
 - **remedy:** one `fn finish_inbound(req, authenticated, scope, ctx, next, &owners)` that both call after their own grant/slug checks.
 
 ### DR6 — `validation` slug rule and message duplicated, with a behavioural gap
+
+**status:** closed — U32, 822a8c7
 - **evidence:** `handlers/mcp_servers.rs:470-474` and `:564-568` inline the rule; `handlers/virtual_mcp.rs:154-163` has `validate_slug` which additionally rejects reserved slugs.
 - **mechanism:** the mcp-servers copies omit `is_reserved_slug`, so two different "valid slug" predicates exist in one crate.
 - **proof:** `rg -n 'must be \[a-z0-9-\]\{1,40\}, no double hyphen' crates/fmcp-server/src` → 3.
 - **remedy:** move `validate_slug` (with the reserved check) somewhere shared and call it from all three sites.
 
 ### DR7 — The enabled→Connecting/Disabled status fallback appears 6 times
+
+**status:** closed — U33, 577b6c0
 - **evidence:** `handlers/mcp_servers.rs:425,447,650,785,833` and `handlers/dashboard.rs:73-78`.
 - **mechanism:** a change to the fallback must be applied in six places; `dashboard.rs`'s own comment ("same rows and status fallback as GET /api/mcp-servers") makes the coupling explicit.
 - **proof:** `rg -n 'ServerStatus::Connecting' crates/fmcp-server/src/handlers` → 7 (6 fallbacks plus `test_connection`'s own).
 - **remedy:** `fn effective_status(state, rec) -> ServerStatus` used by all six.
 
 ### DR8 — `serve` inlines what `open_state` already does
+
+**status:** closed — U34, 5322866
 - **evidence:** `crates/fmcp/src/main.rs:81-92` vs `:161-170`.
 - **mechanism:** the same `Crypto::resolve` → `create_dir_all` → `Store::open` → `AppStateBuilder` chain, so `serve` can silently diverge from `fmcp admin create`.
 - **remedy:** `serve` calls `open_state(&cfg)`.
 
 ### DR9 — `finish_install` embeds `#[cfg(test)]` fault injection in production flow
+
+**status:** closed — U41, 3bc9ee8
 - **evidence:** `crates/fmcp-mcp/src/connect/runtime/mod.rs:862-1057` (196 lines, nine phases, two test plants).
 - **mechanism:** the rollback contract at `:1020-1056` cannot be read or tested apart from the happy path, and the test hooks sit in the middle of it.
 - **remedy:** extract `publish_swap` (rename-aside + swap-in + `sync_dir`) and `restrict_installed_tree` (the `:987-1017` closure), leaving ~90 lines; move both plants behind one `#[cfg(test)] fn inject_test_link(&pending, phase)`.
 
 ### DR10 — `ensure_runtime_inner` is 337 lines with the cancel→cleanup→Transient stanza three times
+
+**status:** closed — U41, 3bc9ee8
 - **evidence:** `crates/fmcp-mcp/src/connect/runtime/mod.rs:1655-1991`; two near-identical `match &ct` arms at `:1846` and `:1875`.
 - **mechanism:** any new cancel point must be added in two arms or the `Some(ct)` path silently loses cancellation.
 - **proof:** `sed -n '1655,1991p' …/mod.rs | rg -c 'runtime install cancelled'` → 3; `rg -n 'match &ct' …/mod.rs` → 1846, 1875.
 - **remedy:** `async fn cancel_or<F: Future>(ct, f)` plus `with_staging_cleanup(staging, r)`; each block collapses to one line.
 
 ### DR11 — The cache-hit trust gate is duplicated between `check_command_in` and `resolve_command_scoped_in`
+
+**status:** closed — U42, bf85752
 - **evidence:** `crates/fmcp-mcp/src/connect/runtime/mod.rs:2068-2071` vs `:2249-2251`, with the healable-link branch at `:2074-2094` vs `:2253-2266`.
 - **mechanism:** the predicate `is_installed_for(..) && (rt.id != "uv" || python_shims_current(..))` and the healable-link test are each written twice, with a double `install_dir` syscall each.
 - **remedy:** one `enum CacheVerdict { Hit, Healable, Refused(String) }` from `fn cached_launcher_verdict(&self, rt, command)`.
 
 ### DR12 — `save_oauth2` and `replace_oauth2` are the same 5-attempt CAS loop
+
+**status:** closed — U35, 43adb11
 - **evidence:** `crates/fmcp-store/src/mcp_servers.rs:560-606` vs `:619-666`; 116 lines, of which ~50 are identical
 ```rust
 for _ in 0..SAVE_OAUTH2_MAX_ATTEMPTS {
@@ -481,6 +589,8 @@ for _ in 0..SAVE_OAUTH2_MAX_ATTEMPTS {
 - **user impact:** none directly, but the drift shows the duplication is already costly.
 
 ### DR13 — The auth+env seal and args serialisation triple is written four times
+
+**status:** closed — U36, 3e3d4f0
 - **evidence:** `crates/fmcp-store/src/mcp_servers.rs:279-282`, `:362-365`, `:589-591`, `:650-652`
 ```rust
 let auth_enc = self.seal_json_ctx(&rec.auth_config, &Self::auth_context(&rec.id))?;
@@ -493,6 +603,8 @@ let args_json = serde_json::to_string(&rec.args)
 - **remedy:** `fn sealed_row(&self, rec: &McpServerRecord) -> Result<(String, String, String), FmcpError>`.
 
 ### DR14 — Four near-identical serde wire converters
+
+**status:** closed — U37, 3caf6e0
 - **evidence:** `crates/fmcp-store/src/mcp_servers.rs:106-140`
 ```rust
 fn wire_to_transport(wire: &str) -> Result<Transport, FmcpError> { serde_json::from_value(Value::String(...))... }
@@ -505,12 +617,16 @@ fn auth_mode_to_wire(a: AuthMode) -> Result<String, FmcpError> { /* same body */
 - **remedy:** two generic helpers `fn to_wire<T: Serialize>(v: T, label: &str)` / `fn from_wire<T: DeserializeOwned>(s: &str, label: &str)` with four one-line wrappers.
 
 ### DR15 — The reset-token `INSERT` appears twice in one file; the expiry math is a dead copy of `fmcp-auth`'s
+
+**status:** closed — U38, 8752bf0
 - **evidence:** `crates/fmcp-store/src/reset_tokens.rs:70-81` vs `:89-100` (identical 5-column INSERT); `:41-51` vs `crates/fmcp-auth/src/reset.rs:87-107`
 - **mechanism:** the same `INSERT INTO password_reset_tokens (id, admin_id, token_hash, created_at, expires_at) VALUES (?,?,?,?,?)` is written twice, and `add_duration_rfc3339` + `Store::reset_token_expiry` + `Store::resend_cooldown_until` re-implement the parse→checked_add→format arithmetic `fmcp-auth` already owns. Both `Store` helpers have only test callers (`reset_tokens.rs:436,440`).
 - **proof:** `rg -n 'INSERT INTO password_reset_tokens' crates/fmcp-store/src/reset_tokens.rs` → 71, 90.
 - **remedy:** one `insert_token(conn, token)` for both paths; delete `add_duration_rfc3339` and the three `impl Store` helpers, and let `fmcp-auth` own the arithmetic.
 
 ### DR16 — Four core event enums spell every wire value twice
+
+**status:** closed — U39, 81b977a
 - **evidence:** `crates/fmcp-core/src/events.rs:25-43`, `:84-108`, `:120-148`, `:159-184`
 ```rust
 #[serde(rename_all = "lowercase")]
@@ -525,6 +641,8 @@ pub fn as_str(&self) -> &'static str {
 - **remedy:** one generic `wire_str<T: Serialize>` / `parse_wire<T: DeserializeOwned>` pair, or a `wire_enum!` macro emitting both directions from one list.
 
 ### DR17 — `url_is_loopback_http` reimplements two helpers in the same crate
+
+**status:** closed — U40, 33d5e2c
 - **evidence:** `crates/fmcp-core/src/config.rs:403-421` vs `crates/fmcp-core/src/net.rs:41-63`
 - **mechanism:** 19 lines reproducing `net::url_scheme_is_http` and `net::is_loopback_host_of`, both already used by `validate_endpoint_url` in the same crate. A loopback-policy change must be made twice.
 - **proof:** `rg -n 'fn url_is_loopback_http|fn is_loopback_host_of|fn url_scheme_is_http' crates/fmcp-core/src`.
@@ -535,24 +653,34 @@ pub fn as_str(&self) -> &'static str {
 ## Low — complexity
 
 ### C1 — `connect/runtime/mod.rs` is 6243 lines and mixes eight responsibilities
+
+**status:** closed — U43, 1503d72
 - **evidence:** `:21-272` catalog + arch detection; `:312-390` types; `:531-771` trust gate; `:835-1057` install engine; `:1137-2370` install service; `:2486-2721` launcher layout; `:2722-6243` tests.
 - **mechanism:** the trust↔layout seam is crossed in both directions (`finish_install` → `normalize_layout`/`write_python_shims`; `cache_hit` → `backfill_cache` → `materialize_in_tree_symlink`), so no file boundary exists for tests to target short of the whole module. `runtime/fetch.rs` already demonstrates the intended submodule shape.
 - **remedy:** `catalog.rs`, `trust.rs`, `install.rs`, `service.rs`, with `mod.rs` as re-exports and tests beside their owners. Target: no production file over 1200 lines.
 
 ### C2 — `handlers::router` is one 120-line function with load-bearing layer order
+
+**status:** closed — U44, 7137e32
 - **evidence:** `crates/fmcp-server/src/lib.rs:17-137` — 28 `.route`/`.nest_service` calls, plus the `:139-142` comment recording that a route added after a layer silently bypasses the guard (from `/ship B2`).
 - **remedy:** per-domain `fn *_routes() -> Router` merged in `router()`, layers staying where the ordering comment lives.
 
 ### C3 — `update` round-trips resolved fields through a synthetic `ServerInput`
+
+**status:** closed — U45, 79cdb41
 - **evidence:** `crates/fmcp-server/src/handlers/mcp_servers.rs:600-625` — 15 lines and 8 `.clone()`s that exist only so `validate_wiring` can unwrap the DTO again.
 - **remedy:** `validate_record(&McpServerRecord)` (or field-taking `validate_wiring_fields`) called from both `create` and `update`; delete `wiring_input`.
 
 ### C4 — `StatCards`-style page header, search field, and empty state are hand-rolled per page
+
+**status:** closed — U19, 0bff1da
 - **evidence:** the identical `size-16 … rounded-2xl border border-line bg-glass` tile at `ServerList.tsx:341`, `VirtualMcpList.tsx:320`, `VirtualKeysList.tsx:497`, `LogsList.tsx:433,452`; the search input literal in Dashboard, `LogsList.tsx:354`, `VirtualKeysList.tsx:612`.
 - **remedy:** extend the (currently dead, D1) `EmptyState` with an icon slot and a 390px variant, and add one `PageHeader`/`SearchField`; pass the pages through them. This is the one change in this report that could move pixels, so it needs a visual diff, not a unit test.
 - **note:** normalizing spacing (`h-5` spacer divs in `VirtualKeysEmpty` vs `mt-5` elsewhere) changes layout. Treat as a separate, design-reviewed change.
 
 ### C5 — One deferred `BEGIN` breaks the crate's own write-then-read rule, in the reset path
+
+**status:** closed — U1, 61dc280
 - **axis:** correctness (not just complexity)
 - **evidence:** `crates/fmcp-store/src/reset_tokens.rs:146-172`; the documented rule it violates is at `crates/fmcp-store/src/virtual_keys.rs:423-427` ("a deferred `BEGIN` read then upgraded deadlocks under `SQLITE_BUSY_SNAPSHOT`, which `busy_timeout` does not retry")
 ```rust
@@ -569,12 +697,16 @@ let consumed = sqlx::query("UPDATE password_reset_tokens SET used_at = ? ...")  
 - **why the tests miss it:** all six `consume_reset_token` tests (`reset_tokens.rs:331,347,367,382,388`) are single-caller and sequential. `rg -n 'concurrent' crates/fmcp-store/src/reset_tokens.rs` → 0. The sibling tests `concurrent_writers_do_not_hit_database_locked` and `set_grants_survives_concurrent_writer_commits` exist for the `BEGIN IMMEDIATE` paths and pass on the audited commit, which is why the suite is green while this site is wrong.
 
 ### C6 — 15 hand-rolled transaction blocks repeat the same six lines
+
+**status:** closed — U1, 61dc280
 - **evidence:** `crates/fmcp-store/src/{mcp_servers,virtual,virtual_keys,reset_tokens,events}.rs` — 11 `begin_with("BEGIN IMMEDIATE")` + 4 `.begin()`.
 - **mechanism:** each site repeats begin, `map_err(FmcpError::Database)`, the body, `commit`, and the error mapping. That is why C5's one inconsistent site is easy to miss: there is no single place that states which mode a transaction opens in.
 - **proof:** `rg -n 'begin_with\(|\.begin\(\)' crates/fmcp-store/src` → 15 production hits.
 - **remedy:** one `async fn immediate_tx<T>(pool, f: impl AsyncFnOnce(&mut Transaction) -> Result<T, FmcpError>) -> Result<T, FmcpError>`, used everywhere; the write-first rule then has one home.
 
 ### C7 — `visible_tools` allocates a `String` per grant per target and deep-clones every duplicate tool
+
+**status:** closed — U46, 02b5488
 - **axis:** performance
 - **evidence:** `crates/fmcp-core/src/grants.rs:296-301`, `:324-332`, `:339-344`
 ```rust
@@ -594,17 +726,25 @@ by_name.entry(exposed_name.clone()).or_insert(ExposedTool {           // eager: 
 ## Low — other
 
 ### O1 — `EmptyState` exists but three pages hand-roll it
+
+**status:** closed — U19, 0bff1da
 Covered in D1/C4. Listing it separately because the fix is "make the dead primitive live", not "delete it".
 
 ### O2 — Trusted-host allowlist is rebuilt on every request
+
+**status:** closed — U47, PENDING
 - **evidence:** `crates/fmcp-server/src/middleware.rs:162` and `crates/fmcp-server/src/handlers/mount.rs:152`; `crates/fmcp-core/src/config.rs:301-312` clones the `Vec` and re-parses `host_of_url`.
 - **mechanism:** an immutable per-process list is cloned and re-parsed on every `/api/*` and every `/mcp` request.
 - **remedy:** compute once on `AppState` (or `OnceLock` on `Config`), pass `&[String]`.
 
 ### O3 — `ensure_runtime`/`resolve_command_scoped` shortcuts kept only for tests
+
+**status:** closed — U20, bcb7021
 Covered in D3; `ensure_runtime` has 30+ test call sites and 0 production ones.
 
 ### O4 — A dead upstream intermittently surfaces as `AuthRequired`, failing three tests under load
+
+**status:** closed — U0, a747692
 - **axis:** test reliability, with a user-facing symptom
 - **evidence:** three tests that all stop an upstream and then assert on the resulting error class:
   - `crates/fmcp-mcp/tests/manager.rs:413` (`status_transitions_connect_and_reconnect`) expects `Reconnecting`, observed `NeedsReauth`.
@@ -618,12 +758,12 @@ Covered in D3; `ensure_runtime` has 30+ test call sites and 0 production ones.
 
 ### O5 — The `[INFERENCE]`-tagged items this audit could not run
 
-Two claims are reasoned from code but not executed here, because they need a live upstream or a long-running process:
+**status:** closed — U48, PENDING
 
-- H1's growth rate (per session × servers) is arithmetic from `manager.rs:730`, not a heap measurement. `[INFERENCE]`
-- N1/N2's "141 queries" uses 20 VMCPs × 5 members as a representative shape; the formula 1 + 3V + ΣS is from the code. `[INFERENCE]`
+Two claims were reasoned from code and not executed by this audit. Both are now measured by integration tests added with the fixes:
 
-Both would be settled by one integration test each, which belongs to the fix, not this report.
+- **H1's growth rate — measured.** `cargo test -p fmcp-mcp --test manager session_table_growth -- --nocapture` prints `4` layer-2 sessions for 4 inbound sessions × 1 server, and `0` once each inbound is deregistered. The per-(session, server) rate is exactly the arithmetic from `manager.rs:730`; the pre-fix leak was that nothing called the deregister funnel on the streamable close path, which `inbound_http::streamable_session_close_deregisters_its_layer2_sessions` now proves end to end (DELETE → 0).
+- **N1/N2's query count — measured.** `cargo test -p fmcp-server --test dashboard_routes dashboard_query_count_is_constant -- --nocapture` prints `7` statements for `GET /api/dashboard/summary` on the audit's 20 VMCPs × 5 members shape. The pre-fix shape was `4 + 2E + ΣS` = 144 statements on the same fixture, so the fixed path is constant in VMCP count rather than linear.
 
 ---
 
@@ -643,16 +783,6 @@ Recorded so the next audit does not re-derive it:
 
 ## Suggested order
 
-Two items are user-visible defects (C5 and O4); everything else is cost or maintenance. Fix in this order:
+Superseded: the fixes were planned and executed as 50 ordered units, recorded in `tasks/plan.md` (the ordering rationale) and `tasks/todo.md` (each unit's criteria, proof and result). Every finding above carries a `**status:**` line naming the unit and commit that closed it, and `decisions.tsv` holds the trail row for each unit.
 
-0. **O4** — the dead-upstream classification. Every fix below has to pass `verify.sh`, and that gate currently fails **1 run in 6** on an unchanged tree (measured). It also needs a decision first: is a dead transport always `Unavailable`? That answer constrains `connect.rs`'s mapping and is worth settling before anything else.
-1. **C5** — the password-reset transaction. It is a few lines, it is the only user-visible defect, and it is independently verifiable with a concurrent-reset test.
-2. **H3 + M6** — the two unbounded event-table reads. They share a table and a fix shape, and they degrade fastest as traffic grows.
-3. **N1 + N2 + N16 + D7** — one change wires `list_vmcp_rules` into both polled endpoints and makes the dead helper live. Biggest measured win (~141 → ~3 queries), lowest risk.
-4. **H1 + M1 + M4 + DR1** — session deregistration and one `purge_server` covering `clients` and the stdio home. All lifecycle correctness, all small.
-5. **H2** — route `teardown` through `quiesce_bounded`.
-6. **D1 + DR4** — delete the dead UI surface; it is mechanical and removes the divergent status map at the same time.
-7. **D12–D15 + DR2 + DR13–DR17** — the mechanical dead-code and duplication sweep; safe in one or two commits once the tests are the guard.
-8. **C1 + C6 + DR9 + DR10** — the `runtime/` split and the transaction helper. Largest change; do it alone, with the existing 231 `fmcp-mcp` tests as the guard.
-
-Each fix needs its own commit and its own run. This report is the specification; it is not a change.
+The two user-visible defects this section originally put first — C5 (the password-reset snapshot upgrade) and O4 (the dead-upstream classification) — were fixed first, as U0 and U1.

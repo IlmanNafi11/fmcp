@@ -56,6 +56,10 @@ pub struct AppState {
     /// without affecting the initiating admin's legitimate retry
     /// (successes are never counted).
     pub oauth_throttle: Arc<crate::handlers::mcp_servers::oauth::OAuthAttemptThrottle>,
+    /// Bare hosts the Host/Origin guards accept, built once from `cfg` at
+    /// startup (O2): the admin middleware and the `/mcp` mount both read
+    /// this instead of cloning and re-parsing the config per request.
+    pub trusted_hosts: Arc<[String]>,
 }
 
 impl AppState {
@@ -320,6 +324,7 @@ impl AppStateBuilder {
             crate::handlers::auth_google::HttpGoogleClient::new(client_id, secret)
                 .map(|c| Arc::new(c) as Arc<dyn crate::handlers::auth_google::GoogleClient>)
         });
+        let trusted_hosts: Arc<[String]> = cfg.trusted_host_allowlist().into();
         Ok(AppState {
             store,
             auth,
@@ -337,6 +342,7 @@ impl AppStateBuilder {
             oauth_throttle: Arc::new(
                 crate::handlers::mcp_servers::oauth::OAuthAttemptThrottle::new(),
             ),
+            trusted_hosts,
         })
     }
 }
@@ -367,6 +373,38 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(state.session_ttl, DEFAULT_SESSION_TTL);
+        assert!(state.trusted_hosts.is_empty());
+    }
+
+    /// O2: the Host/Origin allowlist is built once, at startup, and every
+    /// request reads the same `Arc<[String]>`. Before the fix both guards
+    /// called `Config::trusted_host_allowlist()` per request, which cloned
+    /// the Vec and re-parsed `public_base_url`'s host each time.
+    #[tokio::test]
+    async fn trusted_hosts_are_built_once_from_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());
+        let store = store(&dir).await;
+        let cfg = Arc::new(
+            Config::from_parts(
+                None,
+                &[
+                    ("FMCP_PUBLIC_BASE_URL", "https://mcp.example.com"),
+                    ("FMCP_TRUSTED_HOSTS", "Alt.Example.com"),
+                ],
+            )
+            .unwrap(),
+        );
+        let expected = cfg.trusted_host_allowlist();
+        let state = AppStateBuilder::new()
+            .store(store)
+            .crypto(crypto)
+            .config(cfg)
+            .build()
+            .unwrap();
+        assert_eq!(&*state.trusted_hosts, expected.as_slice());
+        assert!(state.trusted_hosts.iter().any(|h| h == "alt.example.com"));
+        assert!(state.trusted_hosts.iter().any(|h| h == "mcp.example.com"));
     }
 
     #[tokio::test]

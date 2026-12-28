@@ -787,7 +787,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Result:** grants are grouped once into `grants_by_vmcp`/`grants_by_server` keyed by `&str` and rules into `rules_by_vmcp`, so every per-check target comparison is a borrowed `&str` instead of a `GrantTarget::...(x.to_owned())`; both insert sites use `or_insert_with_key`, so the `ExposedTool` (and its deep-cloned `input_schema`) is built only on a vacant name. `GrantTarget` gained `#[derive(Hash)]`, which is the key type it always wanted. The allocation drop was measured with a counting global allocator in the bench before being removed: it needs `unsafe impl GlobalAlloc`, which `semgrep p/rust` blocks as a blocking finding and `CONSTRAINTS.md` forbids suppressing, so the bench ships clean and the numbers are recorded here rather than pinned by an instrument. Measured: `large` 16420 -> 15306 allocations/call (-1114, -6.8%), `medium` 2500 -> 1991 (-509, -20.4%), `small` 77 -> 77 (no duplicate names to skip). Wall time is unchanged within noise (`large` 977.71 -> 904.22 us): the removed clones are JSON-heavy but not the dominant cost, which is glob matching. `cargo test -p fmcp-core` 58/58; `cargo bench -p fmcp-core --bench visible_tools -- --test` Success; clippy clean.
 
-- [ ] U47: Trusted-host allowlist computed once
+- [x] U47: Trusted-host allowlist computed once
 
   **Audit:** O2
 
@@ -801,9 +801,11 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Depends on:** U46
 
+  **Result:** `AppState.trusted_hosts: Arc<[String]>` is built once in `AppStateBuilder::build()` from `cfg.trusted_host_allowlist()`; `admin_host_origin_guard` and the `/mcp` mount's host check read that field instead of calling the config method per request, so neither clones the `Vec` nor re-parses `public_base_url`'s host any more. `rg -n 'trusted_host_allowlist' crates/fmcp-server` now finds only the doc references and the one call in `build()`. A new `trusted_hosts_are_built_once_from_config` state test pins the field to the config's list (including the `public_base_url` host and the env-normalized bare form), so the wiring is checked rather than assumed. `cargo test -p fmcp-server --test guard_routes --test inbound_mount` 13/13 and 7/7; full `cargo test -p fmcp-server` green; clippy clean.
+
 **Checkpoint:** `bash scripts/verify.sh`.
 
-- [ ] U48: The two `[INFERENCE]` claims become measured facts
+- [x] U48: The two `[INFERENCE]` claims become measured facts
 
   **Audit:** O5
 
@@ -816,6 +818,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `crates/fmcp-mcp/tests/manager.rs`, `crates/fmcp-server/tests/dashboard_routes.rs`, `docs/audits/2026-12-27-code-quality-audit.md`
 
   **Depends on:** U47
+
+  **Result:** both claims are now executed, and the audit's O5 plus the H1/N1 evidence blocks carry the numbers and the commands. `session_table_growth_is_sessions_times_servers_then_zero` (`tests/manager.rs`) prints `4` layer-2 sessions for 4 inbounds x 1 server and `0` after each inbound is deregistered; the end-to-end streamable path was already proven by `inbound_http::streamable_session_close_deregisters_its_layer2_sessions` (DELETE -> 0), which is the level that owns the purge (`SessionRelayInner::drop`), so the new test measures the growth shape rather than re-asserting the handler. `dashboard_query_count_is_constant_in_vmcp_count` (`tests/dashboard_routes.rs`) prints `7` statements for `GET /api/dashboard/summary` on 20 VMCPs x 5 members, against the pre-fix `4 + 2E + sum(S)` = 144, using the existing `query_log` harness. Both tests print their number, so the audit cites a command rather than an argument. `cargo test -p fmcp-mcp --test manager` and `cargo test -p fmcp-server --test dashboard_routes` green.
 
 - [ ] U49: Audit document closed with unit, commit and proof per item
 

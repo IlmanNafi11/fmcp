@@ -9,6 +9,22 @@ Release channels and promotion (`dev` → `staging` → `main`) are described in
 tag (`vX.Y.Z`); unreleased work accumulates under **Unreleased**.
 
 ## [Unreleased]
+- **A dead upstream is reported as unavailable, not "authorization
+  required" (audit O4)**: an upstream that stops answering used to be
+  classified `AuthRequired` whenever the transport failed before any
+  HTTP status was observed, so clients saw "authorization required"
+  for a server that was simply down. `AuthRequired` now requires an
+  observed 401/403; a dead transport is `Unavailable`. The three
+  fixtures that raced on this (and made `verify.sh` fail about one run
+  in six) are deterministic, and the 100-iteration classification check
+  is recorded in `docs/architecture/constraints.md` as K1.
+- **Password reset is safe under concurrent traffic (audit C5)**: the
+  reset-token consume path read and then wrote inside a deferred
+  transaction, which could fail with `SQLITE_BUSY_SNAPSHOT` (not
+  retried by `busy_timeout`) when another request wrote in between, so
+  a reset could intermittently fail. It now opens `BEGIN IMMEDIATE`
+  through the crate's one transaction helper, so the write-first rule
+  has a single home (audit C6).
 - **One empty-state body for the console lists (audit C4, O1)**: the
   `EmptyState` component, dead since it was added, now carries the
   anatomy all four lists hand-rolled: a 64px rounded tile with the page's
