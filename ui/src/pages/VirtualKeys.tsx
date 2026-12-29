@@ -1,381 +1,385 @@
-import { useState, type ReactNode } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
+import { Loader2 } from "lucide-react";
 import {
-  keyStatusLabel,
-  toGrantsInput,
-  useCreateVirtualKey,
+  useCreateKey,
+  useKeyDetail,
+  useKeyView,
+  useRotateKey,
   useRevokeVirtualKey,
-  useSetGrants,
+  useUpdateKey,
   useVirtualKeys,
   useVmcps,
   type CreatedKey,
+  type KeyViewResponse,
+  type VirtualKeyView,
 } from "../api/virtual";
 import { useServers } from "../api/servers";
-import { GrantsEditor } from "./views/GrantsEditor";
-import { KeyCreatedDialog } from "./views/KeyCreatedDialog";
+import { ApiClientError } from "../api/client";
+import {
+  KeyFormDialog,
+  blankKeyForm,
+  keyFormFromDetail,
+  type KeyFormPayload,
+} from "./views/virtual-keys/KeyFormDialog";
+import { KeyCreatedDialog } from "./views/virtual-keys/KeyCreatedDialog";
+import { KeyGrantsViewDialog } from "./views/virtual-keys/KeyGrantsViewDialog";
+import { VirtualKeysList } from "./views/virtual-keys/VirtualKeysList";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Alert } from "@/components/ui/alert";
+import { DialogShell } from "@/components/ui/dialog";
 
 /**
- * Virtual Keys page (plan 04 Task 3): key table (name, token prefix,
- * created/expires/last-used, status badge), create form (name +
- * optional expiry) whose success opens the one-time `KeyCreatedDialog`,
- * per-key grants editor modal, and revoke with inline confirm.
+ * Virtual Keys page (`design-project/docs/design/specs/virtual-keys.md`,
+ * `docs/architecture/contracts.md` §16–22): composes the list surface
+ * with the one Create/Edit dialog, the one-time Created dialog, the
+ * read-only View grants dialog, and the Rotate/Revoke confirmations.
  *
- * The badge comes from `keyStatusLabel` (active / revoked / expired).
- * Revoked keys stay in the table for audit; the Revoke action is hidden
- * once a key is revoked. Expired-but-not-revoked keys keep the action
- * (revoking an expired key is harmless and completes the audit trail).
- *
- * Grants: there is no GET grants endpoint, so the editor starts from a
- * fresh in-session row set and saving replaces the key's whole grant
- * set (see `GrantsEditor` hint). This is surfaced in the modal copy so
- * the replace semantics are never a surprise.
+ * Every write is one request: Create sends name + preset + grants in
+ * one `POST /api/virtual-keys`, Edit sends name + preset + grants in one
+ * `PUT /api/virtual-keys/{id}`, Rotate calls `POST /{id}/rotate` once
+ * behind a confirmation naming the key, and Revoke calls `DELETE /{id}`.
+ * The list holds only token-free views; the plaintext token lands in the
+ * Created dialog only (ADR-008). Status, delete and rotate eligibility
+ * come from the server's `status` field, never from timestamps.
  */
 
-const inputClass = "w-full rounded-md border border-line px-2 py-1.5 text-sm";
-const labelClass = "block text-sm font-medium";
-const hintClass = "mt-1 text-xs text-muted";
+type FormMode =
+  | { kind: "closed" }
+  | { kind: "create" }
+  | { kind: "edit"; key: VirtualKeyView };
 
-function Modal({
-  title,
-  testId,
-  onClose,
-  children,
-}: {
-  title: string;
-  testId: string;
-  onClose: () => void;
-  children: ReactNode;
-}) {
-  return (
-    <div
-      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/40 p-4"
-      data-testid={testId}
-      onClick={onClose}
-    >
-      <div
-        role="dialog"
-        aria-label={title}
-        className="w-full max-w-3xl rounded-lg bg-white p-6 shadow-xl"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="mb-4 flex items-center justify-between">
-          <h2 className="text-lg font-semibold">{title}</h2>
-          <button
-            type="button"
-            data-testid={`${testId}-close`}
-            className="rounded-md border border-line px-2 py-1 text-sm hover:bg-black/5"
-            onClick={onClose}
-          >
-            Close
-          </button>
-        </div>
-        {children}
-      </div>
-    </div>
-  );
-}
-
-function KeyStatusBadge({
-  revokedAt,
-  expiresAt,
-}: {
-  revokedAt: string | null;
-  expiresAt: string | null;
-}) {
-  const label = keyStatusLabel({ revoked_at: revokedAt, expires_at: expiresAt });
-  const variant =
-    label === "Revoked"
-      ? "bg-red-100 text-red-800"
-      : label === "Expired"
-        ? "bg-amber-100 text-amber-800"
-        : "bg-emerald-100 text-emerald-800";
-  return (
-    <span
-      data-testid="virtual-key-status-badge"
-      className={`inline-block rounded-full px-2 py-0.5 text-xs font-medium ${variant}`}
-    >
-      {label}
-    </span>
-  );
-}
+const NOT_ACTIVE_MESSAGE =
+  "This key is expired or revoked; its expiry and grants cannot be edited.";
 
 export function VirtualKeys() {
-  const queryClient = useQueryClient();
-  const { data: keys, isPending, isError, error } = useVirtualKeys();
+  const { data: keys, isPending, isError, error } = useVirtualKeys({ refetchInterval: 5_000 });
   const { data: servers } = useServers();
   const { data: vmcps } = useVmcps();
-  const createKey = useCreateVirtualKey();
+  const createKey = useCreateKey();
+  const updateKey = useUpdateKey();
+  const rotateKey = useRotateKey();
   const revokeKey = useRevokeVirtualKey();
-  const setGrants = useSetGrants();
 
-  const [createOpen, setCreateOpen] = useState(false);
+  const [formMode, setFormMode] = useState<FormMode>({ kind: "closed" });
+  const [formError, setFormError] = useState<string | null>(null);
+  const [editConflict, setEditConflict] = useState(false);
   const [created, setCreated] = useState<CreatedKey | null>(null);
-  const [grantsFor, setGrantsFor] = useState<string | null>(null);
-  const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
+  const [viewFor, setViewFor] = useState<VirtualKeyView | null>(null);
+  const [rotateTarget, setRotateTarget] = useState<VirtualKeyView | null>(null);
+  const [revokeTarget, setRevokeTarget] = useState<VirtualKeyView | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [grantsError, setGrantsError] = useState<string | null>(null);
-  const [grantsSavedFor, setGrantsSavedFor] = useState<string | null>(null);
-  const [newName, setNewName] = useState("");
-  const [newExpires, setNewExpires] = useState("");
+
+  const rows = keys ?? [];
+  const detailQuery = useKeyDetail(formMode.kind === "edit" ? formMode.key.id : null);
+  const viewQuery = useKeyView(viewFor?.id ?? null);
 
   const serverOptions = (servers ?? []).map((server) => ({
     id: server.id,
     slug: server.slug,
     name: server.name,
+    enabled: server.enabled,
+    iconUrl: server.icon_url,
+    transport: server.transport,
+    authMode: server.auth_mode,
+    toolCount: server.status.status === "connected" ? server.status.tools : undefined,
   }));
   const vmcpOptions = (vmcps ?? []).map((vmcp) => ({
     id: vmcp.id,
     slug: vmcp.slug,
     name: vmcp.name,
+    enabled: vmcp.enabled,
+    toolCount: vmcp.enabled ? vmcp.tools_exposed : undefined,
   }));
+  const targetServers = serverOptions.map((server) => ({ id: server.id, name: server.name }));
+  const targetVmcps = vmcpOptions.map((vmcp) => ({ id: vmcp.id, name: vmcp.name }));
 
-  async function onCreate(e: React.FormEvent) {
-    e.preventDefault();
+  const pending =
+    createKey.isPending || updateKey.isPending || rotateKey.isPending || revokeKey.isPending;
+
+  function openCreate() {
     setActionError(null);
+    setFormError(null);
+    setEditConflict(false);
+    setFormMode({ kind: "create" });
+  }
+
+  function openEdit(row: VirtualKeyView) {
+    setActionError(null);
+    setFormError(null);
+    setEditConflict(false);
+    setFormMode({ kind: "edit", key: row });
+  }
+
+  async function onCreate(payload: KeyFormPayload) {
+    setFormError(null);
+    setEditConflict(false);
     try {
-      const trimmedName = newName.trim();
-      const input: { name: string; expires_at?: string } = { name: trimmedName };
-      if (newExpires.trim().length > 0) {
-        // `<input type="date">` yields YYYY-MM-DD; the API wants RFC3339.
-        // End-of-day UTC keeps the chosen calendar day fully valid.
-        input.expires_at = `${newExpires.trim()}T23:59:59Z`;
-      }
-      const result = await createKey.mutateAsync(input);
-      setCreateOpen(false);
-      setNewName("");
-      setNewExpires("");
+      const result = await createKey.mutateAsync({
+        name: payload.name,
+        expiry_preset: payload.expiry_preset ?? "30d",
+        grants: payload.grants,
+      });
+      setFormMode({ kind: "closed" });
       setCreated(result);
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Create failed.");
+      setFormError(err instanceof Error ? err.message : "Create failed.");
     }
   }
 
-  async function onRevoke(id: string) {
+  async function onEdit(payload: KeyFormPayload) {
+    if (formMode.kind !== "edit") return;
+    setFormError(null);
+    setEditConflict(false);
+    try {
+      await updateKey.mutateAsync({
+        id: formMode.key.id,
+        input: {
+          name: payload.name,
+          ...(payload.expiry_preset !== undefined ? { expiry_preset: payload.expiry_preset } : {}),
+          grants: payload.grants,
+        },
+      });
+      setFormMode({ kind: "closed" });
+    } catch (err) {
+      if (err instanceof ApiClientError && err.code === "key_not_active") {
+        setFormError(NOT_ACTIVE_MESSAGE);
+        setEditConflict(true);
+      } else {
+        setFormError(err instanceof Error ? err.message : "Save failed.");
+      }
+    }
+  }
+
+  async function onRotate(row: VirtualKeyView) {
     setActionError(null);
     try {
-      await revokeKey.mutateAsync(id);
-      setConfirmRevokeId(null);
+      const result = await rotateKey.mutateAsync(row.id);
+      setRotateTarget(null);
+      setCreated(result);
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Revoke failed.");
+      setRotateTarget(null);
+      setActionError(
+        `Could not rotate ${row.name}: ${err instanceof Error ? err.message : "request failed"}`,
+      );
     }
   }
 
-  async function onSaveGrants(
-    keyId: string,
-    rows: { targetKind: "server" | "vmcp"; targetId: string; toolPattern: string; mode: "all" | "include" | "exclude" }[],
-  ) {
-    setGrantsError(null);
-    setGrantsSavedFor(null);
+  async function onRevoke(row: VirtualKeyView) {
+    setActionError(null);
     try {
-      await setGrants.mutateAsync({ id: keyId, input: toGrantsInput(rows) });
-      setGrantsSavedFor(keyId);
-      void queryClient.invalidateQueries({ queryKey: ["virtual-keys"] });
+      await revokeKey.mutateAsync(row.id);
+      setRevokeTarget(null);
     } catch (err) {
-      setGrantsError(err instanceof Error ? err.message : "Save grants failed.");
+      setRevokeTarget(null);
+      setActionError(
+        `Could not revoke ${row.name}: ${err instanceof Error ? err.message : "request failed"}`,
+      );
     }
   }
 
-  const grantsKeyName = keys?.find((key) => key.id === grantsFor)?.name ?? "";
+  const handlers = {
+    onCreate: openCreate,
+    onViewGrants: (row: VirtualKeyView) => setViewFor(row),
+    onRotate: (row: VirtualKeyView) => setRotateTarget(row),
+    onEdit: openEdit,
+    onRevoke: (row: VirtualKeyView) => setRevokeTarget(row),
+  };
+
+  const editKey = formMode.kind === "edit" ? formMode.key : null;
+  const detail = detailQuery.data;
+  const formReady = formMode.kind === "create" || (detail !== undefined && editKey !== null);
+  const detailError =
+    detailQuery.isError && !editConflict
+      ? `Could not load this key: ${detailQuery.error instanceof Error ? detailQuery.error.message : "unknown error"}`
+      : null;
 
   return (
-    <section>
-      <div className="flex items-center justify-between">
-        <h1 className="text-2xl font-semibold">Virtual Keys</h1>
-        <button
-          type="button"
-          data-testid="virtual-keys-add"
-          className="rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-white"
-          onClick={() => {
-            setActionError(null);
-            setCreateOpen(true);
-          }}
-        >
-          New key
-        </button>
-      </div>
+    <>
+      <VirtualKeysList
+        keys={rows}
+        servers={targetServers}
+        vmcps={targetVmcps}
+        handlers={handlers}
+        isPending={isPending}
+        isError={isError}
+        errorMessage={error instanceof Error ? error.message : null}
+        actionError={actionError}
+        pending={pending}
+      />
 
-      {actionError && (
-        <p
-          data-testid="virtual-keys-action-error"
-          role="alert"
-          className="mt-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700"
-        >
-          {actionError}
-        </p>
-      )}
-
-      {isPending ? (
-        <p className="mt-4 text-sm text-muted" data-testid="virtual-keys-loading">
-          Loading virtual keys…
-        </p>
-      ) : isError ? (
-        <p
-          data-testid="virtual-keys-load-error"
-          role="alert"
-          className="mt-4 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700"
-        >
-          Could not load virtual keys:{" "}
-          {error instanceof Error ? error.message : "unknown error"}
-        </p>
-      ) : keys && keys.length === 0 ? (
-        <p className="mt-4 text-sm text-muted" data-testid="virtual-keys-empty">
-          No virtual keys yet. Create one and grant it access to servers or virtual MCPs.
-        </p>
-      ) : (
-        <div className="mt-4 overflow-x-auto">
-          <table className="w-full text-left text-sm" data-testid="virtual-keys-table">
-            <thead>
-              <tr className="border-b border-line text-muted">
-                <th className="py-2 pr-4 font-medium">Name</th>
-                <th className="py-2 pr-4 font-medium">Token prefix</th>
-                <th className="py-2 pr-4 font-medium">Created</th>
-                <th className="py-2 pr-4 font-medium">Expires</th>
-                <th className="py-2 pr-4 font-medium">Last used</th>
-                <th className="py-2 pr-4 font-medium">Status</th>
-                <th className="py-2 font-medium">Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(keys ?? []).map((key) => (
-                <tr key={key.id} className="border-b border-line align-top">
-                  <td className="py-2 pr-4 font-medium" data-testid="virtual-key-row-name">
-                    {key.name}
-                  </td>
-                  <td className="py-2 pr-4 font-mono text-xs">{key.token_prefix}…</td>
-                  <td className="py-2 pr-4 text-muted">{key.created_at}</td>
-                  <td className="py-2 pr-4 text-muted">{key.expires_at ?? "Never"}</td>
-                  <td className="py-2 pr-4 text-muted">{key.last_used_at ?? "Never"}</td>
-                  <td className="py-2 pr-4">
-                    <KeyStatusBadge revokedAt={key.revoked_at} expiresAt={key.expires_at} />
-                  </td>
-                  <td className="py-2">
-                    <div className="flex flex-wrap gap-1">
-                      <button
-                        type="button"
-                        data-testid="virtual-key-grants"
-                        className="rounded-md border border-line px-2 py-1 hover:bg-black/5"
-                        disabled={key.revoked_at !== null}
-                        onClick={() => {
-                          setGrantsError(null);
-                          setGrantsSavedFor(null);
-                          setGrantsFor(key.id);
-                        }}
-                      >
-                        Grants
-                      </button>
-                      {key.revoked_at === null &&
-                        (confirmRevokeId === key.id ? (
-                          <>
-                            <button
-                              type="button"
-                              data-testid="virtual-key-revoke-confirm"
-                              className="rounded-md bg-red-600 px-2 py-1 font-medium text-white hover:bg-red-700"
-                              disabled={revokeKey.isPending}
-                              onClick={() => void onRevoke(key.id)}
-                            >
-                              Confirm revoke
-                            </button>
-                            <button
-                              type="button"
-                              data-testid="virtual-key-revoke-cancel"
-                              className="rounded-md border border-line px-2 py-1 hover:bg-black/5"
-                              onClick={() => setConfirmRevokeId(null)}
-                            >
-                              Cancel
-                            </button>
-                          </>
-                        ) : (
-                          <button
-                            type="button"
-                            data-testid="virtual-key-revoke"
-                            className="rounded-md border border-line px-2 py-1 text-red-700 hover:bg-red-50"
-                            onClick={() => setConfirmRevokeId(key.id)}
-                          >
-                            Revoke
-                          </button>
-                        ))}
-                    </div>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-
-      {createOpen && (
-        <Modal title="New virtual key" testId="virtual-key-create-modal" onClose={() => setCreateOpen(false)}>
-          <form className="space-y-4" onSubmit={(e) => void onCreate(e)}>
-            <label className={labelClass}>
-              Name
-              <input
-                data-testid="virtual-key-create-name"
-                className={`${inputClass} mt-1`}
-                placeholder="claude-code-laptop"
-                value={newName}
-                onChange={(e) => setNewName(e.target.value)}
-                required
-              />
-            </label>
-            <label className={labelClass}>
-              Expires (optional)
-              <input
-                data-testid="virtual-key-create-expires"
-                type="date"
-                className={`${inputClass} mt-1`}
-                value={newExpires}
-                onChange={(e) => setNewExpires(e.target.value)}
-              />
-              <span className={hintClass}>Leave blank for a key that never expires.</span>
-            </label>
-            <button
-              type="submit"
-              data-testid="virtual-key-create-submit"
-              disabled={createKey.isPending}
-              className="rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50"
-            >
-              {createKey.isPending ? "Creating…" : "Create key"}
-            </button>
-          </form>
-        </Modal>
-      )}
-
-      {created && (
-        <KeyCreatedDialog token={created.token} keyName={created.name} onClose={() => setCreated(null)} />
-      )}
-
-      {grantsFor && (
-        <Modal
-          title={`Grants — ${grantsKeyName}`}
-          testId="virtual-key-grants-modal"
-          onClose={() => setGrantsFor(null)}
-        >
-          {grantsError && (
-            <p
-              data-testid="virtual-key-grants-error"
-              role="alert"
-              className="mb-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700"
-            >
-              {grantsError}
-            </p>
-          )}
-          {grantsSavedFor === grantsFor && (
-            <p
-              data-testid="virtual-key-grants-saved"
-              className="mb-3 rounded-md bg-emerald-50 px-3 py-2 text-sm text-emerald-800"
-            >
-              Grants saved.
-            </p>
-          )}
-          <GrantsEditor
-            key={grantsFor}
+      {formMode.kind !== "closed" &&
+        (formMode.kind === "edit" && detailError !== null ? (
+          <DialogShell
+            title="Edit virtual key"
+            testId="key-detail-error"
+            onClose={() => setFormMode({ kind: "closed" })}
+            panelClassName="flex w-full max-w-[560px] flex-col gap-0 overflow-hidden rounded-2xl border-white/10 bg-elevated p-0"
+            headerClassName="shrink-0 px-6 pt-[22px] pb-4"
+          >
+            <Alert variant="destructive" role="alert" className="m-6">
+              {detailError}
+            </Alert>
+          </DialogShell>
+        ) : !formReady ? (
+          <div
+            className="fixed inset-0 z-40 flex items-center justify-center bg-black/66"
+            data-testid="key-detail-loading"
+          >
+            <div className="flex items-center gap-2 rounded-2xl border border-white/10 bg-elevated px-6 py-4 text-sm text-muted">
+              <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+              Loading key…
+            </div>
+          </div>
+        ) : (
+          <KeyFormDialog
+            mode={formMode.kind === "create" ? "create" : "edit"}
+            initial={
+              formMode.kind === "create" || detail === undefined || editKey === null
+                ? blankKeyForm()
+                : keyFormFromDetail(detail.key, detail.grants)
+            }
             servers={serverOptions}
             vmcps={vmcpOptions}
-            pending={setGrants.isPending}
-            onSave={(rows) => void onSaveGrants(grantsFor, rows)}
+            storedGrants={formMode.kind === "edit" ? (detail?.grants ?? []) : undefined}
+            currentExpiresAt={editKey?.expires_at ?? null}
+            pending={pending}
+            error={formError}
+            conflict={
+              formMode.kind === "edit" && editConflict && editKey !== null
+                ? {
+                    onRotate: () => {
+                      const target = editKey;
+                      setFormMode({ kind: "closed" });
+                      setRotateTarget(target);
+                    },
+                    onCreate: openCreate,
+                  }
+                : null
+            }
+            onSubmit={(payload) => {
+              if (formMode.kind === "create") void onCreate(payload);
+              else void onEdit(payload);
+            }}
+            onClose={() => setFormMode({ kind: "closed" })}
           />
-        </Modal>
+        ))}
+
+      {created !== null && (
+        <KeyCreatedDialog created={created} onClose={() => setCreated(null)} />
       )}
-    </section>
+
+      {viewFor !== null && (
+        <>
+          {viewQuery.isPending ? (
+            <DialogShell
+              title={viewFor.name}
+              testId="key-view-loading"
+              onClose={() => setViewFor(null)}
+              panelClassName="flex w-full max-w-[620px] flex-col gap-0 overflow-hidden rounded-2xl border-white/10 bg-elevated p-0"
+              headerClassName="shrink-0 px-6 pt-[22px] pb-4"
+            >
+              <div className="flex items-center gap-2 px-6 py-10 text-sm text-muted">
+                <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+                Loading grants…
+              </div>
+            </DialogShell>
+          ) : viewQuery.isError ? (
+            <DialogShell
+              title={viewFor.name}
+              testId="key-view-error"
+              onClose={() => setViewFor(null)}
+              panelClassName="flex w-full max-w-[620px] flex-col gap-0 overflow-hidden rounded-2xl border-white/10 bg-elevated p-0"
+              headerClassName="shrink-0 px-6 pt-[22px] pb-4"
+            >
+              <Alert variant="destructive" role="alert" className="m-6">
+                Could not load grants:{" "}
+                {viewQuery.error instanceof Error ? viewQuery.error.message : "unknown error"}
+              </Alert>
+            </DialogShell>
+          ) : (
+            <KeyGrantsViewDialog
+              view={viewQuery.data as KeyViewResponse}
+              onClose={() => setViewFor(null)}
+              onEdit={() => {
+                const row = rows.find((item) => item.id === viewFor.id) ?? viewFor;
+                setViewFor(null);
+                openEdit(row);
+              }}
+            />
+          )}
+        </>
+      )}
+
+      <AlertDialog
+        open={rotateTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setRotateTarget(null);
+        }}
+      >
+        <AlertDialogContent data-testid="virtual-key-rotate-confirm-dialog">
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {rotateTarget ? `Rotate ${rotateTarget.name} key?` : "Rotate virtual key?"}
+            </AlertDialogTitle>
+            <AlertDialogDescription data-testid="virtual-key-rotate-confirm">
+              {rotateTarget
+                ? "A replacement key with the same name, expiry and grants is created. The old key stops working immediately."
+                : ""}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel data-testid="virtual-key-rotate-cancel">Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              data-testid="virtual-key-rotate-confirm-action"
+              disabled={rotateKey.isPending}
+              onClick={() => {
+                if (rotateTarget !== null) void onRotate(rotateTarget);
+              }}
+            >
+              Rotate key
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog
+        open={revokeTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setRevokeTarget(null);
+        }}
+      >
+        <AlertDialogContent data-testid="virtual-key-revoke-confirm-dialog">
+          <AlertDialogHeader>
+            <AlertDialogTitle>Revoke virtual key?</AlertDialogTitle>
+            <AlertDialogDescription data-testid="virtual-key-revoke-confirm">
+              {revokeTarget
+                ? `“${revokeTarget.name}” will stop working immediately. The record stays for audit.`
+                : ""}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel data-testid="virtual-key-revoke-cancel">Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              data-testid="virtual-key-revoke-confirm-action"
+              disabled={revokeKey.isPending}
+              onClick={() => {
+                if (revokeTarget !== null) void onRevoke(revokeTarget);
+              }}
+            >
+              Confirm revoke
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
   );
 }

@@ -6,13 +6,17 @@ edition.workspace = true
 
 [features]
 default = []
-# Reserved for fixture-only test assets; the echo binary is always built.
-test-fixtures = []
+# Test-only assets (echo fixture binary + in-process fixture module + the
+# inbound sessions_active counter seam). Pulls in schemars/anyhow so
+# production builds never compile them.
+test-fixtures = ["dep:schemars", "dep:anyhow", "dep:clap"]
 
 # Test fixture: in-process STDIO echo upstream used by connector tests.
+# Test-only: production builds must not compile or ship it.
 [[bin]]
 name = "fmcp-test-echo-mcp"
 path = "src/bin/fmcp-test-echo-mcp.rs"
+required-features = ["test-fixtures"]
 
 [dependencies]
 fmcp-core = { workspace = true }
@@ -27,22 +31,43 @@ tracing = { workspace = true }
 thiserror = { workspace = true }
 async-trait = { workspace = true }
 oauth2 = { workspace = true }
+# Direct dep for the capping token transport's HttpRequest/HttpResponse
+# types (already transitive via oauth2/reqwest at this exact version).
+http = "=1.6.0"
 time = { workspace = true }
 rand = { workspace = true }
-# Used by the echo fixture binary (rmcp #[tool] schema derive) and its anyhow usage.
-schemars = "=1.2.3"
-anyhow = "=1.0.104"
+url = { workspace = true }
+# Used only by test-fixtures assets (echo fixture binary + fixture module).
+# Exact pin: the workspace `rmcp` also enables its `schemars` feature, and a
+# second schemars major/minor would silently dual-compile two schema crates.
+schemars = { version = "=1.2.3", optional = true }
+anyhow = { version = "=1.0.104", optional = true }
+clap = { workspace = true, optional = true }
+
 futures-util = "=0.3.34"
-bytes = "=1.12.2"
 tokio-stream = "=0.1.19"
 uuid = { workspace = true }
+tar = { workspace = true }
+flate2 = { workspace = true }
+xz2 = { workspace = true }
+zip = { workspace = true }
+sha2 = { workspace = true }
 
 [[bench]]
 name = "proxy_overhead"
 harness = false
 
+[[bench]]
+name = "inbound_e2e"
+harness = false
+
+[[bench]]
+name = "concurrency"
+harness = false
+
 [dev-dependencies]
 tracing-subscriber = { workspace = true }
+fmcp-core = { workspace = true, features = ["test-fixtures"] }
 fmcp-store = { workspace = true }
 sqlx = { workspace = true }
 tempfile = { workspace = true }
@@ -53,3 +78,4 @@ bytes = "=1.12.2"
 futures-util = "=0.3.34"
 tokio-util = { workspace = true }
 criterion = { workspace = true }
+fmcp-mcp = { path = ".", features = ["test-fixtures"] }

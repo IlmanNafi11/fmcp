@@ -1,9 +1,15 @@
 import { useQuery, type QueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
+import { APP_BASENAME } from "./share.ts";
 
-/** `GET /api/me` response: the signed-in admin's email. */
+/**
+ * `GET /api/me` response: the signed-in admin's email plus the
+ * deployment origin (`public_base_url`, D6) connect guides build on.
+ * `null` when unset — fall back to `window.location.origin`.
+ */
 export interface Me {
   email: string;
+  public_base_url: string | null;
 }
 
 export const ME_QUERY_KEY = ["me"] as const;
@@ -32,5 +38,5 @@ export async function logout(queryClient: QueryClient): Promise<void> {
   } finally {
     queryClient.clear();
   }
-  window.location.assign("/workspace/login");
+  window.location.assign(`${APP_BASENAME}/login`);
 }

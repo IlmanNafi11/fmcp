@@ -1,81 +1,82 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useSearchParams } from "react-router";
 import { useQueryClient } from "@tanstack/react-query";
+import { Grid2x2, Plus } from "lucide-react";
 import {
   catalogPrefill,
-  toServerInput,
   useAuthorizeServer,
   useCatalog,
   useCreateServer,
   useDeleteServer,
+  useDisconnectServer,
   useServers,
   useServerTools,
+  useSetServerEnabled,
   useTestServer,
   useUpdateServer,
+  toServerInput,
   type CatalogEntry,
   type FormState,
   type ServerView,
   type TestResult,
 } from "../api/servers";
-import { blankForm, formFromServer, ServerForm } from "./views/ServerForm";
-import { ServerStatusBadge } from "./views/ServerStatusBadge";
+import { ApiClientError } from "../api/client";
+import { blankForm, formFromServer } from "./views/ServerForm";
+import { ICON_ERROR } from "./views/servers/icon-file";
+import { AuthorizeDialog } from "./views/AuthorizeDialog";
+import { useMe } from "../lib/session";
+import { resolveBaseUrl } from "../lib/connect";
+import { CatalogDialog, ServerFormDialog } from "./views/servers/ServerFormDialog";
+import {
+  PanelHeader,
+  ServerCard,
+  ServersEmpty,
+  ServersTable,
+  type RowHandlers,
+} from "./views/servers/ServerList";
+import { Alert } from "@/components/ui/alert";
+import { DialogShell } from "@/components/ui/dialog";
+import { PageHeader } from "@/components/PageHeader";
+import { SearchField } from "@/components/SearchField";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 
 /**
- * MCP Servers page (plan 04 Task 2): registry table with live supervisor
- * status (polled every 5 s by `useServers`), create/edit modal form,
- * add-from-catalog modal, per-row test/tools/delete actions, and the
- * OAuth re-auth loop for `needs_reauth` servers.
+ * MCP Servers page (`docs/design/specs/servers.md`): a 64px top bar (title
+ * + `N of N` count, search, Catalogs, Add server), then the servers panel —
+ * 52px header, a five-column table at desktop and stacked cards at 390px,
+ * the spec empty state when the registry is empty. The panel body is the
+ * page's own scroll area; the top bar stays put.
  *
- * The OAuth callback redirects back to `/workspace/servers?reauth=ok`
- * (see `handlers/mcp_servers.rs`); that param shows a confirmation and
- * is stripped from the URL so a refresh doesn't re-announce it.
+ * All legacy `server-*` / `servers-*` test ids are preserved. Authorize
+ * opens `AuthorizeDialog` (sign-in in a new tab + paste-URL fallback)
+ * instead of navigating this tab away; the global callback returns to
+ * `/workspace/servers?reauth=ok` (or `?reauth=saved_not_applied`) and the
+ * banner is dismissed and stripped from the URL so a refresh cannot
+ * re-announce it.
  */
-
-/** Modal shell: fixed overlay + centred panel; close on backdrop click. */
-function Modal({
-  title,
-  testId,
-  onClose,
-  children,
-}: {
-  title: string;
-  testId: string;
-  onClose: () => void;
-  children: React.ReactNode;
-}) {
-  return (
-    <div
-      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/40 p-4"
-      data-testid={testId}
-      onClick={onClose}
-    >
-      <div
-        role="dialog"
-        aria-label={title}
-        className="w-full max-w-2xl rounded-lg bg-white p-6 shadow-xl"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="mb-4 flex items-center justify-between">
-          <h2 className="text-lg font-semibold">{title}</h2>
-          <button
-            type="button"
-            data-testid={`${testId}-close`}
-            className="rounded-md border border-line px-2 py-1 text-sm hover:bg-black/5"
-            onClick={onClose}
-          >
-            Close
-          </button>
-        </div>
-        {children}
-      </div>
-    </div>
-  );
-}
 
 type FormMode =
   | { kind: "closed" }
   | { kind: "create"; initial: FormState }
   | { kind: "edit"; server: ServerView };
+
+type AuthorizeState =
+  | { kind: "open"; server: ServerView; authorizeUrl: string }
+  | { kind: "failed"; server: ServerView; error: string };
+
+/** Slug conflict copy from `docs/architecture/contracts.md` §7. */
+function slugConflictMessage(slug: string): string {
+  return `\`${slug}\` is already used by another server.`;
+}
 
 export function Servers() {
   const queryClient = useQueryClient();
@@ -84,24 +85,67 @@ export function Servers() {
   const { data: catalog } = useCatalog();
   const createServer = useCreateServer();
   const deleteServer = useDeleteServer();
+  const disconnectServer = useDisconnectServer();
   const testServer = useTestServer();
   const authorizeServer = useAuthorizeServer();
+  const setServerEnabled = useSetServerEnabled();
+  const me = useMe();
 
   const [formMode, setFormMode] = useState<FormMode>({ kind: "closed" });
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [toolsFor, setToolsFor] = useState<ServerView | null>(null);
   const [testResults, setTestResults] = useState<Record<string, TestResult>>({});
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ServerView | null>(null);
+  const [disconnectTarget, setDisconnectTarget] = useState<ServerView | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const [slugError, setSlugError] = useState<string | null>(null);
+  const [iconError, setIconError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  const [authorizeState, setAuthorizeState] = useState<AuthorizeState | null>(null);
+  const [pasteReauthOk, setPasteReauthOk] = useState(false);
 
-  const reauthOk = searchParams.get("reauth") === "ok";
+  const origin = useMemo(
+    () => resolveBaseUrl(me.data ?? { public_base_url: null }, window.location.origin),
+    [me.data],
+  );
+  const toolsQuery = useServerTools(toolsFor?.id ?? null);
+
+  const reauthParam = searchParams.get("reauth");
+  const reauthOk = reauthParam === "ok" || pasteReauthOk;
+  const reauthSavedNotApplied = reauthParam === "saved_not_applied";
   const updateServer = useUpdateServer(formMode.kind === "edit" ? formMode.server.id : "");
 
-  const toolsQuery = useServerTools(toolsFor?.id ?? null);
+  const shown = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    const rows = servers ?? [];
+    if (needle.length === 0) return rows;
+    return rows.filter((server) =>
+      [server.name, server.slug, server.transport, server.auth_mode].some((field) =>
+        field.toLowerCase().includes(needle),
+      ),
+    );
+  }, [servers, query]);
+
+  const handlers: RowHandlers = {
+    onEdit: (server) => {
+      setFormError(null);
+      setSlugError(null);
+      setIconError(null);
+      setFormMode({ kind: "edit", server });
+    },
+    onToggleEnabled: (server) => void onToggleEnabled(server),
+    onTest: (server) => void onTest(server),
+    onTools: (server) => setToolsFor(server),
+    onAuthorize: (server) => void onAuthorize(server),
+    onDisconnect: (server) => setDisconnectTarget(server),
+    onDelete: (server) => setDeleteTarget(server),
+  };
 
   function openCreate(initial: FormState = blankForm()) {
     setFormError(null);
+    setSlugError(null);
+    setIconError(null);
     setCatalogOpen(false);
     setFormMode({ kind: "create", initial });
   }
@@ -112,6 +156,8 @@ export function Servers() {
 
   async function onSubmit(form: FormState) {
     setFormError(null);
+    setSlugError(null);
+    setIconError(null);
     try {
       if (formMode.kind === "create") {
         await createServer.mutateAsync(toServerInput(form, { mode: "create" }));
@@ -122,7 +168,20 @@ export function Servers() {
       setFormMode({ kind: "closed" });
       void queryClient.invalidateQueries({ queryKey: ["mcp-servers"] });
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : "Save failed.");
+      // A taken slug belongs under the Slug field (contract §7) and an
+      // icon the server refused belongs under the picker, with the spec's
+      // one sentence; every other failure stays a dialog-level banner.
+      if (err instanceof ApiClientError && (err.status === 409 || err.code === "conflict")) {
+        setSlugError(slugConflictMessage(form.slug.trim()));
+      } else if (
+        err instanceof ApiClientError &&
+        err.code === "validation_error" &&
+        /(^|[^a-z])icon:/.test(err.message)
+      ) {
+        setIconError(ICON_ERROR);
+      } else {
+        setFormError(err instanceof Error ? err.message : "Save failed.");
+      }
     }
   }
 
@@ -141,9 +200,38 @@ export function Servers() {
     setActionError(null);
     try {
       const { authorize_url } = await authorizeServer.mutateAsync(server.id);
-      window.location.href = authorize_url;
+      setAuthorizeState({ kind: "open", server, authorizeUrl: authorize_url });
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Could not start authorization.");
+      // Actionable failure (e.g. DCR refused): keep the dialog, which
+      // carries the settings escape hatch, instead of a page-level alert.
+      setAuthorizeState({
+        kind: "failed",
+        server,
+        error: err instanceof Error ? err.message : "Could not start authorization.",
+      });
+    }
+  }
+
+  function onAuthorizeComplete() {
+    setAuthorizeState(null);
+    setPasteReauthOk(true);
+    void queryClient.invalidateQueries({ queryKey: ["mcp-servers"] });
+  }
+
+  function onAuthorizeOpenSettings() {
+    if (authorizeState === null) return;
+    const server = authorizeState.server;
+    setAuthorizeState(null);
+    setFormError(null);
+    setFormMode({ kind: "edit", server });
+  }
+
+  async function onToggleEnabled(server: ServerView) {
+    setActionError(null);
+    try {
+      await setServerEnabled.mutateAsync({ id: server.id, enabled: !server.enabled });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Could not update server.");
     }
   }
 
@@ -151,7 +239,7 @@ export function Servers() {
     setActionError(null);
     try {
       await deleteServer.mutateAsync(server.id);
-      setConfirmDeleteId(null);
+      setDeleteTarget(null);
       setTestResults((prev) => {
         const next = { ...prev };
         delete next[server.id];
@@ -162,277 +250,328 @@ export function Servers() {
     }
   }
 
-  function dismissReauth() {
-    const next = new URLSearchParams(searchParams);
-    next.delete("reauth");
-    setSearchParams(next, { replace: true });
+  async function onDisconnect(server: ServerView) {
+    setActionError(null);
+    try {
+      await disconnectServer.mutateAsync(server.id);
+      setDisconnectTarget(null);
+      void queryClient.invalidateQueries({ queryKey: ["mcp-servers"] });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Disconnect failed.");
+    }
   }
 
+  function dismissReauth() {
+    setPasteReauthOk(false);
+    setSearchParams({}, { replace: true });
+  }
+
+  const total = servers?.length ?? 0;
+  const pending = setServerEnabled.isPending || testServer.isPending;
+
   return (
-    <section>
-      <div className="flex items-center justify-between">
-        <h1 className="text-2xl font-semibold">Servers</h1>
-        <div className="flex gap-2">
-          <button
-            type="button"
-            data-testid="servers-add-from-catalog"
-            className="rounded-md border border-line px-3 py-1.5 text-sm hover:bg-black/5"
-            onClick={() => setCatalogOpen(true)}
-          >
-            Add from catalog
-          </button>
-          <button
-            type="button"
-            data-testid="servers-add"
-            className="rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-white"
-            onClick={() => openCreate()}
-          >
-            Add server
-          </button>
-        </div>
+    <div className="flex h-[calc(100vh-4rem)] flex-col">
+      <PageHeader
+        className="flex h-16 shrink-0 items-center justify-between gap-3 border-b border-line px-4 md:px-8"
+        title="Servers"
+        titleClassName="text-xl/[28px] font-semibold tracking-[-0.3px] text-ink"
+        count={query.trim().length > 0 ? `${shown.length} of ${total}` : `${total} of ${total}`}
+        countTestId="servers-count"
+      >
+        <SearchField
+          value={query}
+          onChange={setQuery}
+          testId="servers-search"
+          ariaLabel="Search servers"
+          placeholder="Search servers"
+        />
+        <button
+          type="button"
+          data-testid="servers-add-from-catalog"
+          onClick={() => setCatalogOpen(true)}
+          className="console-quiet hidden h-9 items-center gap-2 rounded-lg px-3 text-[13px] font-medium text-label transition-colors hover:text-ink sm:inline-flex"
+        >
+          <Grid2x2 className="size-3.5 text-muted" aria-hidden="true" />
+          Catalogs
+        </button>
+        <button
+          type="button"
+          data-testid="servers-add"
+          onClick={() => openCreate()}
+          className="console-glass hidden h-9 items-center gap-1.5 rounded-lg px-3 text-[13px] font-medium text-ink transition-colors hover:[background-image:linear-gradient(180deg,rgb(255_255_255/0.16)_0%,rgb(255_255_255/0.07)_100%)] sm:inline-flex"
+        >
+          <Plus className="size-3" aria-hidden="true" />
+          Add server
+        </button>
+        <button
+          type="button"
+          data-testid="servers-add-mobile"
+          aria-label="Add server"
+          onClick={() => openCreate()}
+          className="console-glass inline-flex h-11 items-center gap-1.5 rounded-[10px] px-3 text-[13px] font-medium text-ink sm:hidden"
+        >
+          <Plus className="size-3" aria-hidden="true" />
+          Add
+        </button>
+        <button
+          type="button"
+          data-testid="servers-catalogs-mobile"
+          aria-label="Catalogs"
+          onClick={() => setCatalogOpen(true)}
+          className="inline-flex size-11 items-center justify-center rounded-[10px] border border-line bg-glass-strong text-ink sm:hidden"
+        >
+          <Grid2x2 className="size-4" aria-hidden="true" />
+        </button>
+      </PageHeader>
+
+      <div className="flex min-h-0 flex-1 flex-col gap-3 px-4 py-3.5 sm:px-8 sm:py-8">
+        {reauthOk && (
+          <Alert variant="success" className="flex items-center justify-between">
+            <span data-testid="servers-reauth-ok">
+              Authorization complete. The server should reconnect shortly.
+            </span>
+            <button
+              type="button"
+              data-testid="servers-reauth-dismiss"
+              className="ml-2 underline"
+              onClick={dismissReauth}
+            >
+              Dismiss
+            </button>
+          </Alert>
+        )}
+
+        {reauthSavedNotApplied && (
+          <Alert variant="warning" className="flex items-center justify-between">
+            <span data-testid="servers-reauth-saved-not-applied">
+              Authorization saved, but the server did not reconnect. Retry or restart the server.
+            </span>
+            <button
+              type="button"
+              data-testid="servers-reauth-saved-not-applied-dismiss"
+              className="ml-2 underline"
+              onClick={dismissReauth}
+            >
+              Dismiss
+            </button>
+          </Alert>
+        )}
+
+        {actionError !== null && (
+          <Alert variant="destructive" data-testid="servers-action-error">
+            {actionError}
+          </Alert>
+        )}
+
+        <section
+          className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-line bg-panel"
+          aria-label="Servers"
+          aria-busy={isPending}
+        >
+          <PanelHeader total={total} />
+          {isPending ? (
+            <div className="flex flex-1 items-center justify-center" data-testid="servers-loading">
+              <p className="text-sm text-muted">Loading servers…</p>
+            </div>
+          ) : isError ? (
+            <div className="flex flex-1 items-center justify-center px-6" data-testid="servers-load-error">
+              <p className="text-sm text-destructive" role="alert">
+                Could not load servers: {error instanceof Error ? error.message : "unknown error"}
+              </p>
+            </div>
+          ) : total === 0 ? (
+            <ServersEmpty onAdd={() => openCreate()} />
+          ) : shown.length === 0 ? (
+            <div className="flex flex-1 flex-col items-center justify-center gap-3 text-center">
+              <p className="text-sm text-ink">No servers match</p>
+              <button
+                type="button"
+                className="text-xs text-muted underline underline-offset-4 hover:text-ink"
+                onClick={() => setQuery("")}
+              >
+                Clear search
+              </button>
+            </div>
+          ) : (
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              <div className="hidden sm:block">
+                <ServersTable
+                  servers={shown}
+                  handlers={handlers}
+                  origin={origin}
+                  testResults={testResults}
+                  pending={pending}
+                />
+              </div>
+              <div className="sm:hidden">
+                {shown.map((server) => (
+                  <ServerCard
+                    key={server.id}
+                    server={server}
+                    handlers={handlers}
+                    origin={origin}
+                    testResult={testResults[server.id]}
+                    pending={pending}
+                  />
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
       </div>
 
-      {reauthOk && (
-        <p
-          data-testid="servers-reauth-ok"
-          className="mt-3 flex items-center justify-between rounded-md bg-emerald-50 px-3 py-2 text-sm text-emerald-800"
-        >
-          Authorization complete. The server should reconnect shortly.
-          <button
-            type="button"
-            data-testid="servers-reauth-dismiss"
-            className="ml-2 underline"
-            onClick={dismissReauth}
-          >
-            Dismiss
-          </button>
-        </p>
-      )}
-
-      {actionError && (
-        <p data-testid="servers-action-error" role="alert" className="mt-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">
-          {actionError}
-        </p>
-      )}
-
-      {isPending ? (
-        <p className="mt-4 text-sm text-muted" data-testid="servers-loading">
-          Loading servers…
-        </p>
-      ) : isError ? (
-        <p data-testid="servers-load-error" role="alert" className="mt-4 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">
-          Could not load servers: {error instanceof Error ? error.message : "unknown error"}
-        </p>
-      ) : servers && servers.length === 0 ? (
-        <p className="mt-4 text-sm text-muted" data-testid="servers-empty">
-          No servers yet. Add one manually or from the catalog.
-        </p>
-      ) : (
-        <div className="mt-4 overflow-x-auto">
-          <table className="w-full text-left text-sm" data-testid="servers-table">
-            <thead>
-              <tr className="border-b border-line text-muted">
-                <th className="py-2 pr-4 font-medium">Name</th>
-                <th className="py-2 pr-4 font-medium">Slug</th>
-                <th className="py-2 pr-4 font-medium">Transport</th>
-                <th className="py-2 pr-4 font-medium">Status</th>
-                <th className="py-2 font-medium">Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(servers ?? []).map((server) => {
-                const test = testResults[server.id];
-                return (
-                  <tr key={server.id} className="border-b border-line align-top">
-                    <td className="py-2 pr-4 font-medium" data-testid="server-row-name">
-                      {server.name}
-                    </td>
-                    <td className="py-2 pr-4 text-muted">{server.slug}</td>
-                    <td className="py-2 pr-4">{server.transport}</td>
-                    <td className="py-2 pr-4">
-                      <ServerStatusBadge status={server.status} />
-                      {test && (
-                        <p className="mt-1 text-xs text-muted" data-testid="server-test-result">
-                          Test: {test.status.status} · {test.tools} tools
-                        </p>
-                      )}
-                    </td>
-                    <td className="py-2">
-                      <div className="flex flex-wrap gap-1">
-                        <button
-                          type="button"
-                          data-testid="server-edit"
-                          className="rounded-md border border-line px-2 py-1 hover:bg-black/5"
-                          onClick={() => {
-                            setFormError(null);
-                            setFormMode({ kind: "edit", server });
-                          }}
-                        >
-                          Edit
-                        </button>
-                        <button
-                          type="button"
-                          data-testid="server-test"
-                          className="rounded-md border border-line px-2 py-1 hover:bg-black/5"
-                          disabled={testServer.isPending}
-                          onClick={() => void onTest(server)}
-                        >
-                          Test connection
-                        </button>
-                        <button
-                          type="button"
-                          data-testid="server-tools"
-                          className="rounded-md border border-line px-2 py-1 hover:bg-black/5"
-                          onClick={() => setToolsFor(server)}
-                        >
-                          Tools
-                        </button>
-                        {server.status.status === "needs_reauth" && (
-                          <button
-                            type="button"
-                            data-testid="server-authorize"
-                            className="rounded-md bg-red-600 px-2 py-1 font-medium text-white hover:bg-red-700"
-                            onClick={() => void onAuthorize(server)}
-                          >
-                            Authorize
-                          </button>
-                        )}
-                        {confirmDeleteId === server.id ? (
-                          <>
-                            <button
-                              type="button"
-                              data-testid="server-delete-confirm"
-                              className="rounded-md bg-red-600 px-2 py-1 font-medium text-white hover:bg-red-700"
-                              disabled={deleteServer.isPending}
-                              onClick={() => void onDelete(server)}
-                            >
-                              Confirm delete
-                            </button>
-                            <button
-                              type="button"
-                              data-testid="server-delete-cancel"
-                              className="rounded-md border border-line px-2 py-1 hover:bg-black/5"
-                              onClick={() => setConfirmDeleteId(null)}
-                            >
-                              Cancel
-                            </button>
-                          </>
-                        ) : (
-                          <button
-                            type="button"
-                            data-testid="server-delete"
-                            className="rounded-md border border-line px-2 py-1 text-red-700 hover:bg-red-50"
-                            onClick={() => setConfirmDeleteId(server.id)}
-                          >
-                            Delete
-                          </button>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+      {/* Render even while `/api/me` is pending: the callback block inside
+          suppresses itself until the URL is known, but the authorize action
+          must never silently no-op. */}
+      {authorizeState !== null && (
+        <AuthorizeDialog
+          serverName={authorizeState.server.name}
+          authorizeUrl={authorizeState.kind === "open" ? authorizeState.authorizeUrl : undefined}
+          authorizeError={authorizeState.kind === "failed" ? authorizeState.error : undefined}
+          callbackUrl={
+            me.data === undefined
+              ? undefined
+              : `${resolveBaseUrl(me.data, window.location.origin)}/api/oauth/callback`
+          }
+          onClose={() => setAuthorizeState(null)}
+          onComplete={onAuthorizeComplete}
+          onOpenSettings={onAuthorizeOpenSettings}
+        />
       )}
 
       {formMode.kind !== "closed" && (
-        <Modal
-          title={formMode.kind === "create" ? "Add server" : `Edit ${formMode.server.name}`}
-          testId="server-form-modal"
+        <ServerFormDialog
+          mode={formMode}
+          pending={createServer.isPending || updateServer.isPending}
+          error={formError}
+          slugError={slugError}
+          iconError={iconError}
+          endpointBase={me.data === undefined ? null : origin}
+          onSubmit={(form) => void onSubmit(form)}
           onClose={() => setFormMode({ kind: "closed" })}
-        >
-          {formError && (
-            <p data-testid="server-form-error" role="alert" className="mb-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">
-              {formError}
-            </p>
-          )}
-          {formMode.kind === "create" ? (
-            <ServerForm
-              initial={formMode.initial}
-              submitLabel="Create server"
-              pending={createServer.isPending}
-              onSubmit={(form) => void onSubmit(form)}
-            />
-          ) : (
-            <ServerForm
-              key={formMode.server.id}
-              initial={formFromServer(formMode.server).form}
-              existing={formFromServer(formMode.server).existing}
-              submitLabel="Save changes"
-              pending={updateServer.isPending}
-              onSubmit={(form) => void onSubmit(form)}
-            />
-          )}
-        </Modal>
+        />
       )}
 
       {catalogOpen && (
-        <Modal title="Add from catalog" testId="catalog-modal" onClose={() => setCatalogOpen(false)}>
-          {!catalog ? (
-            <p className="text-sm text-muted" data-testid="catalog-loading">
-              Loading catalog…
-            </p>
-          ) : (
-            <ul className="space-y-3" data-testid="catalog-list">
-              {catalog.map((entry) => (
-                <li key={entry.slug} className="flex items-start justify-between gap-4 rounded-md border border-line p-3">
-                  <div>
-                    <p className="font-medium">
-                      {entry.name}{" "}
-                      <span className="text-xs text-muted">
-                        ({entry.slug} · {entry.transport} · {entry.auth_mode})
-                      </span>
-                    </p>
-                    <p className="mt-1 text-sm text-muted">{entry.description}</p>
-                    <p className="mt-1 text-xs text-muted">
-                      Verified {entry.verified_at}
-                      {entry.configured ? " · already configured" : ""}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    data-testid="catalog-pick"
-                    className="shrink-0 rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-white"
-                    onClick={() => pickCatalog(entry)}
-                  >
-                    {entry.configured ? "Configure" : "Add"}
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </Modal>
+        <CatalogDialog
+          catalog={catalog ?? []}
+          onPick={pickCatalog}
+          onClose={() => setCatalogOpen(false)}
+        />
       )}
 
-      {toolsFor && (
-        <Modal title={`Tools — ${toolsFor.name}`} testId="server-tools-modal" onClose={() => setToolsFor(null)}>
+      {toolsFor !== null && (
+        <DialogShell
+          title={`Tools — ${toolsFor.name}`}
+          testId="server-tools-modal"
+          onClose={() => setToolsFor(null)}
+          panelClassName="flex h-auto max-h-[min(640px,calc(100dvh-32px))] w-full max-w-[min(920px,calc(100vw-32px))] flex-col gap-0 overflow-hidden"
+          headerClassName="shrink-0"
+        >
           {toolsQuery.isPending ? (
             <p className="text-sm text-muted" data-testid="server-tools-loading">
               Loading tools…
             </p>
           ) : toolsQuery.isError ? (
-            <p data-testid="server-tools-error" role="alert" className="rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">
-              No tool snapshot yet ({toolsQuery.error instanceof Error ? toolsQuery.error.message : "unknown error"}).
-            </p>
+            <Alert variant="destructive" data-testid="server-tools-error">
+              No tool snapshot yet (
+              {toolsQuery.error instanceof Error ? toolsQuery.error.message : "unknown error"}
+              ).
+            </Alert>
           ) : (
-            <div>
-              <p className="mb-2 text-xs text-muted" data-testid="server-tools-meta">
+            // `min-h-0 flex-1` is what makes the list scroll: without it the
+            // body grows to its content, the panel's max-height clips it, and
+            // the tools past the fold are unreachable.
+            <div
+              className="flex min-h-0 flex-1 flex-col"
+              data-testid="server-tools-body"
+            >
+              <p className="mb-2 shrink-0 text-xs text-faint" data-testid="server-tools-meta">
                 Fetched {toolsQuery.data.fetched_at}
                 {toolsQuery.data.stale ? " · stale (served from cache)" : ""}
+                {" · "}
+                {toolsQuery.data.tools.length} tools
               </p>
-              <ul className="space-y-1 text-sm" data-testid="server-tools-list">
+              {/* A server can report 50+ tools: the grid spends the width
+                  (1 column on phones, 2 from sm, 3 from xl) and the list
+                  owns the scroll inside the capped panel. */}
+              <ul
+                className="grid min-h-0 flex-1 grid-cols-1 content-start gap-1.5 overflow-y-auto overscroll-contain pr-1 sm:grid-cols-2 xl:grid-cols-3"
+                data-testid="server-tools-list"
+              >
                 {toolsQuery.data.tools.map((tool) => (
-                  <li key={tool.name} className="rounded-md bg-black/5 px-2 py-1 font-mono text-xs">
-                    {tool.name}
+                  <li
+                    key={tool.name}
+                    className="rounded-md border border-line bg-glass px-2 py-1 text-xs"
+                  >
+                    <p className="font-mono text-ink">{tool.name}</p>
+                    {tool.description ? (
+                      <p className="mt-0.5 line-clamp-2 font-sans text-[11px]/[15px] text-faint">
+                        {tool.description}
+                      </p>
+                    ) : null}
                   </li>
                 ))}
               </ul>
             </div>
           )}
-        </Modal>
+        </DialogShell>
       )}
-    </section>
+
+      {deleteTarget !== null && (
+        <AlertDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setDeleteTarget(null);
+          }}
+        >
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>Delete {deleteTarget.name}?</AlertDialogTitle>
+              <AlertDialogDescription>
+                This removes the server and its stored credentials. Virtual keys that reference it
+                lose access immediately.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel data-testid="server-delete-cancel">Cancel</AlertDialogCancel>
+              <AlertDialogAction
+                data-testid="server-delete-confirm"
+                onClick={() => void onDelete(deleteTarget)}
+              >
+                Delete server
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      )}
+
+      {disconnectTarget !== null && (
+        <AlertDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setDisconnectTarget(null);
+          }}
+        >
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>Disconnect {disconnectTarget.name}?</AlertDialogTitle>
+              <AlertDialogDescription>
+                The stored credential is removed locally; you are not signed out at the provider.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel data-testid="server-disconnect-cancel">Cancel</AlertDialogCancel>
+              <AlertDialogAction
+                data-testid="server-disconnect-confirm"
+                onClick={() => void onDisconnect(disconnectTarget)}
+              >
+                Disconnect account
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      )}
+    </div>
   );
 }

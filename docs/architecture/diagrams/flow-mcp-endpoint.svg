@@ -1,0 +1,178 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="960" viewBox="0 0 1040 960" font-family="Helvetica, Arial, sans-serif">
+  <title>Flow for public MCP endpoint resolution</title>
+  <desc>Fourteen steps: an MCP client calls /mcp or /mcp/{slug} with a virtual key, FMCP checks the host and key, resolves the slug through endpoint_slugs, branches to a direct server grant or a virtual MCP grant, and either proxies a scoped tool view or returns a generic 403, 401 or host rejection.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#334155"/>
+    </marker>
+  </defs>
+
+  <g class="step" data-step="1" id="s1">
+    <rect x="360" y="20" width="280" height="54" rx="6" fill="#dbeafe" stroke="#334155" stroke-width="2"/>
+    <text x="500" y="43" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">1. Client calls gateway</text>
+    <text x="500" y="61" font-size="11" text-anchor="middle" fill="#475569">/mcp or /mcp/{slug}, Bearer fmk_ key</text>
+  </g>
+
+  <g class="step decision" data-step="2" id="s2">
+    <rect x="360" y="110" width="280" height="54" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="500" y="133" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">2. Host allowed?</text>
+    <text x="500" y="151" font-size="11" text-anchor="middle" fill="#475569">DNS-rebinding allowlist</text>
+  </g>
+
+  <g class="step decision" data-step="3" id="s3">
+    <rect x="360" y="200" width="280" height="54" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="500" y="223" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">3. Virtual key valid?</text>
+    <text x="500" y="241" font-size="11" text-anchor="middle" fill="#475569">exists, not revoked, not expired</text>
+  </g>
+
+  <g class="step decision" data-step="4" id="s4">
+    <rect x="360" y="290" width="280" height="54" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="500" y="313" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">4. Path carries a slug?</text>
+    <text x="500" y="331" font-size="11" text-anchor="middle" fill="#475569">/mcp vs /mcp/{slug}</text>
+  </g>
+
+  <g class="step" data-step="9" id="s9">
+    <rect x="720" y="290" width="240" height="60" rx="6" fill="#e2e8f0" stroke="#334155" stroke-width="2"/>
+    <text x="840" y="313" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">9. Build union scope</text>
+    <text x="840" y="331" font-size="11" text-anchor="middle" fill="#475569">all granted servers + VMCPs</text>
+  </g>
+
+  <g class="step decision" data-step="5" id="s5">
+    <rect x="360" y="380" width="280" height="54" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="500" y="403" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">5. Slug in endpoint_slugs?</text>
+    <text x="500" y="421" font-size="11" text-anchor="middle" fill="#475569">one registry for servers and VMCPs</text>
+  </g>
+
+  <g class="step decision" data-step="6" id="s6">
+    <rect x="360" y="470" width="280" height="54" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="500" y="493" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">6. Target kind?</text>
+    <text x="500" y="511" font-size="11" text-anchor="middle" fill="#475569">server or virtual MCP owner</text>
+  </g>
+
+  <g class="step decision" data-step="7" id="s7">
+    <rect x="60" y="580" width="250" height="60" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="185" y="603" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">7. Key has direct server grant?</text>
+    <text x="185" y="621" font-size="11" text-anchor="middle" fill="#475569">GrantTarget::Server(id)</text>
+  </g>
+
+  <g class="step decision" data-step="8" id="s8">
+    <rect x="680" y="580" width="250" height="60" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="805" y="603" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">8. Key has VMCP grant?</text>
+    <text x="805" y="621" font-size="11" text-anchor="middle" fill="#475569">GrantTarget::Vmcp(id)</text>
+  </g>
+
+  <g class="step" data-step="10" id="s10">
+    <rect x="360" y="680" width="280" height="60" rx="6" fill="#e2e8f0" stroke="#334155" stroke-width="2"/>
+    <text x="500" y="703" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">10. Build slug scope</text>
+    <text x="500" y="721" font-size="11" text-anchor="middle" fill="#475569">server: direct tools; VMCP: composed rules</text>
+  </g>
+
+  <g class="step" data-step="11" data-terminal="true" id="s11">
+    <rect x="360" y="780" width="280" height="54" rx="6" fill="#fee2e2" stroke="#334155" stroke-width="2"/>
+    <text x="500" y="803" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">11. Return 403 forbidden</text>
+    <text x="500" y="821" font-size="11" text-anchor="middle" fill="#475569">unknown or ungranted, indistinguishable</text>
+  </g>
+
+  <g class="step" data-step="12" data-terminal="true" id="s12">
+    <rect x="720" y="110" width="220" height="54" rx="6" fill="#fee2e2" stroke="#334155" stroke-width="2"/>
+    <text x="830" y="133" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">12. Return 403 forbidden</text>
+    <text x="830" y="151" font-size="11" text-anchor="middle" fill="#475569">host not in allowlist</text>
+  </g>
+
+  <g class="step" data-step="13" data-terminal="true" id="s13">
+    <rect x="720" y="200" width="220" height="54" rx="6" fill="#fee2e2" stroke="#334155" stroke-width="2"/>
+    <text x="830" y="223" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">13. Return 401 invalid_api_key</text>
+    <text x="830" y="241" font-size="11" text-anchor="middle" fill="#475569">missing, invalid, revoked or expired</text>
+  </g>
+
+  <g class="step" data-step="14" data-terminal="true" id="s14">
+    <rect x="360" y="870" width="280" height="54" rx="6" fill="#dcfce7" stroke="#334155" stroke-width="2"/>
+    <text x="500" y="893" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">14. Proxy to upstream, return response</text>
+    <text x="500" y="911" font-size="11" text-anchor="middle" fill="#475569">HTTP, SSE or STDIO upstream, same URL shape</text>
+  </g>
+
+  <g class="edge" id="f1-2" data-from="1" data-to="2">
+    <title>check host</title>
+    <line x1="500" y1="74" x2="500" y2="102" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+  <g class="edge" id="f2-3" data-from="2" data-to="3">
+    <title>host allowed</title>
+    <line x1="500" y1="164" x2="500" y2="192" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="510" y="182" font-size="11" fill="#334155">allowed</text>
+  </g>
+  <g class="edge" id="f2-12" data-from="2" data-to="12">
+    <title>host rejected</title>
+    <line x1="640" y1="137" x2="712" y2="137" stroke="#b91c1c" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="676" y="129" font-size="11" text-anchor="middle" fill="#b91c1c">rejected</text>
+  </g>
+  <g class="edge" id="f3-4" data-from="3" data-to="4">
+    <title>key valid</title>
+    <line x1="500" y1="254" x2="500" y2="282" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="510" y="272" font-size="11" fill="#334155">valid</text>
+  </g>
+  <g class="edge" id="f3-13" data-from="3" data-to="13">
+    <title>key invalid</title>
+    <line x1="640" y1="227" x2="712" y2="227" stroke="#b91c1c" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="676" y="219" font-size="11" text-anchor="middle" fill="#b91c1c">invalid</text>
+  </g>
+  <g class="edge" id="f4-5" data-from="4" data-to="5">
+    <title>has slug</title>
+    <line x1="500" y1="344" x2="500" y2="372" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="510" y="362" font-size="11" fill="#334155">slug path</text>
+  </g>
+  <g class="edge" id="f4-9" data-from="4" data-to="9">
+    <title>no slug</title>
+    <line x1="640" y1="317" x2="712" y2="317" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="676" y="309" font-size="11" text-anchor="middle" fill="#334155">no slug</text>
+  </g>
+  <g class="edge" id="f5-6" data-from="5" data-to="6">
+    <title>known slug</title>
+    <line x1="500" y1="434" x2="500" y2="462" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="510" y="452" font-size="11" fill="#334155">known</text>
+  </g>
+  <g class="edge" id="f5-11" data-from="5" data-to="11">
+    <title>unknown slug</title>
+    <polyline points="360,407 20,407 20,807 352,807" fill="none" stroke="#b91c1c" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="24" y="400" font-size="11" fill="#b91c1c">unknown</text>
+  </g>
+  <g class="edge" id="f6-7" data-from="6" data-to="7">
+    <title>server target</title>
+    <line x1="430" y1="524" x2="185" y2="572" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="285" y="540" font-size="11" text-anchor="middle" fill="#334155">server</text>
+  </g>
+  <g class="edge" id="f6-8" data-from="6" data-to="8">
+    <title>virtual MCP target</title>
+    <line x1="570" y1="524" x2="805" y2="572" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="705" y="540" font-size="11" text-anchor="middle" fill="#334155">virtual MCP</text>
+  </g>
+  <g class="edge" id="f7-10" data-from="7" data-to="10">
+    <title>direct grant present</title>
+    <line x1="310" y1="625" x2="352" y2="700" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="300" y="668" font-size="11" text-anchor="end" fill="#334155">granted</text>
+  </g>
+  <g class="edge" id="f8-10" data-from="8" data-to="10">
+    <title>VMCP grant present</title>
+    <line x1="680" y1="625" x2="648" y2="700" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="678" y="668" font-size="11" fill="#334155">granted</text>
+  </g>
+  <g class="edge" id="f7-11" data-from="7" data-to="11">
+    <title>no server grant</title>
+    <line x1="185" y1="640" x2="400" y2="774" stroke="#b91c1c" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="240" y="720" font-size="11" fill="#b91c1c">no grant</text>
+  </g>
+  <g class="edge" id="f8-11" data-from="8" data-to="11">
+    <title>no VMCP grant</title>
+    <line x1="805" y1="640" x2="600" y2="774" stroke="#b91c1c" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="740" y="720" font-size="11" text-anchor="end" fill="#b91c1c">no grant</text>
+  </g>
+  <g class="edge" id="f10-14" data-from="10" data-to="14">
+    <title>scoped view</title>
+    <line x1="500" y1="740" x2="500" y2="862" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="510" y="800" font-size="11" fill="#334155">scoped view</text>
+  </g>
+  <g class="edge" id="f9-14" data-from="9" data-to="14">
+    <title>union view</title>
+    <polyline points="960,317 1020,317 1020,897 648,897" fill="none" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="1014" y="500" font-size="11" text-anchor="end" fill="#334155">union view</text>
+  </g>
+</svg>

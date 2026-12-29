@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 const EMAIL: &str = "a@b.c";
-const PASSWORD: &str = "password123";
+const PASSWORD: &str = "password1234";
 const PROTO: &str = "2025-03-26";
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -318,24 +318,16 @@ async fn stack() -> (tempfile::TempDir, Serve, String, String) {
         &cookie,
         "POST",
         "/api/virtual-keys",
-        Some(json!({ "name": "bridge-test" })),
-    );
-    assert_eq!(status, 201, "create key: {key}");
-    let token = key["token"].as_str().expect("token").to_owned();
-    let key_id = key["id"].as_str().expect("key id").to_owned();
-
-    let (status, _) = api_json(
-        &serve.addr,
-        &cookie,
-        "PUT",
-        &format!("/api/virtual-keys/{key_id}/grants"),
         Some(json!({
+            "name": "bridge-test",
+            "expiry_preset": "never",
             "grants": [
                 { "target_kind": "server", "target_id": server_id, "mode": "all" }
             ]
         })),
     );
-    assert_eq!(status, 200, "set grants");
+    assert_eq!(status, 201, "create key: {key}");
+    let token = key["token"].as_str().expect("token").to_owned();
 
     // Give the supervisor a moment to cache the upstream tools; the bridge
     // tests poll tools/list below until non-empty, so no fixed sleep.
@@ -382,13 +374,13 @@ fn bridge_lists_calls_relays_sampling_and_eof_exits() {
     handshake(&mut bridge);
     let tools = list_until_tools(&mut bridge);
     assert!(
-        tools.iter().any(|t| t == "__relay1__sample_ask"),
+        tools.iter().any(|t| t == "__relay1__sample_u_ask"),
         "granted tool must be listed: {tools:?}"
     );
     bridge.send(&json!({
         "jsonrpc": "2.0", "id": 7, "method": "tools/call",
         "params": {
-            "name": "__relay1__sample_ask",
+            "name": "__relay1__sample_u_ask",
             "arguments": {"text": "hello"}
         }
     }));

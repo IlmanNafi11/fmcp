@@ -8,20 +8,19 @@ import { api } from "./client.ts";
  * - VMCP view: flattened `Vmcp` fields plus `tools: VmcpToolRule[]`
  *   (`{ server_id, tool_pattern, mode: "include"|"exclude" }`).
  * - Key view: `VirtualKeyView` — never carries the plaintext token.
- *   The create response (`CreatedKey`) flattens the view and adds
+ *   The create/rotate response (`CreatedKey`) flattens the view and adds
  *   `token`, the only place the token ever appears.
- * - Grants PUT body: `{ grants: [{ target_kind, target_id, tool_pattern?, mode }] }`
- *   with `mode: "all"|"include"|"exclude"`; the response is the stored
- *   grant list in store shape (`{ target: { Server|Vmcp: id }, ... }`),
- *   which the editor treats as opaque read-back only (there is no GET
- *   grants endpoint, so an editor session starts from rows the user
- *   builds in-session rather than re-reading the store).
+ * - Key write bodies carry `{ name, expiry_preset, grants }` (contracts
+ *   §17/§20); stored grants come back in store shape (`{ target: { Server|Vmcp: id }, ... }`)
+ *   from `GET /api/virtual-keys/:id` (§18).
  * - Preview: `GET /api/virtual-mcp/:id/preview-tools` →
- *   `[{ exposed_name, server_slug, tool }]`, resolved server-side through
+ *   `{ tools: [...], stale_by_server: { server_id: bool } }`; the map
+ *   covers member servers that contribute zero rows (no snapshot), whose
+ *   staleness no per-tool flag could carry. Resolved server-side through
  *   the same matcher the inbound MCP path uses.
  *
- * Pure mapping helpers (`toGrantInput`, `toGrantsInput`, `toVmcpInput`,
- * `toVmcpToolsInput`, `keyStatusLabel`) are exported for unit tests
+ * Pure mapping helpers (`toVmcpInput`, `isExactToolName`, and the
+ * VMCP rule group mappers) are exported for unit tests
  * (`virtual.test.ts`, run with `node --test` like `servers.test.ts`).
  * They follow the servers.ts omission rule: blank/irrelevant fields are
  * omitted, never sent as empty strings — the server validates patterns
@@ -46,18 +45,56 @@ export interface VmcpView {
   description: string | null;
   created_at: string;
   updated_at: string;
+  enabled: boolean;
+  /** `<public_base_url>/mcp/<slug>` when configured, else null. */
+  base_url: string | null;
+  server_count: number;
+  tools_exposed: number;
+  tools_total: number;
   tools: VmcpToolRule[];
 }
 
 /**
- * POST/PUT body for a VMCP. Optional fields are OMITTED when blank so an
- * edit without a slug/name leaves the stored value untouched (the update
- * handler only applies `Some` fields).
+ * POST/PUT body for a VMCP (contracts §13). Optional fields are
+ * OMITTED when absent so an edit without a slug/name leaves the stored
+ * value untouched (the update handler only applies `Some` fields).
+ * `tools` present replaces the full rule set; absent keeps it; `[]`
+ * clears it. `enabled` absent keeps the stored flag.
  */
 export interface VmcpInput {
   slug?: string;
   name?: string;
   description?: string;
+  enabled?: boolean;
+  tools?: VmcpToolInput[];
+}
+
+/** One attached server's read-only breakdown (`GET /:id/view`). */
+export interface VmcpServerView {
+  server_id: string;
+  server_slug: string;
+  server_name: string;
+  status: "ready" | "unavailable";
+  tools_total: number;
+  included: string[];
+  excluded: string[];
+}
+
+/** `GET /api/virtual-mcp/:id/view` envelope for the View dialog. */
+export interface VmcpDetailView {
+  vmcp: VmcpView;
+  servers: VmcpServerView[];
+}
+
+/** Minimal server shape a VMCP rules editor needs (id + display label). */
+export interface VmcpServerOption {
+  id: string;
+  slug: string;
+  name: string;
+  /** Tools known from the server list status; undefined when not connected. */
+  toolCount?: number;
+  /** VMCP options only: member server ids from the VMCP's rules. */
+  memberServerIds?: string[];
 }
 
 /** `PUT /api/virtual-mcp/:id/tools` body element. */
@@ -67,22 +104,34 @@ export interface VmcpToolInput {
   mode: VmcpRuleMode;
 }
 
-/** `GET /api/virtual-mcp/:id/preview-tools` element. */
-export interface PreviewTool {
-  exposed_name: string;
-  server_slug: string;
-  tool: string;
+/** Server-computed key status (contracts §16); never recomputed in the UI. */
+export type VirtualKeyStatus = "active" | "expired" | "revoked";
+
+/** The four Straye Expires choices; `null` on a legacy custom-expiry key. */
+export type ExpiryPreset = "30d" | "90d" | "1y" | "never";
+
+/** Distinct granted targets plus the count of scoped grant rows. */
+export interface GrantSummary {
+  server_ids: string[];
+  vmcp_ids: string[];
+  scoped_rows: number;
 }
 
 /** `GET /api/virtual-keys` element: never carries the plaintext token. */
 export interface VirtualKeyView {
   id: string;
   name: string;
-  token_prefix: string;
+  display_id: string;
   created_at: string;
   expires_at: string | null;
   revoked_at: string | null;
   last_used_at: string | null;
+  status: VirtualKeyStatus;
+  expiry_preset: ExpiryPreset | null;
+  created_by_email: string | null;
+  rotation_count: number;
+  rotated_from_id: string | null;
+  grants_summary: GrantSummary;
 }
 
 /** `POST /api/virtual-keys` response: the view plus the one-time token. */
@@ -90,10 +139,75 @@ export interface CreatedKey extends VirtualKeyView {
   token: string;
 }
 
-/** Create-key body; `expires_at` omitted when the admin leaves it blank. */
-export interface CreateKeyInput {
+/** `POST /api/virtual-keys/:id/rotate` response: same token-bearing shape. */
+export type RotateKeyResponse = CreatedKey;
+
+/** Create body sent by the Key Create dialog (contracts §17). */
+export interface CreateKeyWithGrantsInput {
   name: string;
-  expires_at?: string;
+  expiry_preset: ExpiryPreset;
+  grants: GrantInput[];
+}
+
+/** Partial edit body (contracts §20): absent fields keep stored values. */
+export interface UpdateKeyInput {
+  name?: string;
+  expiry_preset?: ExpiryPreset;
+  grants?: GrantInput[];
+}
+
+/** `GET /api/virtual-keys/:id` response (§18): view plus stored grant rows. */
+export interface KeyDetailResponse {
+  key: VirtualKeyView;
+  grants: StoredGrant[];
+}
+
+/** Reach of one granted target in View grants (`tools.all` = pattern-less all). */
+export interface KeyViewTools {
+  all: boolean;
+  include: string[];
+  exclude: string[];
+}
+
+/** One granted target for View grants; stale rows keep nulls + disabled. */
+export interface KeyViewTarget {
+  id: string;
+  name: string | null;
+  slug: string | null;
+  enabled: boolean;
+  tools: KeyViewTools;
+}
+
+/** `GET /api/virtual-keys/:id/view` response (§19); never writes. */
+export interface KeyViewResponse {
+  key: VirtualKeyView;
+  servers: KeyViewTarget[];
+  vmcps: KeyViewTarget[];
+}
+
+/** Straye Expires label for one preset; `null` (legacy) keeps the stored date. */
+export function expiryPresetLabel(preset: ExpiryPreset | null): string {
+  switch (preset) {
+    case "30d":
+      return "30 days";
+    case "90d":
+      return "90 days";
+    case "1y":
+      return "1 year";
+    case "never":
+      return "Never";
+    case null:
+      return "Keep current expiry";
+  }
+}
+
+/**
+ * Mask shown in the table: `fmk_` + 12 bullets + the last 4 characters of
+ * the UUID-derived `display_id` (never a token fragment, ADR-008).
+ */
+export function keyMask(displayId: string): string {
+  const tail = displayId.slice(-4);
+  return `fmk_${"•".repeat(12)}${tail}`;
 }
 
 /** Grant target kind (`target_kind` on the wire). */
@@ -102,71 +216,32 @@ export type GrantTargetKind = "server" | "vmcp";
 /** Grant mode over its target. */
 export type GrantMode = "all" | "include" | "exclude";
 
-/** `PUT /api/virtual-keys/:id/grants` body element. */
+/** One grant in a key create (§17) or edit (§20) body. */
 export interface GrantInput {
   target_kind: GrantTargetKind;
   target_id: string;
+  /**
+   * Upstream-server scope (D2). Server targets always serialize their
+   * own id here (the server normalizes it); VMCP targets carry it only
+   * when the grant is server-scoped — omitted means the legacy
+   * target-wide grant, which must round-trip untouched.
+   */
+  server_id?: string;
   tool_pattern?: string;
   mode: GrantMode;
 }
 
-/** Editor row for one grant: pattern is a free-text input ("" = none). */
-export interface GrantRow {
-  targetKind: GrantTargetKind;
-  targetId: string;
-  toolPattern: string;
+/**
+ * One stored grant as read back by `GET /api/virtual-keys/:id` (§18).
+ * Mirrors the store's `Grant` wire shape exactly: `target` is
+ * externally tagged, `server_id` is absent for unscoped legacy rows,
+ * and `tool_pattern` is `null` for pattern-less (`all`) grants.
+ */
+export interface StoredGrant {
+  target: { Server: string } | { Vmcp: string };
+  server_id?: string;
+  tool_pattern: string | null;
   mode: GrantMode;
-}
-
-/** Editor row for one VMCP rule. */
-export interface VmcpRuleRow {
-  serverId: string;
-  toolPattern: string;
-  mode: VmcpRuleMode;
-}
-
-/** A key is unusable when revoked or past its expiry. */
-export function isRevokedKey(key: Pick<VirtualKeyView, "revoked_at" | "expires_at">): boolean {
-  if (key.revoked_at !== null) return true;
-  return key.expires_at !== null && Date.parse(key.expires_at) < Date.now();
-}
-
-/** Badge label for a key row; revoked wins over expired. */
-export function keyStatusLabel(key: Pick<VirtualKeyView, "revoked_at" | "expires_at">): string {
-  if (key.revoked_at !== null) return "Revoked";
-  if (key.expires_at !== null && Date.parse(key.expires_at) < Date.now()) return "Expired";
-  return "Active";
-}
-
-/**
- * One editor grant row → wire input. `tool_pattern` is omitted for
- * `all` mode (a pattern on an `all` grant would narrow it) and whenever
- * the trimmed pattern is empty.
- */
-export function toGrantInput(row: GrantRow): GrantInput {
-  const pattern = row.toolPattern.trim();
-  const input: GrantInput = {
-    target_kind: row.targetKind,
-    target_id: row.targetId.trim(),
-    mode: row.mode,
-  };
-  if (row.mode !== "all" && pattern.length > 0) {
-    input.tool_pattern = pattern;
-  }
-  return input;
-}
-
-/**
- * Editor rows → PUT body. Rows without a target are dropped (the server
- * would reject a blank `target_id` as unknown); an all-dropped set is a
- * valid empty grants list (the key then sees nothing).
- */
-export function toGrantsInput(rows: GrantRow[]): { grants: GrantInput[] } {
-  return {
-    grants: rows
-      .filter((row) => row.targetId.trim().length > 0)
-      .map((row) => toGrantInput(row)),
-  };
 }
 
 /**
@@ -192,43 +267,78 @@ export function toVmcpInput(
 }
 
 /**
- * Editor rule rows → PUT body. Rows with a blank server or blank
- * pattern are dropped: the server rejects an unknown `server_id` and an
- * invalid (empty) glob, so both would fail the whole replace.
+ * True iff `pattern` names exactly one tool: non-blank and free of
+ * glob metacharacters (`*`, `?`, `[`). The picker uses this to decide
+ * checkbox-vs-chip: exact names can be checkboxes, anything else
+ * (legacy globs, `*`, names absent from the snapshot) is a chip.
  */
-export function toVmcpToolsInput(rows: VmcpRuleRow[]): { tools: VmcpToolInput[] } {
-  return {
-    tools: rows
-      .filter((row) => row.serverId.trim().length > 0 && row.toolPattern.trim().length > 0)
-      .map((row) => ({
-        server_id: row.serverId.trim(),
-        tool_pattern: row.toolPattern.trim(),
-        mode: row.mode,
-      })),
-  };
+/**
+ * True iff `pattern` names exactly one tool: non-blank and free of
+ * glob metacharacters (`*`, `?`, `[`). The picker uses this to decide
+ * checkbox-vs-chip: exact names can be checkboxes, anything else
+ * (legacy globs, `*`, names absent from the snapshot) is a chip.
+ */
+export function isExactToolName(pattern: string): boolean {
+  const trimmed = pattern.trim();
+  return trimmed.length > 0 && !/\*|\?|\[/.test(trimmed);
 }
 
 export const VMCPS_QUERY_KEY = ["virtual-mcp"] as const;
 export const VIRTUAL_KEYS_QUERY_KEY = ["virtual-keys"] as const;
 
 /** VMCP list (each element carries its rule set). */
-export function useVmcps() {
+export function useVmcps(options: { refetchInterval?: number | false } = {}) {
   return useQuery<VmcpView[]>({
     queryKey: VMCPS_QUERY_KEY,
     queryFn: () => api<VmcpView[]>("/api/virtual-mcp"),
+    refetchInterval: options.refetchInterval ?? false,
   });
 }
 
+/**
+ * Replace one row in a cached VMCP list with the returned view. Pure so
+ * the toggle patch is testable; other rows keep their identity.
+ */
+export function patchVmcpRow(rows: VmcpView[], updated: VmcpView): VmcpView[] {
+  return rows.map((row) => (row.id === updated.id ? updated : row));
+}
 
-/** VMCP-only tool preview (same matcher as the inbound MCP path). */
-export function useVmcpPreview(id: string | null) {
-  return useQuery<PreviewTool[]>({
-    queryKey: ["virtual-mcp-preview", id] as const,
+/**
+ * Read-only View dialog data (`GET /api/virtual-mcp/:id/view`): per
+ * attached server included/excluded tool lists plus the VMCP header.
+ * Disabled until a VMCP is selected.
+ */
+export function useVmcpView(id: string | null) {
+  return useQuery<VmcpDetailView>({
+    queryKey: ["virtual-mcp-view", id] as const,
     queryFn: () =>
-      api<PreviewTool[]>(`/api/virtual-mcp/${encodeURIComponent(id ?? "")}/preview-tools`),
+      api<VmcpDetailView>(`/api/virtual-mcp/${encodeURIComponent(id ?? "")}/view`),
     enabled: id !== null,
   });
 }
+
+/**
+ * Flip a VMCP's `enabled` flag with a partial PUT `{"enabled": b}`.
+ * On success only the matching cached list row is replaced from the
+ * response — no invalidation, no refetch, no reload. On failure the
+ * cache is left untouched so the caller restores its own state.
+ */
+export function useToggleVmcp() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, enabled }: { id: string; enabled: boolean }) =>
+      api<VmcpView>(`/api/virtual-mcp/${encodeURIComponent(id)}`, {
+        method: "PUT",
+        body: JSON.stringify({ enabled }),
+      }),
+    onSuccess: (updated) => {
+      queryClient.setQueryData<VmcpView[]>(VMCPS_QUERY_KEY, (prev) =>
+        prev === undefined ? prev : patchVmcpRow(prev, updated),
+      );
+    },
+  });
+}
+
 
 export function useCreateVmcp() {
   const queryClient = useQueryClient();
@@ -266,36 +376,76 @@ export function useDeleteVmcp() {
   });
 }
 
-/** Replace a VMCP's rule set. */
-export function useSetVmcpTools() {
+/** Virtual key list (token-free views only); polls every 5 s per §16. */
+export function useVirtualKeys(options: { refetchInterval?: number | false } = {}) {
+  return useQuery<VirtualKeyView[]>({
+    queryKey: VIRTUAL_KEYS_QUERY_KEY,
+    queryFn: () => api<VirtualKeyView[]>("/api/virtual-keys"),
+    refetchInterval: options.refetchInterval ?? 5000,
+  });
+}
+
+/** Atomic create (§17): name, expiry preset and grants in one request. */
+export function useCreateKey() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ id, input }: { id: string; input: { tools: VmcpToolInput[] } }) =>
-      api<VmcpView>(`/api/virtual-mcp/${encodeURIComponent(id)}/tools`, {
-        method: "PUT",
+    mutationFn: (input: CreateKeyWithGrantsInput) =>
+      api<CreatedKey>("/api/virtual-keys", {
+        method: "POST",
         body: JSON.stringify(input),
       }),
-    onSuccess: (_data, variables) => {
-      void queryClient.invalidateQueries({ queryKey: VMCPS_QUERY_KEY });
-      void queryClient.invalidateQueries({ queryKey: ["virtual-mcp-preview", variables.id] });
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: VIRTUAL_KEYS_QUERY_KEY });
     },
   });
 }
 
-/** Virtual key list (token-free views only). */
-export function useVirtualKeys() {
-  return useQuery<VirtualKeyView[]>({
-    queryKey: VIRTUAL_KEYS_QUERY_KEY,
-    queryFn: () => api<VirtualKeyView[]>("/api/virtual-keys"),
+/** Key detail with stored grant rows (§18); seeds the Edit dialog. */
+export function useKeyDetail(id: string | null) {
+  return useQuery<KeyDetailResponse>({
+    queryKey: ["virtual-key-detail", id] as const,
+    queryFn: () =>
+      api<KeyDetailResponse>(`/api/virtual-keys/${encodeURIComponent(id ?? "")}`),
+    enabled: id !== null,
   });
 }
 
-/** Create a key; the response carries the plaintext token exactly once. */
-export function useCreateVirtualKey() {
+/** Read-only View grants data (§19). */
+export function useKeyView(id: string | null) {
+  return useQuery<KeyViewResponse>({
+    queryKey: ["virtual-key-view", id] as const,
+    queryFn: () =>
+      api<KeyViewResponse>(`/api/virtual-keys/${encodeURIComponent(id ?? "")}/view`),
+    enabled: id !== null,
+  });
+}
+
+/** Atomic edit (§20): optional name, preset and full grant replacement. */
+export function useUpdateKey() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (input: CreateKeyInput) =>
-      api<CreatedKey>("/api/virtual-keys", { method: "POST", body: JSON.stringify(input) }),
+    mutationFn: ({ id, input }: { id: string; input: UpdateKeyInput }) =>
+      api<VirtualKeyView>(`/api/virtual-keys/${encodeURIComponent(id)}`, {
+        method: "PUT",
+        body: JSON.stringify(input),
+      }),
+    onSuccess: (_data, variables) => {
+      void queryClient.invalidateQueries({ queryKey: VIRTUAL_KEYS_QUERY_KEY });
+      void queryClient.invalidateQueries({
+        queryKey: ["virtual-key-detail", variables.id],
+      });
+    },
+  });
+}
+
+/** Rotate (§21): mints a replacement and revokes the old key at once. */
+export function useRotateKey() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) =>
+      api<RotateKeyResponse>(`/api/virtual-keys/${encodeURIComponent(id)}/rotate`, {
+        method: "POST",
+      }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: VIRTUAL_KEYS_QUERY_KEY });
     },
@@ -311,16 +461,5 @@ export function useRevokeVirtualKey() {
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: VIRTUAL_KEYS_QUERY_KEY });
     },
-  });
-}
-
-/** Replace a key's grant set. */
-export function useSetGrants() {
-  return useMutation({
-    mutationFn: ({ id, input }: { id: string; input: { grants: GrantInput[] } }) =>
-      api<unknown>(`/api/virtual-keys/${encodeURIComponent(id)}/grants`, {
-        method: "PUT",
-        body: JSON.stringify(input),
-      }),
   });
 }

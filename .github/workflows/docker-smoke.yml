@@ -1,0 +1,25 @@
+name: Docker smoke (manual)
+
+# Manual-only: the smoke builds a real image and downloads real
+# upstream runtime archives (minutes, network-dependent), so it never
+# gates a merge — CI gates stay `cargo test` + coverage. Dispatch from
+# the Actions tab before a release or after touching the managed
+# stdio runtime / extraction paths. Cases: uvx managed download,
+# downloads-disabled negative, and the Node symlink shape (npx
+# first-connect + warm-cache restart) whose regression bricked fresh
+# installs on second connect.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  docker-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Docker smoke (managed stdio runtimes)
+        run: sh scripts/docker-smoke.sh fmcp:stdio-smoke

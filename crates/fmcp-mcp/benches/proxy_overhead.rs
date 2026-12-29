@@ -15,9 +15,17 @@
 //! Proxy overhead = mean(layer2) − mean(direct) within each pair;
 //! accepted when the overhead mean < 2 ms (margin under the < 5 ms p99
 //! spec target). Both paths share the rmcp client/server pair, so
-//! transport artifacts (e.g. the ~40 ms delayed-ACK stall seen on
-//! reused loopback connections) are common-mode and cancel in the
-//! subtraction. Results are recorded in the repo README.
+//! transport artifacts are common-mode and cancel in the subtraction.
+//! Since 2026-12-21 every listener (this bench's fixture and the
+//! production binary) sets TCP_NODELAY, removing the ~40 ms
+//! Nagle/delayed-ACK stall earlier recorded rows carried (their deltas
+//! and paired-pass shapes stay valid). Results are recorded in the
+//! repo README.
+//!
+//! Additionally the bench times PAIRED iterations (direct then layer-2
+//! back-to-back) and reports the p50/p95/p99 of the per-pair overhead
+//! distribution, failing loudly above the 5 ms p99 spec line. The mean
+//! alone cannot support a p99 claim (/ship perf finding).
 
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -25,10 +33,11 @@ use std::time::Duration;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use fmcp_core::crypto::Crypto;
-use fmcp_mcp::auth::{InMemoryBackend, OAuthFlow, PendingAuthRegistry};
+use fmcp_mcp::auth::{InMemoryBackend, PendingAuthRegistry};
 use fmcp_mcp::connect::{AuthSecrets, Connector, RelayClient};
 use fmcp_mcp::fixture::spawn_echo_http;
-use fmcp_mcp::manager::{ServerRepo, UpstreamManager};
+use fmcp_mcp::fixture::test_support;
+use fmcp_mcp::manager::ServerRepo;
 use fmcp_mcp::types::{AuthConfig, AuthMode, McpServerRecord, Transport};
 use tokio_util::sync::CancellationToken;
 
@@ -133,10 +142,10 @@ fn proxy_overhead(c: &mut Criterion) {
 
     let (url, _server_ct) = spawn_server_own_runtime();
     let rec = record(url);
-    let manager = UpstreamManager::new(
+    let manager = test_support::upstream_manager(
         MemRepo::with(rec.clone()),
         Arc::new(Crypto::from_raw_key([7u8; 32])),
-        Arc::new(OAuthFlow::new(
+        Arc::new(test_support::oauth_flow(
             InMemoryBackend::default(),
             PendingAuthRegistry::new(),
             None,
@@ -146,6 +155,7 @@ fn proxy_overhead(c: &mut Criterion) {
     // manager's internal pool — the difference isolates layer-2
     // bookkeeping (repo read, session registry), not TLS/client setup.
     let shared_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("shared bench client");
 
@@ -158,6 +168,8 @@ fn proxy_overhead(c: &mut Criterion) {
             direct_ct.clone(),
             RelayClient::new(),
             Some(shared_client.clone()),
+            &[],
+            None,
         ))
         .expect("direct held connect");
     let _direct_ct = direct_ct;
@@ -192,6 +204,8 @@ fn proxy_overhead(c: &mut Criterion) {
                     CancellationToken::new(),
                     RelayClient::new(),
                     Some(shared_client.clone()),
+                    &[],
+                    None,
                 )
                 .await
                 .expect("direct connect");
@@ -223,6 +237,44 @@ fn proxy_overhead(c: &mut Criterion) {
         });
     });
     group.finish();
+
+    // Paired-percentile pass: alternate direct/layer-2 back-to-back so
+    // per-pair deltas share transport conditions; report the overhead
+    // distribution and enforce the spec's p99 < 5 ms line. This RUNS
+    // (not just records) because the pair subtraction is the only
+    // honest p99 source available to this bench.
+    {
+        let pairs = 100usize;
+        let mut overheads_ms: Vec<f64> = Vec::with_capacity(pairs);
+        for _ in 0..pairs {
+            let t0 = std::time::Instant::now();
+            let direct = runtime
+                .block_on(direct_held.call_tool("echo", bench_args()))
+                .expect("direct paired call");
+            std::hint::black_box(direct);
+            let direct_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let t1 = std::time::Instant::now();
+            let layer2 = runtime
+                .block_on(layer2_held.call_tool("echo", bench_args()))
+                .expect("layer2 paired call");
+            std::hint::black_box(layer2);
+            let layer2_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            overheads_ms.push(layer2_ms - direct_ms);
+        }
+        overheads_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let pct = |p: f64| {
+            let idx = ((p / 100.0) * (overheads_ms.len() as f64 - 1.0)).round() as usize;
+            overheads_ms[idx.min(overheads_ms.len() - 1)]
+        };
+        let (p50, p95, p99) = (pct(50.0), pct(95.0), pct(99.0));
+        eprintln!(
+            "[proxy_overhead] paired overhead_ms p50={p50:.3} p95={p95:.3} p99={p99:.3} (n={pairs})"
+        );
+        assert!(
+            p99 < 5.0,
+            "proxy overhead p99 {p99:.3} ms breaches the 5 ms spec line"
+        );
+    }
 
     runtime.block_on(async {
         layer2_held.close().await;

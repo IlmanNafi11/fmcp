@@ -6,6 +6,9 @@ edition.workspace = true
 
 [features]
 embed-ui = ["fmcp-server/embed-ui"]
+# Debug seam for the .verify leak drives: admin-only GET
+# /api/debug/upstreams. Never enabled in a release build.
+test-fixtures = ["fmcp-server/test-fixtures"]
 
 [dependencies]
 axum = { workspace = true }
@@ -27,3 +30,4 @@ tokio-util = { workspace = true }
 tempfile = { workspace = true }
 assert_cmd = { workspace = true }
 reqwest = { workspace = true }
+fmcp-mcp = { workspace = true, features = ["test-fixtures"] }

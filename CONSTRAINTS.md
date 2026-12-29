@@ -1,6 +1,6 @@
 # Constraints
 
-Last reviewed: 2026-12-09 by @user
+Last reviewed: 2026-12-20 by @user
 
 This file is the contract. Agents must read it before writing code. Do not weaken it to make a change pass. Floor-guard (`node scripts/floor-guard.mjs`) and the check scripts in package.json (`check:fast`, `check:task`, `check:full`) mirror the rules here.
 
@@ -24,10 +24,10 @@ Commands are the de facto tools; scope each to the diff (changed files), not the
 | Secrets (code) | Zero semgrep findings at high or critical | `semgrep scan <files> --config p/rust --error --quiet` | edit loop (seconds) | semgrep is the de facto code scanner for this repo; `--error` makes any finding fatal |
 | Secrets (files) | Zero gitleaks findings | `gitleaks dir . --redact --no-banner` | edit loop (seconds) | `--redact` is required: never print matched secret values |
 | Dependencies | Nothing at high or above (cargo-deny) | `cargo deny check` | review/CI | Design bans vulnerable dependencies; threshold from sane defaults |
-| Architecture | Zero violations of `deny.toml` target rules (inbound `rmcp` from outside `fmcp-mcp` forbidden) | `cargo deny check` | review/CI | Design constraint: "test larangan rmcp:: di luar fmcp-mcp" |
+| Architecture | Zero `rmcp` use outside crate `fmcp-mcp` (production `src/` strictly; test/bench/example files scanned too, guard-test file excluded) | `sh scripts/check-arch.sh` (CI `check` job + `check:full`) | review/CI | Design constraint: "test larangan rmcp:: di luar fmcp-mcp"; the script is the enforcer — `deny.toml` target rules do not cover this boundary |
 | Coverage (changed lines) | Changed lines ≥ 80% covered | `cargo llvm-cov --workspace --lcov --output-path target/coverage.lcov` + intersect with `git diff` | task end | Skill default; 80% forces tests on new code without constraining config lines |
 | Tests | All tests pass | `cargo test --workspace` | task end | Existing plan 01 command |
-| Bench (perf) | Not enforced yet: spec says forward tool-call overhead < 5 ms p99; no benchmark target exists until code lands. Recorded as measured-only perf metric below. |
+| Bench (perf) | Not enforced: spec says forward tool-call overhead < 5 ms p99. Four benchmark targets exist (`proxy_overhead`, `visible_tools`, `inbound_e2e`, `concurrency`); `proxy_overhead` fails loudly above the spec line when run, but all four are **measured-only** — they run via manual `workflow_dispatch` (`.github/workflows/bench.yml`), never as CI gates, because criterion numbers are runner-noise-sensitive. Recorded as measured-only perf metric below. |
 
 Notes:
 - Semgrep must stay before `&&` so a failed scan stops the chain.
@@ -37,9 +37,9 @@ Notes:
 
 | Metric | Today | Direction | Reason |
 |--------|-------|-----------|--------|
-| Project test coverage (when suite exists) | n/a (no Rust code yet) | must not fall; set from first measured value | No code yet, so no value to hold |
-| Forward tool-call p99 overhead | n/a | not enforced (spec: < 5 ms p99) | Design Goal 8; unverifiable until a bench exists |
-| Bundle size (main) | n/a | not enforced (no web build yet) | UI arrives in plan 04 |
+| Project test coverage (when suite exists) | 93.0% lines (19,262/20,708, Rust workspace via `cargo llvm-cov --workspace --features fmcp-server/embed-ui --lcov`) | must not fall | Baseline measured 2026-12-20; changed-line gate holds new code at ≥ 80% |
+| Forward tool-call p99 overhead | low-ms paired p99, measured (rounds and numbers in `PERF.md`; spec: < 5 ms p99) | must not fall | Design Goal 8; bench is manual and runner-noise-sensitive |
+| Bundle size (main) | at most 860 KB `ui/dist`, main chunk at most 166.6 kB gzip | not enforced | UI from plan 04; baseline measured at this review via `cd ui && npm ci && npm run build`; no byte budget yet |
 
 ## Exceptions
 
@@ -76,4 +76,4 @@ Placement: check:fast = types/lint/secrets (seconds), check:task = fast + tests 
 
 ## Floor guard
 
-`scripts/floor-guard.mjs` (adapted from the skill reference) checks this file's diff for the five moves: weakened thresholds, skipped/deleted tests, new suppression comments, unfinished work, new exception rows.
+`scripts/floor-guard.mjs` (adapted from the skill reference) checks this file's diff for the five moves: weakened thresholds, skipped/deleted tests, new suppression comments, unfinished work, new exception rows. `scripts/verify.sh` runs it first, then `npm run check:task`.

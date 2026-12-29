@@ -38,6 +38,10 @@ pub enum FmcpError {
     /// Entity already exists or state transition conflicts.
     #[error("conflict: {0}")]
     Conflict(String),
+    /// The virtual key is revoked or expired: its expiry and grants cannot
+    /// be edited and it cannot be rotated.
+    #[error("key not active")]
+    KeyNotActive,
     /// Anything else unexpected.
     #[error("internal error: {0}")]
     Internal(String),
@@ -53,7 +57,7 @@ impl FmcpError {
             }
             FmcpError::Auth(_) => ErrorCategory::Auth,
             FmcpError::NotFound(_) => ErrorCategory::NotFound,
-            FmcpError::Conflict(_) => ErrorCategory::Conflict,
+            FmcpError::Conflict(_) | FmcpError::KeyNotActive => ErrorCategory::Conflict,
             FmcpError::Internal(_) => ErrorCategory::Internal,
         }
     }

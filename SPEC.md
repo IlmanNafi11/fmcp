@@ -145,8 +145,9 @@ Conventions:
 - Architecture test: `rmcp::` is forbidden outside `fmcp-mcp` (enforced by `deny.toml` + `cargo deny check`).
 - Test names state the behavior (`union_lists_only_granted_tools`, `exclude_never_hidden_by_key_grant`).
 - Coverage: changed lines ≥ 80% (`cargo llvm-cov` intersect diff). Whole suite green at task end.
-- Performance: `proxy_overhead` bench on the layer-2 path; accepted when mean < 2 ms (margin under
-  the < 5 ms p99 target); results recorded in README.
+- Performance: benchmark suite (`proxy_overhead`, `visible_tools`, `inbound_e2e`, `concurrency`);
+  `proxy_overhead` on the layer-2 path accepted when mean < 2 ms (margin under the < 5 ms p99
+  target); results recorded in README.
 - Manual checklist: `docs/manual/acceptance-v1.md` (Claude Code + real GitHub MCP).
 
 ## Boundaries
@@ -192,13 +193,26 @@ Conventions:
    key missing at boot → refuse to start. No env → generate key file on first boot.
 7. **Upstream auth**: `none`, `api_key`, `oauth2` (PKCE auth-code + client credentials, auto-refresh,
    `needs_reauth` state) per server; one credential per server owned by admins. OAuth callback at
-   `<public_base_url>/api/mcp-servers/<id>/oauth/callback`.
+   `<public_base_url>/api/oauth/callback` (global; the flow is identified by `state`).
 8. **Failure semantics**: disconnected upstream keeps serving cached `tools/list` (marked stale in UI);
    calls error `upstream unavailable`; `needs_reauth` hides tools until re-auth. One failing upstream
    never affects others; reconnect with exponential backoff.
 9. **Bootstrap**: `fmcp admin create --email <e>`; dev fallback env `FMCP_ADMIN_EMAIL`/`FMCP_ADMIN_PASSWORD`.
 10. **Catalog**: Canva, Notion, Context7, Exa, Shadcn-UI, GitHub pre-seeded, disabled; auth/endpoints
     verified at implementation, `verified_at` recorded.
+11. **STDIO runtime resolution**: a STDIO `command` resolves as explicit path → host
+    `PATH` → managed cache → download (`FMCP_STDIO_RUNTIMES_ENABLED`, default on;
+    `FMCP_STDIO_RUNTIME_DIR` default `<data_dir>/runtimes/`;
+    `FMCP_STDIO_FETCH_TIMEOUT_SECS` default 300). Only known launchers
+    (`node`/`npm`/`npx`, `uv`/`uvx`/`python`/`python3`, `bun`/`bunx`) download,
+    from pinned official URLs with SHA-256 verified per `(arch, libc)`; unknown
+    names and paths never fetch. The probe (`command_status`:
+    `host`/`managed`/`missing`) is non-fetching. Unresolvable/`Config` failures
+    are parked as `failed` with a stable code (`upstream_config_error`); raw
+    detail stays in tracing only. The slim image therefore needs no
+    Node/Python/uv — `docker run` (incl. the arm64 image) reaches STDIO
+    upstreams via this managed mechanism, not by baking runtimes into the
+    image (known gap: no Node arm64-musl asset).
 
 ## Success Criteria
 
@@ -211,8 +225,10 @@ Conventions:
 4. Two upstreams requesting sampling on one inbound session both get correct answers.
 5. SSE disconnect closes the session and upstream tasks (`sessions_active` returns to 0 within ≤2 s).
 6. `cargo test --workspace`, clippy `-D warnings`, `fmt --check`, `cargo deny check` green; changed-line
-   coverage ≥ 80%; bench mean < 2 ms.
-7. Single binary and `docker run` work; beta/stable channels published by CI (plan 04).
+   coverage ≥ 80%; benchmark suite recorded in README (`proxy_overhead` mean < 2 ms).
+7. Single binary and `docker run` work — STDIO upstreams via the managed
+   runtime mechanism in decision 11 (no runtimes baked into the slim image);
+   beta/stable channels published by CI (plan 04).
 
 ## Out of Scope (Deferred)
 

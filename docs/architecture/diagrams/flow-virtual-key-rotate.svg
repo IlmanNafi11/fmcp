@@ -1,0 +1,143 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="830" viewBox="0 0 1040 830" font-family="Helvetica, Arial, sans-serif">
+  <title>Flow for rotating a virtual key and the gateway response</title>
+  <desc>Thirteen steps: an admin picks Rotate in the Virtual Keys row menu, confirms that the old key stops working immediately, the console posts to /api/virtual-keys/{id}/rotate, the server rejects a non-Active key with 409, otherwise revokes the old key and inserts the replacement with copied grants and the same absolute expiry in one transaction (failure returns 500 and rolls back), returns 201 with the one-time token, the console opens the Created dialog and refreshes the list, and the next gateway call with the old key returns 401 invalid_api_key while the replacement key serves the copied grants.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#334155"/>
+    </marker>
+  </defs>
+
+  <g class="step" data-step="1" id="s1">
+    <rect x="360" y="20" width="280" height="54" rx="6" fill="#dbeafe" stroke="#334155" stroke-width="2"/>
+    <text x="500" y="43" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">1. Admin picks Rotate</text>
+    <text x="500" y="61" font-size="11" text-anchor="middle" fill="#475569">row Actions menu, Active key only</text>
+  </g>
+
+  <g class="step" data-step="2" id="s2">
+    <rect x="360" y="110" width="280" height="54" rx="6" fill="#dbeafe" stroke="#334155" stroke-width="2"/>
+    <text x="500" y="133" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">2. Confirm and POST rotate</text>
+    <text x="500" y="151" font-size="11" text-anchor="middle" fill="#475569">POST /api/virtual-keys/{id}/rotate</text>
+  </g>
+
+  <g class="step" data-step="3" id="s3">
+    <rect x="360" y="200" width="280" height="54" rx="6" fill="#e2e8f0" stroke="#334155" stroke-width="2"/>
+    <text x="500" y="223" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">3. Server checks key is Active</text>
+    <text x="500" y="241" font-size="11" text-anchor="middle" fill="#475569">revoked_at null and not expired</text>
+  </g>
+
+  <g class="step decision" data-step="4" id="s4">
+    <rect x="360" y="290" width="280" height="54" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="500" y="313" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">4. Active?</text>
+    <text x="500" y="331" font-size="11" text-anchor="middle" fill="#475569">revoked or expired key cannot rotate</text>
+  </g>
+
+  <g class="step" data-step="5" data-terminal="true" id="s5">
+    <rect x="720" y="290" width="260" height="54" rx="6" fill="#fee2e2" stroke="#334155" stroke-width="2"/>
+    <text x="850" y="313" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">5. Return 409 key_not_active</text>
+    <text x="850" y="331" font-size="11" text-anchor="middle" fill="#475569">console shows message, old row untouched</text>
+  </g>
+
+  <g class="step" data-step="6" id="s6">
+    <rect x="360" y="390" width="280" height="54" rx="6" fill="#e2e8f0" stroke="#334155" stroke-width="2"/>
+    <text x="500" y="413" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">6. One transaction writes both rows</text>
+    <text x="500" y="431" font-size="11" text-anchor="middle" fill="#475569">revoke old, copy grants, insert replacement</text>
+  </g>
+
+  <g class="step decision" data-step="7" id="s7">
+    <rect x="360" y="480" width="280" height="54" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="500" y="503" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">7. Commit succeeded?</text>
+    <text x="500" y="521" font-size="11" text-anchor="middle" fill="#475569">name, expiry and grants copied</text>
+  </g>
+
+  <g class="step" data-step="8" data-terminal="true" id="s8">
+    <rect x="720" y="480" width="260" height="54" rx="6" fill="#fee2e2" stroke="#334155" stroke-width="2"/>
+    <text x="850" y="503" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">8. Return 500 storage_error</text>
+    <text x="850" y="521" font-size="11" text-anchor="middle" fill="#475569">rollback keeps old key active</text>
+  </g>
+
+  <g class="step" data-step="9" id="s9">
+    <rect x="360" y="570" width="280" height="54" rx="6" fill="#dcfce7" stroke="#334155" stroke-width="2"/>
+    <text x="500" y="593" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">9. Return 201 new key + token</text>
+    <text x="500" y="611" font-size="11" text-anchor="middle" fill="#475569">Cache-Control: no-store</text>
+  </g>
+
+  <g class="step" data-step="10" id="s10">
+    <rect x="360" y="660" width="280" height="54" rx="6" fill="#dbeafe" stroke="#334155" stroke-width="2"/>
+    <text x="500" y="683" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">10. Console opens Created dialog</text>
+    <text x="500" y="701" font-size="11" text-anchor="middle" fill="#475569">list shows old Revoked, new Active</text>
+  </g>
+
+  <g class="step decision" data-step="11" id="s11">
+    <rect x="360" y="740" width="280" height="54" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="500" y="763" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">11. Next call: which key?</text>
+    <text x="500" y="781" font-size="11" text-anchor="middle" fill="#475569">old token vs replacement token</text>
+  </g>
+
+  <g class="step" data-step="12" data-terminal="true" id="s12">
+    <rect x="40" y="730" width="260" height="55" rx="6" fill="#fee2e2" stroke="#334155" stroke-width="2"/>
+    <text x="170" y="752" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">12. Return 401 invalid_api_key</text>
+    <text x="170" y="770" font-size="11" text-anchor="middle" fill="#475569">old key revoked immediately, no grace</text>
+  </g>
+
+  <g class="step" data-step="13" data-terminal="true" id="s13">
+    <rect x="700" y="730" width="300" height="55" rx="6" fill="#dcfce7" stroke="#334155" stroke-width="2"/>
+    <text x="850" y="752" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">13. Return 200 copied grant tools</text>
+    <text x="850" y="770" font-size="11" text-anchor="middle" fill="#475569">same name, same absolute expiry</text>
+  </g>
+
+  <g class="edge" id="f1-2" data-from="1" data-to="2">
+    <title>menu select</title>
+    <line x1="500" y1="74" x2="500" y2="102" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+  <g class="edge" id="f2-3" data-from="2" data-to="3">
+    <title>request</title>
+    <line x1="500" y1="164" x2="500" y2="192" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+  <g class="edge" id="f3-4" data-from="3" data-to="4">
+    <title>loaded</title>
+    <line x1="500" y1="254" x2="500" y2="282" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+  <g class="edge" id="f4-5" data-from="4" data-to="5">
+    <title>revoked or expired</title>
+    <line x1="640" y1="317" x2="712" y2="317" stroke="#b91c1c" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="676" y="309" font-size="11" text-anchor="middle" fill="#b91c1c">no</text>
+  </g>
+  <g class="edge" id="f4-6" data-from="4" data-to="6">
+    <title>active</title>
+    <line x1="500" y1="344" x2="500" y2="382" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="510" y="370" font-size="11" fill="#334155">active</text>
+  </g>
+  <g class="edge" id="f6-7" data-from="6" data-to="7">
+    <title>write attempt</title>
+    <line x1="500" y1="444" x2="500" y2="472" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+  <g class="edge" id="f7-8" data-from="7" data-to="8">
+    <title>failed</title>
+    <line x1="640" y1="507" x2="712" y2="507" stroke="#b91c1c" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="676" y="499" font-size="11" text-anchor="middle" fill="#b91c1c">failed</text>
+  </g>
+  <g class="edge" id="f7-9" data-from="7" data-to="9">
+    <title>committed</title>
+    <line x1="500" y1="534" x2="500" y2="562" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="510" y="556" font-size="11" fill="#334155">committed</text>
+  </g>
+  <g class="edge" id="f9-10" data-from="9" data-to="10">
+    <title>response</title>
+    <line x1="500" y1="624" x2="500" y2="652" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+  <g class="edge" id="f10-11" data-from="10" data-to="11">
+    <title>next request</title>
+    <line x1="500" y1="714" x2="500" y2="732" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="510" y="728" font-size="11" fill="#334155">next request</text>
+  </g>
+  <g class="edge" id="f11-12" data-from="11" data-to="12">
+    <title>old token</title>
+    <line x1="360" y1="767" x2="308" y2="767" stroke="#b91c1c" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="334" y="759" font-size="11" text-anchor="middle" fill="#b91c1c">old key</text>
+  </g>
+  <g class="edge" id="f11-13" data-from="11" data-to="13">
+    <title>replacement token</title>
+    <line x1="640" y1="767" x2="692" y2="767" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="666" y="759" font-size="11" text-anchor="middle" fill="#334155">new key</text>
+  </g>
+</svg>

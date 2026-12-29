@@ -8,6 +8,8 @@
  * and must render inline.
  */
 
+import { APP_BASENAME } from "../lib/share.ts";
+
 export class ApiClientError extends Error {
   readonly status: number;
   readonly code: string;
@@ -21,6 +23,33 @@ export class ApiClientError extends Error {
 }
 
 const LOGIN_PATH = "/api/login";
+
+/** Full pages (basename included) that must never be bounced to login. */
+const LOGIN_PAGE = `${APP_BASENAME}/login`;
+const RESET_PAGES = [`${APP_BASENAME}/reset-password`, `${APP_BASENAME}/reset-password/`] as const;
+
+/**
+ * URL for the session-expired bounce, or `null` when already on the
+ * login page. Bouncing from there re-encodes the login URL (with its
+ * `?next=`) into a longer `next` every round until the browser rejects
+ * the request line with 414 URI Too Long.
+ */
+export function loginBounceUrl(fullPathWithSearch: string): string | null {
+  const pathname = fullPathWithSearch.split("?")[0];
+  if (pathname === LOGIN_PAGE || pathname === LOGIN_PAGE + "/") {
+    return null;
+  }
+  // The reset flow is reached unauthenticated; its own 401 handler must
+  // surface the failure instead of bouncing to login and losing the token.
+  if (
+    pathname === RESET_PAGES[0] ||
+    pathname === RESET_PAGES[1] ||
+    pathname.startsWith(RESET_PAGES[1])
+  ) {
+    return null;
+  }
+  return `${LOGIN_PAGE}?next=${encodeURIComponent(fullPathWithSearch)}`;
+}
 
 /** Parse `{"error":{"code","message"}}` with `in` narrowing; fall back to status-based text. */
 function toClientError(status: number, body: unknown): ApiClientError {
@@ -46,9 +75,13 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
 
   if (res.status === 401 && path !== LOGIN_PATH) {
     // Session gone (expired/logged out elsewhere): go to login, keeping
-    // the attempted path so the user lands back after signing in.
-    const here = window.location.pathname + window.location.search;
-    window.location.assign(`/workspace/login?next=${encodeURIComponent(here)}`);
+    // the attempted path so the user lands back after signing in. On the
+    // login page itself there is nowhere to bounce: App renders the form
+    // and the 401 query error is handled by not navigating at all.
+    const bounce = loginBounceUrl(window.location.pathname + window.location.search);
+    if (bounce !== null) {
+      window.location.assign(bounce);
+    }
     throw new ApiClientError(401, "unauthenticated", "Session expired.");
   }
 

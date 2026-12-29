@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
-  badgeVariant,
   catalogPrefill,
-  statusLabel,
+  commandStatusMessage,
+  failedReason,
+  oauthCallbackUrl,
+  probeCommandStatus,
+  toServerEnabledInput,
   toServerInput,
   type CatalogEntry,
   type EditServerForms,
@@ -21,6 +24,9 @@ const catalogApiKey: CatalogEntry = {
   command: null,
   args: [],
   auth_mode: "api_key",
+  category: "docs",
+  auth_detail: "API key · header CONTEXT7_API_KEY",
+  endpoint: "https://mcp.context7.com/mcp",
   doc_url: "https://example.com/context7",
   verified_at: "2026-12-09T00:00:00Z",
   configured: false,
@@ -35,6 +41,9 @@ const catalogStdio: CatalogEntry = {
   command: "npx",
   args: ["-y", "shadcn@latest", "mcp"],
   auth_mode: "none",
+  category: "code",
+  auth_detail: "None · no login on the default registry",
+  endpoint: "npx -y shadcn@latest mcp",
   doc_url: "https://example.com/shadcn",
   verified_at: "2026-12-09T00:00:00Z",
   configured: true,
@@ -55,38 +64,25 @@ function form(overrides: Partial<FormState> = {}): FormState {
     apiKeyValue: "sekret",
     oauthClientId: "",
     oauthClientSecret: "",
+    oauthClearClient: false,
     oauthScopes: "",
     oauthAuthorizeUrl: "",
     oauthTokenUrl: "",
     headers: [],
     enabled: true,
+    icon: null,
+    iconRemoved: false,
     ...overrides,
   };
 }
 
-describe("badgeVariant", () => {
-  test("maps every scaffolded status to its plan-04 colour", () => {
-    assert.equal(badgeVariant({ status: "connected", tools: 3, since: "t" }), "green");
-    assert.equal(badgeVariant({ status: "reconnecting", attempt: 2, last_error: "e" }), "yellow");
-    assert.equal(badgeVariant({ status: "needs_reauth" }), "red");
-    assert.equal(badgeVariant({ status: "failed", last_error: "e" }), "red");
-    assert.equal(badgeVariant({ status: "disabled" }), "gray");
-    assert.equal(badgeVariant({ status: "connecting" }), "yellow");
-  });
-});
-
-describe("statusLabel", () => {
-  test("connected shows tool count; reconnecting shows attempt", () => {
-    assert.equal(statusLabel({ status: "connected", tools: 3, since: "t" }), "Connected (3 tools)");
-    assert.equal(statusLabel({ status: "reconnecting", attempt: 2, last_error: "e" }), "Reconnecting (attempt 2)");
-    assert.equal(statusLabel({ status: "needs_reauth" }), "Needs re-auth");
-    assert.equal(statusLabel({ status: "disabled" }), "Disabled");
+describe("toServerEnabledInput", () => {
+  test("disable sends only { enabled: false } (partial PUT keeps the rest)", () => {
+    assert.deepEqual(toServerEnabledInput(false), { enabled: false });
   });
 
-  test("failed shows last_error so admins see the cause", () => {
-    const label = statusLabel({ status: "failed", last_error: "401 unauthorized" });
-    assert.match(label, /Failed/);
-    assert.match(label, /401 unauthorized/);
+  test("enable sends only { enabled: true }", () => {
+    assert.deepEqual(toServerEnabledInput(true), { enabled: true });
   });
 });
 
@@ -176,6 +172,7 @@ describe("toServerInput (edit, existing secrets)", () => {
   const existing: EditServerForms = {
     hasApiKey: true,
     hasOauthSecret: true,
+    hasOauthClientId: true,
     envKeys: ["OLD_KEY"],
     headerNames: ["X-Old"],
   };
@@ -210,5 +207,125 @@ describe("toServerInput (edit, existing secrets)", () => {
   test("none auth mode on edit omits auth (no-op server-side, nothing to replace)", () => {
     const input = toServerInput(form({ authMode: "none", apiKeyValue: "" }), { mode: "edit", existing });
     assert.equal("auth" in input, false);
+  });
+
+  test("blank secret without clear flag omits auth and clear_oauth2 (stored client survives)", () => {
+    const input = toServerInput(
+      form({ authMode: "oauth2_code", oauthClientSecret: "" }),
+      { mode: "edit", existing },
+    );
+    assert.equal("auth" in input, false);
+    assert.equal("clear_oauth2" in input, false);
+  });
+
+  test("clear flag sends clear_oauth2: true and no auth (explicit signal only)", () => {
+    const input = toServerInput(
+      form({ authMode: "oauth2_code", oauthClientSecret: "", oauthClearClient: true }),
+      { mode: "edit", existing },
+    );
+    assert.equal(input.clear_oauth2, true);
+    assert.equal("auth" in input, false);
+  });
+
+  test("clear flag on create is never sent (server rejects it there)", () => {
+    const input = toServerInput(
+      form({ authMode: "oauth2_code", oauthClientSecret: "s", oauthClearClient: true }),
+      { mode: "create" },
+    );
+    assert.equal("clear_oauth2" in input, false);
+  });
+});
+
+describe("oauthCallbackUrl", () => {
+  test("trims trailing slashes from the public base and appends the global path", () => {
+    assert.equal(
+      oauthCallbackUrl("https://pub.example.com/"),
+      "https://pub.example.com/api/oauth/callback",
+    );
+    assert.equal(
+      oauthCallbackUrl("https://pub.example.com///"),
+      "https://pub.example.com/api/oauth/callback",
+    );
+    assert.equal(
+      oauthCallbackUrl("https://pub.example.com"),
+      "https://pub.example.com/api/oauth/callback",
+    );
+  });
+});
+
+describe("commandStatusMessage", () => {
+  test("host and managed are ok, missing is warn; text is detail verbatim", () => {
+    assert.deepEqual(commandStatusMessage("host", "npx found on PATH"), {
+      tone: "ok",
+      text: "npx found on PATH",
+    });
+    assert.equal(commandStatusMessage("managed", "Node 26.15.0 cached").tone, "ok");
+    assert.equal(commandStatusMessage("managed", "Node 26.15.0 cached").text, "Node 26.15.0 cached");
+    assert.deepEqual(commandStatusMessage("missing", "npx not found"), {
+      tone: "warn",
+      text: "npx not found",
+    });
+    // A missing that first-connect downloads is informational, not a
+    // warning: the command will be provisioned on connect.
+    assert.deepEqual(
+      commandStatusMessage(
+        "missing",
+        "`npx` not on PATH; managed node 26.15.0 will download on first connect",
+      ),
+      {
+        tone: "ok",
+        text: "`npx` not on PATH; managed node 26.15.0 will download on first connect",
+      },
+    );
+  });
+});
+
+describe("probeCommandStatus", () => {
+  test("POSTs transport+command to the preview endpoint and returns the probe", async () => {
+    const calls: { url: string; body: unknown }[] = [];
+    const original = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input !== null && typeof input === "object" && "url" in input && typeof input.url === "string"
+            ? input.url
+            : "";
+      calls.push({ url, body: init?.body ? JSON.parse(String(init.body)) : null });
+      return {
+        status: 200,
+        ok: true,
+        text: async () => JSON.stringify({ status: "missing", detail: "`npx` not on PATH; managed node 26.15.0 will download on first connect" }),
+      } as Response;
+    }) as typeof fetch;
+    try {
+      const result = await probeCommandStatus({ transport: "stdio", command: "npx" });
+      assert.deepEqual(result, {
+        status: "missing",
+        detail: "`npx` not on PATH; managed node 26.15.0 will download on first connect",
+      });
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].url, "/api/mcp-servers/command-status");
+      assert.deepEqual(calls[0].body, { transport: "stdio", command: "npx" });
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+});
+
+describe("failedReason", () => {
+  test("parked STDIO shows curated command_detail, else stable last_error code", () => {
+    assert.equal(
+      failedReason({
+        status: { status: "failed", last_error: "upstream_config_error" },
+        command_detail: "`npx` not on PATH; managed downloads disabled",
+      }),
+      "`npx` not on PATH; managed downloads disabled",
+    );
+    assert.equal(
+      failedReason({ status: { status: "failed", last_error: "upstream_config_error" } }),
+      "upstream_config_error",
+    );
+    assert.equal(failedReason({ status: { status: "connected", tools: 1, since: "t" } }), null);
   });
 });

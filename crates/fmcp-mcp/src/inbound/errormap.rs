@@ -13,14 +13,20 @@ use rmcp::model::{ErrorCode, ErrorData};
 
 use crate::error::UpstreamError;
 
-/// Map an upstream failure to the fixed client wire error for its category.
-pub fn client_rpc_error(e: &UpstreamError) -> ErrorData {
-    let message = match e {
+/// Stable category for an upstream failure (contracts §25 telemetry
+/// messages), never the raw upstream detail.
+pub fn error_category(e: &UpstreamError) -> &'static str {
+    match e {
         UpstreamError::Unavailable(_) => "upstream unavailable",
         UpstreamError::AuthRequired(_) => "upstream authorization required",
         UpstreamError::Protocol(_) => "upstream protocol error",
         UpstreamError::Config(_) => "upstream configuration error",
-    };
+    }
+}
+
+/// Map an upstream failure to the fixed client wire error for its category.
+pub fn client_rpc_error(e: &UpstreamError) -> ErrorData {
+    let message = error_category(e);
     tracing::warn!(
         code = e.client_code(),
         detail = e.detail(),

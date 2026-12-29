@@ -14,9 +14,10 @@ use std::time::Duration;
 
 use fmcp_core::crypto::Crypto;
 use fmcp_core::grants::{GrantMode as CoreMode, GrantTarget as CoreTarget, ResolvedGrant};
-use fmcp_mcp::auth::{InMemoryBackend, OAuthFlow, PendingAuthRegistry};
+use fmcp_mcp::auth::{InMemoryBackend, PendingAuthRegistry};
 use fmcp_mcp::fixture::spawn_echo_http;
-use fmcp_mcp::inbound::{InboundDeps, InboundHandler, ResolvedScope, streamable_service};
+use fmcp_mcp::fixture::test_support;
+use fmcp_mcp::inbound::{InboundDeps, InboundHandler, ResolvedScope, streamable_service_reaping};
 use fmcp_mcp::manager::{ServerRepo, UpstreamManager};
 use fmcp_mcp::types::{AuthConfig, AuthMode, McpServerRecord, Transport};
 use fmcp_store::Store;
@@ -430,12 +431,12 @@ async fn fixture() -> Fixture {
     registry.insert(&rec1).await.unwrap();
     registry.insert(&rec2).await.unwrap();
 
-    let oauth = Arc::new(OAuthFlow::new(
+    let oauth = Arc::new(test_support::oauth_flow(
         InMemoryBackend::default(),
         PendingAuthRegistry::new(),
         None,
     ));
-    let manager = Arc::new(UpstreamManager::new(registry, crypto, oauth));
+    let manager = Arc::new(test_support::upstream_manager(registry, crypto, oauth));
     let mct = CancellationToken::new();
     manager.start_all(mct.clone()).await;
     wait_for_tools(&manager, &rec1.id).await;
@@ -466,6 +467,7 @@ async fn wait_for_tools<R: ServerRepo>(manager: &UpstreamManager<R>, server_id: 
 fn grant_all(server_id: &str) -> ResolvedGrant {
     ResolvedGrant {
         target: CoreTarget::Server(server_id.into()),
+        server_id: None,
         tool_pattern: None,
         mode: CoreMode::All,
     }
@@ -473,19 +475,39 @@ fn grant_all(server_id: &str) -> ResolvedGrant {
 
 /// Bind the inbound streamable service (union scope granting both upstreams).
 async fn spawn_inbound(fx: &Fixture) -> String {
+    let (url, _first) = spawn_inbound_with_handler(fx).await;
+    url
+}
+
+/// Like [`spawn_inbound`], but hands back the first session's handler so
+/// a test can tear that session down while one of its calls is still in
+/// flight.
+type CapturedHandler = InboundHandler<fmcp_store::McpServersRepo>;
+
+async fn spawn_inbound_with_handler(fx: &Fixture) -> (String, Arc<Mutex<Option<CapturedHandler>>>) {
     let scope = ResolvedScope::Union {
         grants: vec![grant_all("id-one"), grant_all("id-two")],
         rules: Vec::new(),
     };
     let deps = Arc::new(InboundDeps {
         upstreams: fx.manager.clone(),
-        grants: scope.grants().to_vec(),
-        vmcp_rules: Vec::new(),
         scope,
         sessions_active: None,
-        slug: None,
+        gateway_sink: Arc::new(fmcp_core::events::NoopGatewaySink),
     });
-    let service = streamable_service(move || Ok(InboundHandler::new((*deps).clone())));
+    let first: Arc<Mutex<Option<CapturedHandler>>> = Arc::new(Mutex::new(None));
+    let first_slot = first.clone();
+    let service = streamable_service_reaping(
+        move || {
+            let handler = InboundHandler::new((*deps).clone());
+            let mut guard = first_slot.lock().unwrap();
+            if guard.is_none() {
+                *guard = Some(handler.clone());
+            }
+            Ok(handler)
+        },
+        Arc::new(|_| {}),
+    );
     let router = axum::Router::new().nest_service("/mcp", service);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -495,7 +517,7 @@ async fn spawn_inbound(fx: &Fixture) -> String {
             .with_graceful_shutdown(async move { ct.cancelled_owned().await })
             .await;
     });
-    format!("http://{addr}/mcp")
+    (format!("http://{addr}/mcp"), first)
 }
 
 async fn connect_client<H>(handler: H, url: &str) -> RunningService<RoleClient, H>
@@ -561,7 +583,7 @@ async fn one_upstream_sampling_reaches_client() {
 
     let result = call_tool(
         service.peer(),
-        "__one__sample_ask",
+        "__one__sample_u_ask",
         json!({"text": "hello"}),
     )
     .await
@@ -592,12 +614,12 @@ async fn two_upstreams_sampling_same_session_both_answered() {
     let (r1, r2) = tokio::join!(
         call_tool(
             &peer,
-            "__one__sample_wait",
+            "__one__sample_u_wait",
             json!({"text": "prompt-one", "delay_ms": 250}),
         ),
         call_tool(
             &peer,
-            "__two__sample_wait",
+            "__two__sample_u_wait",
             json!({"text": "prompt-two", "delay_ms": 250}),
         ),
     );
@@ -624,7 +646,7 @@ async fn client_without_sampling_capability_gets_clean_error() {
 
     // Must answer (abstract error), never hang or panic.
     let param = CallToolRequestParam {
-        name: "__one__sample_ask".into(),
+        name: "__one__sample_u_ask".into(),
         arguments: Some(json!({"text": "hello"}).as_object().unwrap().clone()),
     };
     let outcome = tokio::time::timeout(TIMEOUT, service.peer().call_tool(param)).await;
@@ -649,7 +671,7 @@ async fn elicitation_and_roots_reach_client() {
 
     let elicited = call_tool(
         service.peer(),
-        "__one__elicit_ask",
+        "__one__elicit_u_ask",
         json!({"text": "your answer?"}),
     )
     .await
@@ -668,7 +690,7 @@ async fn elicitation_and_roots_reach_client() {
         vec!["your answer?".to_string()]
     );
 
-    let roots = call_tool(service.peer(), "__two__roots_ask", json!({}))
+    let roots = call_tool(service.peer(), "__two__roots_u_ask", json!({}))
         .await
         .expect("roots call");
     let text = result_text(&roots);
@@ -697,7 +719,7 @@ async fn tool_list_changed_progress_and_logging_forwarded() {
         meta: Some(meta),
     };
     let request = rmcp::model::ClientRequest::CallToolRequest(Request::new(CallToolRequestParam {
-        name: "__one__notify_all".into(),
+        name: "__one__notify_u_all".into(),
         arguments: Some(serde_json::Map::new()),
     }));
     let handle = service
@@ -750,4 +772,68 @@ async fn tool_list_changed_progress_and_logging_forwarded() {
         logging.iter().any(|l| l.contains("hello-log")),
         "upstream logging forwarded: {logging:?}"
     );
+}
+
+#[tokio::test]
+async fn torn_down_session_forgets_progress_token_through_its_sink() {
+    let fx = fixture().await;
+    let (url, first) = spawn_inbound_with_handler(&fx).await;
+    let service = connect_client(CapableClient::default(), &url).await;
+
+    let mut meta = Meta::new();
+    meta.set_progress_token(ProgressToken(rmcp::model::NumberOrString::String(
+        "tok-leak".into(),
+    )));
+    let options = PeerRequestOptions {
+        timeout: Some(TIMEOUT),
+        meta: Some(meta),
+    };
+    let request = rmcp::model::ClientRequest::CallToolRequest(Request::new(CallToolRequestParam {
+        name: "__one__sample_u_wait".into(),
+        arguments: Some(
+            json!({"text": "hold", "delay_ms": 2000})
+                .as_object()
+                .cloned()
+                .expect("object"),
+        ),
+    }));
+    let handle = service
+        .peer()
+        .send_cancellable_request(request, options)
+        .await
+        .expect("send call");
+
+    let handler = {
+        let guard = first.lock().unwrap();
+        guard.clone().expect("session created")
+    };
+    let relay = handler.relay();
+    // Wait until the call has registered its token on the layer-2 sink.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let sink = loop {
+        if let Some(candidate) = relay.debug_layer2_sink("id-one").await
+            && candidate.registered_progress_tokens() == 1
+        {
+            break candidate;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "token never registered on the layer-2 sink"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    // Force the inbound session's teardown while the call is in flight:
+    // `peers` is drained and the layer-2 transport is cancelled, so the
+    // post-call `session_for` lookup in the old cleanup path found none.
+    handler.close().await;
+    let _ = tokio::time::timeout(TIMEOUT, handle.await_response())
+        .await
+        .expect("in-flight call must finish after teardown");
+
+    wait_until(
+        move || sink.registered_progress_tokens() == 0,
+        "progress token forgotten through the sink that registered it",
+    )
+    .await;
 }

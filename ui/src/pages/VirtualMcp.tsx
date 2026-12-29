@@ -1,72 +1,62 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { Plus } from "lucide-react";
 import {
-  toVmcpInput,
-  toVmcpToolsInput,
   useCreateVmcp,
   useDeleteVmcp,
-  useSetVmcpTools,
+  useToggleVmcp,
   useUpdateVmcp,
-  useVmcpPreview,
+  useVmcpView,
   useVmcps,
   type VmcpView,
 } from "../api/virtual";
 import { useServers } from "../api/servers";
-import { blankVmcpForm, formFromVmcp, VmcpForm } from "./views/VmcpForm";
+import { ApiClientError } from "../api/client";
+import {
+  blankVmcpDialog,
+  dialogFromVmcp,
+  dialogToVmcpPayload,
+  VirtualMcpFormDialog,
+  type VmcpFormValues,
+} from "./views/virtual-mcp/VirtualMcpFormDialog";
+import {
+  PanelHeader,
+  VmcpCard,
+  VmcpTable,
+  VirtualMcpEmpty,
+  vmcpEndpoint,
+  type VmcpRowHandlers,
+} from "./views/virtual-mcp/VirtualMcpList";
+import { VirtualMcpViewDialog } from "./views/virtual-mcp/VirtualMcpViewDialog";
+import { useMe } from "../lib/session";
+import { resolveBaseUrl } from "../lib/connect";
+import { Alert } from "@/components/ui/alert";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { DialogShell } from "@/components/ui/dialog";
+import { PageHeader } from "@/components/PageHeader";
+import { SearchField } from "@/components/SearchField";
 
 /**
- * Virtual MCP page (plan 04 Task 3): table of VMCPs with their rule
- * counts, create/edit modal (slug, name, description + rules editor),
- * delete with inline confirm, and a tools preview modal fed by
- * `GET /api/virtual-mcp/:id/preview-tools` — the VMCP-only view through
- * the same matcher the inbound MCP path uses, so an `exclude` rule
- * visibly empties the preview.
+ * Virtual MCP page (`docs/design/specs/virtual-mcp.md`): a 64px/54px top
+ * bar (title + `N of N` count, 240×36 search, New virtual MCP), then the
+ * panel — 52px header, five-column table at desktop and stacked 390px
+ * cards. The row menu offers Update, View, Disable/Enable (a partial
+ * `PUT {"enabled": b}` that patches the cached row, never a refetch), and
+ * Delete behind a confirmation naming the endpoint.
  *
- * Rules save separately (`PUT /:id/tools`) after the VMCP exists:
- * create → POST then PUT tools; edit → PUT then PUT tools. A failed
- * tools save surfaces as a form error and leaves the VMCP in place
- * (retry by re-opening edit).
+ * The endpoint cell/row always prints the gateway path `<base>/mcp/<slug>`
+ * (`base_url` when the deployment sets `public_base_url`, else the page
+ * origin) — never `/virtual/<slug>` (recorded override, building-blocks).
  */
-
-function Modal({
-  title,
-  testId,
-  onClose,
-  children,
-}: {
-  title: string;
-  testId: string;
-  onClose: () => void;
-  children: React.ReactNode;
-}) {
-  return (
-    <div
-      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/40 p-4"
-      data-testid={testId}
-      onClick={onClose}
-    >
-      <div
-        role="dialog"
-        aria-label={title}
-        className="w-full max-w-2xl rounded-lg bg-white p-6 shadow-xl"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="mb-4 flex items-center justify-between">
-          <h2 className="text-lg font-semibold">{title}</h2>
-          <button
-            type="button"
-            data-testid={`${testId}-close`}
-            className="rounded-md border border-line px-2 py-1 text-sm hover:bg-black/5"
-            onClick={onClose}
-          >
-            Close
-          </button>
-        </div>
-        {children}
-      </div>
-    </div>
-  );
-}
 
 type FormMode =
   | { kind: "closed" }
@@ -75,52 +65,85 @@ type FormMode =
 
 export function VirtualMcp() {
   const queryClient = useQueryClient();
-  const { data: vmcps, isPending, isError, error } = useVmcps();
+  const { data: vmcps, isPending, isError, error } = useVmcps({ refetchInterval: 5_000 });
   const { data: servers } = useServers();
+  const me = useMe();
   const createVmcp = useCreateVmcp();
   const deleteVmcp = useDeleteVmcp();
+  const updateVmcp = useUpdateVmcp();
+  const toggleVmcp = useToggleVmcp();
 
   const [formMode, setFormMode] = useState<FormMode>({ kind: "closed" });
-  const [previewFor, setPreviewFor] = useState<VmcpView | null>(null);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [viewFor, setViewFor] = useState<VmcpView | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<VmcpView | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const [slugError, setSlugError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [announcement, setAnnouncement] = useState("");
+  const [query, setQuery] = useState("");
 
-  const updateVmcp = useUpdateVmcp();
-  const setTools = useSetVmcpTools();
-  const previewQuery = useVmcpPreview(previewFor?.id ?? null);
+  const viewQuery = useVmcpView(viewFor?.id ?? null);
+
+  const origin = useMemo(
+    () => resolveBaseUrl(me.data ?? { public_base_url: null }, window.location.origin),
+    [me.data],
+  );
 
   const serverOptions = (servers ?? []).map((server) => ({
     id: server.id,
     slug: server.slug,
     name: server.name,
+    toolCount: server.status.status === "connected" ? server.status.tools : undefined,
   }));
 
-  async function onSubmit(form: {
-    slug: string;
-    name: string;
-    description: string;
-    rules: { serverId: string; toolPattern: string; mode: "include" | "exclude" }[];
-  }) {
+  const shown = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    const rows = vmcps ?? [];
+    if (needle.length === 0) return rows;
+    return rows.filter((vmcp) =>
+      [vmcp.name, vmcp.slug, vmcp.description ?? ""].some((field) =>
+        field.toLowerCase().includes(needle),
+      ),
+    );
+  }, [vmcps, query]);
+
+  async function onSubmit(values: VmcpFormValues, knownTools: Record<string, string[]>) {
     setFormError(null);
+    setSlugError(null);
+    const payload = dialogToVmcpPayload(values, knownTools);
     try {
-      const input = toVmcpInput(form, formMode.kind === "edit" ? "edit" : "create");
-      let vmcpId: string;
       if (formMode.kind === "create") {
-        const created = await createVmcp.mutateAsync(input);
-        vmcpId = created.id;
+        await createVmcp.mutateAsync(payload);
       } else if (formMode.kind === "edit") {
-        await updateVmcp.mutateAsync({ id: formMode.vmcp.id, input });
-        vmcpId = formMode.vmcp.id;
+        await updateVmcp.mutateAsync({ id: formMode.vmcp.id, input: payload });
       } else {
         return;
       }
-      const toolsInput = toVmcpToolsInput(form.rules);
-      await setTools.mutateAsync({ id: vmcpId, input: toolsInput });
       setFormMode({ kind: "closed" });
       void queryClient.invalidateQueries({ queryKey: ["virtual-mcp"] });
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : "Save failed.");
+      if (
+        err instanceof ApiClientError &&
+        (err.code === "slug_taken" || err.status === 409 || err.code === "conflict")
+      ) {
+        setSlugError(`\`${values.slug.trim()}\` is already used by another server.`);
+      } else {
+        setFormError(err instanceof Error ? err.message : "Save failed.");
+      }
+    }
+  }
+
+  async function onToggleEnabled(vmcp: VmcpView) {
+    setActionError(null);
+    try {
+      const updated = await toggleVmcp.mutateAsync({ id: vmcp.id, enabled: !vmcp.enabled });
+      setAnnouncement(`${vmcp.name} ${updated.enabled ? "enabled" : "disabled"}`);
+    } catch (err) {
+      setActionError(
+        `Could not ${vmcp.enabled ? "disable" : "enable"} ${vmcp.name}: ${
+          err instanceof Error ? err.message : "request failed"
+        }`,
+      );
     }
   }
 
@@ -128,213 +151,233 @@ export function VirtualMcp() {
     setActionError(null);
     try {
       await deleteVmcp.mutateAsync(vmcp.id);
-      setConfirmDeleteId(null);
+      setDeleteTarget(null);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Delete failed.");
     }
   }
 
+  const handlers: VmcpRowHandlers = {
+    onUpdate: (vmcp) => {
+      setFormError(null);
+      setSlugError(null);
+      setFormMode({ kind: "edit", vmcp });
+    },
+    onView: (vmcp) => setViewFor(vmcp),
+    onToggleEnabled: (vmcp) => void onToggleEnabled(vmcp),
+    onDelete: (vmcp) => setDeleteTarget(vmcp),
+  };
+
+  const total = vmcps?.length ?? 0;
+  const pending = toggleVmcp.isPending || deleteVmcp.isPending;
+
   return (
-    <section>
-      <div className="flex items-center justify-between">
-        <h1 className="text-2xl font-semibold">Virtual MCP</h1>
+    <div className="flex h-[calc(100vh-4rem)] flex-col">
+      <PageHeader
+        className="flex h-[54px] shrink-0 items-center justify-between gap-3 border-b border-line px-4 sm:h-16 md:px-8"
+        title="Virtual MCP"
+        count={query.trim().length > 0 ? `${shown.length} of ${total}` : `${total} of ${total}`}
+        countTestId="vmcps-count"
+      >
+        <SearchField
+          value={query}
+          onChange={setQuery}
+          testId="vmcps-search"
+          ariaLabel="Search virtual MCPs"
+          placeholder="Search virtual MCPs"
+        />
         <button
           type="button"
           data-testid="vmcps-add"
-          className="rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-white"
           onClick={() => {
             setFormError(null);
+            setSlugError(null);
             setFormMode({ kind: "create" });
           }}
+          className="console-glass inline-flex h-11 items-center gap-1.5 rounded-[10px] px-3 text-[13px] font-medium text-ink transition-colors hover:[background-image:linear-gradient(180deg,rgb(255_255_255/0.16)_0%,rgb(255_255_255/0.07)_100%)] sm:h-9 sm:rounded-lg"
         >
-          Add virtual MCP
+          <Plus className="size-3" aria-hidden="true" />
+          <span className="sm:hidden">New</span>
+          <span className="hidden sm:inline">New virtual MCP</span>
         </button>
+      </PageHeader>
+
+      <div className="flex min-h-0 flex-1 flex-col gap-3 px-4 py-3.5 sm:px-8 sm:py-8">
+        {actionError !== null && (
+          <Alert variant="destructive" role="alert" data-testid="vmcps-action-error">
+            {actionError}
+          </Alert>
+        )}
+
+        <span className="sr-only" role="status" aria-live="polite" data-testid="vmcps-announce">
+          {announcement}
+        </span>
+
+        <section
+          className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-line bg-panel"
+          aria-label="Virtual MCPs"
+          aria-busy={isPending}
+        >
+          <PanelHeader total={total} />
+          {isPending ? (
+            <div
+              className="flex flex-1 items-center justify-center"
+              data-testid="vmcps-loading"
+            >
+              <p className="text-sm text-muted">Loading virtual MCPs…</p>
+            </div>
+          ) : isError ? (
+            <div
+              className="flex flex-1 items-center justify-center px-6"
+              data-testid="vmcps-load-error"
+            >
+              <p className="text-sm text-destructive" role="alert">
+                Could not load virtual MCPs:{" "}
+                {error instanceof Error ? error.message : "unknown error"}
+              </p>
+            </div>
+          ) : total === 0 ? (
+            <VirtualMcpEmpty
+              onCreate={() => {
+                setFormError(null);
+                setSlugError(null);
+                setFormMode({ kind: "create" });
+              }}
+            />
+          ) : shown.length === 0 ? (
+            <div
+              className="flex flex-1 flex-col items-center justify-center gap-3 text-center"
+              data-testid="vmcps-no-match"
+            >
+              <p className="text-sm text-ink">No virtual MCPs match</p>
+              <button
+                type="button"
+                className="text-xs text-muted underline underline-offset-4 hover:text-ink"
+                onClick={() => setQuery("")}
+              >
+                Clear search
+              </button>
+            </div>
+          ) : (
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              <div className="hidden sm:block">
+                <VmcpTable
+                  vmcps={shown}
+                  origin={origin}
+                  handlers={handlers}
+                  pending={pending}
+                />
+              </div>
+              <div className="sm:hidden">
+                {shown.map((vmcp) => (
+                  <VmcpCard
+                    key={vmcp.id}
+                    vmcp={vmcp}
+                    origin={origin}
+                    handlers={handlers}
+                    pending={pending}
+                  />
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
       </div>
 
-      {actionError && (
-        <p
-          data-testid="vmcps-action-error"
-          role="alert"
-          className="mt-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700"
-        >
-          {actionError}
-        </p>
-      )}
-
-      {isPending ? (
-        <p className="mt-4 text-sm text-muted" data-testid="vmcps-loading">
-          Loading virtual MCPs…
-        </p>
-      ) : isError ? (
-        <p
-          data-testid="vmcps-load-error"
-          role="alert"
-          className="mt-4 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700"
-        >
-          Could not load virtual MCPs: {error instanceof Error ? error.message : "unknown error"}
-        </p>
-      ) : vmcps && vmcps.length === 0 ? (
-        <p className="mt-4 text-sm text-muted" data-testid="vmcps-empty">
-          No virtual MCPs yet. Create one to compose upstream tools under a single slug.
-        </p>
-      ) : (
-        <div className="mt-4 overflow-x-auto">
-          <table className="w-full text-left text-sm" data-testid="vmcps-table">
-            <thead>
-              <tr className="border-b border-line text-muted">
-                <th className="py-2 pr-4 font-medium">Name</th>
-                <th className="py-2 pr-4 font-medium">Slug</th>
-                <th className="py-2 pr-4 font-medium">Description</th>
-                <th className="py-2 pr-4 font-medium">Rules</th>
-                <th className="py-2 font-medium">Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(vmcps ?? []).map((vmcp) => (
-                <tr key={vmcp.id} className="border-b border-line align-top">
-                  <td className="py-2 pr-4 font-medium" data-testid="vmcp-row-name">
-                    {vmcp.name}
-                  </td>
-                  <td className="py-2 pr-4 text-muted">{vmcp.slug}</td>
-                  <td className="py-2 pr-4 text-muted">{vmcp.description ?? "—"}</td>
-                  <td className="py-2 pr-4">{vmcp.tools.length}</td>
-                  <td className="py-2">
-                    <div className="flex flex-wrap gap-1">
-                      <button
-                        type="button"
-                        data-testid="vmcp-edit"
-                        className="rounded-md border border-line px-2 py-1 hover:bg-black/5"
-                        onClick={() => {
-                          setFormError(null);
-                          setFormMode({ kind: "edit", vmcp });
-                        }}
-                      >
-                        Edit
-                      </button>
-                      <button
-                        type="button"
-                        data-testid="vmcp-preview"
-                        className="rounded-md border border-line px-2 py-1 hover:bg-black/5"
-                        onClick={() => setPreviewFor(vmcp)}
-                      >
-                        Preview tools
-                      </button>
-                      {confirmDeleteId === vmcp.id ? (
-                        <>
-                          <button
-                            type="button"
-                            data-testid="vmcp-delete-confirm"
-                            className="rounded-md bg-red-600 px-2 py-1 font-medium text-white hover:bg-red-700"
-                            disabled={deleteVmcp.isPending}
-                            onClick={() => void onDelete(vmcp)}
-                          >
-                            Confirm delete
-                          </button>
-                          <button
-                            type="button"
-                            data-testid="vmcp-delete-cancel"
-                            className="rounded-md border border-line px-2 py-1 hover:bg-black/5"
-                            onClick={() => setConfirmDeleteId(null)}
-                          >
-                            Cancel
-                          </button>
-                        </>
-                      ) : (
-                        <button
-                          type="button"
-                          data-testid="vmcp-delete"
-                          className="rounded-md border border-line px-2 py-1 text-red-700 hover:bg-red-50"
-                          onClick={() => setConfirmDeleteId(vmcp.id)}
-                        >
-                          Delete
-                        </button>
-                      )}
-                    </div>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-
       {formMode.kind !== "closed" && (
-        <Modal
-          title={formMode.kind === "create" ? "Add virtual MCP" : `Edit ${formMode.vmcp.name}`}
+        <DialogShell
+          title={formMode.kind === "create" ? "Create virtual MCP" : `Update ${formMode.vmcp.name}`}
+          subtitle={
+            <p className="-mt-0.5 text-[13px]/[18px] text-muted">
+              {formMode.kind === "create"
+                ? "Compose upstream servers under one endpoint and pick which tools it exposes."
+                : "Saves the endpoint, its attached servers and its tool rules together."}
+            </p>
+          }
           testId="vmcp-form-modal"
           onClose={() => setFormMode({ kind: "closed" })}
+          titleClassName="leading-[24px] tracking-[-0.2px]"
+          dismissOnOutsideClick={false}
+          panelClassName="flex max-h-[calc(100dvh-32px)] w-full max-w-[600px] flex-col gap-0 overflow-hidden rounded-2xl border-white/10 bg-elevated p-0"
+          headerClassName="shrink-0 px-6 pt-[22px] pb-4"
         >
-          {formError && (
-            <p
-              data-testid="vmcp-form-error"
-              role="alert"
-              className="mb-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700"
-            >
-              {formError}
-            </p>
-          )}
-          {formMode.kind === "create" ? (
-            <VmcpForm
-              initial={blankVmcpForm()}
-              servers={serverOptions}
-              submitLabel="Create virtual MCP"
-              pending={createVmcp.isPending}
-              onSubmit={(form) => void onSubmit(form)}
-            />
-          ) : (
-            <VmcpForm
-              key={formMode.vmcp.id}
-              initial={formFromVmcp(formMode.vmcp)}
-              servers={serverOptions}
-              submitLabel="Save changes"
-              pending={updateVmcp.isPending || setTools.isPending}
-              onSubmit={(form) => void onSubmit(form)}
-            />
-          )}
-        </Modal>
+          <VirtualMcpFormDialog
+            key={formMode.kind === "edit" ? formMode.vmcp.id : "create"}
+            mode={formMode.kind === "create" ? "create" : "edit"}
+            initial={
+              formMode.kind === "create" ? blankVmcpDialog() : dialogFromVmcp(formMode.vmcp)
+            }
+            servers={serverOptions}
+            endpointBase={origin}
+            pending={createVmcp.isPending || updateVmcp.isPending}
+            error={formError}
+            slugError={slugError}
+            onSubmit={(values, knownTools) => void onSubmit(values, knownTools)}
+            onClose={() => setFormMode({ kind: "closed" })}
+          />
+        </DialogShell>
       )}
 
-      {previewFor && (
-        <Modal
-          title={`Preview — ${previewFor.name}`}
-          testId="vmcp-preview-modal"
-          onClose={() => setPreviewFor(null)}
-        >
-          {previewQuery.isPending ? (
-            <p className="text-sm text-muted" data-testid="vmcp-preview-loading">
-              Loading preview…
-            </p>
-          ) : previewQuery.isError ? (
-            <p
-              data-testid="vmcp-preview-error"
-              role="alert"
-              className="rounded-md bg-red-50 px-3 py-2 text-sm text-red-700"
-            >
-              Could not load preview:{" "}
-              {previewQuery.error instanceof Error ? previewQuery.error.message : "unknown error"}
-            </p>
-          ) : previewQuery.data.length === 0 ? (
-            <p className="text-sm text-muted" data-testid="vmcp-preview-empty">
-              No tools visible through this virtual MCP. Check its rules and that the referenced
-              servers have cached tools.
-            </p>
-          ) : (
-            <ul className="space-y-1 text-sm" data-testid="vmcp-preview-list">
-              {previewQuery.data.map((tool) => (
-                <li
-                  key={tool.exposed_name}
-                  className="flex items-center justify-between rounded-md bg-black/5 px-2 py-1"
-                >
-                  <span className="font-mono text-xs">{tool.exposed_name}</span>
-                  <span className="text-xs text-muted">
-                    {tool.server_slug} · {tool.tool}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </Modal>
+      {viewFor !== null && (
+        <VirtualMcpViewDialog
+          title={viewQuery.data?.vmcp.name ?? viewFor.name}
+          vmcp={viewQuery.data?.vmcp ?? null}
+          servers={viewQuery.data?.servers ?? []}
+          origin={origin}
+          isPending={viewQuery.isPending}
+          isError={viewQuery.isError}
+          error={viewQuery.error instanceof Error ? viewQuery.error.message : null}
+          onRetry={() => void viewQuery.refetch()}
+          onUpdate={() => {
+            const target = viewQuery.data?.vmcp ?? viewFor;
+            setViewFor(null);
+            setFormError(null);
+            setSlugError(null);
+            setFormMode({ kind: "edit", vmcp: target });
+          }}
+          onClose={() => setViewFor(null)}
+        />
       )}
-    </section>
+
+      <AlertDialog
+        open={deleteTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeleteTarget(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {deleteTarget ? `Delete ${deleteTarget.name}?` : "Delete virtual MCP?"}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {deleteTarget ? (
+                <>
+                  The endpoint{" "}
+                  <code className="font-mono text-label" data-testid="vmcp-delete-endpoint">
+                    {vmcpEndpoint(deleteTarget, origin)}
+                  </code>{" "}
+                  will stop answering. Keys granted to it lose its tools immediately.
+                </>
+              ) : (
+                ""
+              )}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel data-testid="vmcp-delete-cancel">Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              data-testid="vmcp-delete-confirm"
+              disabled={deleteVmcp.isPending}
+              onClick={() => {
+                if (deleteTarget) void onDelete(deleteTarget);
+              }}
+            >
+              Confirm delete
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </div>
   );
 }

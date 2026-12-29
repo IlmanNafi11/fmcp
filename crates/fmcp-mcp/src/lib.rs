@@ -7,6 +7,7 @@
 pub mod auth;
 pub mod connect;
 pub mod error;
+#[cfg(feature = "test-fixtures")]
 pub mod fixture;
 pub mod inbound;
 pub mod manager;

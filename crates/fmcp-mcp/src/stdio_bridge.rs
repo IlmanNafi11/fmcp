@@ -16,12 +16,15 @@
 use std::time::Duration;
 
 use fmcp_core::error::FmcpError;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt};
 
 /// Defaults for the bridge HTTP calls.
 pub struct StdioBridge {
     url: String,
     key: String,
+    /// SEC-01 CIDR allowlist for a non-loopback FMCP on a LAN
+    /// (`--allow-cidrs`); empty keeps the resolver loopback/global-only.
+    allow_cidrs: Vec<(std::net::IpAddr, u8)>,
 }
 
 const ACCEPT: &str = "application/json, text/event-stream";
@@ -48,13 +51,50 @@ impl StdioBridge {
         Ok(Self {
             url,
             key: key.to_owned(),
+            allow_cidrs: Vec::new(),
         })
+    }
+
+    /// SEC-01 escape hatch for containerized/LAN FMCP gateways: admit
+    /// non-global dial targets inside these CIDRs. Mirrors the server's
+    /// `FMCP_UPSTREAM_ALLOW_CIDRS`; loopback stays implicit either way.
+    pub fn with_allow_cidrs(mut self, allow_cidrs: Vec<(std::net::IpAddr, u8)>) -> Self {
+        self.allow_cidrs = allow_cidrs;
+        self
+    }
+
+    /// The bridge's HTTP client: SEC-A5 guarded builder over this
+    /// bridge's allowlist (empty by default — loopback only).
+    fn guarded_client(&self) -> Result<reqwest::Client, FmcpError> {
+        crate::connect::guarded_client_builder(&self.allow_cidrs)
+            .build()
+            .map_err(|e| FmcpError::Config(format!("stdio bridge: client build failed: {e}")))
     }
 
     /// Run the proxy until stdin EOF. Stdout is the MCP channel: diagnostics
     /// go to stderr only (via the caller's tracing), nothing else is written.
     pub async fn run(self) -> Result<(), FmcpError> {
-        let client = reqwest::Client::new();
+        self.run_with_stdin(tokio::io::stdin()).await
+    }
+
+    /// `run` with the input stream supplied by the caller, so a test never
+    /// blocks on the ambient terminal stdin. EOF ends the loop and sends
+    /// `DELETE` for the session (when one exists).
+    async fn run_with_stdin<R: AsyncRead + Unpin>(self, input: R) -> Result<(), FmcpError> {
+        // SEC-A5: same guarded client as every production path — redirects
+        // disabled (the bridge talks to FMCP directly; a redirect would
+        // only leak the dial elsewhere) and the SEC-01 resolver applied,
+        // so the bridge can never be pointed at a private/metadata
+        // address behind an operator-supplied name. Loopback FMCP stays
+        // reachable (resolver always permits loopback).
+        // The resolver cannot gate IP-literal hosts (reqwest/hyper dial
+        // those directly, bypassing the custom resolver), and this
+        // bridge has exactly one fixed origin — so validate that origin
+        // against the same policy here, before the first dial.
+        fmcp_core::net::validate_endpoint_url(&self.url, &self.allow_cidrs).map_err(|reason| {
+            FmcpError::Config(format!("stdio bridge: refusing target: {reason}"))
+        })?;
+        let client = self.guarded_client()?;
         let session: std::sync::Arc<tokio::sync::Mutex<Option<String>>> =
             std::sync::Arc::new(tokio::sync::Mutex::new(None));
         let stdout = std::sync::Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
@@ -68,8 +108,7 @@ impl StdioBridge {
             run_get_stream(get_client, &get_url, &get_key, get_session, get_stdout).await
         });
 
-        let stdin = tokio::io::stdin();
-        let mut lines = tokio::io::BufReader::new(stdin).lines();
+        let mut lines = tokio::io::BufReader::new(input).lines();
         let mut result: Result<(), FmcpError> = Ok(());
         while let Ok(Some(line)) = lines.next_line().await {
             let line = line.trim_end();
@@ -325,6 +364,7 @@ async fn run_get_stream(
 
 #[cfg(test)]
 mod tests {
+    use super::StdioBridge;
     use super::sse_data_payloads;
 
     #[test]
@@ -334,5 +374,62 @@ mod tests {
             sse_data_payloads(body),
             vec!["{\"a\":1}".to_owned(), "{\"b\":2}\npart2".to_owned()]
         );
+    }
+
+    /// SEC-A5 wiring (G9): the bridge's own client reaches a loopback
+    /// FMCP (initialize handshake against the echo fixture), and a LAN
+    /// target is refused by the resolver until `--allow-cidrs` admits it.
+    #[tokio::test]
+    async fn bridge_client_reaches_loopback_and_gates_lan() {
+        let ct = tokio_util::sync::CancellationToken::new();
+        let echo_url = crate::fixture::spawn_echo_http(ct.clone(), None).await;
+        // Fixture URL is {base}/mcp; the bridge takes the origin.
+        let origin = echo_url.strip_suffix("/mcp").unwrap().to_owned();
+        let bridge = StdioBridge::new(&origin, "fmk_test", None).unwrap();
+        let client = bridge.guarded_client().unwrap();
+
+        let resp = client
+            .post(bridge.url.clone())
+            .header("authorization", "Bearer fmk_test")
+            .header("accept", "application/json, text/event-stream")
+            .header("content-type", "application/json")
+            .body(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"bridge-test","version":"0"}}}"#)
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await
+            .expect("loopback initialize must be reachable");
+        assert!(
+            resp.status().is_success(),
+            "initialize status: {}",
+            resp.status()
+        );
+        ct.cancel();
+
+        // LAN target without allowlist: run() refuses the fixed origin
+        // before any dial. (reqwest/hyper bypass the custom resolver
+        // for IP literals, so the bridge validates its one origin
+        // against the policy up front — this is that gate.)
+        let lan = StdioBridge::new("http://10.255.255.1:8080", "fmk_test", None).unwrap();
+        let err = lan
+            .run_with_stdin(tokio::io::empty())
+            .await
+            .expect_err("LAN origin without allowlist must be refused pre-dial");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("refusing target"),
+            "refusal must come from pre-dial validation, got: {msg}"
+        );
+
+        // With the LAN CIDR allowlisted the origin passes validation;
+        // an empty input stream is immediate EOF, so the loop exits
+        // cleanly without reading the test process's real stdin — which
+        // under a terminal never reaches EOF and would hang the suite.
+        let lan_ok = StdioBridge::new("http://10.255.255.1:8080", "fmk_test", None)
+            .unwrap()
+            .with_allow_cidrs(vec![("10.0.0.0".parse().unwrap(), 8)]);
+        lan_ok
+            .run_with_stdin(tokio::io::empty())
+            .await
+            .expect("allowlisted LAN origin must pass pre-dial validation");
     }
 }

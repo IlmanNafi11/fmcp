@@ -5,3 +5,15 @@ dist
 *.db-shm
 *.db-wal
 .env
+# Local deployment state: fmcp.db is covered by *.db above, but
+# secret.key is the at-rest encryption key for stored credentials —
+# never commit it (or the whole data dir).
+secret.key
+data/
+
+*.profraw
+
+# Verification harness scratch + captured evidence (screenshots, run logs,
+# throwaway instance tokens): kept on disk, never committed.
+.verify/run/
+.verify/evidence/

@@ -35,13 +35,21 @@ export type ServerStatus =
 
 /** Secret-free auth summary returned in place of `auth_config`. */
 export interface AuthSummary {
-  auth_mode: AuthMode;
   has_api_key: boolean;
   api_key_location: ApiKeyLocation | null;
   api_key_header: string | null;
   has_oauth_client_secret: boolean;
   oauth_client_id: string | null;
   header_names: string[];
+}
+
+/** STDIO command resolvability (`CommandAvailability`, snake_case wire). */
+export type CommandAvailability = "host" | "managed" | "missing";
+
+/** Non-fetching probe result: curated, secret-free detail only (never raw OS/network text). */
+export interface CommandStatus {
+  status: CommandAvailability;
+  detail: string;
 }
 
 /** `GET /api/mcp-servers` element: redacted summary + live status. */
@@ -61,6 +69,17 @@ export interface ServerView {
   updated_at: string;
   verified_at: string | null;
   status: ServerStatus;
+  /** STDIO-only probe fields; absent for HTTP/SSE records. */
+  command_status?: CommandAvailability;
+  command_detail?: string;
+  /**
+   * Gateway endpoint (`<public_base_url>/mcp/<slug>`); `null` when the
+   * deployment sets no `public_base_url` (the page then composes it from
+   * the origin). Never the upstream URL.
+   */
+  base_url: string | null;
+  /** Authenticated, cache-busted icon URL; `null` when the server has none. */
+  icon_url: string | null;
 }
 
 /** `GET /api/catalog` element. */
@@ -73,9 +92,30 @@ export interface CatalogEntry {
   command: string | null;
   args: string[];
   auth_mode: AuthMode;
+  /** Card group: `code | docs | design | issues | search`. */
+  category: string;
+  /** Display string for the implemented auth mode, naming the vendor constraint. */
+  auth_detail: string;
+  /** Card endpoint line: the URL, or `command args` for STDIO entries. */
+  endpoint: string;
   doc_url: string;
-  verified_at: string;
+  verified_at: string | null;
   configured: boolean;
+}
+
+/** `POST /api/mcp-servers` icon input: validated base64 bytes (ADR-004). */
+export interface IconInput {
+  mime: string;
+  data_base64: string;
+}
+
+/**
+ * A picked icon held by the form: the wire fields plus nothing else —
+ * the preview is the same base64 string, so no object URL leaks.
+ */
+export interface IconDraft extends IconInput {
+  /** Original file name, for the picker's title/aria text. */
+  name: string;
 }
 
 /** `POST /api/mcp-servers/:id/test` response. */
@@ -125,11 +165,21 @@ export interface ServerInput {
   env?: Record<string, string>;
   auth_mode: AuthMode;
   auth?: AuthConfigInput;
+  /** Update-only explicit clear of the stored OAuth client; omitted otherwise. */
+  clear_oauth2?: boolean;
   enabled: boolean;
+  /** Absent keeps the stored icon (update) / means none (create); `null` clears. */
+  icon?: IconInput | null;
 }
 
-/** One key/value row in the form editors (env vars, custom headers). */
+/**
+ * One key/value row in the form editors (env vars, custom headers).
+ * `id` is a client-only stable React key assigned at row creation —
+ * index keys remount inputs on row removal. Optional so wire-shaped
+ * fixtures stay valid; `toServerInput` never reads it.
+ */
 export interface KvRow {
+  id?: string;
   key: string;
   value: string;
 }
@@ -156,12 +206,18 @@ export interface FormState {
   oauthClientId: string;
   /** Blank on edit = keep stored secret (omitted from payload). */
   oauthClientSecret: string;
+  /** Edit-only: explicit "Clear OAuth client" pressed (sends clear_oauth2). */
+  oauthClearClient: boolean;
   /** Whitespace-separated scope list. */
   oauthScopes: string;
   oauthAuthorizeUrl: string;
   oauthTokenUrl: string;
   headers: KvRow[];
   enabled: boolean;
+  /** Icon picked in this form session (never the stored one). */
+  icon: IconDraft | null;
+  /** Edit-only: the admin removed the stored icon (sends `icon: null`). */
+  iconRemoved: boolean;
 }
 
 /**
@@ -172,45 +228,50 @@ export interface FormState {
 export interface EditServerForms {
   hasApiKey: boolean;
   hasOauthSecret: boolean;
+  /** Stored client_id presence (non-secret): gates the Clear action. */
+  hasOauthClientId: boolean;
   envKeys: string[];
   headerNames: string[];
 }
 
-/** Badge colour family for a status (plan 04 role colours). */
-export type BadgeVariant = "green" | "yellow" | "red" | "gray";
-
-/** Map a supervisor status to its badge colour. */
-export function badgeVariant(status: ServerStatus): BadgeVariant {
-  switch (status.status) {
-    case "connected":
-      return "green";
-    case "reconnecting":
-    case "connecting":
-      return "yellow";
-    case "needs_reauth":
-    case "failed":
-      return "red";
-    case "disabled":
-      return "gray";
+/**
+ * Map a probe result to a form status line. `host`/`managed` → `ok`;
+ * `missing` is `warn` when the command cannot run at all, but a
+ * "will download on first connect" missing is informational (`ok`)
+ * — first connect will provision it. Text is the curated detail
+ * verbatim (the server builds it secret-free — raw detail never
+ * reaches the API, spec D10).
+ */
+export function commandStatusMessage(
+  status: CommandAvailability,
+  detail: string,
+): { tone: "ok" | "warn"; text: string } {
+  if (status !== "missing") return { tone: "ok", text: detail };
+  if (detail.includes("will download on first connect")) {
+    return { tone: "ok", text: detail };
   }
+  return { tone: "warn", text: detail };
 }
 
-/** Human label for a status, carrying the diagnostic detail that matters. */
-export function statusLabel(status: ServerStatus): string {
-  switch (status.status) {
-    case "connected":
-      return `Connected (${status.tools} tools)`;
-    case "reconnecting":
-      return `Reconnecting (attempt ${status.attempt})`;
-    case "needs_reauth":
-      return "Needs re-auth";
-    case "failed":
-      return `Failed: ${status.last_error}`;
-    case "connecting":
-      return "Connecting";
-    case "disabled":
-      return "Disabled";
-  }
+/** Preview probe for an unsaved form; never downloads (stat/PATH server-side). */
+export function probeCommandStatus(input: {
+  transport: string;
+  command: string;
+}): Promise<CommandStatus> {
+  return api<CommandStatus>("/api/mcp-servers/command-status", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+/**
+ * Parked-row reason for a `failed` STDIO record: the curated probe
+ * detail when present, else the stable `last_error` code. Never raw
+ * connect detail (tracing-only server-side).
+ */
+export function failedReason(server: Pick<ServerView, "status" | "command_detail">): string | null {
+  if (server.status.status !== "failed") return null;
+  return server.command_detail ?? server.status.last_error;
 }
 
 /**
@@ -233,11 +294,14 @@ export function catalogPrefill(entry: CatalogEntry): FormState {
     apiKeyValue: "",
     oauthClientId: "",
     oauthClientSecret: "",
+    oauthClearClient: false,
     oauthScopes: "",
     oauthAuthorizeUrl: "",
     oauthTokenUrl: "",
     headers: [],
     enabled: true,
+    icon: null,
+    iconRemoved: false,
   };
 }
 
@@ -297,6 +361,14 @@ export function toServerInput(
   const headers = rowsToRecord(form.headers);
   const blank = (s: string) => s.trim().length === 0;
 
+  // Icon tri-state: a picked icon replaces, an explicit removal clears
+  // (edit only; a create has nothing stored to clear), absent keeps.
+  if (form.icon !== null) {
+    input.icon = { mime: form.icon.mime, data_base64: form.icon.data_base64 };
+  } else if (ctx.mode === "edit" && form.iconRemoved) {
+    input.icon = null;
+  }
+
   if (form.authMode === "none") {
     // No secret-bearing block; on edit there is nothing to replace.
     if (ctx.mode === "create") {
@@ -320,6 +392,13 @@ export function toServerInput(
   }
 
   // oauth2_client_credentials | oauth2_code
+  // Explicit clear (edit only) is the ONE signal that may wipe the
+  // stored client; it wins over a simultaneously typed replacement,
+  // matching the server update merge order.
+  if (ctx.mode === "edit" && form.oauthClearClient) {
+    input.clear_oauth2 = true;
+    return input;
+  }
   if (ctx.mode === "edit" && blank(form.oauthClientSecret)) return input; // keep stored secret
   input.auth = {
     api_key: null,
@@ -337,6 +416,18 @@ export function toServerInput(
 
 export const SERVERS_QUERY_KEY = ["mcp-servers"] as const;
 export const CATALOG_QUERY_KEY = ["catalog"] as const;
+
+/**
+ * Global OAuth callback URL shown to the admin (authorize dialog +
+ * edit form): the single redirect URI every `oauth2_code` server
+ * shares, derived from the deployment origin (`/api/me`
+ * `public_base_url` via `resolveBaseUrl`, or the page origin).
+ * Trailing slashes on the base are trimmed, matching the server's
+ * `callback_url()` construction.
+ */
+export function oauthCallbackUrl(base: string): string {
+  return `${base.trim().replace(/\/+$/, "")}/api/oauth/callback`;
+}
 
 /**
  * Server list, polled every 5 s so supervisor status changes (connect,
@@ -384,6 +475,31 @@ export function useUpdateServer(id: string) {
   });
 }
 
+/**
+ * Partial-PUT body for the enable/disable shortcut. Carries only
+ * `enabled`: every other `ServerInput` field is optional and the
+ * update handler keeps the stored value for absent fields, so
+ * toggling never needs the full edit dialog (or its secrets).
+ */
+export function toServerEnabledInput(enabled: boolean): { enabled: boolean } {
+  return { enabled };
+}
+
+/** Enable/disable a server in place (row action; no dialog round-trip). */
+export function useSetServerEnabled() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, enabled }: { id: string; enabled: boolean }) =>
+      api<ServerView>(`/api/mcp-servers/${encodeURIComponent(id)}`, {
+        method: "PUT",
+        body: JSON.stringify(toServerEnabledInput(enabled)),
+      }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: SERVERS_QUERY_KEY });
+    },
+  });
+}
+
 export function useDeleteServer() {
   const queryClient = useQueryClient();
   return useMutation({
@@ -396,6 +512,23 @@ export function useDeleteServer() {
   });
 }
 
+/**
+ * Drop the stored credential (OAuth token or API key value) and reconnect:
+ * the server re-parks in `needs_reauth`. Returns the fresh view.
+ */
+export function useDisconnectServer() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) =>
+      api<ServerView>(`/api/mcp-servers/${encodeURIComponent(id)}/disconnect`, {
+        method: "POST",
+      }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: SERVERS_QUERY_KEY });
+    },
+  });
+}
+
 /** Force a fresh connect and report status + tool count. */
 export function useTestServer() {
   return useMutation({
@@ -404,19 +537,49 @@ export function useTestServer() {
   });
 }
 
-/** Layer-1 tool cache snapshot (Tools action). */
-export function useServerTools(id: string | null) {
-  return useQuery({
+/** One tool in a server's snapshot (`ToolDef` on the wire; schema omitted, picker needs labels). */
+export interface ServerToolDef {
+  name: string;
+  title?: string | null;
+  description?: string | null;
+}
+
+/** Layer-1 tool cache snapshot for one server: key and fetch, no hook. */
+export function serverToolsQuery(id: string) {
+  return {
     queryKey: ["mcp-server-tools", id] as const,
     queryFn: () =>
-      api<{ server_id: string; tools: { name: string }[]; fetched_at: string; stale: boolean }>(
-        `/api/mcp-servers/${encodeURIComponent(id ?? "")}/tools`,
+      api<{ server_id: string; tools: ServerToolDef[]; fetched_at: string; stale: boolean }>(
+        `/api/mcp-servers/${encodeURIComponent(id)}/tools`,
       ),
+  };
+}
+
+/** Layer-1 tool cache snapshot (Tools action + picker source). */
+export function useServerTools(id: string | null) {
+  return useQuery({
+    ...serverToolsQuery(id ?? ""),
     enabled: id !== null,
   });
 }
 
-/** Begin the OAuth2 code flow; caller redirects to `authorize_url`. */
+/**
+ * Complete a pending OAuth2 code flow by pasting the provider's
+ * redirect URL (cross-device / unreachable-callback fallback).
+ * Same completion path server-side as the GET callback; success
+ * response is `{"status":"complete"}`.
+ */
+export function useCompleteOAuth() {
+  return useMutation({
+    mutationFn: (url: string) =>
+      api<{ status: string }>("/api/oauth/complete", {
+        method: "POST",
+        body: JSON.stringify({ url }),
+      }),
+  });
+}
+
+/** Begin the OAuth2 code flow; caller opens `authorize_url` in a new tab. */
 export function useAuthorizeServer() {
   return useMutation({
     mutationFn: (id: string) =>

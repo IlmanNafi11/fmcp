@@ -1,8 +1,13 @@
-//! REST handler for the event log (`GET /api/events`, plan 04 task 4 / T26).
+//! REST handler for the event log (`GET /api/events`, contracts §23).
 //!
-//! Admin-only. Query: `limit` (default 100, max 1000), `server_id`,
-//! `level` (`info`/`warn`/`error`). Invalid `limit`/`level` → 400 with a
-//! stable code; unknown params are ignored.
+//! Admin-only. Returns one UTC day of events as an envelope: newest-first
+//! items, exact `total` / `filtered_total`, and cross-filtered facet counts
+//! for the three Logs filter menus. Query: `limit` (default 100, clamped to
+//! 1..1000), `level` (`debug|info|warn|error`), `source`
+//! (`server:<id>`, `vmcp:<id>`, `union`, `gateway`), `virtual_key_id`,
+//! `day` (`YYYY-MM-DD`, default today UTC), legacy `server_id=<id>` (equals
+//! `source=server:<id>`; disagreeing with `source` is `400 invalid_filter`).
+//! Unknown params are ignored.
 
 use std::str::FromStr;
 
@@ -11,7 +16,8 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use serde::Deserialize;
 
-use fmcp_core::events::{Event, EventLevel};
+use fmcp_core::events::EventLevel;
+use fmcp_store::events::{EventFilter, EventList, EventSource, current_utc_day, day_bounds};
 
 use crate::api_error::ApiError;
 use crate::middleware::AuthedAdmin;
@@ -25,34 +31,95 @@ const MAX_LIMIT: u32 = 1_000;
 #[derive(Debug, Deserialize)]
 pub struct EventQuery {
     pub limit: Option<String>,
-    pub server_id: Option<String>,
     pub level: Option<String>,
+    pub source: Option<String>,
+    pub virtual_key_id: Option<String>,
+    pub day: Option<String>,
+    /// Legacy alias for `source=server:<id>`.
+    pub server_id: Option<String>,
 }
 
-/// `GET /api/events?limit=&server_id=&level=` — newest first.
+/// `GET /api/events?limit=&level=&source=&virtual_key_id=&day=` — the §23
+/// envelope for one UTC day.
 pub async fn list(
     State(state): State<AppState>,
     _admin: AuthedAdmin,
     Query(query): Query<EventQuery>,
-) -> Result<Json<Vec<Event>>, ApiError> {
+) -> Result<Json<EventList>, ApiError> {
     let limit = parse_limit(query.limit.as_deref())?;
     let level = match query.level.as_deref() {
         Some(text) => Some(EventLevel::from_str(text).map_err(|_| {
             ApiError::new(
                 StatusCode::BAD_REQUEST,
                 "invalid_level",
-                "level must be one of: info, warn, error.",
+                "level must be one of: debug, info, warn, error.",
             )
         })?),
         None => None,
     };
-    let server_id = query.server_id.as_deref();
-    let events = state
-        .events
-        .list(limit, server_id, level)
-        .await
-        .map_err(ApiError::from)?;
-    Ok(Json(events))
+    let day = match query.day.as_deref() {
+        Some(text) => {
+            day_bounds(text).map_err(|_| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_day",
+                    "day must be YYYY-MM-DD.",
+                )
+            })?;
+            text.to_owned()
+        }
+        None => current_utc_day(),
+    };
+    let source = parse_source(query.source.as_deref(), query.server_id.as_deref())?;
+    let filter = EventFilter {
+        day,
+        limit,
+        level,
+        source,
+        virtual_key_id: query.virtual_key_id.clone().filter(|k| !k.is_empty()),
+    };
+    let list = state.events.list(&filter).await.map_err(ApiError::from)?;
+    Ok(Json(list))
+}
+
+/// Resolve `source` + legacy `server_id` into one axis value. Both given
+/// and disagreeing is `400 invalid_filter`; `source` wins only when
+/// `server_id` is absent.
+fn parse_source(
+    source: Option<&str>,
+    server_id: Option<&str>,
+) -> Result<Option<EventSource>, ApiError> {
+    let from_source = match source {
+        Some(raw) => Some(EventSource::parse(raw).ok_or_else(invalid_source)?),
+        None => None,
+    };
+    let from_server_id = match server_id {
+        Some(id) if !id.is_empty() => Some(EventSource::Server(id.to_owned())),
+        Some(_) => return Err(invalid_source()),
+        None => None,
+    };
+    match (from_source, from_server_id) {
+        (Some(src), Some(alias)) if src != alias => Err(invalid_filter()),
+        (Some(src), _) => Ok(Some(src)),
+        (None, Some(alias)) => Ok(Some(alias)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn invalid_source() -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "invalid_source",
+        "source must be server:<id>, vmcp:<id>, union or gateway.",
+    )
+}
+
+fn invalid_filter() -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "invalid_filter",
+        "source and server_id must agree.",
+    )
 }
 
 fn parse_limit(raw: Option<&str>) -> Result<u32, ApiError> {

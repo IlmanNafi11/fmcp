@@ -53,6 +53,7 @@ async fn get(router: axum::Router, uri: &str) -> (StatusCode, axum::http::Header
             Request::builder()
                 .uri(uri)
                 .method("GET")
+                .header("host", "127.0.0.1")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -62,6 +63,32 @@ async fn get(router: axum::Router, uri: &str) -> (StatusCode, axum::http::Header
     let headers = resp.headers().clone();
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     (status, headers, body)
+}
+
+/// B2 regression: raw request with explicit Host/method/body, for
+/// guard-ordering assertions the plain `get` helper cannot express.
+async fn send_raw(
+    router: axum::Router,
+    method: &str,
+    uri: &str,
+    host: &str,
+    body: Vec<u8>,
+) -> (StatusCode, axum::http::HeaderMap, bytes::Bytes) {
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .method(method)
+                .header("host", host)
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, bytes)
 }
 
 #[tokio::test]
@@ -100,6 +127,7 @@ async fn workspace_serves_spa_shell() {
     let (_dir, router) = test_router().await;
     for uri in [
         "/workspace",
+        "/workspace/",
         "/workspace/servers",
         "/workspace/anything/deep",
     ] {
@@ -119,6 +147,54 @@ async fn workspace_serves_spa_shell() {
             .to_str()
             .unwrap();
         assert!(cache.contains("no-cache"), "{uri} cache-control: {cache}");
+        // Security headers on every UI response (ship regression).
+        let csp = headers
+            .get("content-security-policy")
+            .expect("CSP header")
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("default-src 'self'"), "CSP: {csp}");
+        assert!(csp.contains("script-src 'self'"), "CSP: {csp}");
+        assert!(
+            !csp.contains("'unsafe-eval'"),
+            "CSP must not allow eval: {csp}"
+        );
+        assert_eq!(
+            headers
+                .get("x-frame-options")
+                .expect("x-frame-options")
+                .to_str()
+                .unwrap(),
+            "DENY"
+        );
+        assert_eq!(
+            headers
+                .get(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+                .expect("nosniff")
+                .to_str()
+                .unwrap(),
+            "nosniff"
+        );
+        assert_eq!(
+            headers
+                .get("referrer-policy")
+                .expect("referrer-policy")
+                .to_str()
+                .unwrap(),
+            "no-referrer"
+        );
+        // HSTS on embedded UI responses too (router layer covers /api
+        // and /mcp, but embed routes are added after those layers, so
+        // the embed header set must carry it itself).
+        let hsts = headers
+            .get("strict-transport-security")
+            .expect("strict-transport-security")
+            .to_str()
+            .unwrap();
+        assert!(
+            hsts.contains("max-age=31536000"),
+            "HSTS must pin one year: {hsts}"
+        );
     }
 }
 
@@ -174,4 +250,85 @@ async fn health_still_works_with_embed() {
     assert_eq!(status, StatusCode::OK);
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(v["status"], "ok");
+}
+
+/// M-1: traversal-shaped paths under `/workspace` must never escape
+/// the embedded asset set: every variant resolves to the SPA shell
+/// (200 `index.html`) or a clean 4xx — never a 500, never host file
+/// content, never a redirect loop.
+#[tokio::test]
+async fn workspace_traversal_paths_never_escape_embed() {
+    let (_dir, router) = test_router().await;
+    let shell = {
+        let (status, _h, body) = get(router.clone(), "/workspace").await;
+        assert_eq!(status, StatusCode::OK);
+        body
+    };
+    for uri in [
+        "/workspace/../Cargo.toml",
+        "/workspace/%2e%2e/Cargo.toml",
+        "/workspace/%2e%2e%2fCargo.toml",
+        "/workspace/..%2f..%2fetc%2fpasswd",
+        "/workspace//etc/passwd",
+        "/workspace/assets/../../secret.key",
+        "/workspace/%2e%2e/%2e%2e/secret.key",
+    ] {
+        let (status, _h, body) = get(router.clone(), uri).await;
+        assert!(
+            status.is_success() || status.is_client_error(),
+            "{uri} must be 2xx/4xx, got {status}"
+        );
+        assert_ne!(status, StatusCode::INTERNAL_SERVER_ERROR, "{uri} -> 500");
+        if status == StatusCode::OK {
+            assert_eq!(
+                body,
+                shell,
+                "{uri} must fall back to the SPA shell, got {} bytes",
+                body.len()
+            );
+        }
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            !text.contains("root:") && !text.contains("[workspace]"),
+            "{uri} leaked host file content"
+        );
+    }
+}
+
+// Regression (/ship B2): embed routes must sit INSIDE the guard layers.
+// Before the fix they were added after `.layer(...)` calls, so the
+// Host/Origin guard and the HSTS/nosniff layers never applied to them.
+#[tokio::test]
+async fn embed_routes_are_inside_host_guard() {
+    let (_dir, router) = test_router().await;
+    let (status, _h, body) = send_raw(
+        router.clone(),
+        "GET",
+        "/workspace",
+        "evil.example.com",
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "evil Host on embed route must be guarded, body: {body:?}"
+    );
+    // Loopback Host still serves the shell.
+    let (status, _h, _body) = send_raw(router, "GET", "/workspace", "127.0.0.1", Vec::new()).await;
+    assert_eq!(status, StatusCode::OK, "loopback Host serves the shell");
+}
+
+#[tokio::test]
+async fn embed_root_is_inside_host_guard() {
+    // `/` is a GET-only embed route too; the guard layer must reject a
+    // foreign Host before the redirect handler runs (same layering
+    // proof as /workspace above).
+    let (_dir, router) = test_router().await;
+    let (status, _h, body) = send_raw(router, "GET", "/", "evil.example.com", Vec::new()).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "evil Host on embed root must be guarded, body: {body:?}"
+    );
 }

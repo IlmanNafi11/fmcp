@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use assert_cmd::prelude::*;
 
 const EMAIL: &str = "a@b.c";
-const PASSWORD: &str = "password123";
+const PASSWORD: &str = "password1234";
 
 fn fmcp() -> Command {
     Command::cargo_bin("fmcp").unwrap()

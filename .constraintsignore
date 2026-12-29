@@ -1,2 +1,51 @@
 CONSTRAINTS.md
 scripts/floor-guard.mjs
+# PR #1 (feat/animate-ui-foundation-arm): hand-rolled Modal + modalFocus retired
+# in favor of Radix Dialog; their tests were superseded by
+# ui/src/components/ui/dialog.test.tsx + interactions.test.tsx (see d9be297).
+ui/src/components/Modal.test.ts
+ui/src/components/modalFocus.test.ts
+# PR #1: ui/src/api/virtual.test.ts rewritten for the scoped-grants API
+# (D1/D2/D6); assertion count grew 22 -> 46, old assertions map to the new
+# grantWireToGroups/groupsTo* mappers rather than being dropped.
+ui/src/api/virtual.test.ts
+# spec/SPEC-oauth-credential-lifecycle.md: its "Never" table row names the
+# forbidden constructs as prose (unfinished-work markers, suppression
+# attributes). floor-guard's stub scan matches the quoted text, not an
+# added stub.
+spec/SPEC-oauth-credential-lifecycle.md
+# Servers page v2 (docs/architecture plan U5/U6): the catalog card no longer
+# shows a verification date ("no 'last updated' ... on the card",
+# design-project specs/servers-catalog.md), and the transport control is the
+# spec's segmented radiogroup instead of a Radix Select. The four
+# `Verified` assertions and the `[role=option]` probe pinned that retired
+# UI; the replacements in the same file assert category, auth detail,
+# endpoint, the absence of any "Verified" string, and the radiogroup's own
+# test id.
+ui/src/components/server-command-status.test.tsx
+# Virtual MCP dialog v2 (docs/architecture plan U7): VmcpForm was deleted
+# and its tool groups replaced by ToolGroup/VirtualMcpFormDialog. The
+# retired VmcpForm test in this file pinned that component's
+# `vmcp-group-0-picker-*` test ids; the replacements in
+# ui/src/pages/virtual-mcp-form.test.tsx assert the new ToolGroup
+# select-all (including filtered-out rows), the "nothing checked means
+# all" submit rules and the summary.
+ui/src/components/interactions.test.tsx
+# Logs/Dashboard pass U8 (ADR-012, contracts §23/§26): `eventsPath` lost the
+# legacy `serverId` param (the page now sends `level`/`source`/`virtual_key_id`
+# from the §23 envelope), so one old assertion was rewritten in place against
+# the new query shape; assertion count grew 6 -> 7.
+ui/src/api/events.test.ts
+# Same pass: `resolveBaseUrl` lost its Base URL override argument (ADR-012),
+# so the two override assertions were rewritten against the two-arg
+# `public_base_url`/origin resolution; assertion count grew 37 -> 49.
+ui/src/components/connect.test.ts
+# Audit 2026-12-27 U17 (D1, DR4): the dead UI surface and its tests were
+# deleted on purpose - ToolPicker.tsx, ServerStatusBadge.tsx, ui/table.tsx
+# and ui/card.tsx had no live importer, and the duplicate
+# badgeVariant/statusLabel map was only reachable through the dead
+# ServerStatusBadge. The live status wording is servers/display.ts,
+# exercised by the servers page tests; the API routes the removed hooks
+# called stay and keep their route tests (K4).
+ui/src/components/ToolPicker.test.tsx
+ui/src/api/servers.test.ts

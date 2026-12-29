@@ -2,6 +2,7 @@
 rust = "stable"
 gitleaks = "8.30.1"
 uv = "0.13.13"
+semgrep = "1.189.0"
 cargo-deny = "0.22.3"
 
 [tools.osv-scanner]

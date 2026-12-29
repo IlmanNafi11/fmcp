@@ -7,9 +7,15 @@ edition.workspace = true
 [features]
 default = []
 embed-ui = ["dep:rust-embed"]
+# Admin-only GET /api/debug/upstreams (layer-2 sessions, client cache,
+# stdio home) and the inbound sessions_active counter seam. Compiled out
+# unless the verify harness asks for it.
+test-fixtures = ["fmcp-mcp/test-fixtures"]
 
 [dependencies]
 tokio = { workspace = true }
+tokio-util = { workspace = true }
+url = { workspace = true }
 fmcp-mcp = { workspace = true }
 axum = { workspace = true }
 fmcp-auth = { path = "../fmcp-auth" }
@@ -21,6 +27,12 @@ time = { workspace = true }
 uuid = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+tower-http = { workspace = true }
+reqwest = { workspace = true }
+base64 = { workspace = true }
+sha2 = { workspace = true }
+rand = { workspace = true }
+async-trait = { workspace = true }
 rust-embed = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -33,3 +45,10 @@ tower = { workspace = true }
 reqwest = { workspace = true }
 bytes = "=1.12.2"
 futures-util = "=0.3.34"
+async-trait = { workspace = true }
+fmcp-mcp = { workspace = true, features = ["test-fixtures"] }
+# `Crypto::encrypt` (v1 legacy tokens) is fixture-only, for the reseal tests.
+fmcp-core = { workspace = true, features = ["test-fixtures"] }
+# `VirtualRepo::set_vmcp_enabled` is test-only, exercised by inbound_slug.rs.
+fmcp-store = { workspace = true, features = ["test-fixtures"] }
+tracing-subscriber = { workspace = true }

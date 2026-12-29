@@ -1,131 +1,79 @@
-import { useState } from "react";
-import { useEvents, type EventLevel, type EventView } from "../api/events";
+import { useCallback, useMemo, useState } from "react";
+import { useEvents, type EventFilters, type EventLevel } from "../api/events";
 import { useServers } from "../api/servers";
+import { useVirtualKeys, useVmcps } from "../api/virtual";
+import { LogsList } from "./views/logs/LogsList";
+import type { ActiveFilters, SourceTarget } from "./views/logs/display";
 
 /**
- * Logs page (plan 04 task 4 / T26): supervisor event log, newest first.
- *
- * Filters by server (registry id) and level; the list auto-refreshes
- * every 10 s via `useEvents`. Server names resolve from the registry
- * list; events for deleted servers show the raw id.
+ * Logs page (`design-project/docs/design/specs/logs.md`, contracts §23):
+ * feeds the day envelope from `GET /api/events` into the Logs screen and
+ * owns the three filter axis values plus the Live tail toggle. The server
+ * computes totals and facet counts; the list only narrows loaded rows by
+ * the client-side message search.
  */
-
-const LEVEL_BADGE: Record<EventLevel, string> = {
-  info: "bg-emerald-100 text-emerald-800",
-  warn: "bg-amber-100 text-amber-800",
-  error: "bg-red-100 text-red-800",
-};
-
-function LevelBadge({ level }: { level: EventLevel }) {
-  return (
-    <span
-      className={`inline-block rounded px-2 py-0.5 text-xs font-medium ${LEVEL_BADGE[level]}`}
-      data-testid="log-row-level"
-    >
-      {level}
-    </span>
-  );
-}
-
 export function Logs() {
-  const [serverId, setServerId] = useState("");
-  const [level, setLevel] = useState("");
-  const { data: servers } = useServers();
-  const { data: events, isPending, isError, error } = useEvents({ serverId, level });
+  const [filters, setFilters] = useState<ActiveFilters>({
+    level: "",
+    source: "",
+    virtualKeyId: "",
+  });
+  const [live, setLive] = useState(true);
 
-  const serverName = (id: string | null): string => {
-    if (!id) return "—";
-    return servers?.find((s) => s.id === id)?.name ?? id;
+  const { data: servers } = useServers();
+  const { data: vmcps } = useVmcps();
+  const { data: keys } = useVirtualKeys({ refetchInterval: false });
+
+  const eventFilters: EventFilters = {
+    level: filters.level,
+    source: filters.source,
+    virtualKeyId: filters.virtualKeyId,
   };
+  const { data: envelope, isPending, isError, error, pendingCount } = useEvents(eventFilters, {
+    live,
+    paused: !live,
+  });
+
+  const onFilterChange = useCallback((axis: "level" | "source" | "key", value: string) => {
+    setFilters((current) => {
+      if (axis === "level") return { ...current, level: value as EventLevel | "" };
+      if (axis === "source") return { ...current, source: value };
+      return { ...current, virtualKeyId: value };
+    });
+  }, []);
+
+  const onClearFilters = useCallback(() => {
+    setFilters({ level: "", source: "", virtualKeyId: "" });
+  }, []);
+
+  const serverTargets = useMemo<SourceTarget[]>(
+    () => (servers ?? []).map((server) => ({ id: server.id, slug: server.slug, name: server.name })),
+    [servers],
+  );
+  const vmcpTargets = useMemo<SourceTarget[]>(
+    () => (vmcps ?? []).map((vmcp) => ({ id: vmcp.id, slug: vmcp.slug, name: vmcp.name })),
+    [vmcps],
+  );
+  const keyStatus = useMemo(
+    () => (keys === undefined ? undefined : new Map(keys.map((key) => [key.id, key.status]))),
+    [keys],
+  );
 
   return (
-    <section>
-      <h1 className="text-2xl font-semibold">Logs</h1>
-
-      <div className="mt-4 flex flex-wrap gap-2">
-        <label className="flex items-center gap-2 text-sm">
-          Server
-          <select
-            data-testid="logs-filter-server"
-            value={serverId}
-            onChange={(e) => setServerId(e.target.value)}
-            className="rounded-md border border-line px-2 py-1.5 text-sm"
-          >
-            <option value="">All servers</option>
-            {(servers ?? []).map((server) => (
-              <option key={server.id} value={server.id}>
-                {server.name}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="flex items-center gap-2 text-sm">
-          Level
-          <select
-            data-testid="logs-filter-level"
-            value={level}
-            onChange={(e) => setLevel(e.target.value)}
-            className="rounded-md border border-line px-2 py-1.5 text-sm"
-          >
-            <option value="">All levels</option>
-            <option value="info">info</option>
-            <option value="warn">warn</option>
-            <option value="error">error</option>
-          </select>
-        </label>
-      </div>
-
-      {isPending ? (
-        <p className="mt-4 text-sm text-muted" data-testid="logs-loading">
-          Loading events…
-        </p>
-      ) : isError ? (
-        <p
-          data-testid="logs-load-error"
-          role="alert"
-          className="mt-4 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700"
-        >
-          Could not load events: {error instanceof Error ? error.message : "unknown error"}
-        </p>
-      ) : events && events.length === 0 ? (
-        <p className="mt-4 text-sm text-muted" data-testid="logs-empty">
-          No events match the current filters.
-        </p>
-      ) : (
-        <div className="mt-4 overflow-x-auto">
-          <table className="w-full text-left text-sm" data-testid="logs-table">
-            <thead>
-              <tr className="border-b border-line text-muted">
-                <th className="py-2 pr-4 font-medium">Time</th>
-                <th className="py-2 pr-4 font-medium">Level</th>
-                <th className="py-2 pr-4 font-medium">Server</th>
-                <th className="py-2 font-medium">Message</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(events ?? []).map((event: EventView) => (
-                <tr key={event.id} className="border-b border-line align-top">
-                  <td className="whitespace-nowrap py-2 pr-4 text-muted">{event.at}</td>
-                  <td className="py-2 pr-4">
-                    <LevelBadge level={event.level} />
-                  </td>
-                  <td className="py-2 pr-4" data-testid="log-row-server">
-                    {serverName(event.server_id)}
-                  </td>
-                  <td className="py-2">
-                    {event.message}
-                    {event.detail && (
-                      <span className="ml-2 text-xs text-muted" data-testid="log-row-detail">
-                        {event.detail}
-                      </span>
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-    </section>
+    <LogsList
+      envelope={envelope}
+      servers={serverTargets}
+      vmcps={vmcpTargets}
+      keyStatus={keyStatus}
+      filters={filters}
+      onFilterChange={onFilterChange}
+      onClearFilters={onClearFilters}
+      live={live}
+      onLiveChange={setLive}
+      pendingCount={pendingCount}
+      isPending={isPending}
+      isError={isError}
+      errorMessage={error instanceof Error ? error.message : null}
+    />
   );
 }

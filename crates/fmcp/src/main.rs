@@ -7,11 +7,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::serve::ListenerExt;
 use clap::Parser;
 use fmcp_core::config::Config;
 use fmcp_core::crypto::Crypto;
 use fmcp_core::error::FmcpError;
-use fmcp_server::{AppState, AppStateBuilder};
+use fmcp_server::AppState;
 use fmcp_store::Store;
 use tracing_subscriber::EnvFilter;
 
@@ -31,7 +32,12 @@ async fn main() -> ExitCode {
     let result = match cli.command {
         Command::Serve { config } => serve(config.as_deref()).await,
         Command::Admin { command } => admin(command).await,
-        Command::Stdio { url, key, slug } => stdio_bridge(url, key, slug).await,
+        Command::Stdio {
+            url,
+            key,
+            slug,
+            allow_cidrs,
+        } => stdio_bridge(url, key, slug, allow_cidrs).await,
         Command::Health { url } => return health(&url).await,
     };
     if let Err(err) = result {
@@ -44,7 +50,12 @@ async fn main() -> ExitCode {
 /// `fmcp stdio`: local STDIO ↔ FMCP HTTP bridge for STDIO-only clients.
 /// stdout is the MCP channel, so this path must never print to it; all
 /// diagnostics go to stderr (tracing writer is stderr in `main`).
-async fn stdio_bridge(url: String, key: String, slug: Option<String>) -> Result<(), FmcpError> {
+async fn stdio_bridge(
+    url: String,
+    key: String,
+    slug: Option<String>,
+    allow_cidrs: Option<String>,
+) -> Result<(), FmcpError> {
     if let Some(s) = &slug
         && !fmcp_mcp::types::is_valid_slug(s)
     {
@@ -52,7 +63,14 @@ async fn stdio_bridge(url: String, key: String, slug: Option<String>) -> Result<
             "invalid --slug {s:?}: expected [a-z0-9-]{{1,40}} without leading/trailing/double hyphen"
         )));
     }
+    let parsed_cidrs = match &allow_cidrs {
+        Some(list) => {
+            fmcp_core::config::parse_cidrs(&list.split(',').map(str::trim).collect::<Vec<_>>())?
+        }
+        None => Vec::new(),
+    };
     fmcp_mcp::stdio_bridge::StdioBridge::new(&url, &key, slug.as_deref())?
+        .with_allow_cidrs(parsed_cidrs)
         .run()
         .await
 }
@@ -60,26 +78,33 @@ async fn stdio_bridge(url: String, key: String, slug: Option<String>) -> Result<
 /// shutdown signal (SIGINT/SIGTERM) arrives.
 async fn serve(config_path: Option<&std::path::Path>) -> Result<(), FmcpError> {
     let cfg = Arc::new(Config::load(config_path)?);
-    let crypto = Arc::new(Crypto::resolve(cfg.secret_key.as_ref(), &cfg.data_dir)?);
-    std::fs::create_dir_all(&cfg.data_dir)
-        .map_err(|e| FmcpError::Config(format!("cannot create {}: {e}", cfg.data_dir.display())))?;
-    let store = Store::open(&cfg.data_dir.join("fmcp.db")).await?;
-    let state = Arc::new(
-        AppStateBuilder::new()
-            .config(Arc::clone(&cfg))
-            .crypto(crypto)
-            .store(store)
-            .session_ttl(SESSION_TTL)
-            .build()?,
-    );
+    let state = Arc::new(open_state(&cfg).await?);
     fmcp_server::boot::run_boot(&state).await?;
 
+    // Supervisors were spawned by `run_boot` under the manager's own
+    // root token; `serve` owns the process lifecycle, so on shutdown
+    // signal we cancel that root via the manager handle below BEFORE
+    // returning — otherwise supervisor tasks (and their stdio child
+    // processes) would outlive `main` and be SIGKILLed mid-write by
+    // whoever stops the process.
+    let shutdown_ct = state.upstreams.root_token();
+
+    // TCP_NODELAY on every accepted connection: request-response JSON-RPC
+    // fits Nagle's coalescing window, so a Nagle-enabled listener stalls
+    // each response behind the peer's delayed ACK (~40 ms on loopback,
+    // worse across a real link). axum::serve on a raw TcpListener does
+    // not set it; only the convenience constructors do.
     let listener = tokio::net::TcpListener::bind(cfg.http_listen)
         .await
         .map_err(|e| FmcpError::Config(format!("cannot bind {}: {e}", cfg.http_listen)))?;
     let addr = listener
         .local_addr()
         .map_err(|e| FmcpError::Config(format!("cannot read bound address: {e}")))?;
+    let listener = listener.tap_io(|tcp| {
+        if let Err(e) = tcp.set_nodelay(true) {
+            tracing::warn!(error = %e, "failed to set TCP_NODELAY on accepted connection");
+        }
+    });
     // Startup banner is a contract: tests read the actual bound address here
     // (needed with `http_listen = "127.0.0.1:0"`).
     println!("listening on {addr}");
@@ -94,6 +119,8 @@ async fn serve(config_path: Option<&std::path::Path>) -> Result<(), FmcpError> {
     .with_graceful_shutdown(shutdown_signal())
     .await
     .map_err(|e| FmcpError::Internal(format!("http server failed: {e}")))?;
+    shutdown_ct.cancel();
+    state.telemetry.shutdown().await;
     tracing::info!("server stopped");
     Ok(())
 }
@@ -124,7 +151,7 @@ async fn open_state(cfg: &Config) -> Result<AppState, FmcpError> {
     std::fs::create_dir_all(&cfg.data_dir)
         .map_err(|e| FmcpError::Config(format!("cannot create {}: {e}", cfg.data_dir.display())))?;
     let store = Store::open(&cfg.data_dir.join("fmcp.db")).await?;
-    AppStateBuilder::new()
+    fmcp_server::AppStateBuilder::new()
         .config(Arc::new(cfg.clone()))
         .crypto(crypto)
         .store(store)

@@ -4,6 +4,11 @@ version.workspace = true
 license.workspace = true
 edition.workspace = true
 
+[features]
+# Gates test-only APIs (legacy v1 encrypt for migration fixtures). Enable
+# only from dependent crates' dev-dependencies, never in production builds.
+test-fixtures = []
+
 [dependencies]
 thiserror = { workspace = true }
 sqlx = { workspace = true }
@@ -17,5 +22,12 @@ sha2 = { workspace = true }
 base64 = { workspace = true }
 serde_json = { workspace = true }
 
+time = { workspace = true }
+
 [dev-dependencies]
 tempfile = { workspace = true }
+criterion = { workspace = true }
+
+[[bench]]
+name = "visible_tools"
+harness = false

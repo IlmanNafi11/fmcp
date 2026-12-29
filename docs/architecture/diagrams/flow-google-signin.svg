@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="780" viewBox="0 0 900 780" font-family="Helvetica, Arial, sans-serif">
+  <title>Flow for Google sign-in</title>
+  <desc>Nine steps: an existing admin clicks Log in with Google, FMCP starts OIDC with PKCE and state, Google authenticates, the callback verifies state and exchanges the code, userinfo is checked for a verified email matching an existing admin, and either a normal session is issued or the user returns to login with a generic error.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#334155"/>
+    </marker>
+  </defs>
+
+  <g class="step" data-step="1" id="s1">
+    <rect x="300" y="24" width="300" height="58" rx="6" fill="#dbeafe" stroke="#334155" stroke-width="2"/>
+    <text x="450" y="49" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">1. Admin clicks Log in with Google</text>
+    <text x="450" y="67" font-size="11" text-anchor="middle" fill="#475569">GET /api/auth/google/start?next=</text>
+  </g>
+
+  <g class="step" data-step="2" id="s2">
+    <rect x="300" y="118" width="300" height="58" rx="6" fill="#e2e8f0" stroke="#334155" stroke-width="2"/>
+    <text x="450" y="143" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">2. FMCP creates state + PKCE cookie</text>
+    <text x="450" y="161" font-size="11" text-anchor="middle" fill="#475569">302 to accounts.google.com/.../auth</text>
+  </g>
+
+  <g class="step" data-step="3" id="s3">
+    <rect x="300" y="212" width="300" height="58" rx="6" fill="#e2e8f0" stroke="#334155" stroke-width="2"/>
+    <text x="450" y="237" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">3. Google authenticates admin</text>
+    <text x="450" y="255" font-size="11" text-anchor="middle" fill="#475569">scope=openid email</text>
+  </g>
+
+  <g class="step decision" data-step="4" id="s4">
+    <rect x="300" y="306" width="300" height="58" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="450" y="331" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">4. Callback state cookie valid?</text>
+    <text x="450" y="349" font-size="11" text-anchor="middle" fill="#475569">/api/auth/google/callback</text>
+  </g>
+
+  <g class="step" data-step="5" id="s5">
+    <rect x="300" y="400" width="300" height="58" rx="6" fill="#e2e8f0" stroke="#334155" stroke-width="2"/>
+    <text x="450" y="425" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">5. Exchange code + read userinfo</text>
+    <text x="450" y="443" font-size="11" text-anchor="middle" fill="#475569">oauth2.googleapis.com/token, userinfo</text>
+  </g>
+
+  <g class="step decision" data-step="6" id="s6">
+    <rect x="300" y="494" width="300" height="58" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="450" y="519" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">6. email_verified AND admin exists?</text>
+    <text x="450" y="537" font-size="11" text-anchor="middle" fill="#475569">match lowercased admin_users.email</text>
+  </g>
+
+  <g class="step" data-step="7" data-terminal="true" id="s7">
+    <rect x="530" y="602" width="320" height="58" rx="6" fill="#dcfce7" stroke="#334155" stroke-width="2"/>
+    <text x="690" y="627" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">7. Create fmcp_session, redirect</text>
+    <text x="690" y="645" font-size="11" text-anchor="middle" fill="#475569">to /workspace + safe next</text>
+  </g>
+
+  <g class="step" data-step="8" data-terminal="true" id="s8">
+    <rect x="50" y="602" width="320" height="58" rx="6" fill="#fee2e2" stroke="#334155" stroke-width="2"/>
+    <text x="210" y="627" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">8. Clear cookie, 302 to login</text>
+    <text x="210" y="645" font-size="11" text-anchor="middle" fill="#475569">?auth_error=google, generic message</text>
+  </g>
+
+  <g class="edge" id="f1-2" data-from="1" data-to="2">
+    <title>start</title>
+    <line x1="450" y1="82" x2="450" y2="110" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+  <g class="edge" id="f2-3" data-from="2" data-to="3">
+    <title>redirect</title>
+    <line x1="450" y1="176" x2="450" y2="204" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+  <g class="edge" id="f3-4" data-from="3" data-to="4">
+    <title>code and state</title>
+    <line x1="450" y1="270" x2="450" y2="298" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+  <g class="edge" id="f4-5" data-from="4" data-to="5">
+    <title>valid state</title>
+    <line x1="450" y1="364" x2="450" y2="392" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="460" y="382" font-size="12" fill="#334155">valid state</text>
+  </g>
+  <g class="edge" id="f4-8" data-from="4" data-to="8">
+    <title>missing, mismatch or expired</title>
+    <line x1="300" y1="335" x2="210" y2="602" stroke="#b91c1c" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="220" y="480" font-size="12" text-anchor="middle" fill="#b91c1c">missing, mismatch or expired</text>
+  </g>
+  <g class="edge" id="f5-6" data-from="5" data-to="6">
+    <title>identity read</title>
+    <line x1="450" y1="458" x2="450" y2="486" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+  <g class="edge" id="f6-7" data-from="6" data-to="7">
+    <title>verified and allowed</title>
+    <line x1="600" y1="523" x2="680" y2="602" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="670" y="565" font-size="12" fill="#334155">verified and allowed</text>
+  </g>
+  <g class="edge" id="f6-8" data-from="6" data-to="8">
+    <title>unverified, unknown or token error</title>
+    <line x1="300" y1="523" x2="220" y2="602" stroke="#b91c1c" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="200" y="575" font-size="12" text-anchor="middle" fill="#b91c1c">token error, unverified or unknown</text>
+  </g>
+</svg>
