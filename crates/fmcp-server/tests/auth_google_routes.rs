@@ -344,6 +344,44 @@ async fn callback_happy_path_sets_session_and_redirects_to_next() {
     assert_eq!(me_body["email"], EMAIL);
 }
 
+/// Default `next` (home) must redirect to `/workspace` without a trailing
+/// slash: `/workspace/` is not served by the router, so the old
+/// `${APP_BASENAME}${next}` produced `/workspace/` and a JSON 404.
+#[tokio::test]
+async fn callback_home_redirect_has_no_trailing_slash() {
+    let mock = Arc::new(MockGoogle::with_identity(EMAIL, true));
+    let (_d, state, _) = test_state_with(Some(mock)).await;
+    let (_, headers, _, _) = send(&state, "GET", "/api/auth/google/start?next=%2F", None).await;
+    let loc = location(&headers);
+    let state_param = loc
+        .split("state=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap()
+        .to_owned();
+    let cookie_line = set_cookies(&headers);
+    let sealed = cookie_line
+        .split(&format!("{GOOGLE_STATE_COOKIE}="))
+        .nth(1)
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let cookie = format!("{GOOGLE_STATE_COOKIE}={sealed}");
+    let (status, headers, _, _) = send(
+        &state,
+        "GET",
+        &format!("/api/auth/google/callback?code=good-code&state={state_param}"),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(location(&headers), "/workspace");
+}
+
 async fn assert_generic_failure(state: &AppState, uri: &str, cookie: Option<&str>) {
     let (status, headers, _, _) = send(state, "GET", uri, cookie).await;
     assert_eq!(status, StatusCode::FOUND);

@@ -35,6 +35,11 @@ pub fn router(state: AppState) -> Router {
     let router = router
         .route("/", axum::routing::get(embed::root))
         .route("/workspace", axum::routing::get(embed::workspace))
+        // matchit treats `/workspace/` as a distinct route from `/workspace`
+        // and `/workspace/{*path}` needs a non-empty tail; without this the
+        // Google callback's default `next="/"` redirect (`/workspace/`) hit
+        // the JSON 404 fallback.
+        .route("/workspace/", axum::routing::get(embed::workspace))
         .route("/workspace/{*path}", axum::routing::get(embed::workspace));
     security_layers(router, &state)
         .fallback(crate::api_error::api_not_found_fallback)
