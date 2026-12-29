@@ -127,6 +127,7 @@ async fn workspace_serves_spa_shell() {
     let (_dir, router) = test_router().await;
     for uri in [
         "/workspace",
+        "/workspace/",
         "/workspace/servers",
         "/workspace/anything/deep",
     ] {

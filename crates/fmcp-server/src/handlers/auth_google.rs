@@ -244,6 +244,16 @@ fn redirect_with_cookies(location: &str, cookies: Vec<String>) -> Response {
     (StatusCode::FOUND, headers).into_response()
 }
 
+/// Browser path for a sanitized `next`. Home is `/workspace` (no trailing
+/// slash) so the redirect never lands on a path the router does not serve.
+fn post_login_location(next: &str) -> String {
+    if next == "/" {
+        APP_BASENAME.to_owned()
+    } else {
+        format!("{APP_BASENAME}{next}")
+    }
+}
+
 fn google_redirect_uri(state: &AppState) -> Option<String> {
     let base = state
         .cfg
@@ -425,7 +435,7 @@ pub async fn callback(
     if let Some(cookie) = session_cookie_value {
         cookies.push(cookie);
     }
-    let location = format!("{APP_BASENAME}{}", payload.next);
+    let location = post_login_location(&payload.next);
     let mut response = redirect_with_cookies(&location, cookies);
     for (name, value) in no_store_headers() {
         if let Some(name) = name {
