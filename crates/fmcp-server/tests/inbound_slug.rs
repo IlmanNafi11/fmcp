@@ -115,6 +115,7 @@ async fn fixture() -> Fx {
     let direct = |id: &str| Grant {
         target: GrantTarget::Server(id.into()),
         server_id: None,
+        account_id: None,
         tool_pattern: None,
         mode: GrantMode::All,
     };
@@ -159,6 +160,7 @@ async fn fixture() -> Fx {
                 Grant {
                     target: GrantTarget::Vmcp(vmcp.id.clone()),
                     server_id: None,
+                    account_id: None,
                     tool_pattern: None,
                     mode: GrantMode::All,
                 },

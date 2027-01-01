@@ -16,11 +16,11 @@ use time::format_description::well_known::Rfc3339;
 use fmcp_core::error::FmcpError;
 use fmcp_core::grants::Pattern;
 use fmcp_mcp::types::McpServerRecord;
-use fmcp_store::VirtualRepo;
 use fmcp_store::r#virtual::{
     Grant, GrantMode, GrantTarget, GrantsSummary, KeyStatus, NewKeyWithGrants, UpdateKey,
     VirtualKey, Vmcp,
 };
+use fmcp_store::{Account, VirtualRepo};
 
 use crate::api_error::{ApiError, not_found, validation};
 use crate::middleware::AuthedAdmin;
@@ -151,10 +151,22 @@ fn no_store_created(view: VirtualKeyView, token: String) -> Response {
         .into_response()
 }
 
-/// Validate a grant array per the §22 rules (target exists, server target
-/// scopes only to itself, VMCP scope is a member server, `mode` and
-/// `tool_pattern` valid) with per-request existence caches (a grant set
-/// often repeats one target across tool patterns). Empty is rejected.
+/// Primary account of a server list, falling back to the first account.
+fn primary_account<'a>(accounts: &[&'a Account]) -> Option<&'a Account> {
+    accounts
+        .iter()
+        .find(|a| a.is_primary)
+        .copied()
+        .or_else(|| accounts.first().copied())
+}
+
+/// Validate a grant array per the §22/§33 rules (target exists, server target
+/// scopes only to itself, VMCP scope is a member server, account exists and
+/// belongs to the target/member server, a multi-account server requires an
+/// explicit account, `mode` and `tool_pattern` valid) with per-request
+/// existence caches (a grant set often repeats one target across tool
+/// patterns). Legacy target-wide VMCP grants fan out to the primary account
+/// of every member server. Empty is rejected.
 async fn validate_grants(
     state: &AppState,
     vrepo: &VirtualRepo,
@@ -181,24 +193,36 @@ async fn validate_grants(
     };
     let mut grants = Vec::with_capacity(items.len());
     let servers = state.mcp_servers_repo();
+    let accounts = state.accounts_repo().list_all().await?;
+    let accounts_by_id: std::collections::HashMap<String, &Account> =
+        accounts.iter().map(|a| (a.id.clone(), a)).collect();
+    let mut accounts_by_server: std::collections::HashMap<String, Vec<&Account>> =
+        std::collections::HashMap::new();
+    for account in &accounts {
+        accounts_by_server
+            .entry(account.server_id.clone())
+            .or_default()
+            .push(account);
+    }
     let mut server_exists: std::collections::HashMap<String, bool> =
         std::collections::HashMap::new();
     let mut vmcp_exists: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
-    let mut vmcp_scope_ids: std::collections::HashMap<String, std::collections::HashSet<String>> =
+    let mut vmcp_member_servers: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
     for item in items {
         let target_kind = field_str(item, "target_kind")?;
         let target_id = field_str(item, "target_id")?;
         let scope = opt_str(item, "server_id")?;
+        let account_id = opt_str(item, "account_id")?;
         let tool_pattern = opt_str(item, "tool_pattern")?;
         let mode_str = field_str(item, "mode")?;
-        let target = match (target_kind.as_str(), target_id.as_str()) {
-            ("server", target_id) => {
-                let exists = match server_exists.get(target_id) {
+        match target_kind.as_str() {
+            "server" => {
+                let exists = match server_exists.get(&target_id) {
                     Some(&e) => e,
                     None => {
-                        let e = servers.get(target_id).await?.is_some();
-                        server_exists.insert(target_id.to_owned(), e);
+                        let e = servers.get(&target_id).await?.is_some();
+                        server_exists.insert(target_id.clone(), e);
                         e
                     }
                 };
@@ -207,72 +231,195 @@ async fn validate_grants(
                 }
                 // D2: a server target may only scope to itself.
                 if let Some(scope) = &scope
-                    && scope != target_id
+                    && scope != &target_id
                 {
                     return Err(validation(
                         "server_id",
                         "server grant must scope to its own target server",
                     ));
                 }
-                GrantTarget::Server(target_id.to_owned())
+                let server_accounts = accounts_by_server
+                    .get(&target_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let resolved_account = match &account_id {
+                    Some(id) => {
+                        let Some(account) = accounts_by_id.get(id) else {
+                            return Err(validation("account_id", "unknown account"));
+                        };
+                        if account.server_id != target_id {
+                            return Err(validation(
+                                "account_id",
+                                "account does not belong to target server",
+                            ));
+                        }
+                        Some(id.clone())
+                    }
+                    None if server_accounts.len() > 1 => {
+                        return Err(validation(
+                            "account_id",
+                            "required for a multi-account server",
+                        ));
+                    }
+                    None => primary_account(server_accounts).map(|a| a.id.clone()),
+                };
+                let mode = match mode_str.as_str() {
+                    "all" => GrantMode::All,
+                    "include" => GrantMode::Include,
+                    "exclude" => GrantMode::Exclude,
+                    _ => return Err(validation("mode", "must be all, include, or exclude")),
+                };
+                if let Some(pattern) = &tool_pattern {
+                    Pattern::parse(pattern)
+                        .map_err(|_| validation("tool_pattern", "invalid glob pattern"))?;
+                }
+                grants.push(Grant {
+                    target: GrantTarget::Server(target_id.clone()),
+                    server_id: Some(target_id),
+                    account_id: resolved_account,
+                    tool_pattern,
+                    mode,
+                });
             }
-            ("vmcp", target_id) => {
-                let exists = match vmcp_exists.get(target_id) {
+            "vmcp" => {
+                let exists = match vmcp_exists.get(&target_id) {
                     Some(&e) => e,
                     None => {
-                        let e = vrepo.get_vmcp(target_id).await?.is_some();
-                        vmcp_exists.insert(target_id.to_owned(), e);
+                        let e = vrepo.get_vmcp(&target_id).await?.is_some();
+                        vmcp_exists.insert(target_id.clone(), e);
                         e
                     }
                 };
                 if !exists {
                     return Err(validation("target_id", "unknown virtual mcp"));
                 }
-                // D2: a scoped VMCP grant may only address a server that
-                // actually contributes rules to this VMCP.
-                if let Some(scope) = &scope {
-                    let scope_ids = match vmcp_scope_ids.get(target_id) {
-                        Some(ids) => ids,
-                        None => {
-                            let rules = vrepo.tools_for_vmcp(target_id).await?;
-                            let ids: std::collections::HashSet<String> =
-                                rules.into_iter().map(|r| r.server_id).collect();
-                            vmcp_scope_ids.entry(target_id.to_owned()).or_insert(ids)
+                let member_servers = match vmcp_member_servers.get(&target_id) {
+                    Some(ids) => ids,
+                    None => {
+                        let rules = vrepo.tools_for_vmcp(&target_id).await?;
+                        let mut ids: Vec<String> = Vec::new();
+                        for rule in rules {
+                            if !ids.iter().any(|id| id == &rule.server_id) {
+                                ids.push(rule.server_id);
+                            }
                         }
-                    };
-                    if !scope_ids.contains(scope) {
-                        return Err(validation(
-                            "server_id",
-                            "server is not part of this virtual mcp",
-                        ));
+                        vmcp_member_servers.entry(target_id.clone()).or_insert(ids)
+                    }
+                };
+                let mode = match mode_str.as_str() {
+                    "all" => GrantMode::All,
+                    "include" => GrantMode::Include,
+                    "exclude" => GrantMode::Exclude,
+                    _ => return Err(validation("mode", "must be all, include, or exclude")),
+                };
+                if let Some(pattern) = &tool_pattern {
+                    Pattern::parse(pattern)
+                        .map_err(|_| validation("tool_pattern", "invalid glob pattern"))?;
+                }
+                let target = GrantTarget::Vmcp(target_id);
+                match (&account_id, &scope) {
+                    (Some(id), _) => {
+                        let Some(account) = accounts_by_id.get(id) else {
+                            return Err(validation("account_id", "unknown account"));
+                        };
+                        if let Some(scope) = &scope
+                            && scope != &account.server_id
+                        {
+                            return Err(validation(
+                                "account_id",
+                                "account does not belong to the scoped server",
+                            ));
+                        }
+                        if !member_servers.contains(&account.server_id) {
+                            return Err(validation(
+                                "account_id",
+                                "account does not belong to a server in this virtual mcp",
+                            ));
+                        }
+                        grants.push(Grant {
+                            target,
+                            server_id: Some(account.server_id.clone()),
+                            account_id: Some(id.clone()),
+                            tool_pattern,
+                            mode,
+                        });
+                    }
+                    (None, Some(scope)) => {
+                        // D2: a scoped VMCP grant may only address a server
+                        // that actually contributes rules to this VMCP.
+                        if !member_servers.contains(scope) {
+                            return Err(validation(
+                                "server_id",
+                                "server is not part of this virtual mcp",
+                            ));
+                        }
+                        let server_accounts = accounts_by_server
+                            .get(scope)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        let resolved_account = if server_accounts.len() > 1 {
+                            return Err(validation(
+                                "account_id",
+                                "required for a multi-account server",
+                            ));
+                        } else {
+                            primary_account(server_accounts).map(|a| a.id.clone())
+                        };
+                        grants.push(Grant {
+                            target,
+                            server_id: Some(scope.clone()),
+                            account_id: resolved_account,
+                            tool_pattern,
+                            mode,
+                        });
+                    }
+                    (None, None) => {
+                        // A target-wide grant reaching a multi-account
+                        // member server must name the account explicitly.
+                        let has_multi_account_member = member_servers.iter().any(|server_id| {
+                            accounts_by_server
+                                .get(server_id)
+                                .is_some_and(|accounts| accounts.len() > 1)
+                        });
+                        if has_multi_account_member {
+                            return Err(validation(
+                                "account_id",
+                                "required for a multi-account server",
+                            ));
+                        }
+                        // Legacy target-wide VMCP grant: fan out to each
+                        // member server's primary account (Q5 primary_only).
+                        let mut fanned_out = false;
+                        for server_id in member_servers {
+                            let server_accounts = accounts_by_server
+                                .get(server_id)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            if let Some(account) = primary_account(server_accounts) {
+                                grants.push(Grant {
+                                    target: target.clone(),
+                                    server_id: None,
+                                    account_id: Some(account.id.clone()),
+                                    tool_pattern: tool_pattern.clone(),
+                                    mode,
+                                });
+                                fanned_out = true;
+                            }
+                        }
+                        if !fanned_out {
+                            grants.push(Grant {
+                                target,
+                                server_id: None,
+                                account_id: None,
+                                tool_pattern,
+                                mode,
+                            });
+                        }
                     }
                 }
-                GrantTarget::Vmcp(target_id.to_owned())
             }
             _ => return Err(validation("target_kind", "must be server or vmcp")),
-        };
-        let mode = match mode_str.as_str() {
-            "all" => GrantMode::All,
-            "include" => GrantMode::Include,
-            "exclude" => GrantMode::Exclude,
-            _ => return Err(validation("mode", "must be all, include, or exclude")),
-        };
-        if let Some(pattern) = &tool_pattern {
-            Pattern::parse(pattern)
-                .map_err(|_| validation("tool_pattern", "invalid glob pattern"))?;
         }
-        // Server-target grants are stored scoped to their own server (D2);
-        // VMCP targets keep the caller's scope (None = legacy).
-        let server_id = match &target {
-            GrantTarget::Server(id) => Some(id.clone()),
-            GrantTarget::Vmcp(_) => scope.clone(),
-        };
-        grants.push(Grant {
-            target,
-            server_id,
-            tool_pattern,
-            mode,
-        });
     }
     Ok(grants)
 }
@@ -370,7 +517,7 @@ pub struct ViewTools {
     pub exclude: Vec<String>,
 }
 
-/// One granted target resolved for the read-only View grants dialog.
+/// One granted target+account resolved for the read-only View grants dialog.
 /// A target row that no longer exists keeps its place with `name: null`,
 /// `slug: null`, `enabled: false`.
 #[derive(Debug, Clone, Serialize)]
@@ -379,6 +526,9 @@ pub struct ViewTarget {
     pub name: Option<String>,
     pub slug: Option<String>,
     pub enabled: bool,
+    pub account_id: Option<String>,
+    pub account_name: Option<String>,
+    pub account_handle: Option<String>,
     pub tools: ViewTools,
 }
 
@@ -396,8 +546,9 @@ fn push_unique(list: &mut Vec<String>, value: &str) {
 }
 
 /// `GET /api/virtual-keys/{id}/view` — read-only View grants: names, slugs,
-/// enabled state and reach per distinct granted target in first-seen grant
-/// order. Never writes and never carries a token.
+/// enabled state, account identity and reach per distinct granted
+/// target+account in first-seen grant order. Never writes and never carries a
+/// token.
 pub async fn view(
     State(state): State<AppState>,
     _admin: AuthedAdmin,
@@ -410,9 +561,9 @@ pub async fn view(
         .ok_or_else(|| not_found("virtual key"))?;
     let grants = vrepo.grants_for_key(&id).await?;
     let summary = GrantsSummary::from_grants(&grants);
-    // Target names come from two list reads, not one `get` per distinct
-    // target, and the grant loop indexes the targets instead of scanning
-    // them (audit N5).
+    // Target and account names come from list reads, not one `get` per
+    // distinct target, and the grant loop indexes them instead of scanning
+    // (audit N5).
     let servers: std::collections::HashMap<String, McpServerRecord> = state
         .mcp_servers_repo()
         .list()
@@ -426,11 +577,19 @@ pub async fn view(
         .into_iter()
         .map(|vmcp| (vmcp.id.clone(), vmcp))
         .collect();
+    let accounts: std::collections::HashMap<String, Account> = state
+        .accounts_repo()
+        .list_all()
+        .await?
+        .into_iter()
+        .map(|account| (account.id.clone(), account))
+        .collect();
     let mut server_targets: Vec<ViewTarget> = Vec::new();
     let mut vmcp_targets: Vec<ViewTarget> = Vec::new();
-    let mut server_index: std::collections::HashMap<String, usize> =
+    let mut server_index: std::collections::HashMap<(String, String), usize> =
         std::collections::HashMap::new();
-    let mut vmcp_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut vmcp_index: std::collections::HashMap<(String, String), usize> =
+        std::collections::HashMap::new();
     for grant in &grants {
         let (kind, target_id) = match &grant.target {
             GrantTarget::Server(id) => ("server", id.as_str()),
@@ -441,7 +600,11 @@ pub async fn view(
         } else {
             (&mut vmcp_targets, &mut vmcp_index)
         };
-        let at = match index.get(target_id) {
+        let entry_key = (
+            target_id.to_owned(),
+            grant.account_id.clone().unwrap_or_default(),
+        );
+        let at = match index.get(&entry_key) {
             Some(at) => *at,
             None => {
                 let (name, slug, enabled) = if kind == "server" {
@@ -459,18 +622,28 @@ pub async fn view(
                         None => (None, None, false),
                     }
                 };
+                let (account_name, account_handle) = match &grant.account_id {
+                    Some(account_id) => match accounts.get(account_id) {
+                        Some(account) => (Some(account.name.clone()), Some(account.handle.clone())),
+                        None => (None, None),
+                    },
+                    None => (None, None),
+                };
                 targets.push(ViewTarget {
                     id: target_id.to_owned(),
                     name,
                     slug,
                     enabled,
+                    account_id: grant.account_id.clone(),
+                    account_name,
+                    account_handle,
                     tools: ViewTools {
                         all: false,
                         include: Vec::new(),
                         exclude: Vec::new(),
                     },
                 });
-                index.insert(target_id.to_owned(), targets.len() - 1);
+                index.insert(entry_key, targets.len() - 1);
                 targets.len() - 1
             }
         };
@@ -494,7 +667,7 @@ pub async fn view(
         }
     }
     for entry in server_targets.iter_mut().chain(vmcp_targets.iter_mut()) {
-        // `all` is only honest when no pattern narrows the target.
+        // `all` is only honest when no pattern narrows the account's target.
         if !entry.tools.include.is_empty() || !entry.tools.exclude.is_empty() {
             entry.tools.all = false;
         }

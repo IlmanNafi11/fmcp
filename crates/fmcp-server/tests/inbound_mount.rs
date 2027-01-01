@@ -90,6 +90,7 @@ async fn fixture() -> Fx {
             &[Grant {
                 target: GrantTarget::Server(rec.id.clone()),
                 server_id: None,
+                account_id: None,
                 tool_pattern: None,
                 mode: GrantMode::All,
             }],
@@ -135,6 +136,7 @@ async fn fixture() -> Fx {
             &[Grant {
                 target: GrantTarget::Vmcp(vmcp.id.clone()),
                 server_id: None,
+                account_id: None,
                 tool_pattern: None,
                 mode: GrantMode::All,
             }],
@@ -586,6 +588,7 @@ async fn streamable_session_tracks_grant_narrowing_mid_session() {
             &[Grant {
                 target: GrantTarget::Server(server_id),
                 server_id: None,
+                account_id: None,
                 tool_pattern: Some("echo".into()),
                 mode: GrantMode::Exclude,
             }],
@@ -712,6 +715,7 @@ async fn sse_session_tracks_grant_narrowing_mid_session() {
             &[Grant {
                 target: GrantTarget::Server(server_id),
                 server_id: None,
+                account_id: None,
                 tool_pattern: Some("echo".into()),
                 mode: GrantMode::Exclude,
             }],

@@ -96,20 +96,22 @@ pub enum KeyStatus {
     Revoked,
 }
 
-/// Distinct granted targets of one key, plus the number of stored rows that
-/// carry a `server_id` scope or a `tool_pattern`.
+/// Distinct granted targets and accounts of one key, plus the number of
+/// stored rows that carry a `server_id` scope or a `tool_pattern`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrantsSummary {
     pub server_ids: Vec<String>,
     pub vmcp_ids: Vec<String>,
+    pub account_ids: Vec<String>,
     pub scoped_rows: i64,
 }
 
 impl GrantsSummary {
     /// Summarize stored grant rows or a validated request grant list:
-    /// distinct target ids in first-seen order; `scoped_rows` counts rows
-    /// carrying a tool pattern or a `server_id` scope other than a server
-    /// target's own id (D2 stores every server grant scoped to itself).
+    /// distinct target and account ids in first-seen order; `scoped_rows`
+    /// counts rows carrying a tool pattern or a `server_id` scope other than
+    /// a server target's own id (D2 stores every server grant scoped to
+    /// itself).
     pub fn from_grants(grants: &[Grant]) -> Self {
         let mut summary = Self::default();
         for grant in grants {
@@ -118,13 +120,21 @@ impl GrantsSummary {
                 kind,
                 target_id,
                 grant.server_id.as_deref().unwrap_or(""),
+                grant.account_id.as_deref().unwrap_or(""),
                 grant.tool_pattern.as_deref().unwrap_or(""),
             );
         }
         summary
     }
 
-    pub(crate) fn add_row(&mut self, kind: &str, target_id: &str, server_id: &str, pattern: &str) {
+    pub(crate) fn add_row(
+        &mut self,
+        kind: &str,
+        target_id: &str,
+        server_id: &str,
+        account_id: &str,
+        pattern: &str,
+    ) {
         let bucket = if kind == "server" {
             &mut self.server_ids
         } else {
@@ -132,6 +142,9 @@ impl GrantsSummary {
         };
         if !bucket.iter().any(|id| id == target_id) {
             bucket.push(target_id.to_owned());
+        }
+        if !account_id.is_empty() && !self.account_ids.iter().any(|id| id == account_id) {
+            self.account_ids.push(account_id.to_owned());
         }
         let scoped = !pattern.is_empty() || (!server_id.is_empty() && server_id != target_id);
         if scoped {
@@ -209,6 +222,11 @@ pub struct Grant {
     /// the wire so pre-D2 consumers keep reading the same JSON shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_id: Option<String>,
+    /// Account this grant targets (ADR-013/Q5). `None` is a legacy
+    /// target-wide VMCP row or a legacy row resolved to the primary account
+    /// on read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     pub tool_pattern: Option<String>,
     pub mode: GrantMode,
 }

@@ -639,6 +639,7 @@ mod telemetry_drive {
                 &[Grant {
                     target: GrantTarget::Server(rec.id.clone()),
                     server_id: None,
+                    account_id: None,
                     tool_pattern: None,
                     mode: GrantMode::All,
                 }],
@@ -682,6 +683,7 @@ mod telemetry_drive {
                 &[Grant {
                     target: GrantTarget::Vmcp(vmcp.id.clone()),
                     server_id: None,
+                    account_id: None,
                     tool_pattern: None,
                     mode: GrantMode::All,
                 }],

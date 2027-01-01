@@ -110,6 +110,7 @@ async fn fixture() -> Fixture {
             &[Grant {
                 target: GrantTarget::Server(rec1.id.clone()),
                 server_id: None,
+                account_id: None,
                 tool_pattern: None,
                 mode: GrantMode::All,
             }],
@@ -540,6 +541,7 @@ async fn per_slug_lists_vmcp_tools() {
             &[Grant {
                 target: GrantTarget::Vmcp(fx.vmcp_id.clone()),
                 server_id: None,
+                account_id: None,
                 tool_pattern: None,
                 mode: GrantMode::All,
             }],

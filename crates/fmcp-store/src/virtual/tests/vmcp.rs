@@ -356,6 +356,7 @@ async fn set_vmcp_enabled_flips_only_the_row() {
         &[Grant {
             target: GrantTarget::Vmcp(vmcp.id.clone()),
             server_id: None,
+            account_id: None,
             tool_pattern: None,
             mode: GrantMode::All,
         }],

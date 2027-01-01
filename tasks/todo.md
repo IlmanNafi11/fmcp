@@ -197,7 +197,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Depends on:** U12
 
-- [ ] U14: Virtual-key grants per account (store + handlers + view/rotate)
+- [x] U14: Virtual-key grants per account (store + handlers + view/rotate)
 
   **Does:** adds `account_id` to `Grant`/grant input and store reads/writes; validates a multi-account server grant requires an explicit account, a single-account server uses the primary implicitly, a VMCP grant's account belongs to the member server; updates grants summary/detail/view/rotate to carry accounts; keeps legacy rows readable as primary.
 
@@ -208,6 +208,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `crates/fmcp-store/src/virtual/mod.rs`, `crates/fmcp-store/src/virtual/keys.rs`, `crates/fmcp-store/src/virtual/rules.rs`, `crates/fmcp-server/src/handlers/virtual_keys.rs`, `crates/fmcp-server/tests/virtual_keys_routes.rs`
 
   **Depends on:** U13
+
+  **Result:** `Grant` and `GrantsSummary` carry `account_id`/`account_ids`; store writes resolve explicit accounts and legacy server/scoped-VMCP rows to the primary account, reads fall back to primary for legacy rows while keeping unscoped target-wide VMCP rows `None`, and rotate copies account grants. Handler validation rejects unknown/foreign accounts and multi-account servers or VMCP members without an explicit account (`400 validation_error` with `account_id`), fans legacy target-wide VMCP grants out to member primaries, and keeps single-account implicit primary behavior. `GET /{id}/view` returns one card per target+account with account name/handle and per-account tools. Tests cover account A isolation from B, VMCP account+tool narrowing, validation errors, rotate copy, view account identity/tools, legacy primary reads and store summaries; `fmcp-store virtual` (29) and `virtual_keys_routes` (20) pass, fmt/clippy clean.
 
 - [ ] U15: Gateway integration of account rules/grants + alias resolution
 

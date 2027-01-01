@@ -270,6 +270,7 @@ async fn bench_fixture(scale: Scale) -> BenchFixture {
                     &[Grant {
                         target: GrantTarget::Server(server_ids[0].clone()),
                         server_id: None,
+                        account_id: None,
                         tool_pattern: None,
                         mode: GrantMode::All,
                     }],
@@ -330,30 +331,35 @@ async fn bench_fixture(scale: Scale) -> BenchFixture {
                         Grant {
                             target: GrantTarget::Server(server_ids[0].clone()),
                             server_id: None,
+                            account_id: None,
                             tool_pattern: None,
                             mode: GrantMode::All,
                         },
                         Grant {
                             target: GrantTarget::Server(server_ids[1].clone()),
                             server_id: None,
+                            account_id: None,
                             tool_pattern: None,
                             mode: GrantMode::All,
                         },
                         Grant {
                             target: GrantTarget::Server(server_ids[2].clone()),
                             server_id: Some(server_ids[2].clone()),
+                            account_id: None,
                             tool_pattern: Some("get_*".into()),
                             mode: GrantMode::Include,
                         },
                         Grant {
                             target: GrantTarget::Vmcp(vmcp.id.clone()),
                             server_id: None,
+                            account_id: None,
                             tool_pattern: None,
                             mode: GrantMode::All,
                         },
                         Grant {
                             target: GrantTarget::Vmcp(vmcp.id.clone()),
                             server_id: None,
+                            account_id: None,
                             tool_pattern: Some("admin_*".into()),
                             mode: GrantMode::Exclude,
                         },
