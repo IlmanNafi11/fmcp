@@ -359,7 +359,7 @@ async fn acceptance_v1_union_and_per_slug_scope() {
         names,
         vec![
             "__mock-github__echo".to_string(),
-            "__writing__echo".to_string()
+            "__writing__mock-github__echo".to_string()
         ],
         "union lists only granted server + granted VMCP views"
     );
@@ -404,7 +404,7 @@ async fn acceptance_v1_union_and_per_slug_scope() {
     let names = tool_names(&datas);
     assert_eq!(
         names,
-        vec!["__writing__echo".to_string()],
+        vec!["__writing__mock-github__echo".to_string()],
         "per-slug lists only the VMCP include subset: {datas:?}"
     );
 

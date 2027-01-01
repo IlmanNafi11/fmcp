@@ -1024,7 +1024,7 @@ async fn vmcp_crud_and_preview_tools() {
     );
     let preview = preview["tools"].as_array().expect("preview tools array");
     assert_eq!(preview.len(), 1, "preview: {preview:?}");
-    assert_eq!(preview[0]["exposed_name"], "__writing__echo");
+    assert_eq!(preview[0]["exposed_name"], "__writing__echo1__echo");
     assert_eq!(preview[0]["server_slug"], "echo1");
     assert_eq!(preview[0]["tool"], "echo");
     // D2: preview carries the originating server id so the UI groups
