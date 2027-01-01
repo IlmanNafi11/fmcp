@@ -27,7 +27,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Result:** added `## Accounts (2027-01-01)` to `domain.md` (Account, primary account, immutable handle, sealed credentials, per-account OAuth health, A2 canonical exposed names, hidden legacy aliases, account-scoped VMCP rules and key grants, event account identity); wrote accepted ADR-013 amending ADR-007 with the A2/B/C option table, decision, consequences and rejected options; linked ADR-013 and updated artifact descriptions in `architecture.md` (13 ADR rows).
   **Depends on:** —
 
-- [ ] U2: Data design — accounts, account-scoped grants/rules, OAuth and migrations 0018–0020
+- [x] U2: Data design — accounts, account-scoped grants/rules, OAuth and migrations 0018–0020
 
   **Does:** appends `## Multi-account accounts, grants and OAuth (2027-01-01)` to `docs/architecture/data.md`: `mcp_server_accounts` (id, server_id FK cascade, name, handle unique per server, `is_primary` with partial unique index, sealed `auth_config_enc`/`env_enc`, timestamps), `virtual_mcp_tools.account_id`, `virtual_key_grants.account_id`, `oauth_credentials` keyed by `account_id` with AAD `oauth_cred:{account_id}`, indices/UNIQUE/CHECK invariants, primary-account backfill, grant/rule backfill (including target-wide VMCP fan-out), OAuth re-seal note, and the expand/contract migrations `0018_multi_account.sql`, `0019_event_account_identity.sql`, `0020_multi_account_cleanup.sql` with rollback and pre-existing data notes.
 
@@ -37,6 +37,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Touches:** `docs/architecture/data.md`, `docs/architecture/architecture.md`
 
+  **Result:** added `## Multi-account accounts, grants and OAuth (2027-01-01)` to `data.md` covering `mcp_server_accounts` columns/indices/invariants, account-scoped `virtual_mcp_tools`/`virtual_key_grants`, per-account `oauth_credentials` with `oauth_cred:{account_id}` AAD and boot re-seal, event account snapshots, primary-account backfill including target-wide VMCP fan-out, and expand/contract migrations 0018–0020 with rollback notes; linked the data description in `architecture.md`.
   **Depends on:** U1
 
 - [ ] U3: Contracts — account CRUD, per-account OAuth, VMCP/grant account fields and gateway naming
