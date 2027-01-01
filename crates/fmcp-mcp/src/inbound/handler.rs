@@ -593,6 +593,10 @@ where
             upstreams.push(UpstreamTools {
                 server_id: rec.id.clone(),
                 slug: rec.slug.clone(),
+                account_id: rec.id.clone(),
+                account_handle: rec.slug.clone(),
+                account_is_primary: true,
+                multi_account: false,
                 tools,
             });
         }
@@ -604,11 +608,11 @@ where
             None => all,
             Some(SlugScopeTarget::Server(server_id)) => all
                 .into_iter()
-                .filter(|t| matches!(&t.source, ToolSource::Server(id, _) if id == server_id))
+                .filter(|t| matches!(&t.source, ToolSource::Server(id, _, _) if id == server_id))
                 .collect(),
             Some(SlugScopeTarget::Vmcp(vmcp_id)) => all
                 .into_iter()
-                .filter(|t| matches!(&t.source, ToolSource::Vmcp(id, _, _) if id == vmcp_id))
+                .filter(|t| matches!(&t.source, ToolSource::Vmcp(id, _, _, _) if id == vmcp_id))
                 .collect(),
         };
         let shared = Arc::new(filtered);
@@ -918,9 +922,13 @@ where
                 rmcp::model::CallToolRequestMethod,
             >());
         };
-        let (server_id, raw) = match &tool.source {
-            ToolSource::Server(id, raw) => (id.clone(), raw.clone()),
-            ToolSource::Vmcp(_, id, raw) => (id.clone(), raw.clone()),
+        let (server_id, _account_id, raw) = match &tool.source {
+            ToolSource::Server(id, account_id, raw) => {
+                (id.clone(), account_id.clone(), raw.clone())
+            }
+            ToolSource::Vmcp(_, id, account_id, raw) => {
+                (id.clone(), account_id.clone(), raw.clone())
+            }
         };
         let request_id = context.id.to_string();
         self.relay.note_request(&request_id, &server_id).await;
@@ -1569,7 +1577,7 @@ mod tests {
         assert_eq!(first.len(), 1, "only srv-1's echo is granted: {first:?}");
         assert_eq!(
             first[0].source,
-            ToolSource::Vmcp("v1".into(), "srv-1".into(), "echo".into())
+            ToolSource::Vmcp("v1".into(), "srv-1".into(), "srv-1".into(), "echo".into())
         );
         let second = handler.visible().await.expect("second visible");
         assert!(Arc::ptr_eq(&first, &second), "unchanged scope hits cache");
@@ -1591,7 +1599,7 @@ mod tests {
         assert_eq!(third.len(), 1, "only srv-2's echo now: {third:?}");
         assert_eq!(
             third[0].source,
-            ToolSource::Vmcp("v1".into(), "srv-2".into(), "echo".into())
+            ToolSource::Vmcp("v1".into(), "srv-2".into(), "srv-2".into(), "echo".into())
         );
         handler.close().await;
         ct.cancel();

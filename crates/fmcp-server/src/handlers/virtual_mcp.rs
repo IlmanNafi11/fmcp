@@ -264,6 +264,10 @@ pub(crate) async fn breakdown(
             upstreams.push(UpstreamTools {
                 server_id: rule.server_id.clone(),
                 slug: slug.clone(),
+                account_id: rule.server_id.clone(),
+                account_handle: slug.clone(),
+                account_is_primary: true,
+                multi_account: false,
                 tools: names
                     .iter()
                     .map(|n| CoreToolDef {
@@ -301,7 +305,7 @@ pub(crate) async fn breakdown(
     let mut included_by_server: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
     for tool in &exposed {
-        if let ToolSource::Vmcp(_, server_id, raw) = &tool.source {
+        if let ToolSource::Vmcp(_, server_id, _, raw) = &tool.source {
             included_by_server
                 .entry(server_id.clone())
                 .or_default()
@@ -606,8 +610,12 @@ pub async fn preview_tools(
             }
         };
         upstreams.push(UpstreamTools {
-            server_id: rec.id,
-            slug: rec.slug,
+            server_id: rec.id.clone(),
+            slug: rec.slug.clone(),
+            account_id: rec.id.clone(),
+            account_handle: rec.slug.clone(),
+            account_is_primary: true,
+            multi_account: false,
             tools,
         });
     }
@@ -619,7 +627,7 @@ pub async fn preview_tools(
     let preview: Vec<PreviewTool> = exposed
         .iter()
         .filter_map(|tool| match &tool.source {
-            ToolSource::Vmcp(_, server_id, raw) => Some(PreviewTool {
+            ToolSource::Vmcp(_, server_id, _, raw) => Some(PreviewTool {
                 exposed_name: tool.exposed_name.clone(),
                 server_slug: slug_by_server
                     .get(server_id.as_str())
@@ -633,7 +641,7 @@ pub async fn preview_tools(
                     .copied()
                     .unwrap_or(true),
             }),
-            ToolSource::Server(_, _) => None,
+            ToolSource::Server(_, _, _) => None,
         })
         .collect();
     Ok(Json(PreviewResponse {

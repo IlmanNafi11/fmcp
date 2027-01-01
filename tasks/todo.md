@@ -152,7 +152,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Result:** added `AccountRecord`/`AccountSecrets` and defaulted account methods on `ServerRepo` (legacy backends keep the single synthetic server-keyed account); `McpServersRepo` implements account list/get/secrets/enabled-accounts plus a metadata-only `get_runtime_record` so boot decrypts account secrets without touching the legacy server mirror. `UpstreamManager` now keys supervisors, handles, snapshots, tool versions, static-auth clients and layer-2 sessions by account, exposes `status_for_account`/`tools_for_account`/`tools_stamp_for_account`/`session_for_account`/`apply_account_change`, aggregates server status across accounts (healthy sibling never marked needs_reauth), reconciles all accounts on `apply_change`, and routes OAuth token vending per account. Tests: two accounts run independent supervisors/snapshots/sessions, disabling/removing one stops only it, server aggregate reflects accounts; existing manager and inbound suites stay green (boot enabled-query test updated to the two-query account boot shape).
   **Depends on:** U9
 
-- [ ] U11: Core A2 naming + hidden legacy aliases + 64/128 budget
+- [x] U11: Core A2 naming + hidden legacy aliases + 64/128 budget
 
   **Does:** extends `crates/fmcp-core/src/grants.rs` (`UpstreamTools`/`ToolSource`/`ExposedTool` carry account_id, account handle and multi-account flag) and implements A2 names: direct `__<server>__<tool>` single-account, `__<server>__<account>__<tool>` multi-account; VMCP `__<vmcp>__<server>__<tool>` plus account segment for multi-account; deterministic truncation + short hash above 64 (hard 128); hidden legacy alias resolution to primary account/first attached server; updates call sites/benches in the same unit and tests for collisions, aliases and budget.
 
@@ -162,6 +162,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Touches:** `crates/fmcp-core/src/grants.rs`, `crates/fmcp-core/benches/visible_tools.rs`, `crates/fmcp-mcp/src/inbound/handler.rs`, `crates/fmcp-server/src/handlers/virtual_mcp.rs`, `crates/fmcp-mcp/benches/{concurrency,inbound_e2e}.rs`
 
+  **Result:** `UpstreamTools`/`ToolSource`/`ExposedTool` now carry account id/handle/primary/multi-account flags; added `direct_exposed_name`/`vmcp_exposed_name` implementing A2 names (single-account direct unchanged, multi-account adds account handle, VMCP always adds server segment plus account when multi), deterministic truncation over 64 chars with sha256-derived `__h<8hex>` suffix under the 128 hard bound, `split_exposed_parts`, and `resolve_legacy_alias` (direct server or first attached VMCP server, primary account). Updated handler/virtual-mcp call sites and benches; grant tests cover multi-account names, distinct VMCP server/account names, budget determinism and aliases.
   **Depends on:** U10
 
 - [ ] U12: Inbound handler account-aware visible view and call routing
