@@ -99,3 +99,16 @@ File: Straye FMCP `m9703md53gxxkdbjh16zyry5nh8mm0e6` (64 artboards after this pa
 | Virtual MCP / Account Groups | 1440×900 | `lwlc6tjuo38d` | Create virtual MCP with three attached accounts (Canva work, Canva personal, Notion work) and one tool-rule group per account |
 | Servers / Mobile Accounts | 390×844 | `hll2bvsp25o6` | Mobile Accounts list with status, Edit/Reauthorize/Delete, Add account |
 | Virtual MCP / Mobile Account Groups | 390×844 | `g2c787cva1c2` | Mobile Create virtual MCP with per-account server list and tool-rule groups |
+
+### Multi-account Straye artboards — Virtual Keys, Logs and Dashboard (U6, 2027-01-01)
+
+Same file and tokens as U5.
+
+| Artboard | Size | Artboard id | Shows |
+|---|---|---|---|
+| Virtual Keys / Account Grants | 1440×900 | `dz7j6mrgjpeh` | Create virtual key with an account checklist per server (Canva work/personal, Notion work, Linear default), per-account include/exclude tool rules, and a VMCP grant |
+| Logs / Account Filter | 1440×900 | `gn37y4a9mg4x` | Logs table with account label next to the source and the Account filter menu open with per-account counts |
+| Dashboard / Accounts | 1440×900 | `erjck7jtx0ly` | Dashboard stat cards including Accounts health, Accounts table with handle/status/Reauthorize and the Connect strip |
+| Virtual Keys / Mobile Account Grants | 390×844 | `0uccn1apyvhx` | Mobile Create virtual key with account checklist and per-account tool rules |
+| Logs / Mobile Account Filter | 390×844 | `z5nsths02qzl` | Mobile Logs with account labels and the Account filter list |
+| Dashboard / Mobile Accounts | 390×844 | `zknhwh2uirie` | Mobile Dashboard with Accounts stat card and per-account status list |

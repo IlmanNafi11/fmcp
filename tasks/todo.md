@@ -79,7 +79,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Result:** added six artboards to Straye FMCP file `m9703md53gxxkdbjh16zyry5nh8mm0e6` with existing dark tokens/Inter/mobile status bar: `Servers / Accounts` (`6txt5q7xxu81`), `Servers / Account Create` (`42c00gv0qdi3`), `Servers / Account Edit` (`qktuj46lb23l`), `Virtual MCP / Account Groups` (`lwlc6tjuo38d`), `Servers / Mobile Accounts` (`hll2bvsp25o6`), `Virtual MCP / Mobile Account Groups` (`g2c787cva1c2`); desktop 1440×900 and mobile 390×844; ids recorded in `docs/architecture/plan.md`.
   **Depends on:** U4
 
-- [ ] U6: Straye artboards — Virtual Keys account grants, Logs/Dashboard account identity (+390px)
+- [x] U6: Straye artboards — Virtual Keys account grants, Logs/Dashboard account identity (+390px)
 
   **Does:** adds artboards to the same Straye FMCP file: `Virtual Keys / Account Grants`, `Logs / Account Filter`, `Dashboard / Accounts`, `Virtual Keys / Mobile Account Grants`, `Logs / Mobile Account Filter`, `Dashboard / Mobile Accounts`; records each artboard id in `docs/architecture/plan.md`.
 
@@ -89,6 +89,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Touches:** Straye FMCP file `m9703md53gxxkdbjh16zyry5nh8mm0e6` (external), `docs/architecture/plan.md`
 
+  **Result:** added six artboards to Straye FMCP file `m9703md53gxxkdbjh16zyry5nh8mm0e6` with existing dark tokens/Inter/mobile status bar: `Virtual Keys / Account Grants` (`dz7j6mrgjpeh`), `Logs / Account Filter` (`gn37y4a9mg4x`), `Dashboard / Accounts` (`erjck7jtx0ly`), `Virtual Keys / Mobile Account Grants` (`0uccn1apyvhx`), `Logs / Mobile Account Filter` (`z5nsths02qzl`), `Dashboard / Mobile Accounts` (`zknhwh2uirie`); desktop 1440×900 and mobile 390×844; ids recorded in `docs/architecture/plan.md`.
   **Depends on:** U5
 
 **Checkpoint:** `bash scripts/verify.sh` and `mise exec -- cargo test --workspace` green before U7 starts.
