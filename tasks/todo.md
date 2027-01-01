@@ -66,7 +66,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Result:** added `docs/architecture/diagrams/flow-multi-account.svg` with 15 numbered steps (account add/authorize and seal, per-account supervisor/snapshot, account-scoped grants/VMCP rules, A2 canonical name vs hidden legacy alias, grant/health decision, proxy with account telemetry and terminals for validation errors, tool-not-listed, forbidden/upstream and success) and linked it in `architecture.md`.
   **Depends on:** U3
 
-- [ ] U5: Straye artboards — Servers accounts and Virtual MCP account groups (+390px)
+- [x] U5: Straye artboards — Servers accounts and Virtual MCP account groups (+390px)
 
   **Does:** adds artboards to Straye FMCP file `m9703md53gxxkdbjh16zyry5nh8mm0e6` using its existing tokens/components: `Servers / Accounts`, `Servers / Account Create`, `Servers / Account Edit`, `Virtual MCP / Account Groups`, `Servers / Mobile Accounts`, `Virtual MCP / Mobile Account Groups`; records each artboard id in `docs/architecture/plan.md`.
 
@@ -76,6 +76,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Touches:** Straye FMCP file `m9703md53gxxkdbjh16zyry5nh8mm0e6` (external), `docs/architecture/plan.md`
 
+  **Result:** added six artboards to Straye FMCP file `m9703md53gxxkdbjh16zyry5nh8mm0e6` with existing dark tokens/Inter/mobile status bar: `Servers / Accounts` (`6txt5q7xxu81`), `Servers / Account Create` (`42c00gv0qdi3`), `Servers / Account Edit` (`qktuj46lb23l`), `Virtual MCP / Account Groups` (`lwlc6tjuo38d`), `Servers / Mobile Accounts` (`hll2bvsp25o6`), `Virtual MCP / Mobile Account Groups` (`g2c787cva1c2`); desktop 1440×900 and mobile 390×844; ids recorded in `docs/architecture/plan.md`.
   **Depends on:** U4
 
 - [ ] U6: Straye artboards — Virtual Keys account grants, Logs/Dashboard account identity (+390px)

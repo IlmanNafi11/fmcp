@@ -86,3 +86,16 @@ Scope guard | done when the repo architecture guard passes and this pass modifie
 
 Next route (constraints complete, Q1–Q9 resolved): primary skill `arch-model-domain` → `docs/architecture/domain.md` (Account entity, primary account, account handle, server/account invariants, VMCP rule and grant invariants, per-account OAuth health, canonical exposed-name invariant); then `arch-design-data` (`data.md` + migrations), `arch-design-interfaces` (`contracts.md`), `arch-record-decision` (ADR-013 superseding/amending ADR-007 naming; account model/grants), `arch-diagram-flow` (multi-account gateway flow), UI design in Straye FMCP file (owner-authorized artboards per Q7), `arch-review-architecture` and `arch-define-fitness-functions` as needed. Do not write those artifacts until their route names the artifact and its proof.
 
+
+### Multi-account Straye artboards — Servers and Virtual MCP (U5, 2027-01-01)
+
+File: Straye FMCP `m9703md53gxxkdbjh16zyry5nh8mm0e6` (64 artboards after this pass; 52 before). Added using the existing Inter font, dark surface tokens (`#0A0A0A` background, `#0F0F0F` dialog, `rgba(255,255,255,0.10)` borders, `#F4F4F2` primary text, `#A1A4A5` muted, `#7A7E80` dim, `#4ADE80` connected, `#FBBF24` warning, `#F87171` error, `#F4F4F2` primary button) and the existing mobile status bar.
+
+| Artboard | Size | Artboard id | Shows |
+|---|---|---|---|
+| Servers / Accounts | 1440×900 | `6txt5q7xxu81` | Servers page with the Accounts dialog for Canva: primary and secondary accounts, handles, Connected and Needs reauth states, Edit/Delete/Reauthorize actions, Add account |
+| Servers / Account Create | 1440×900 | `42c00gv0qdi3` | Add account dialog: required Name, optional Email, per-account OAuth client fields, Enabled toggle |
+| Servers / Account Edit | 1440×900 | `qktuj46lb23l` | Edit account dialog: immutable handle, Name/Email, per-account OAuth credential with Reauthorize/Replace client, Enabled toggle, Delete account |
+| Virtual MCP / Account Groups | 1440×900 | `lwlc6tjuo38d` | Create virtual MCP with three attached accounts (Canva work, Canva personal, Notion work) and one tool-rule group per account |
+| Servers / Mobile Accounts | 390×844 | `hll2bvsp25o6` | Mobile Accounts list with status, Edit/Reauthorize/Delete, Add account |
+| Virtual MCP / Mobile Account Groups | 390×844 | `g2c787cva1c2` | Mobile Create virtual MCP with per-account server list and tool-rule groups |
