@@ -311,7 +311,12 @@ describe("KeyFormDialog", () => {
           created_by_email: "alan@example.com",
           rotation_count: 0,
           rotated_from_id: null,
-          grants_summary: { server_ids: ["srv-canva"], vmcp_ids: ["vm-design"], scoped_rows: 2 },
+          grants_summary: {
+            server_ids: ["srv-canva"],
+            vmcp_ids: ["vm-design"],
+            account_ids: [],
+            scoped_rows: 2,
+          },
         },
         storedGrants,
       ),

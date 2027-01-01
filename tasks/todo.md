@@ -261,7 +261,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
 ## Phase 5: UI
 
-- [ ] U18: UI API layer — account views/hooks and account_id grant/rule types
+- [x] U18: UI API layer — account views/hooks and account_id grant/rule types
 
   **Does:** updates `ui/src/api/servers.ts` with `AccountView`, account list/create/update/delete/authorize hooks and server account summary types; updates `ui/src/api/virtual.ts` with `account_id` on `VmcpToolRule`, `VmcpToolInput`, `GrantInput`, `StoredGrant`, `KeyViewTarget` and account option types; updates `servers.test.ts`/`virtual.test.ts` for mapping/omission rules.
 
@@ -272,6 +272,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `ui/src/api/servers.ts`, `ui/src/api/servers.test.ts`, `ui/src/api/virtual.ts`, `ui/src/api/virtual.test.ts`
 
   **Depends on:** U17
+
+  **Result:** `servers.ts` now carries `AccountStatus`, `AccountOAuthView`, `AccountSummary`, `AccountView`, `AccountInput`/`AccountCreateInput`, `ServerView.account_count`/`accounts`, `AuthorizeResult.account_id`, `toAccountInput` and the account list/create/update/delete/per-account authorize hooks (all secret-free on read; `handle` never sent). `virtual.ts` adds `account_id` to `VmcpToolRule`/`VmcpToolInput`/`GrantInput`/`StoredGrant`, account identity fields to `KeyViewTarget`, `account_ids` to `GrantSummary`, `account_count`/per-account fields to VMCP views, `AccountOption` and the `toGrantInput`/`toVmcpToolInput` omission helpers. Tests cover trimmed account inputs, auth/env forwarding, `clear_oauth2` only when true, `account_id` included when present and omitted for single-account implicit primary, account identity on view targets and VMCP account rules; API tests (84) and both typechecks pass, typed fixtures updated for the new response fields.
 
 - [ ] U19: Servers page accounts UI
 

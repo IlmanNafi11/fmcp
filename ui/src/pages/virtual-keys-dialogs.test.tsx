@@ -73,7 +73,12 @@ const CREATED: CreatedKey = {
   created_by_email: "alan@example.com",
   rotation_count: 0,
   rotated_from_id: null,
-  grants_summary: { server_ids: ["srv-a", "srv-b"], vmcp_ids: ["vm-1"], scoped_rows: 0 },
+  grants_summary: {
+    server_ids: ["srv-a", "srv-b"],
+    vmcp_ids: ["vm-1"],
+    account_ids: [],
+    scoped_rows: 0,
+  },
   token: "fmk_test_00000000000000000000000000000000",
 };
 
@@ -85,6 +90,9 @@ const VIEW: KeyViewResponse = {
       name: "Canva",
       slug: "canva",
       enabled: true,
+      account_id: null,
+      account_name: null,
+      account_handle: null,
       tools: { all: true, include: [], exclude: [] },
     },
     {
@@ -92,6 +100,9 @@ const VIEW: KeyViewResponse = {
       name: "Notion",
       slug: "notion",
       enabled: false,
+      account_id: null,
+      account_name: null,
+      account_handle: null,
       tools: { all: false, include: ["search_*"], exclude: ["delete_*"] },
     },
     {
@@ -99,6 +110,9 @@ const VIEW: KeyViewResponse = {
       name: null,
       slug: null,
       enabled: false,
+      account_id: null,
+      account_name: null,
+      account_handle: null,
       tools: { all: true, include: [], exclude: [] },
     },
   ],
@@ -108,6 +122,9 @@ const VIEW: KeyViewResponse = {
       name: "Design and docs",
       slug: "design",
       enabled: true,
+      account_id: null,
+      account_name: null,
+      account_handle: null,
       tools: { all: false, include: ["search_*"], exclude: [] },
     },
   ],

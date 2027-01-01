@@ -52,6 +52,58 @@ export interface CommandStatus {
   detail: string;
 }
 
+/** Per-account supervisor status (contracts §27). */
+export type AccountStatus =
+  | "connected"
+  | "connecting"
+  | "reconnecting"
+  | "needs_reauth"
+  | "unavailable"
+  | "disabled";
+
+/** Secret-free OAuth client summary of one account. */
+export interface AccountOAuthView {
+  configured: boolean;
+  client_id: string | null;
+  has_client_secret: boolean;
+  authorize_url: string | null;
+  token_url: string | null;
+  scopes: string[];
+}
+
+/** Secret-free account row embedded in `ServerView` (contracts §31). */
+export interface AccountSummary {
+  id: string;
+  name: string;
+  handle: string;
+  is_primary: boolean;
+  enabled: boolean;
+  status: AccountStatus;
+}
+
+/** `GET /api/mcp-servers/{id}/accounts` element (contracts §27). */
+export interface AccountView extends AccountSummary {
+  server_id: string;
+  email: string | null;
+  oauth: AccountOAuthView | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** Account create/update body; `handle` is server-derived and never sent. */
+export interface AccountInput {
+  name?: string;
+  email?: string | null;
+  enabled?: boolean;
+  auth?: AuthConfigInput;
+  env?: Record<string, string>;
+  clear_oauth2?: boolean;
+}
+
+export interface AccountCreateInput extends AccountInput {
+  name: string;
+}
+
 /** `GET /api/mcp-servers` element: redacted summary + live status. */
 export interface ServerView {
   id: string;
@@ -69,6 +121,8 @@ export interface ServerView {
   updated_at: string;
   verified_at: string | null;
   status: ServerStatus;
+  account_count: number;
+  accounts: AccountSummary[];
   /** STDIO-only probe fields; absent for HTTP/SSE records. */
   command_status?: CommandAvailability;
   command_detail?: string;
@@ -124,9 +178,10 @@ export interface TestResult {
   tools: number;
 }
 
-/** `POST /api/mcp-servers/:id/oauth/authorize` response. */
+/** `POST /api/mcp-servers/:id[/accounts/:account_id]/oauth/authorize` response. */
 export interface AuthorizeResult {
   authorize_url: string;
+  account_id: string;
 }
 
 export interface ApiKeyAuthInput {
@@ -414,8 +469,38 @@ export function toServerInput(
   return input;
 }
 
+/**
+ * Normalize an account create/update payload: trim name/email, drop blank
+ * optional fields so the server keeps stored values, and keep `clear_oauth2`
+ * only when explicitly true. Secrets in `auth`/`env` are forwarded verbatim
+ * when present; blank secrets are omitted by the caller.
+ */
+export function toAccountInput(input: AccountInput): AccountInput {
+  const out: AccountInput = {};
+  if (input.name !== undefined) {
+    const name = input.name.trim();
+    if (name.length > 0) out.name = name;
+  }
+  if (input.email !== undefined) {
+    out.email = input.email === null ? null : input.email.trim() || null;
+  }
+  if (input.enabled !== undefined) out.enabled = input.enabled;
+  if (input.auth !== undefined) out.auth = input.auth;
+  if (input.env !== undefined) {
+    const env: Record<string, string> = {};
+    for (const [key, value] of Object.entries(input.env)) {
+      const trimmed = key.trim();
+      if (trimmed.length > 0) env[trimmed] = value;
+    }
+    if (Object.keys(env).length > 0) out.env = env;
+  }
+  if (input.clear_oauth2 === true) out.clear_oauth2 = true;
+  return out;
+}
+
 export const SERVERS_QUERY_KEY = ["mcp-servers"] as const;
 export const CATALOG_QUERY_KEY = ["catalog"] as const;
+export const SERVER_ACCOUNTS_QUERY_KEY = ["mcp-server-accounts"] as const;
 
 /**
  * Global OAuth callback URL shown to the admin (authorize dialog +
@@ -441,6 +526,84 @@ export function useServers() {
   });
 }
 
+/** Accounts of one server, polled every 5 s while a dialog is open. */
+export function useServerAccounts(serverId: string | null) {
+  return useQuery<AccountView[]>({
+    queryKey: [SERVER_ACCOUNTS_QUERY_KEY[0], serverId] as const,
+    queryFn: () =>
+      api<AccountView[]>(
+        `/api/mcp-servers/${encodeURIComponent(serverId ?? "")}/accounts`,
+      ),
+    enabled: serverId !== null,
+    refetchInterval: 5_000,
+  });
+}
+
+function invalidateAccountViews(
+  queryClient: ReturnType<typeof useQueryClient>,
+  serverId: string,
+) {
+  void queryClient.invalidateQueries({
+    queryKey: [SERVER_ACCOUNTS_QUERY_KEY[0], serverId],
+  });
+  void queryClient.invalidateQueries({ queryKey: SERVERS_QUERY_KEY });
+}
+
+export function useCreateAccount(serverId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: AccountCreateInput) =>
+      api<AccountView>(`/api/mcp-servers/${encodeURIComponent(serverId)}/accounts`, {
+        method: "POST",
+        body: JSON.stringify(toAccountInput(input)),
+      }),
+    onSuccess: () => invalidateAccountViews(queryClient, serverId),
+  });
+}
+
+export function useUpdateAccount(serverId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      accountId,
+      input,
+    }: {
+      accountId: string;
+      input: AccountInput;
+    }) =>
+      api<AccountView>(
+        `/api/mcp-servers/${encodeURIComponent(serverId)}/accounts/${encodeURIComponent(accountId)}`,
+        {
+          method: "PUT",
+          body: JSON.stringify(toAccountInput(input)),
+        },
+      ),
+    onSuccess: () => invalidateAccountViews(queryClient, serverId),
+  });
+}
+
+export function useDeleteAccount(serverId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (accountId: string) =>
+      api<unknown>(
+        `/api/mcp-servers/${encodeURIComponent(serverId)}/accounts/${encodeURIComponent(accountId)}`,
+        { method: "DELETE" },
+      ),
+    onSuccess: () => invalidateAccountViews(queryClient, serverId),
+  });
+}
+
+export function useAuthorizeAccount(serverId: string) {
+  return useMutation({
+    mutationFn: (accountId: string) =>
+      api<AuthorizeResult>(
+        `/api/mcp-servers/${encodeURIComponent(serverId)}/accounts/${encodeURIComponent(accountId)}/oauth/authorize`,
+        { method: "POST" },
+      ),
+  });
+}
+
 /** Built-in catalog entries with the `configured` flag. */
 export function useCatalog() {
   return useQuery<CatalogEntry[]>({
@@ -454,9 +617,12 @@ export function useCreateServer() {
   return useMutation({
     mutationFn: (input: ServerInput) =>
       api<ServerView>("/api/mcp-servers", { method: "POST", body: JSON.stringify(input) }),
-    onSuccess: () => {
+    onSuccess: (created) => {
       void queryClient.invalidateQueries({ queryKey: SERVERS_QUERY_KEY });
       void queryClient.invalidateQueries({ queryKey: CATALOG_QUERY_KEY });
+      void queryClient.invalidateQueries({
+        queryKey: [SERVER_ACCOUNTS_QUERY_KEY[0], created.id],
+      });
     },
   });
 }
@@ -471,6 +637,9 @@ export function useUpdateServer(id: string) {
       }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: SERVERS_QUERY_KEY });
+      void queryClient.invalidateQueries({
+        queryKey: [SERVER_ACCOUNTS_QUERY_KEY[0], id],
+      });
     },
   });
 }
@@ -494,8 +663,11 @@ export function useSetServerEnabled() {
         method: "PUT",
         body: JSON.stringify(toServerEnabledInput(enabled)),
       }),
-    onSuccess: () => {
+    onSuccess: (_data, variables) => {
       void queryClient.invalidateQueries({ queryKey: SERVERS_QUERY_KEY });
+      void queryClient.invalidateQueries({
+        queryKey: [SERVER_ACCOUNTS_QUERY_KEY[0], variables.id],
+      });
     },
   });
 }
@@ -505,9 +677,12 @@ export function useDeleteServer() {
   return useMutation({
     mutationFn: (id: string) =>
       api<unknown>(`/api/mcp-servers/${encodeURIComponent(id)}`, { method: "DELETE" }),
-    onSuccess: () => {
+    onSuccess: (_data, id) => {
       void queryClient.invalidateQueries({ queryKey: SERVERS_QUERY_KEY });
       void queryClient.invalidateQueries({ queryKey: CATALOG_QUERY_KEY });
+      void queryClient.invalidateQueries({
+        queryKey: [SERVER_ACCOUNTS_QUERY_KEY[0], id],
+      });
     },
   });
 }
@@ -523,8 +698,11 @@ export function useDisconnectServer() {
       api<ServerView>(`/api/mcp-servers/${encodeURIComponent(id)}/disconnect`, {
         method: "POST",
       }),
-    onSuccess: () => {
+    onSuccess: (_data, id) => {
       void queryClient.invalidateQueries({ queryKey: SERVERS_QUERY_KEY });
+      void queryClient.invalidateQueries({
+        queryKey: [SERVER_ACCOUNTS_QUERY_KEY[0], id],
+      });
     },
   });
 }

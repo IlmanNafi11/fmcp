@@ -6,6 +6,7 @@ import {
   failedReason,
   oauthCallbackUrl,
   probeCommandStatus,
+  toAccountInput,
   toServerEnabledInput,
   toServerInput,
   type CatalogEntry,
@@ -75,6 +76,49 @@ function form(overrides: Partial<FormState> = {}): FormState {
     ...overrides,
   };
 }
+
+describe("toAccountInput", () => {
+  test("trims name/email and drops blank optional fields", () => {
+    assert.deepEqual(toAccountInput({ name: "  Canva work  ", email: "  me@example.com " }), {
+      name: "Canva work",
+      email: "me@example.com",
+    });
+    assert.deepEqual(toAccountInput({ name: "Canva work", email: "   " }), {
+      name: "Canva work",
+      email: null,
+    });
+    assert.deepEqual(toAccountInput({ name: "Canva work", email: null }), {
+      name: "Canva work",
+      email: null,
+    });
+  });
+
+  test("drops blank name and empty env so stored values survive an edit", () => {
+    assert.deepEqual(
+      toAccountInput({ name: "   ", enabled: false, env: { "  ": "x", " API_KEY ": "v" } }),
+      { enabled: false, env: { API_KEY: "v" } },
+    );
+    assert.equal("env" in toAccountInput({ env: {} }), false);
+  });
+
+  test("forwards auth verbatim and keeps clear_oauth2 only when true", () => {
+    const auth = {
+      api_key: { location: "header" as const, name: "Authorization", value: "sk-live" },
+      oauth2: null,
+      headers: {},
+    };
+    assert.deepEqual(toAccountInput({ auth, clear_oauth2: true }), {
+      auth,
+      clear_oauth2: true,
+    });
+    assert.equal("clear_oauth2" in toAccountInput({ clear_oauth2: false }), false);
+  });
+
+  test("never adds a handle field (server-derived only)", () => {
+    const input = toAccountInput({ name: "Canva work" });
+    assert.deepEqual(Object.keys(input), ["name"]);
+  });
+});
 
 describe("toServerEnabledInput", () => {
   test("disable sends only { enabled: false } (partial PUT keeps the rest)", () => {
