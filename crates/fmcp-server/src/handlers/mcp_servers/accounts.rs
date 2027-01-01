@@ -86,21 +86,21 @@ async fn server_or_404(state: &AppState, id: &str) -> Result<McpServerRecord, Ap
         .ok_or_else(|| ApiError::from(FmcpError::NotFound(format!("mcp server {id}"))))
 }
 
-fn account_status(state: &AppState, rec: &McpServerRecord, account: &Account) -> &'static str {
+pub(crate) fn account_status(
+    state: &AppState,
+    rec: &McpServerRecord,
+    account: &Account,
+) -> &'static str {
     if !account.enabled || !rec.enabled {
         return "disabled";
     }
-    match state
-        .upstreams
-        .status(&rec.id)
-        .unwrap_or(ServerStatus::Connecting)
-    {
-        ServerStatus::Disabled => "disabled",
-        ServerStatus::Connecting => "connecting",
-        ServerStatus::Connected { .. } => "connected",
-        ServerStatus::Reconnecting { .. } => "reconnecting",
-        ServerStatus::NeedsReauth => "needs_reauth",
-        ServerStatus::Failed { .. } => "unavailable",
+    match state.upstreams.status_for_account(&account.id) {
+        Some(ServerStatus::Disabled) => "disabled",
+        Some(ServerStatus::Connecting) | None => "connecting",
+        Some(ServerStatus::Connected { .. }) => "connected",
+        Some(ServerStatus::Reconnecting { .. }) => "reconnecting",
+        Some(ServerStatus::NeedsReauth) => "needs_reauth",
+        Some(ServerStatus::Failed { .. }) => "unavailable",
     }
 }
 
@@ -220,6 +220,7 @@ pub async fn create(
             env: input.env.unwrap_or_default(),
         })
         .await?;
+    super::apply_account_change(&state, &account.id, fmcp_mcp::manager::Change::Added).await?;
     let view = account_view(&state, &rec, account).await?;
     Ok((StatusCode::CREATED, Json(view)).into_response())
 }
@@ -272,6 +273,12 @@ pub async fn update(
             },
         )
         .await?;
+    let change = if updated.enabled {
+        fmcp_mcp::manager::Change::Updated
+    } else {
+        fmcp_mcp::manager::Change::Disabled
+    };
+    super::apply_account_change(&state, &updated.id, change).await?;
     Ok(Json(account_view(&state, &rec, updated).await?))
 }
 
@@ -295,5 +302,6 @@ pub async fn delete(
         ));
     }
     repo.delete(&account.id).await?;
+    super::apply_account_change(&state, &account.id, fmcp_mcp::manager::Change::Removed).await?;
     Ok(StatusCode::NO_CONTENT)
 }

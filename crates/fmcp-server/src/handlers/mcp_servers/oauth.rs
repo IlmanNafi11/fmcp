@@ -301,7 +301,12 @@ async fn complete_and_apply(
         .map(|rec| rec.enabled)
         .unwrap_or(false);
     if enabled {
-        apply_change(state, &server_id, fmcp_mcp::manager::Change::Updated).await?;
+        if state.accounts_repo().get(&account_id).await?.is_some() {
+            super::apply_account_change(state, &account_id, fmcp_mcp::manager::Change::Updated)
+                .await?;
+        } else {
+            apply_change(state, &server_id, fmcp_mcp::manager::Change::Updated).await?;
+        }
     }
     Ok((server_id, account_id))
 }

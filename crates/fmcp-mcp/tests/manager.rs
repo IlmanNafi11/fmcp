@@ -2280,6 +2280,10 @@ impl MultiRepo {
             .expect("accounts lock")
             .retain(|a| a.id != account_id);
     }
+
+    fn add_account(&self, account: AccountRecord) {
+        self.accounts.lock().expect("accounts lock").push(account);
+    }
 }
 
 impl ServerRepo for MultiRepo {
@@ -2499,6 +2503,59 @@ async fn per_account_supervisors_status_tools_and_sessions_are_isolated() {
         .await,
         "acct-b never reconnected: {:?}",
         mgr.status_for_account("acct-b")
+    );
+    assert!(matches!(
+        mgr.status_for_account("acct-a"),
+        Some(ServerStatus::Connected { .. })
+    ));
+
+    // Add C at runtime: Added starts only C's supervisor.
+    repo.add_account(account("srv-1", "acct-c", "Team", "cccccccc", false));
+    mgr.apply_account_change("acct-c", Change::Added)
+        .await
+        .unwrap();
+    assert!(
+        wait_for(Duration::from_secs(15), || {
+            matches!(
+                mgr.status_for_account("acct-c"),
+                Some(ServerStatus::Connected { .. })
+            )
+        })
+        .await,
+        "acct-c never connected after Added: {:?}",
+        mgr.status_for_account("acct-c")
+    );
+    assert!(matches!(
+        mgr.status_for_account("acct-a"),
+        Some(ServerStatus::Connected { .. })
+    ));
+    assert!(matches!(
+        mgr.status_for_account("acct-b"),
+        Some(ServerStatus::Connected { .. })
+    ));
+
+    // Removing C stops only C; A and B stay connected.
+    repo.remove_account("acct-c");
+    mgr.apply_account_change("acct-c", Change::Removed)
+        .await
+        .unwrap();
+    assert_eq!(mgr.status_for_account("acct-c"), None);
+    assert!(matches!(
+        mgr.status_for_account("acct-a"),
+        Some(ServerStatus::Connected { .. })
+    ));
+    assert!(matches!(
+        mgr.status_for_account("acct-b"),
+        Some(ServerStatus::Connected { .. })
+    ));
+
+    // A non-remove/disable change for a missing account is NotFound.
+    let missing = mgr
+        .apply_account_change("acct-missing", Change::Updated)
+        .await;
+    assert!(
+        matches!(missing, Err(fmcp_core::error::FmcpError::NotFound(_))),
+        "missing account update must be NotFound: {missing:?}"
     );
     assert!(matches!(
         mgr.status_for_account("acct-a"),

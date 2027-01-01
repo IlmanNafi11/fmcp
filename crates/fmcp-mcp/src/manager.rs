@@ -969,7 +969,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
             }
             self.teardown_account_bounded(account_id, bound).await;
             self.purge_account(account_id);
-            return Ok(());
+            return Err(FmcpError::NotFound(format!("account {account_id}")));
         };
         let server_id = account.server_id.clone();
         lock_recover(&self.view_stamps).remove(&server_id);

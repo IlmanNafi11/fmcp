@@ -1669,3 +1669,86 @@ async fn server_level_authorize_resolves_primary_account() {
             .contains("client_id=fmcp-client")
     );
 }
+
+/// U16: completing one account's OAuth flow notifies the manager about that
+/// account; when that account is missing from the manager's view the saved
+/// token still persists and the route returns the safe `saved_not_applied`.
+#[tokio::test]
+async fn per_account_completion_saved_not_applied_keeps_saved_token() {
+    let base = spawn_mock_oauth().await;
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let cfg =
+        Config::from_parts(None, &[("FMCP_PUBLIC_BASE_URL", "http://127.0.0.1:19090")]).unwrap();
+    let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());
+    let store = Store::open(&dir.path().join("fmcp.sqlite")).await.unwrap();
+    store
+        .insert_admin(ALICE, &fmcp_core::crypto::hash_password(PASSWORD).unwrap())
+        .await
+        .unwrap();
+    let auth = Arc::new(AuthService::new(store.clone(), Duration::from_secs(3600)));
+    let repo = fmcp_store::McpServersRepo::new(store.pool().clone(), crypto.clone());
+    repo.insert(&record(&base)).await.unwrap();
+    let second = fmcp_store::AccountsRepo::new(store.pool().clone(), crypto.clone())
+        .insert(&fmcp_store::NewAccount {
+            server_id: SERVER_ID.into(),
+            name: "Second account".into(),
+            email: None,
+            enabled: true,
+            auth_config: oauth2_client("client-b"),
+            env: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+
+    let other_store = Store::open(&other.path().join("fmcp.sqlite"))
+        .await
+        .unwrap();
+    let detached_repo = fmcp_store::McpServersRepo::new(other_store.pool().clone(), crypto.clone());
+    detached_repo.insert(&record(&base)).await.unwrap();
+    let token_backend = Arc::new(InMemoryBackend::default());
+    let oauth = Arc::new(test_support::oauth_flow_from_backend(
+        token_backend.clone(),
+        PendingAuthRegistry::new(),
+        cfg.public_base_url.clone(),
+    ));
+    let upstreams = Arc::new(test_support::upstream_manager(
+        detached_repo,
+        crypto.clone(),
+        oauth.clone(),
+    ));
+    let state = AppStateBuilder::new()
+        .config(Arc::new(cfg))
+        .crypto(crypto)
+        .store(store)
+        .auth(auth)
+        .oauth_flow(oauth)
+        .upstreams(upstreams)
+        .build()
+        .unwrap();
+    let router = router(state);
+    let alice_cookie = login_cookie(&router, ALICE).await;
+    let (url, account_id) = authorize_account_via_api(&router, &alice_cookie, &second.id).await;
+    assert_eq!(account_id, second.id);
+    let (status, body) = paste_complete(
+        &router,
+        &alice_cookie,
+        &format!("code=mock-code&state={}", state_of(&url)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "body: {body}");
+    assert!(
+        body.contains("saved_not_applied"),
+        "safe apply failure: {body}"
+    );
+    assert!(
+        !body.contains("tok-client-b") && !body.contains("refresh-1"),
+        "token must not leak: {body}"
+    );
+    let saved = token_backend
+        .load(&second.id)
+        .await
+        .unwrap()
+        .expect("second account token saved");
+    assert_eq!(saved.access_token, "tok-client-b");
+}

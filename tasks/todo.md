@@ -229,7 +229,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
 ## Phase 4: Account lifecycle and event identity
 
-- [ ] U16: Account lifecycle and per-account health/status aggregation
+- [x] U16: Account lifecycle and per-account health/status aggregation
 
   **Does:** wires account CRUD to supervisor add/update/remove; server update/delete/disconnect cascades accounts; exposes per-account status (`Connected`/`NeedsReauth`/`Unavailable`) in the account view and server aggregate status in server views; one account's failure never marks another account or the server as NeedsReauth; tests manager + account/oauth routes.
 
@@ -238,6 +238,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Proof:** `mise exec -- cargo test -p fmcp-mcp manager && mise exec -- cargo test -p fmcp-server --test mcp_server_accounts_routes && mise exec -- cargo test -p fmcp-server --test oauth_routes`
 
   **Touches:** `crates/fmcp-server/src/handlers/mcp_servers/accounts.rs`, `crates/fmcp-server/src/handlers/mcp_servers.rs`, `crates/fmcp-server/src/handlers/mcp_servers/oauth.rs`, `crates/fmcp-mcp/src/manager.rs`, `crates/fmcp-server/tests/mcp_server_accounts_routes.rs`
+
+  **Result:** account create/update/delete now notify the supervisor through `apply_account_change` (Added/Updated/Disabled/Removed) with `500 saved_not_applied` mapping; `AccountView.status` uses per-account `status_for_account`, while `ServerView` adds `account_count` and secret-free `accounts: AccountSummary[]` and keeps aggregate status healthy when a sibling needs reauth. Server update keeps mirroring the primary account, server delete/account delete cascade accounts, OAuth rows, grants and VMCP rules, and API-key disconnect clears every account key plus the legacy mirror. OAuth completion notifies the per-account manager path when the account exists and falls back to the legacy path otherwise, preserving `saved_not_applied` on failure. Tests: manager `Added`/missing-account behavior and isolation, live echo route proving account A needs_reauth leaves B connected and server connected, aggregate flips to needs_reauth only when all enabled accounts fail, server update mirror and multi-account disconnect, cascade deletes, per-account OAuth saved_not_applied; proof suites pass (manager 17 unit + integration, accounts routes 8, oauth routes 34), fmt/clippy clean.
 
   **Depends on:** U15
 
