@@ -16,6 +16,8 @@ const KEEP = new Set([
   "setInterval", "clearInterval", "queueMicrotask", "structuredClone",
   "performance", "crypto", "MessageChannel", "MessagePort", "console",
   "process", "addEventListener", "removeEventListener",
+  "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError",
+  "URIError", "EvalError", "AggregateError",
 ]);
 
 let win: Window | null = null;
