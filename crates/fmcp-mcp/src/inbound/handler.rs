@@ -488,6 +488,7 @@ where
             r.vmcp_id.hash(&mut hasher);
             r.vmcp_slug.hash(&mut hasher);
             r.server_id.hash(&mut hasher);
+            r.account_id.hash(&mut hasher);
             r.tool_pattern.hash(&mut hasher);
             (r.mode as u8).hash(&mut hasher);
         }

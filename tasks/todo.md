@@ -211,7 +211,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Result:** `Grant` and `GrantsSummary` carry `account_id`/`account_ids`; store writes resolve explicit accounts and legacy server/scoped-VMCP rows to the primary account, reads fall back to primary for legacy rows while keeping unscoped target-wide VMCP rows `None`, and rotate copies account grants. Handler validation rejects unknown/foreign accounts and multi-account servers or VMCP members without an explicit account (`400 validation_error` with `account_id`), fans legacy target-wide VMCP grants out to member primaries, and keeps single-account implicit primary behavior. `GET /{id}/view` returns one card per target+account with account name/handle and per-account tools. Tests cover account A isolation from B, VMCP account+tool narrowing, validation errors, rotate copy, view account identity/tools, legacy primary reads and store summaries; `fmcp-store virtual` (29) and `virtual_keys_routes` (20) pass, fmt/clippy clean.
 
-- [ ] U15: Gateway integration of account rules/grants + alias resolution
+- [x] U15: Gateway integration of account rules/grants + alias resolution
 
   **Does:** makes `union_rules` and the slug scope load account-scoped VMCP rules and key grants; `visible_tools` filters per account; `mount.rs`/handler pass account ids into the view and reject an ungranted account; legacy unqualified names resolve as aliases; tests cover direct server, `/mcp` union, `/mcp/<vmcp>`, `serverA`/`serverB` same tool, and account A vs B.
 
@@ -222,6 +222,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `crates/fmcp-server/src/handlers/mount.rs`, `crates/fmcp-mcp/src/inbound/handler.rs`, `crates/fmcp-core/src/grants.rs`, `crates/fmcp-server/tests/inbound_slug.rs`
 
   **Depends on:** U14
+
+  **Result:** `mount.rs` now carries `account_id` from stored grants and VMCP rules into the core scope; the inbound view fingerprint includes rule account ids; `key_grant_visible` evaluates grants per account so an exclude-only grant for account A never exposes sibling B, while legacy unscoped/server-scoped behavior stays intact. Real-router route tests cover `/mcp/<server>` account A vs B, exclude-only isolation, `/mcp/<vmcp>` per-account rules and grants, key grant narrowing both account and tool, both accounts of one server in a VMCP, same raw tool on two servers, legacy direct/VMCP aliases routing to the primary/first attached server, and `/mcp` union; core grants (31), `fmcp-mcp inbound`, `inbound_slug` (7) and `virtual_keys_routes` (20) pass, fmt/clippy clean.
 
 **Checkpoint:** `bash scripts/verify.sh` and `mise exec -- cargo test --workspace` green before U16 starts.
 

@@ -326,11 +326,15 @@ fn pattern_matches(pattern: &CompiledPattern, name: &str) -> bool {
 }
 
 /// Key-level visibility for one target's tool under a grant set,
-/// evaluated for tools originating from `server_id` (D2), per
-/// (target, server):
-/// - Only grants applicable to `server_id` (unscoped, or scoped to this
-///   server) may *match* the tool: a scoped include/exclude for server A
-///   never applies to server B's same-named tool.
+/// evaluated for tools originating from `server_id`/`account_id` (D2,
+/// ADR-013/Q5), per (target, server, account):
+/// - Account-scoped grants only evaluate their own account. An account with
+///   no grant applicable to it (no unscoped grant and no grant naming it)
+///   is hidden, so an exclude-only grant for account A never exposes B.
+/// - Within the account-applicable grants, only grants applicable to
+///   `server_id` (unscoped, or scoped to this server) may *match* the tool:
+///   a scoped include/exclude for server A never applies to server B's
+///   same-named tool.
 /// - An applicable include that does not match hides the tool
 ///   (fail-closed within the scope).
 /// - With no applicable include, an `All` applicable grant keeps tools
@@ -350,14 +354,22 @@ fn key_grant_visible(
     account_id: &str,
     tool: &str,
 ) -> bool {
-    let applicable = |g: &ResolvedGrant| {
-        (g.server_id.is_none() || g.server_id.as_deref() == Some(server_id))
-            && (g.account_id.is_none() || g.account_id.as_deref() == Some(account_id))
-    };
+    let account_applicable =
+        |g: &ResolvedGrant| g.account_id.is_none() || g.account_id.as_deref() == Some(account_id);
+    let account_grants: Vec<(&ResolvedGrant, &CompiledPattern)> = grants
+        .iter()
+        .filter(|(g, _)| account_applicable(g))
+        .map(|(g, p)| (*g, *p))
+        .collect();
+    if account_grants.is_empty() {
+        return false;
+    }
+    let applicable =
+        |g: &ResolvedGrant| g.server_id.is_none() || g.server_id.as_deref() == Some(server_id);
     let mut has_include = false;
     let mut has_all = false;
     let mut has_scoped_grant_elsewhere = false;
-    for (g, compiled) in grants {
+    for (g, compiled) in &account_grants {
         match g.mode {
             GrantMode::Include if applicable(g) => {
                 has_include = true;
@@ -382,7 +394,7 @@ fn key_grant_visible(
     if !has_all && has_scoped_grant_elsewhere {
         return false;
     }
-    !grants.iter().any(|(g, compiled)| {
+    !account_grants.iter().any(|(g, compiled)| {
         g.mode == GrantMode::Exclude && applicable(g) && pattern_matches(compiled, tool)
     })
 }
@@ -735,6 +747,71 @@ mod tests {
             .find(|e| e.exposed_name == "__svc__work__echo")
             .expect("secondary exposed");
         assert!(secondary.legacy_aliases.is_empty());
+    }
+
+    #[test]
+    fn account_scoped_exclude_grants_do_not_widen_to_siblings() {
+        let upstreams = [
+            upstream_account("s1", "svc", "a1", "main", true, true, &["list", "secret"]),
+            upstream_account("s1", "svc", "a2", "work", false, true, &["list", "secret"]),
+        ];
+        let direct = [grant_account_scoped(
+            Server("s1".to_owned()),
+            Some("s1"),
+            "a1",
+            Some("secret"),
+            Exclude,
+        )];
+        let out = visible_tools(&direct, &[], &upstreams);
+        assert_eq!(sorted(&out), ["__svc__main__list"]);
+
+        let rules = [
+            ResolvedVmcpRule {
+                vmcp_id: "v1".to_owned(),
+                vmcp_slug: "vm1".to_owned(),
+                server_id: "s1".to_owned(),
+                account_id: Some("a1".to_owned()),
+                tool_pattern: Some("*".to_owned()),
+                mode: Include,
+            },
+            ResolvedVmcpRule {
+                vmcp_id: "v1".to_owned(),
+                vmcp_slug: "vm1".to_owned(),
+                server_id: "s1".to_owned(),
+                account_id: Some("a2".to_owned()),
+                tool_pattern: Some("*".to_owned()),
+                mode: Include,
+            },
+        ];
+        let vmcp = [grant_account_scoped(
+            Vmcp("v1".to_owned()),
+            Some("s1"),
+            "a1",
+            Some("secret"),
+            Exclude,
+        )];
+        let out = visible_tools(&vmcp, &rules, &upstreams);
+        assert_eq!(sorted(&out), ["__vm1__svc__main__list"]);
+
+        let both = [
+            grant_account_scoped(
+                Server("s1".to_owned()),
+                Some("s1"),
+                "a1",
+                Some("secret"),
+                Exclude,
+            ),
+            grant_account_scoped(Server("s1".to_owned()), Some("s1"), "a2", None, All),
+        ];
+        let out = visible_tools(&both, &[], &upstreams);
+        assert_eq!(
+            sorted(&out),
+            [
+                "__svc__main__list",
+                "__svc__work__list",
+                "__svc__work__secret"
+            ]
+        );
     }
 
     #[test]
