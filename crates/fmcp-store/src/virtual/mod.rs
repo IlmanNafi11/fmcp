@@ -39,6 +39,11 @@ pub struct Vmcp {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmcpToolRule {
     pub server_id: String,
+    /// Target account of this rule (ADR-013/Q4); the server is derived
+    /// from the account. `None` is accepted on legacy input and resolved to
+    /// the server's primary account by the store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     pub tool_pattern: String,
     pub mode: RuleMode,
 }

@@ -305,11 +305,13 @@ async fn dashboard_cards_agree_with_list_endpoints_and_today_metrics() {
             Some(&[
                 VmcpToolRule {
                     server_id: echo_id.clone(),
+                    account_id: None,
                     tool_pattern: "list_*".into(),
                     mode: RuleMode::Include,
                 },
                 VmcpToolRule {
                     server_id: offline_id.clone(),
+                    account_id: None,
                     tool_pattern: "*".into(),
                     mode: RuleMode::Include,
                 },
@@ -327,6 +329,7 @@ async fn dashboard_cards_agree_with_list_endpoints_and_today_metrics() {
             },
             Some(&[VmcpToolRule {
                 server_id: echo_id.clone(),
+                account_id: None,
                 tool_pattern: "*".into(),
                 mode: RuleMode::Include,
             }]),
@@ -648,6 +651,7 @@ async fn dashboard_query_count_is_constant_in_vmcp_count() {
             .iter()
             .map(|id| VmcpToolRule {
                 server_id: id.clone(),
+                account_id: None,
                 tool_pattern: "*".into(),
                 mode: RuleMode::Include,
             })

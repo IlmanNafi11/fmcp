@@ -22,7 +22,7 @@ use fmcp_store::r#virtual::KeyStatus;
 
 use crate::api_error::ApiError;
 use crate::handlers::mcp_servers::effective_status;
-use crate::handlers::virtual_mcp::{ServerMap, breakdown};
+use crate::handlers::virtual_mcp::{ServerMap, account_map, breakdown};
 use crate::middleware::AuthedAdmin;
 use crate::state::AppState;
 
@@ -95,6 +95,7 @@ pub async fn summary(
         .into_iter()
         .map(|rec| (rec.id.clone(), rec))
         .collect();
+    let accounts = account_map(&state).await?;
     let mut tools = 0usize;
     let mut upstreams: std::collections::HashSet<String> = std::collections::HashSet::new();
     for vmcp in &vmcp_rows {
@@ -102,7 +103,7 @@ pub async fn summary(
             continue;
         }
         let rules = rules_by_vmcp.get(&vmcp.id).cloned().unwrap_or_default();
-        let b = breakdown(&state, vmcp, &rules, &servers_by_id).await?;
+        let b = breakdown(&state, vmcp, &rules, &servers_by_id, &accounts).await?;
         tools += b.tools_exposed;
         upstreams.extend(b.servers.into_iter().map(|s| s.server_id));
     }

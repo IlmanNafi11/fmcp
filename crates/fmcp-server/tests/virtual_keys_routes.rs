@@ -572,6 +572,7 @@ async fn get_key_detail_and_view_return_stored_scoped_grants() {
             &vmcp.id,
             &[fmcp_store::r#virtual::VmcpToolRule {
                 server_id: "srv-grants-1".into(),
+                account_id: None,
                 tool_pattern: "*".into(),
                 mode: fmcp_store::r#virtual::RuleMode::Include,
             }],
@@ -686,6 +687,7 @@ async fn scoped_grants_validate_against_targets() {
             &vmcp.id,
             &[fmcp_store::r#virtual::VmcpToolRule {
                 server_id: "srv-in".into(),
+                account_id: None,
                 tool_pattern: "*".into(),
                 mode: fmcp_store::r#virtual::RuleMode::Include,
             }],

@@ -135,11 +135,13 @@ async fn fixture() -> Fixture {
             &[
                 VmcpToolRule {
                     server_id: rec1.id.clone(),
+                    account_id: None,
                     tool_pattern: "echo".into(),
                     mode: RuleMode::Include,
                 },
                 VmcpToolRule {
                     server_id: rec2.id.clone(),
+                    account_id: None,
                     tool_pattern: "*".into(),
                     mode: RuleMode::Include,
                 },
@@ -352,6 +354,7 @@ fn core_rules(
             vmcp_id: vmcp_id.to_owned(),
             vmcp_slug: vmcp_slug.to_owned(),
             server_id: r.server_id,
+            account_id: None,
             tool_pattern: Some(r.tool_pattern),
             mode: match r.mode {
                 RuleMode::Include => CoreMode::Include,
@@ -1146,11 +1149,13 @@ async fn vmcp_serves_same_raw_tool_from_two_servers_and_alias_hits_first() {
         vec![
             VmcpToolRule {
                 server_id: "id-echo1".into(),
+                account_id: None,
                 tool_pattern: "echo".into(),
                 mode: RuleMode::Include,
             },
             VmcpToolRule {
                 server_id: "id-echo2".into(),
+                account_id: None,
                 tool_pattern: "echo".into(),
                 mode: RuleMode::Include,
             },

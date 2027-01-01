@@ -91,6 +91,7 @@ fn rule(
         vmcp_id: vmcp_id.to_owned(),
         vmcp_slug: vmcp_id.to_owned(),
         server_id: server_id.to_owned(),
+        account_id: None,
         tool_pattern: pattern.map(str::to_owned),
         mode,
     }

@@ -134,6 +134,10 @@ pub struct ResolvedVmcpRule {
     pub vmcp_id: String,
     pub vmcp_slug: String,
     pub server_id: String,
+    /// Account this rule targets (ADR-013/Q4). `None` applies to every
+    /// account of the server (legacy unscoped rule); `Some(a)` only
+    /// evaluates account `a`, so rules never leak across sibling accounts.
+    pub account_id: Option<String>,
     pub tool_pattern: Option<String>,
     pub mode: GrantMode,
 }
@@ -462,7 +466,12 @@ pub fn visible_tools(
             let rules: Vec<(&ResolvedVmcpRule, &CompiledPattern)> = vmcp_rules_for_id
                 .map(|v| {
                     v.iter()
-                        .filter(|(r, _)| r.server_id == upstream.server_id)
+                        .filter(|(r, _)| {
+                            r.server_id == upstream.server_id
+                                && (r.account_id.is_none()
+                                    || r.account_id.as_deref()
+                                        == Some(upstream.account_id.as_str()))
+                        })
                         .map(|(r, p)| (*r, p))
                         .collect()
                 })
@@ -672,6 +681,7 @@ mod tests {
             vmcp_id: vmcp_id.to_owned(),
             vmcp_slug: vmcp_slug.to_owned(),
             server_id: server_id.to_owned(),
+            account_id: None,
             tool_pattern: pattern.map(str::to_owned),
             mode,
         }
@@ -753,6 +763,38 @@ mod tests {
             .find(|e| e.exposed_name == "__vm1__svc_u_b__echo")
             .expect("second server exposed");
         assert!(second.legacy_aliases.is_empty());
+    }
+
+    #[test]
+    fn vmcp_rules_are_account_scoped() {
+        let upstreams = [
+            upstream_account("s1", "svc", "a1", "main", true, true, &["echo", "other"]),
+            upstream_account("s1", "svc", "a2", "work", false, true, &["echo", "other"]),
+        ];
+        let rules = [
+            ResolvedVmcpRule {
+                vmcp_id: "v1".to_owned(),
+                vmcp_slug: "vm1".to_owned(),
+                server_id: "s1".to_owned(),
+                account_id: Some("a1".to_owned()),
+                tool_pattern: Some("echo".to_owned()),
+                mode: Include,
+            },
+            ResolvedVmcpRule {
+                vmcp_id: "v1".to_owned(),
+                vmcp_slug: "vm1".to_owned(),
+                server_id: "s1".to_owned(),
+                account_id: Some("a2".to_owned()),
+                tool_pattern: Some("other".to_owned()),
+                mode: Include,
+            },
+        ];
+        let grants = [grant(Vmcp("v1".to_owned()), None, All)];
+        let out = visible_tools(&grants, &rules, &upstreams);
+        assert_eq!(
+            sorted(&out),
+            ["__vm1__svc__main__echo", "__vm1__svc__work__other"]
+        );
     }
 
     #[test]

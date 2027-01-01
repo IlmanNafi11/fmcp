@@ -60,6 +60,7 @@ fn core_rules(vmcp_id: &str, vmcp_slug: &str, rules: Vec<VmcpToolRule>) -> Vec<R
             vmcp_id: vmcp_id.to_owned(),
             vmcp_slug: vmcp_slug.to_owned(),
             server_id: r.server_id,
+            account_id: None,
             tool_pattern: Some(r.tool_pattern),
             mode: match r.mode {
                 fmcp_store::r#virtual::RuleMode::Include => CoreMode::Include,

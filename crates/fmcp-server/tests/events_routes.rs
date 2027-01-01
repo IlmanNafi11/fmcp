@@ -662,6 +662,7 @@ mod telemetry_drive {
                 &vmcp.id,
                 &[VmcpToolRule {
                     server_id: rec.id.clone(),
+                    account_id: None,
                     tool_pattern: "echo".into(),
                     mode: RuleMode::Include,
                 }],

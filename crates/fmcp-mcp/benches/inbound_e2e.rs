@@ -158,6 +158,7 @@ fn core_rules(
             vmcp_id: vmcp_id.to_owned(),
             vmcp_slug: vmcp_slug.to_owned(),
             server_id: r.server_id,
+            account_id: None,
             tool_pattern: Some(r.tool_pattern),
             mode: match r.mode {
                 RuleMode::Include => CoreMode::Include,
@@ -296,21 +297,25 @@ async fn bench_fixture(scale: Scale) -> BenchFixture {
                     &[
                         VmcpToolRule {
                             server_id: server_ids[0].clone(),
+                            account_id: None,
                             tool_pattern: "*".into(),
                             mode: RuleMode::Include,
                         },
                         VmcpToolRule {
                             server_id: server_ids[1].clone(),
+                            account_id: None,
                             tool_pattern: "*".into(),
                             mode: RuleMode::Include,
                         },
                         VmcpToolRule {
                             server_id: server_ids[1].clone(),
+                            account_id: None,
                             tool_pattern: "admin_*".into(),
                             mode: RuleMode::Exclude,
                         },
                         VmcpToolRule {
                             server_id: server_ids[2].clone(),
+                            account_id: None,
                             tool_pattern: "*".into(),
                             mode: RuleMode::Include,
                         },

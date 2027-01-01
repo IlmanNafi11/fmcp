@@ -142,6 +142,7 @@ async fn fixture() -> Fx {
             &vmcp.id,
             &[VmcpToolRule {
                 server_id: "srv-http".into(),
+                account_id: None,
                 tool_pattern: "echo".into(),
                 mode: RuleMode::Include,
             }],

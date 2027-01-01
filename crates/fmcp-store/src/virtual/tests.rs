@@ -52,6 +52,14 @@ async fn mcp_servers(repo: &VirtualRepo) -> McpServersRepo {
     McpServersRepo::new(repo.pool.clone(), test_crypto())
 }
 
+async fn primary_account(repo: &VirtualRepo, server_id: &str) -> String {
+    sqlx::query_scalar("SELECT id FROM mcp_server_accounts WHERE server_id = ? AND is_primary = 1")
+        .bind(server_id)
+        .fetch_one(repo.pool())
+        .await
+        .unwrap()
+}
+
 async fn vmcp_tool_rows(repo: &VirtualRepo, vmcp_id: &str) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM virtual_mcp_tools WHERE vmcp_id = ?")
         .bind(vmcp_id)

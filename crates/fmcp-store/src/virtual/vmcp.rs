@@ -156,18 +156,22 @@ impl VirtualRepo {
     pub async fn list_vmcp_rules(
         &self,
     ) -> Result<std::collections::HashMap<String, Vec<VmcpToolRule>>, FmcpError> {
-        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
-            "SELECT vmcp_id, server_id, tool_pattern, mode FROM virtual_mcp_tools \
-             ORDER BY rowid",
+        let rows: Vec<(String, String, Option<String>, String, String)> = sqlx::query_as(
+            "SELECT t.vmcp_id, t.server_id, \
+                    COALESCE(t.account_id, (SELECT p.id FROM mcp_server_accounts p \
+                        WHERE p.server_id = t.server_id AND p.is_primary = 1)), \
+                    t.tool_pattern, t.mode \
+             FROM virtual_mcp_tools t ORDER BY t.rowid",
         )
         .fetch_all(&self.pool)
         .await
         .map_err(FmcpError::Database)?;
         let mut out: std::collections::HashMap<String, Vec<VmcpToolRule>> =
             std::collections::HashMap::new();
-        for (vmcp_id, server_id, tool_pattern, mode) in rows {
+        for (vmcp_id, server_id, account_id, tool_pattern, mode) in rows {
             out.entry(vmcp_id).or_default().push(VmcpToolRule {
                 server_id,
+                account_id,
                 tool_pattern,
                 mode: RuleMode::from_wire(&mode)?,
             });
@@ -203,18 +207,22 @@ impl VirtualRepo {
     /// statement: every caller already holds the VMCP row (`get_vmcp`, or the
     /// row it just wrote), so existence is not re-read here (audit N16).
     pub async fn tools_for_vmcp(&self, vmcp_id: &str) -> Result<Vec<VmcpToolRule>, FmcpError> {
-        let rows: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT server_id, tool_pattern, mode FROM virtual_mcp_tools \
-             WHERE vmcp_id = ? ORDER BY rowid",
+        let rows: Vec<(String, Option<String>, String, String)> = sqlx::query_as(
+            "SELECT t.server_id, \
+                    COALESCE(t.account_id, (SELECT p.id FROM mcp_server_accounts p \
+                        WHERE p.server_id = t.server_id AND p.is_primary = 1)), \
+                    t.tool_pattern, t.mode \
+             FROM virtual_mcp_tools t WHERE t.vmcp_id = ? ORDER BY t.rowid",
         )
         .bind(vmcp_id)
         .fetch_all(&self.pool)
         .await
         .map_err(FmcpError::Database)?;
         rows.into_iter()
-            .map(|(server_id, tool_pattern, mode)| {
+            .map(|(server_id, account_id, tool_pattern, mode)| {
                 Ok(VmcpToolRule {
                     server_id,
+                    account_id,
                     tool_pattern,
                     mode: RuleMode::from_wire(&mode)?,
                 })

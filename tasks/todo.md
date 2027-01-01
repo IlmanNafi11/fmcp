@@ -183,7 +183,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
 ## Phase 3: VMCP rules, virtual-key grants and gateway integration
 
-- [ ] U13: VMCP rules per account (store + handlers + preview/view)
+- [x] U13: VMCP rules per account (store + handlers + preview/view)
 
   **Does:** updates `VmcpToolRule` and `virtual_mcp_tools` reads/writes to carry `account_id` (server derived from account; legacy rows map primary), accepts `account_id` in VMCP create/update/tools input, validates the account belongs to the VMCP's server, and makes preview/view return per-account cards/counts through the account-aware matcher.
 
@@ -192,6 +192,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Proof:** `mise exec -- cargo test -p fmcp-store virtual && mise exec -- cargo test -p fmcp-server --test virtual_mcp_routes`
 
   **Touches:** `crates/fmcp-store/src/virtual/mod.rs`, `crates/fmcp-store/src/virtual/vmcp.rs`, `crates/fmcp-store/src/virtual/rules.rs`, `crates/fmcp-server/src/handlers/virtual_mcp.rs`, `crates/fmcp-server/tests/virtual_mcp_routes.rs`
+
+  **Result:** `VmcpToolRule` carries `account_id`; the store derives `server_id` from an explicit account, resolves legacy server-only rules to the primary account on write/read, and keeps NULL legacy rows readable as primary. Core `ResolvedVmcpRule.account_id` scopes matcher rules per account. Handlers accept `account_id` or legacy `server_id`, reject unknown/foreign accounts, multi-account servers without an account and duplicate rules; `VmcpView` adds `account_count`; preview returns canonical per-account names with `account_id`/`account_handle`; view returns one card per attached account with account fields and counts agreeing with `tools_exposed` (dashboard breakdown uses the same account-aware path). Tests cover two accounts with separate include/exclude rules, validation failures, legacy primary resolution, store legacy rows and account-scoped matcher rules; store virtual, virtual_mcp_routes, virtual_keys_routes, dashboard_routes and core grants pass.
 
   **Depends on:** U12
 

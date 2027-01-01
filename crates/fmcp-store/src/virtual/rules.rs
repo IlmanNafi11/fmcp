@@ -75,20 +75,49 @@ pub(super) async fn replace_rules(
         .execute(&mut *conn)
         .await
         .map_err(FmcpError::Database)?;
+    let accounts: Vec<(String, String, i64)> =
+        sqlx::query_as("SELECT id, server_id, is_primary FROM mcp_server_accounts")
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(FmcpError::Database)?;
+    let mut primary_by_server: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut server_by_account: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for (id, server_id, is_primary) in accounts {
+        if is_primary != 0 {
+            primary_by_server.insert(server_id.clone(), id.clone());
+        }
+        server_by_account.insert(id, server_id);
+    }
     for chunk in rules.chunks(ROWS_PER_INSERT) {
-        let placeholders = std::iter::repeat_n("(?, ?, ?, ?, ?)", chunk.len())
+        let placeholders = std::iter::repeat_n("(?, ?, ?, ?, ?, ?)", chunk.len())
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
             "INSERT INTO virtual_mcp_tools \
-             (id, vmcp_id, server_id, tool_pattern, mode) VALUES {placeholders}"
+             (id, vmcp_id, server_id, account_id, tool_pattern, mode) VALUES {placeholders}"
         );
         let mut query = sqlx::query(&sql);
         for rule in chunk {
+            let (server_id, account_id) = match rule.account_id.as_deref() {
+                Some(account_id) => (
+                    server_by_account
+                        .get(account_id)
+                        .cloned()
+                        .unwrap_or_else(|| rule.server_id.clone()),
+                    Some(account_id.to_owned()),
+                ),
+                None => (
+                    rule.server_id.clone(),
+                    primary_by_server.get(&rule.server_id).cloned(),
+                ),
+            };
             query = query
                 .bind(uuid::Uuid::new_v4().to_string())
                 .bind(vmcp_id)
-                .bind(&rule.server_id)
+                .bind(server_id)
+                .bind(account_id)
                 .bind(&rule.tool_pattern)
                 .bind(rule.mode_to_wire());
         }
