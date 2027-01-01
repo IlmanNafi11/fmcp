@@ -96,7 +96,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
 ## Phase 1: Account storage and admin API
 
-- [ ] U7: Migration 0018 expand + `AccountsRepo` + primary-account backfill
+- [x] U7: Migration 0018 expand + `AccountsRepo` + primary-account backfill
 
   **Does:** adds `crates/fmcp-store/migrations/0018_multi_account.sql` creating `mcp_server_accounts` (id, server_id FK cascade, name, handle, `is_primary` partial unique, sealed credential columns, timestamps), adding nullable `account_id` columns to `virtual_mcp_tools`, `virtual_key_grants` and `oauth_credentials`, and backfilling one primary account per existing server plus every existing grant/rule/OAuth row to that primary account; adds `crates/fmcp-store/src/accounts.rs` (`Account`, `NewAccount`, list/get/insert/update/delete/primary lookup, immutable handle generation, primary invariants) and exposes it in `crates/fmcp-store/src/lib.rs`; leaves old server-keyed columns intact for the expand phase.
 
@@ -106,6 +106,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Touches:** `crates/fmcp-store/migrations/0018_multi_account.sql`, `crates/fmcp-store/src/accounts.rs`, `crates/fmcp-store/src/lib.rs`, `crates/fmcp-store/src/mcp_servers.rs` (only if the migration test fixture needs the shared helper)
 
+  **Result:** added `0018_multi_account.sql` (accounts table + indices, primary-account backfill from legacy sealed columns, account-aware rebuild of `virtual_mcp_tools`/`virtual_key_grants` with expression unique indexes and target-wide VMCP fan-out to primary accounts, nullable `oauth_credentials.account_id` + unique index), `accounts.rs` (`Account`, `NewAccount`, `UpdateAccount`, `AccountSecrets`, `AccountsRepo` CRUD/list/get/primary lookup/immutable handle/sealed credential read + boot legacy re-seal, primary delete/second-primary conflicts), exported from `lib.rs`; tests cover pre-0018 migration fixture and CRUD/roundtrip/secrets. Updated the migration 0017 table-list test for the new table/version.
   **Depends on:** U6
 
 - [ ] U8: Account CRUD API + primary-account auto-create
