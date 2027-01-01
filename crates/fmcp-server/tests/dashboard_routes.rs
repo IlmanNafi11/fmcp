@@ -532,7 +532,7 @@ async fn polled_reads_issue_bounded_event_queries() {
         query_log::log().sql()
     );
 
-    // Log envelope: exactly one key-label query (the MAX(id) subquery).
+    // Log envelope: one newest-row label query per label facet (key + account).
     query_log::log().settled_count("").await;
     query_log::log().clear();
     let (status, body) = fx.get("/api/events").await;
@@ -555,8 +555,8 @@ async fn polled_reads_issue_bounded_event_queries() {
     let label_queries = query_log::log().settled_count("MAX(id)").await;
     assert_eq!(
         label_queries,
-        1,
-        "labels must come from one newest-row-per-key query: {:?}",
+        2,
+        "each label facet must read its newest snapshots in one query: {:?}",
         query_log::log().sql()
     );
 }
