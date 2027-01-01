@@ -412,6 +412,7 @@ struct Fixture {
     _dir: tempfile::TempDir,
     _store: Store,
     manager: Arc<UpstreamManager<fmcp_store::McpServersRepo>>,
+    account_one: String,
     ct: CancellationToken,
 }
 
@@ -430,6 +431,13 @@ async fn fixture() -> Fixture {
     let rec2 = record("id-two", "two", url2);
     registry.insert(&rec1).await.unwrap();
     registry.insert(&rec2).await.unwrap();
+    let accounts = fmcp_store::AccountsRepo::new(store.pool().clone(), crypto.clone());
+    let account_one = accounts
+        .primary_for_server(&rec1.id)
+        .await
+        .unwrap()
+        .expect("primary account auto-created")
+        .id;
 
     let oauth = Arc::new(test_support::oauth_flow(
         InMemoryBackend::default(),
@@ -446,6 +454,7 @@ async fn fixture() -> Fixture {
         _dir: dir,
         _store: store,
         manager,
+        account_one,
         ct,
     }
 }
@@ -812,7 +821,7 @@ async fn torn_down_session_forgets_progress_token_through_its_sink() {
     // Wait until the call has registered its token on the layer-2 sink.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let sink = loop {
-        if let Some(candidate) = relay.debug_layer2_sink("id-one").await
+        if let Some(candidate) = relay.debug_layer2_sink(&fx.account_one).await
             && candidate.registered_progress_tokens() == 1
         {
             break candidate;

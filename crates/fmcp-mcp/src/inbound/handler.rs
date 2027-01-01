@@ -303,13 +303,13 @@ impl SessionRelay {
     }
 
     /// The progress-notification sink installed on the live layer-2
-    /// session for `server_id`, if any (test seam: M3 asserts a finished
+    /// session for `account_id`, if any (test seam: M3 asserts a finished
     /// call leaves no token behind even when the session disappears
     /// mid-call). Production code reaches the sink through the
     /// connection it is calling.
     #[cfg(feature = "test-fixtures")]
-    pub async fn debug_layer2_sink(&self, server_id: &str) -> Option<crate::connect::RelaySink> {
-        self.session_for(server_id)
+    pub async fn debug_layer2_sink(&self, account_id: &str) -> Option<crate::connect::RelaySink> {
+        self.session_for(account_id)
             .await
             .and_then(|conn| conn.relay().relay_client().inbound_sink())
     }
