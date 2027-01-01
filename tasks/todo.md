@@ -14,7 +14,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
 ## Phase 0: Architecture closeout
 
-- [ ] U1: Domain model + ADR-013 for multi-account accounts and A2 tool naming
+- [x] U1: Domain model + ADR-013 for multi-account accounts and A2 tool naming
 
   **Does:** appends `## Accounts (2027-01-01)` to `docs/architecture/domain.md` (Account entity, primary account, immutable short handle, per-account OAuth health, server/account invariants, account-scoped VMCP rules and key grants, canonical exposed-name invariant); adds `docs/architecture/decisions/ADR-013-multi-account-accounts-and-naming.md` accepted, superseding/amending ADR-007 with the Q1–Q9 options/decision/consequences/rejected options; updates the artifact list and ADR table in `docs/architecture/architecture.md`.
 
@@ -24,6 +24,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Touches:** `docs/architecture/domain.md`, `docs/architecture/decisions/ADR-013-multi-account-accounts-and-naming.md`, `docs/architecture/architecture.md`
 
+  **Result:** added `## Accounts (2027-01-01)` to `domain.md` (Account, primary account, immutable handle, sealed credentials, per-account OAuth health, A2 canonical exposed names, hidden legacy aliases, account-scoped VMCP rules and key grants, event account identity); wrote accepted ADR-013 amending ADR-007 with the A2/B/C option table, decision, consequences and rejected options; linked ADR-013 and updated artifact descriptions in `architecture.md` (13 ADR rows).
   **Depends on:** —
 
 - [ ] U2: Data design — accounts, account-scoped grants/rules, OAuth and migrations 0018–0020
