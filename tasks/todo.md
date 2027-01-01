@@ -40,7 +40,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Result:** added `## Multi-account accounts, grants and OAuth (2027-01-01)` to `data.md` covering `mcp_server_accounts` columns/indices/invariants, account-scoped `virtual_mcp_tools`/`virtual_key_grants`, per-account `oauth_credentials` with `oauth_cred:{account_id}` AAD and boot re-seal, event account snapshots, primary-account backfill including target-wide VMCP fan-out, and expand/contract migrations 0018–0020 with rollback notes; linked the data description in `architecture.md`.
   **Depends on:** U1
 
-- [ ] U3: Contracts — account CRUD, per-account OAuth, VMCP/grant account fields and gateway naming
+- [x] U3: Contracts — account CRUD, per-account OAuth, VMCP/grant account fields and gateway naming
 
   **Does:** appends `## Multi-account account operations (2027-01-01)` to `docs/architecture/contracts.md` with numbered operations §27–§33: account list/create/update/delete on a server, per-account OAuth authorize/complete/callback, server view account fields, VMCP rule account input/view, virtual-key grant `account_id`, and the gateway `tools/list` canonical names + hidden legacy aliases; each operation gets intent, input, output, failures with codes, idempotency, timeout/volume and an example pair.
 
@@ -50,6 +50,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Touches:** `docs/architecture/contracts.md`, `docs/architecture/architecture.md`
 
+  **Result:** appended `## Multi-account account operations (2027-01-01)` with §27–§33 covering account list/detail, create, update/delete (primary-account protection), per-account OAuth authorize/complete/callback with state carrying `account_id`, server account summary amendment, VMCP account rules/view, and virtual-key `account_id` grants plus gateway `tools/list` A2 naming and hidden legacy aliases; updated the contracts description in `architecture.md`.
   **Depends on:** U2
 
 - [ ] U4: Multi-account gateway flow diagram
