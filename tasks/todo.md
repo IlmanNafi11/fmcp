@@ -275,7 +275,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Result:** `servers.ts` now carries `AccountStatus`, `AccountOAuthView`, `AccountSummary`, `AccountView`, `AccountInput`/`AccountCreateInput`, `ServerView.account_count`/`accounts`, `AuthorizeResult.account_id`, `toAccountInput` and the account list/create/update/delete/per-account authorize hooks (all secret-free on read; `handle` never sent). `virtual.ts` adds `account_id` to `VmcpToolRule`/`VmcpToolInput`/`GrantInput`/`StoredGrant`, account identity fields to `KeyViewTarget`, `account_ids` to `GrantSummary`, `account_count`/per-account fields to VMCP views, `AccountOption` and the `toGrantInput`/`toVmcpToolInput` omission helpers. Tests cover trimmed account inputs, auth/env forwarding, `clear_oauth2` only when true, `account_id` included when present and omitted for single-account implicit primary, account identity on view targets and VMCP account rules; API tests (84) and both typechecks pass, typed fixtures updated for the new response fields.
 
-- [ ] U19: Servers page accounts UI
+- [x] U19: Servers page accounts UI
 
   **Does:** adds the Straye `Servers / Accounts`, `Account Create`, `Account Edit` and mobile artboard screens to `ui/src/pages/Servers.tsx` + `ui/src/pages/views/servers/` (accounts dialog/list, add/edit/delete, per-account status, OAuth Authorize/Reauthorize per account), adds the Accounts entry to `RowActionsMenu.tsx`, and updates `servers-page.test.tsx`.
 
@@ -286,6 +286,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `ui/src/pages/Servers.tsx`, `ui/src/pages/views/servers/RowActionsMenu.tsx`, `ui/src/pages/views/servers/AccountsDialog.tsx`, `ui/src/pages/views/servers/AccountsList.tsx`, `ui/src/pages/servers-page.test.tsx`
 
   **Depends on:** U18, U16
+
+  **Result:** the Servers row menu now opens `AccountsDialog` (`Accounts` item) and the server row/card meta shows the account count when multi-account. `AccountsList` renders one row/card per account with primary badge, immutable handle, optional email, per-account status (Connected/Needs reauth/Unavailable/Disabled), Edit, Delete (non-primary only) and per-account Authorize/Reauthorize for OAuth servers; the list is a full-height 390px sheet with stacked rows and a 580px desktop dialog. `AccountsDialog` owns list/create/edit modes, required name + optional email, enabled toggle (primary stays enabled while the server is enabled), per-account API key, OAuth client (Client ID/secret, Replace client preserving stored endpoints, Reauthorize), STDIO env editor, delete confirmation, and the `AuthorizeDialog` hand-off with per-account authorize endpoint; no-auth servers hide Add account. Component tests cover listing/status/primary badge/actions, Reauthorize endpoint + dialog, create/edit/delete round-trips and payload omission of untouched auth, no-auth Add hidden, Replace client preserving endpoints, plus responsive panel/row classes; UI tests (84), typechecks and component suite (175) pass.
 
 - [ ] U20: Virtual Keys account grant UI
 

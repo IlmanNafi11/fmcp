@@ -27,6 +27,7 @@ import { AuthorizeDialog } from "./views/AuthorizeDialog";
 import { useMe } from "../lib/session";
 import { resolveBaseUrl } from "../lib/connect";
 import { CatalogDialog, ServerFormDialog } from "./views/servers/ServerFormDialog";
+import { AccountsDialog } from "./views/servers/AccountsDialog";
 import {
   PanelHeader,
   ServerCard,
@@ -95,6 +96,7 @@ export function Servers() {
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [toolsFor, setToolsFor] = useState<ServerView | null>(null);
   const [testResults, setTestResults] = useState<Record<string, TestResult>>({});
+  const [accountsFor, setAccountsFor] = useState<ServerView | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ServerView | null>(null);
   const [disconnectTarget, setDisconnectTarget] = useState<ServerView | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
@@ -128,6 +130,7 @@ export function Servers() {
   }, [servers, query]);
 
   const handlers: RowHandlers = {
+    onAccounts: (server) => setAccountsFor(server),
     onEdit: (server) => {
       setFormError(null);
       setSlugError(null);
@@ -436,6 +439,15 @@ export function Servers() {
           onClose={() => setAuthorizeState(null)}
           onComplete={onAuthorizeComplete}
           onOpenSettings={onAuthorizeOpenSettings}
+        />
+      )}
+
+      {accountsFor !== null && (
+        <AccountsDialog
+          server={
+            (servers ?? []).find((server) => server.id === accountsFor.id) ?? accountsFor
+          }
+          onClose={() => setAccountsFor(null)}
         />
       )}
 
