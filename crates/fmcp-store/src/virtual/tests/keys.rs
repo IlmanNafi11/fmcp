@@ -582,7 +582,7 @@ async fn migration_0015_legacy_rows_read_null_preset_and_check_rejects_bad_prese
         "INSERT INTO virtual_keys \
          (id, name, token_hash, display_id, created_at, expires_at) \
          VALUES (?, 'legacy', 'hash-1', 'fmk_…9b1d', '2026-01-01T00:00:00Z', \
-         '2027-01-01T00:00:00Z')",
+         '2099-01-01T00:00:00Z')",
     )
     .bind(legacy_id)
     .execute(&pool)
