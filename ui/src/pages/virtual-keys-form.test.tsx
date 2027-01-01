@@ -17,7 +17,8 @@ import {
   unmount,
   type Mounted,
 } from "../components/dom-harness";
-import type { KeyFormPayload } from "./views/virtual-keys/KeyFormDialog";
+import type { KeyFormPayload, KeyServerOption } from "./views/virtual-keys/KeyFormDialog";
+import type { StoredGrant } from "../api/virtual";
 
 let mounted: Mounted;
 
@@ -96,6 +97,31 @@ const SERVERS = [
   },
 ];
 
+const MULTI_SERVERS: KeyServerOption[] = [
+  {
+    ...SERVERS[0],
+    accounts: [
+      {
+        id: "acc-work",
+        name: "Canva work",
+        handle: "k7m2p9x4",
+        is_primary: true,
+        enabled: true,
+        status: "connected",
+      },
+      {
+        id: "acc-personal",
+        name: "Canva personal",
+        handle: "q3w8r2t6",
+        is_primary: false,
+        enabled: true,
+        status: "connected",
+      },
+    ],
+  },
+  SERVERS[1],
+];
+
 const VMCPS = [
   { id: "vm-design", slug: "design", name: "Design and docs", enabled: true, toolCount: 41 },
   { id: "vm-ops", slug: "ops", name: "Ops", enabled: true, toolCount: 7 },
@@ -138,7 +164,7 @@ describe("KeyFormDialog", () => {
     expect(byTestId("key-form-modal-panel")?.className).toContain("max-w-[560px]");
     expect(byTestId("key-form-modal-title")?.textContent).toBe("Create virtual key");
     expect(byTestId("key-form-subtitle")?.textContent).toBe(
-      "Name the key, choose how long it lives, then grant what it may reach.",
+      "Name the key, choose how long it lives, then grant accounts and tools per account.",
     );
 
     const blocks = Array.from(
@@ -420,3 +446,196 @@ describe("KeyFormDialog", () => {
     expect(payloads).toEqual([]);
   });
 });
+
+describe("KeyFormDialog multi-account grants", () => {
+  test("selecting a multi-account server shows its accounts and disables Save until one is selected", async () => {
+    const modules = await import("./views/virtual-keys/KeyFormDialog.tsx");
+    const { payloads } = await mountDialog(modules, { servers: MULTI_SERVERS });
+    await typeInto("key-form-name", "Design ops");
+    await click("key-form-grant-server-srv-canva");
+    expect(byTestId("key-form-accounts-srv-canva")).not.toBeNull();
+    expect(byTestId("key-form-account-srv-canva-acc-work")).not.toBeNull();
+    expect(byTestId("key-form-account-srv-canva-acc-personal")).not.toBeNull();
+    expect(byTestId("key-form-accounts-count-srv-canva")?.textContent).toBe("0 of 2 accounts");
+    expect((byTestId("key-form-submit") as HTMLButtonElement).disabled).toBe(true);
+    expect(byTestId("key-form-accounts-error")?.textContent).toContain(
+      "Select at least one account for Canva.",
+    );
+
+    await click("key-form-account-srv-canva-acc-work");
+    expect(byTestId("key-form-accounts-count-srv-canva")?.textContent).toBe("1 of 2 accounts");
+    expect((byTestId("key-form-submit") as HTMLButtonElement).disabled).toBe(false);
+    await click("key-form-submit");
+    expect(payloads).toEqual([
+      {
+        name: "Design ops",
+        expiry_preset: "30d",
+        grants: [
+          {
+            target_kind: "server",
+            target_id: "srv-canva",
+            account_id: "acc-work",
+            server_id: "srv-canva",
+            mode: "all",
+          },
+        ],
+      },
+    ]);
+  });
+
+  test("two selected accounts carry distinct per-account tool rules", async () => {
+    const modules = await import("./views/virtual-keys/KeyFormDialog.tsx");
+    const { payloads } = await mountDialog(modules, { servers: MULTI_SERVERS });
+    await typeInto("key-form-name", "Design ops");
+    await click("key-form-grant-server-srv-canva");
+    await click("key-form-account-srv-canva-acc-work");
+    await click("key-form-account-srv-canva-acc-personal");
+    await typeInto("key-form-account-include-acc-work", "list_designs, export_design");
+    await typeInto("key-form-account-exclude-acc-personal", "get_design");
+    await click("key-form-submit");
+    expect(payloads[0]?.grants).toEqual([
+      {
+        target_kind: "server",
+        target_id: "srv-canva",
+        account_id: "acc-work",
+        server_id: "srv-canva",
+        tool_pattern: "list_designs",
+        mode: "include",
+      },
+      {
+        target_kind: "server",
+        target_id: "srv-canva",
+        account_id: "acc-work",
+        server_id: "srv-canva",
+        tool_pattern: "export_design",
+        mode: "include",
+      },
+      {
+        target_kind: "server",
+        target_id: "srv-canva",
+        account_id: "acc-personal",
+        server_id: "srv-canva",
+        tool_pattern: "get_design",
+        mode: "exclude",
+      },
+    ]);
+  });
+
+  test("single-account server still grants implicitly without account_id", async () => {
+    const modules = await import("./views/virtual-keys/KeyFormDialog.tsx");
+    const servers: KeyServerOption[] = [
+      {
+        ...SERVERS[0],
+        accounts: [
+          {
+            id: "acc-only",
+            name: "Canva only",
+            handle: "only1234",
+            is_primary: true,
+            enabled: true,
+            status: "connected",
+          },
+        ],
+      },
+    ];
+    const { payloads } = await mountDialog(modules, { servers });
+    await typeInto("key-form-name", "Design ops");
+    await click("key-form-grant-server-srv-canva");
+    expect(byTestId("key-form-accounts-srv-canva")).toBeNull();
+    expect((byTestId("key-form-submit") as HTMLButtonElement).disabled).toBe(false);
+    await click("key-form-submit");
+    expect(payloads[0]?.grants).toEqual([
+      { target_kind: "server", target_id: "srv-canva", server_id: "srv-canva", mode: "all" },
+    ]);
+  });
+
+  test("edit prefills stored per-account grants and preserves include/exclude rows", async () => {
+    const modules = await import("./views/virtual-keys/KeyFormDialog.tsx");
+    const storedGrants: StoredGrant[] = [
+      {
+        target: { Server: "srv-canva" },
+        server_id: "srv-canva",
+        account_id: "acc-work",
+        tool_pattern: "list_designs",
+        mode: "include",
+      },
+      {
+        target: { Server: "srv-canva" },
+        server_id: "srv-canva",
+        account_id: "acc-work",
+        tool_pattern: "get_design",
+        mode: "exclude",
+      },
+      {
+        target: { Server: "srv-canva" },
+        server_id: "srv-canva",
+        account_id: "acc-personal",
+        tool_pattern: null,
+        mode: "all",
+      },
+    ];
+    const initial = modules.keyFormFromDetail(
+      {
+        id: "k1",
+        name: "Design ops",
+        display_id: "fmk_…4f2a",
+        created_at: "2026-12-10T08:00:00Z",
+        expires_at: "2027-03-10T08:00:00Z",
+        revoked_at: null,
+        last_used_at: null,
+        status: "active",
+        expiry_preset: "90d",
+        created_by_email: "alan@example.com",
+        rotation_count: 0,
+        rotated_from_id: null,
+        grants_summary: {
+          server_ids: ["srv-canva"],
+          vmcp_ids: [],
+          account_ids: ["acc-work", "acc-personal"],
+          scoped_rows: 2,
+        },
+      },
+      storedGrants,
+    );
+    const { payloads } = await mountDialog(modules, {
+      mode: "edit",
+      initial,
+      servers: MULTI_SERVERS,
+      storedGrants,
+    });
+    expect((byTestId("key-form-account-include-acc-work") as HTMLInputElement).value).toBe(
+      "list_designs",
+    );
+    expect((byTestId("key-form-account-exclude-acc-work") as HTMLInputElement).value).toBe(
+      "get_design",
+    );
+    expect((byTestId("key-form-account-include-acc-personal") as HTMLInputElement).value).toBe("");
+    await click("key-form-submit");
+    expect(payloads[0]?.grants).toEqual([
+      {
+        target_kind: "server",
+        target_id: "srv-canva",
+        account_id: "acc-work",
+        server_id: "srv-canva",
+        tool_pattern: "list_designs",
+        mode: "include",
+      },
+      {
+        target_kind: "server",
+        target_id: "srv-canva",
+        account_id: "acc-work",
+        server_id: "srv-canva",
+        tool_pattern: "get_design",
+        mode: "exclude",
+      },
+      {
+        target_kind: "server",
+        target_id: "srv-canva",
+        account_id: "acc-personal",
+        server_id: "srv-canva",
+        mode: "all",
+      },
+    ]);
+  });
+});
+

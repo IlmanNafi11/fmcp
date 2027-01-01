@@ -289,7 +289,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Result:** the Servers row menu now opens `AccountsDialog` (`Accounts` item) and the server row/card meta shows the account count when multi-account. `AccountsList` renders one row/card per account with primary badge, immutable handle, optional email, per-account status (Connected/Needs reauth/Unavailable/Disabled), Edit, Delete (non-primary only) and per-account Authorize/Reauthorize for OAuth servers; the list is a full-height 390px sheet with stacked rows and a 580px desktop dialog. `AccountsDialog` owns list/create/edit modes, required name + optional email, enabled toggle (primary stays enabled while the server is enabled), per-account API key, OAuth client (Client ID/secret, Replace client preserving stored endpoints, Reauthorize), STDIO env editor, delete confirmation, and the `AuthorizeDialog` hand-off with per-account authorize endpoint; no-auth servers hide Add account. Component tests cover listing/status/primary badge/actions, Reauthorize endpoint + dialog, create/edit/delete round-trips and payload omission of untouched auth, no-auth Add hidden, Replace client preserving endpoints, plus responsive panel/row classes; UI tests (84), typechecks and component suite (175) pass.
 
-- [ ] U20: Virtual Keys account grant UI
+- [x] U20: Virtual Keys account grant UI
 
   **Does:** updates `KeyFormDialog.tsx` to show an account checklist per multi-account server and per-account tool rules (sending `account_id`), updates `KeyGrantsViewDialog.tsx` to display account names and per-account rules, passes account options from `VirtualKeys.tsx`, and updates `virtual-keys-form.test.tsx`.
 
@@ -300,6 +300,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `ui/src/pages/views/virtual-keys/KeyFormDialog.tsx`, `ui/src/pages/views/virtual-keys/KeyGrantsViewDialog.tsx`, `ui/src/pages/VirtualKeys.tsx`, `ui/src/pages/virtual-keys-form.test.tsx`, `ui/src/pages/views/virtual-keys/VirtualKeysList.tsx`
 
   **Depends on:** U18, U14
+
+  **Result:** `KeyFormDialog` now renders an account checklist for every selected multi-account server (account name + handle, required selection, Save disabled with `key-form-accounts-error` until at least one account is picked) and per-account include/exclude tool-rule inputs that emit one grant per pattern with `account_id`; blank include+exclude emits an `all` grant for that account, single-account servers keep the implicit account-less grant, and edit reconstructs account grants from the detail response. `KeyGrantsViewDialog` shows each account name/handle and per-account tool reach, with account-scoped testids while legacy targets without account fields keep the original testids. `VirtualKeys.tsx` passes each server's accounts into the form. Tests cover multi-account checklist/required-save, distinct per-account rules, single-account implicit grants, edit reconstruction and the account grants view; UI tests (84), both typechecks and component suite (180) pass.
 
 **Checkpoint:** `bash scripts/verify.sh` and `mise exec -- cargo test --workspace` green before U21 starts.
 

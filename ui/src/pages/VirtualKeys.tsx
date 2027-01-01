@@ -91,6 +91,7 @@ export function VirtualKeys() {
     transport: server.transport,
     authMode: server.auth_mode,
     toolCount: server.status.status === "connected" ? server.status.tools : undefined,
+    accounts: server.accounts ?? [],
   }));
   const vmcpOptions = (vmcps ?? []).map((vmcp) => ({
     id: vmcp.id,

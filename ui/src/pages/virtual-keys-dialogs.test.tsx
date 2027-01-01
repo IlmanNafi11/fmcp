@@ -334,3 +334,72 @@ describe("KeyGrantsViewDialog", () => {
     }
   });
 });
+
+describe("KeyGrantsViewDialog account grants", () => {
+  test("renders one row per account with account names and per-account tool reach", async () => {
+    const { KeyGrantsViewDialog } = await import(
+      "./views/virtual-keys/KeyGrantsViewDialog.tsx"
+    );
+    const view: KeyViewResponse = {
+      key: CREATED,
+      servers: [
+        {
+          id: "srv-a",
+          name: "Canva",
+          slug: "canva",
+          enabled: true,
+          account_id: "acc-work",
+          account_name: "Canva work",
+          account_handle: "k7m2p9x4",
+          tools: { all: false, include: ["list_designs"], exclude: [] },
+        },
+        {
+          id: "srv-a",
+          name: "Canva",
+          slug: "canva",
+          enabled: true,
+          account_id: "acc-personal",
+          account_name: "Canva personal",
+          account_handle: "q3w8r2t6",
+          tools: { all: false, include: [], exclude: ["get_design"] },
+        },
+      ],
+      vmcps: [
+        {
+          id: "vm-1",
+          name: "Design and docs",
+          slug: "design",
+          enabled: true,
+          account_id: "acc-work",
+          account_name: "Canva work",
+          account_handle: "k7m2p9x4",
+          tools: { all: true, include: [], exclude: [] },
+        },
+      ],
+    };
+    await render(
+      mounted,
+      <KeyGrantsViewDialog view={view} onEdit={() => {}} onClose={() => {}} />,
+    );
+    await settle();
+
+    expect(byTestId("key-view-server-count")?.textContent).toBe("2 targets");
+    expect(byTestId("key-view-account-server-srv-a-acc-work")?.textContent).toBe(
+      "Canva work · k7m2p9x4",
+    );
+    expect(byTestId("key-view-reach-server-srv-a-acc-work")?.textContent).toBe(
+      "include list_designs",
+    );
+    expect(byTestId("key-view-account-server-srv-a-acc-personal")?.textContent).toBe(
+      "Canva personal · q3w8r2t6",
+    );
+    expect(byTestId("key-view-reach-server-srv-a-acc-personal")?.textContent).toBe(
+      "exclude get_design",
+    );
+    expect(byTestId("key-view-account-vmcp-vm-1-acc-work")?.textContent).toBe(
+      "Canva work · k7m2p9x4",
+    );
+    expect(byTestId("key-view-reach-vmcp-vm-1-acc-work")?.textContent).toBe("All tools");
+  });
+});
+
