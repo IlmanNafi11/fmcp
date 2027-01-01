@@ -169,14 +169,37 @@ fn provider_error_reason(error: &str) -> &str {
     }
 }
 
-/// `POST /:id/oauth/authorize` → `{ authorize_url }`.
+/// Build the flow record for one account: the server row with the
+/// account's sealed `auth_config` substituted, so per-account client
+/// registration and manual clients stay isolated per account.
+async fn account_flow_record(
+    state: &AppState,
+    rec: &fmcp_mcp::types::McpServerRecord,
+    account_id: &str,
+) -> Result<fmcp_mcp::types::McpServerRecord, ApiError> {
+    let account = state
+        .accounts_repo()
+        .get_for_server(&rec.id, account_id)
+        .await?
+        .ok_or_else(|| ApiError::from(FmcpError::NotFound(format!("account {account_id}"))))?;
+    let secrets = state
+        .accounts_repo()
+        .secrets_for_account(&account.id)
+        .await?;
+    let mut flow_rec = rec.clone();
+    flow_rec.auth_config = secrets.auth_config;
+    Ok(flow_rec)
+}
+
+/// `POST /:id/oauth/authorize` → `{ authorize_url, account_id }`.
 ///
-/// The authenticated admin is recorded as the flow initiator so the
-/// callback can enforce that only they can complete it. Only
+/// Server-level compatibility route: resolves to the server's primary
+/// account. The authenticated admin is recorded as the flow initiator so
+/// the callback can enforce that only they can complete it. Only
 /// `oauth2_code` records may enter a code flow — a record without a
-/// stored `oauth2` block is DCR-eligible (automatic client
-/// registration at authorize time); every other auth mode is rejected
-/// so a stray stored client can never mint/complete a code flow.
+/// stored `oauth2` block is DCR-eligible (automatic client registration
+/// at authorize time); every other auth mode is rejected so a stray
+/// stored client can never mint/complete a code flow.
 pub async fn oauth_authorize(
     State(state): State<AppState>,
     admin: AuthedAdmin,
@@ -193,14 +216,66 @@ pub async fn oauth_authorize(
             "authorization is only available for oauth2_code servers",
         ));
     }
+    match state.accounts_repo().primary_for_server(&id).await? {
+        Some(account) => {
+            let flow_rec = account_flow_record(&state, &rec, &account.id).await?;
+            let pending = state
+                .oauth_flow()
+                .begin_code_flow_for_account(&flow_rec, &admin.id, &id, &account.id)
+                .await
+                .map_err(FmcpError::from)?;
+            Ok(Json(serde_json::json!({
+                "authorize_url": pending.authorize_url,
+                "account_id": account.id,
+            })))
+        }
+        None => {
+            let pending = state
+                .oauth_flow()
+                .begin_code_flow(&rec, &admin.id, &id)
+                .await
+                .map_err(FmcpError::from)?;
+            Ok(Json(serde_json::json!({
+                "authorize_url": pending.authorize_url,
+                "account_id": id,
+            })))
+        }
+    }
+}
+
+/// `POST /:id/accounts/{account_id}/oauth/authorize` →
+/// `{ authorize_url, account_id }`.
+///
+/// Starts (or restarts in place) an authorization-code flow for one
+/// account. The account id travels with the pending state, so the
+/// callback/complete writes only this account's credential row and never
+/// fans out to sibling accounts.
+pub async fn oauth_authorize_account(
+    State(state): State<AppState>,
+    admin: AuthedAdmin,
+    Path((id, account_id)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let rec = state
+        .mcp_servers_repo()
+        .get(&id)
+        .await?
+        .ok_or_else(|| ApiError::from(FmcpError::NotFound(format!("mcp server {id}"))))?;
+    if rec.auth_mode != AuthMode::OAuth2Code {
+        return Err(validation(
+            "auth_mode",
+            "authorization is only available for oauth2_code servers",
+        ));
+    }
+    let flow_rec = account_flow_record(&state, &rec, &account_id).await?;
     let pending = state
         .oauth_flow()
-        .begin_code_flow(&rec, &admin.id, &id)
+        .begin_code_flow_for_account(&flow_rec, &admin.id, &id, &account_id)
         .await
         .map_err(FmcpError::from)?;
-    Ok(Json(
-        serde_json::json!({ "authorize_url": pending.authorize_url }),
-    ))
+    Ok(Json(serde_json::json!({
+        "authorize_url": pending.authorize_url,
+        "account_id": account_id,
+    })))
 }
 
 /// Shared completion tail: exchange the code by state for `admin_id`,
@@ -213,10 +288,10 @@ async fn complete_and_apply(
     admin_id: &str,
     code: &str,
     flow_state: &str,
-) -> Result<String, ApiError> {
-    let server_id = state
+) -> Result<(String, String), ApiError> {
+    let (server_id, account_id) = state
         .oauth_flow()
-        .complete_code_flow_by_state(admin_id, code, flow_state)
+        .complete_code_flow_for_account(admin_id, code, flow_state)
         .await
         .map_err(FmcpError::from)?;
     let enabled = state
@@ -228,7 +303,7 @@ async fn complete_and_apply(
     if enabled {
         apply_change(state, &server_id, fmcp_mcp::manager::Change::Updated).await?;
     }
-    Ok(server_id)
+    Ok((server_id, account_id))
 }
 
 /// Parsed callback parameters (`code`/`state`/`error`, form-decoded).
@@ -376,17 +451,24 @@ pub async fn oauth_complete(
     if !state.oauth_throttle.begin_attempt(&admin.id) {
         return Err(expired_or_invalid());
     }
-    if let Err(e) = complete_and_apply(&state, &admin.id, &code, &flow_state).await {
-        tracing::warn!(status = %e.status, error = %e, "oauth: pasted OAuth completion failed");
-        if e.body.error.code == "saved_not_applied" {
-            state.oauth_throttle.finish_attempt(&admin.id, false);
-            return Err(e);
+    let completion = match complete_and_apply(&state, &admin.id, &code, &flow_state).await {
+        Ok(done) => Ok(done),
+        Err(e) => {
+            tracing::warn!(status = %e.status, error = %e, "oauth: pasted OAuth completion failed");
+            if e.body.error.code == "saved_not_applied" {
+                state.oauth_throttle.finish_attempt(&admin.id, false);
+                return Err(e);
+            }
+            state.oauth_throttle.finish_attempt(&admin.id, true);
+            Err(expired_or_invalid())
         }
-        state.oauth_throttle.finish_attempt(&admin.id, true);
-        return Err(expired_or_invalid());
-    }
+    };
+    let (_server_id, account_id) = completion?;
     state.oauth_throttle.finish_attempt(&admin.id, false);
-    Ok(Json(serde_json::json!({ "status": "complete" })))
+    Ok(Json(serde_json::json!({
+        "status": "complete",
+        "account_id": account_id,
+    })))
 }
 
 #[cfg(test)]

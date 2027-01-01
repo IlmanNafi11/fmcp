@@ -183,6 +183,10 @@ fn oauth_routes() -> Router<AppState> {
             axum::routing::post(handlers::mcp_servers::oauth_authorize),
         )
         .route(
+            "/api/mcp-servers/{id}/accounts/{account_id}/oauth/authorize",
+            axum::routing::post(handlers::mcp_servers::oauth_authorize_account),
+        )
+        .route(
             "/api/oauth/callback",
             axum::routing::get(handlers::mcp_servers::oauth_callback),
         )

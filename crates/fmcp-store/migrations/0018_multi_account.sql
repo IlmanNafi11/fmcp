@@ -56,20 +56,33 @@ SELECT
     updated_at
 FROM primary_accounts;
 
--- OAuth credentials gain an account link; legacy server_id stays as PK until
--- 0020. A legacy row points at the server's primary account and is re-sealed
--- under `oauth_cred:{account_id}` by the boot pass before serving.
-ALTER TABLE oauth_credentials
-    ADD COLUMN account_id TEXT REFERENCES mcp_server_accounts (id) ON DELETE CASCADE;
-
-UPDATE oauth_credentials
-SET account_id = (
-    SELECT a.id FROM mcp_server_accounts a
-    WHERE a.server_id = oauth_credentials.server_id AND a.is_primary = 1
+-- OAuth credentials are keyed by account (ADR-013/Q6). The table is
+-- rebuilt so one server can hold one row per account while legacy
+-- `server_id` stays as a plain column for the expand phase; 0020 drops it
+-- and makes account_id the primary key. Existing rows point at the
+-- server's primary account and keep their ciphertext (re-sealed under
+-- `oauth_cred:{account_id}` by the boot pass before serving).
+CREATE TABLE oauth_credentials_new (
+    account_id TEXT REFERENCES mcp_server_accounts (id) ON DELETE CASCADE,
+    server_id TEXT NOT NULL REFERENCES mcp_servers (id) ON DELETE CASCADE,
+    credentials_enc TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 );
 
+INSERT INTO oauth_credentials_new (account_id, server_id, credentials_enc, updated_at)
+SELECT
+    (SELECT a.id FROM mcp_server_accounts a
+     WHERE a.server_id = o.server_id AND a.is_primary = 1),
+    o.server_id,
+    o.credentials_enc,
+    o.updated_at
+FROM oauth_credentials o;
+
+DROP TABLE oauth_credentials;
+ALTER TABLE oauth_credentials_new RENAME TO oauth_credentials;
 CREATE UNIQUE INDEX uq_oauth_credentials_account
     ON oauth_credentials (account_id) WHERE account_id IS NOT NULL;
+CREATE INDEX idx_oauth_credentials_server ON oauth_credentials (server_id);
 
 -- VMCP rules target accounts. The old UNIQUE (vmcp_id, server_id,
 -- tool_pattern, mode) would forbid two accounts of one server sharing a

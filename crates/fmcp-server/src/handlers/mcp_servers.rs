@@ -31,7 +31,7 @@ pub mod icon;
 pub mod oauth;
 
 pub use icon::IconInput;
-pub use oauth::{oauth_authorize, oauth_callback, oauth_complete};
+pub use oauth::{oauth_authorize, oauth_authorize_account, oauth_callback, oauth_complete};
 
 /// Full upstream-URL policy (SEC-01 + SEC-02): scheme must be http(s);
 /// plain http only for loopback hosts; IP-literal hosts must be global
@@ -712,6 +712,14 @@ pub async fn disconnect(
 
     match existing.auth_mode {
         AuthMode::OAuth2Code | AuthMode::OAuth2ClientCredentials => {
+            let accounts = state.accounts_repo().list_for_server(&id).await?;
+            for account in accounts {
+                state
+                    .oauth_flow()
+                    .clear_account_credentials(&id, &account.id)
+                    .await
+                    .map_err(FmcpError::from)?;
+            }
             state
                 .oauth_flow()
                 .clear_credentials(&id)

@@ -278,6 +278,40 @@ pub trait ClientConfigBackend: Send + Sync {
         expected_client_id: &str,
         oauth: &OAuth2Auth,
     ) -> Result<OAuth2Auth, UpstreamError>;
+
+    /// Per-account client registration (ADR-013/Q6). Defaults delegate to
+    /// the server-scoped methods for backends that only store one client
+    /// per server.
+    async fn load_oauth2_for_account(
+        &self,
+        server_id: &str,
+        account_id: &str,
+    ) -> Result<Option<OAuth2Auth>, UpstreamError> {
+        let _ = account_id;
+        self.load_oauth2(server_id).await
+    }
+
+    async fn save_oauth2_for_account(
+        &self,
+        server_id: &str,
+        account_id: &str,
+        oauth: &OAuth2Auth,
+    ) -> Result<OAuth2Auth, UpstreamError> {
+        let _ = account_id;
+        self.save_oauth2(server_id, oauth).await
+    }
+
+    async fn replace_oauth2_for_account(
+        &self,
+        server_id: &str,
+        account_id: &str,
+        expected_client_id: &str,
+        oauth: &OAuth2Auth,
+    ) -> Result<OAuth2Auth, UpstreamError> {
+        let _ = account_id;
+        self.replace_oauth2(server_id, expected_client_id, oauth)
+            .await
+    }
 }
 
 /// Upper bound applied to a provider-supplied `expires_in`: 366 days.
@@ -330,6 +364,7 @@ const PENDING_TTL: Duration = Duration::from_secs(10 * 60);
 /// under clippy's too-many-arguments bound without a suppression).
 struct NewPending {
     server_id: String,
+    account_id: String,
     pkce_verifier: PkceCodeVerifier,
     oauth: OAuth2Auth,
     token_endpoint: String,
@@ -342,6 +377,9 @@ struct PendingEntry {
     /// Server this flow belongs to; returned on completion so the
     /// global callback can identify the flow from `state` alone.
     server_id: String,
+    /// Account whose credentials the completion writes; one pending flow
+    /// per account (ADR-013/Q6).
+    account_id: String,
     /// PKCE verifier minted at begin time; consumed by the guarded
     /// code exchange at completion (never leaves this module).
     pkce_verifier: PkceCodeVerifier,
@@ -358,8 +396,10 @@ struct PendingEntry {
     expires: std::time::Instant,
 }
 
-/// In-memory registry of in-flight code flows, keyed by server id.
-/// One pending flow per server; beginning a new one replaces the old.
+/// In-memory registry of in-flight code flows, keyed by account id.
+/// One pending flow per account; beginning a new one for the same account
+/// replaces the old, while a second account of the same server keeps its
+/// own pending flow.
 #[derive(Default)]
 pub struct PendingAuthRegistry {
     inner: Arc<Mutex<HashMap<String, PendingEntry>>>,
@@ -380,6 +420,7 @@ impl PendingAuthRegistry {
     async fn insert(&self, new: NewPending) {
         let NewPending {
             server_id,
+            account_id,
             pkce_verifier,
             oauth,
             token_endpoint,
@@ -398,9 +439,10 @@ impl PendingAuthRegistry {
         let state_hash = sha256_hex(&csrf);
         let mut map = self.inner.lock().await;
         map.insert(
-            server_id.clone(),
+            account_id.clone(),
             PendingEntry {
                 server_id,
+                account_id,
                 pkce_verifier,
                 oauth,
                 token_endpoint,
@@ -436,7 +478,7 @@ impl PendingAuthRegistry {
             return;
         }
         let mut map = self.inner.lock().await;
-        map.entry(entry.server_id.clone()).or_insert(entry);
+        map.entry(entry.account_id.clone()).or_insert(entry);
     }
 
     /// Atomically take the pending entry only when the entry's
@@ -448,7 +490,7 @@ impl PendingAuthRegistry {
         &self,
         incoming_state: &str,
         expected_admin: &str,
-    ) -> Option<(String, PendingEntry)> {
+    ) -> Option<PendingEntry> {
         if incoming_state.is_empty() || expected_admin.is_empty() {
             return None;
         }
@@ -458,13 +500,11 @@ impl PendingAuthRegistry {
         // Expired entries are pruned in the same pass; a wrong admin or
         // a wrong state never removes a live entry.
         map.retain(|_, e| e.expires > now);
-        let server_id = map
+        let account_id = map
             .iter()
             .find(|(_, e)| ct_eq(&incoming_hash, &e.state_hash) && e.admin_id == expected_admin)
             .map(|(id, _)| id.clone())?;
-        let entry = map.remove(&server_id)?;
-        let id = entry.server_id.clone();
-        Some((id, entry))
+        map.remove(&account_id)
     }
 
     #[cfg(feature = "test-fixtures")]
@@ -472,14 +512,16 @@ impl PendingAuthRegistry {
         let mut map = self.inner.lock().await;
         let now = std::time::Instant::now();
         map.retain(|_, entry| entry.expires > now);
-        map.contains_key(server_id)
+        map.values().any(|entry| entry.server_id == server_id)
     }
     #[cfg(feature = "test-fixtures")]
     async fn pending_admin_id(&self, server_id: &str) -> Option<String> {
         let mut map = self.inner.lock().await;
         let now = std::time::Instant::now();
         map.retain(|_, entry| entry.expires > now);
-        map.get(server_id).map(|entry| entry.admin_id.clone())
+        map.values()
+            .find(|entry| entry.server_id == server_id)
+            .map(|entry| entry.admin_id.clone())
     }
 
     async fn prune_expired(&self) {
@@ -493,7 +535,10 @@ impl PendingAuthRegistry {
     /// already taken out of the registry is covered by the credential
     /// generation fence, not by this removal.
     async fn remove(&self, server_id: &str) {
-        self.inner.lock().await.remove(server_id);
+        self.inner
+            .lock()
+            .await
+            .retain(|_, entry| entry.server_id != server_id);
     }
 }
 
@@ -716,7 +761,7 @@ impl OAuthFlow {
     /// first (this save is dropped) or runs after (and deletes the row).
     async fn save_fenced(
         &self,
-        server_id: &str,
+        credential_key: &str,
         snapshot: &FenceSnapshot,
         creds: &StoredCredentials,
     ) -> Result<(), UpstreamError> {
@@ -726,7 +771,7 @@ impl OAuthFlow {
                 "oauth credentials were cleared; re-authorize".into(),
             ));
         }
-        self.backend.save(server_id, creds).await
+        self.backend.save(credential_key, creds).await
     }
 
     fn callback_url(&self) -> Result<String, UpstreamError> {
@@ -750,9 +795,10 @@ impl OAuthFlow {
     /// `client_id`) wins; otherwise the persisted config backend.
     /// `Ok(None)` = no stored client anywhere. Backend failures
     /// collapse to [`CLIENT_CONFIG_UNAVAILABLE`].
-    async fn load_stored_client(
+    async fn load_stored_client_scoped(
         &self,
         rec: &McpServerRecord,
+        account_scope: Option<&str>,
     ) -> Result<Option<OAuth2Auth>, UpstreamError> {
         if let Some(o) = rec
             .auth_config
@@ -762,14 +808,15 @@ impl OAuthFlow {
         {
             return Ok(Some(o));
         }
-        match &self.client_configs {
-            Some(backend) => Ok(backend
-                .load_oauth2(&rec.id)
-                .await
-                .map_err(|_| UpstreamError::Config(CLIENT_CONFIG_UNAVAILABLE.into()))?
-                .filter(|o| !o.client_id.trim().is_empty())),
-            None => Ok(None),
+        let Some(backend) = &self.client_configs else {
+            return Ok(None);
+        };
+        let loaded = match account_scope {
+            Some(account_id) => backend.load_oauth2_for_account(&rec.id, account_id).await,
+            None => backend.load_oauth2(&rec.id).await,
         }
+        .map_err(|_| UpstreamError::Config(CLIENT_CONFIG_UNAVAILABLE.into()))?;
+        Ok(loaded.filter(|o| !o.client_id.trim().is_empty()))
     }
 
     /// Resolve the OAuth client for an *authorize* (`begin_code_flow`)
@@ -787,7 +834,18 @@ impl OAuthFlow {
         redirect_uri: &str,
         metadata: &AuthorizationMetadata,
     ) -> Result<OAuth2Auth, UpstreamError> {
-        if let Some(stored) = self.load_stored_client(rec).await? {
+        self.resolve_client_config_scoped(rec, None, redirect_uri, metadata)
+            .await
+    }
+
+    async fn resolve_client_config_scoped(
+        &self,
+        rec: &McpServerRecord,
+        account_scope: Option<&str>,
+        redirect_uri: &str,
+        metadata: &AuthorizationMetadata,
+    ) -> Result<OAuth2Auth, UpstreamError> {
+        if let Some(stored) = self.load_stored_client_scoped(rec, account_scope).await? {
             return Ok(stored);
         }
         let backend = self.client_configs.as_ref().ok_or_else(|| {
@@ -796,12 +854,14 @@ impl OAuthFlow {
                     .into(),
             )
         })?;
-        let dcr_lock = self.registration_lock(&rec.id).await;
+        let lock_key =
+            account_scope.map_or_else(|| rec.id.clone(), |id| format!("{}:{id}", rec.id));
+        let dcr_lock = self.registration_lock(&lock_key).await;
         let _guard = dcr_lock.lock().await;
         // A concurrent begin may have registered + persisted while we
         // waited for the lock; reuse its client instead of registering
         // a second (orphaned) one.
-        if let Some(stored) = self.load_stored_client(rec).await? {
+        if let Some(stored) = self.load_stored_client_scoped(rec, account_scope).await? {
             return Ok(stored);
         }
         let scopes = rec
@@ -821,12 +881,17 @@ impl OAuthFlow {
                 issued.token_url = existing.token_url.clone();
             }
         }
-        issued = backend
-            .save_oauth2(&rec.id, &issued)
-            .await
-            .map_err(|_| UpstreamError::Config(CLIENT_CONFIG_UNAVAILABLE.into()))?;
+        issued = match account_scope {
+            Some(account_id) => {
+                backend
+                    .save_oauth2_for_account(&rec.id, account_id, &issued)
+                    .await
+            }
+            None => backend.save_oauth2(&rec.id, &issued).await,
+        }
+        .map_err(|_| UpstreamError::Config(CLIENT_CONFIG_UNAVAILABLE.into()))?;
         drop(_guard);
-        self.release_registration_lock(&rec.id).await;
+        self.release_registration_lock(&lock_key).await;
         Ok(issued)
     }
 
@@ -865,12 +930,22 @@ impl OAuthFlow {
         &self,
         rec: &McpServerRecord,
     ) -> Result<OAuth2Auth, UpstreamError> {
-        self.load_stored_client(rec).await?.ok_or_else(|| {
-            UpstreamError::Config(
-                "oauth server has no stored client; enter a Client ID in server settings or authorize the server"
-                    .into(),
-            )
-        })
+        self.require_stored_client_scoped(rec, None).await
+    }
+
+    async fn require_stored_client_scoped(
+        &self,
+        rec: &McpServerRecord,
+        account_scope: Option<&str>,
+    ) -> Result<OAuth2Auth, UpstreamError> {
+        self.load_stored_client_scoped(rec, account_scope)
+            .await?
+            .ok_or_else(|| {
+                UpstreamError::Config(
+                    "oauth server has no stored client; enter a Client ID in server settings or authorize the server"
+                        .into(),
+                )
+            })
     }
 
     /// RFC 7591 registration POST via the guarded client. The
@@ -1245,16 +1320,42 @@ impl OAuthFlow {
         admin_id: &str,
         server_id: &str,
     ) -> Result<PendingAuth, UpstreamError> {
+        self.begin_code_flow_scoped(rec, admin_id, server_id, server_id)
+            .await
+    }
+
+    /// Begin an authorization-code flow for one account of `server_id`
+    /// (ADR-013/Q6): the pending entry records both ids so completion
+    /// writes only that account's credentials.
+    pub async fn begin_code_flow_for_account(
+        &self,
+        rec: &McpServerRecord,
+        admin_id: &str,
+        server_id: &str,
+        account_id: &str,
+    ) -> Result<PendingAuth, UpstreamError> {
+        self.begin_code_flow_scoped(rec, admin_id, server_id, account_id)
+            .await
+    }
+
+    async fn begin_code_flow_scoped(
+        &self,
+        rec: &McpServerRecord,
+        admin_id: &str,
+        server_id: &str,
+        account_id: &str,
+    ) -> Result<PendingAuth, UpstreamError> {
+        let account_scope = (account_id != server_id).then_some(account_id);
         let callback = self.callback_url()?;
         let metadata = self.discover_metadata(rec).await?;
         self.validate_metadata(rec, &metadata)?;
         let resolved = self
-            .resolve_client_config(rec, &callback, &metadata)
+            .resolve_client_config_scoped(rec, account_scope, &callback, &metadata)
             .await?;
         // The provider, not the config, decides which redirect this
         // client may authorize with; the exchange reuses this exact value.
         let (resolved, redirect_uri) = self
-            .authorize_target(rec, &metadata, resolved, &callback)
+            .authorize_target(rec, account_scope, &metadata, resolved, &callback)
             .await?;
         let client = build_code_client(
             &metadata.authorization_endpoint,
@@ -1284,6 +1385,7 @@ impl OAuthFlow {
         self.pending
             .insert(NewPending {
                 server_id: server_id.to_string(),
+                account_id: account_id.to_string(),
                 pkce_verifier,
                 oauth: resolved,
                 token_endpoint: metadata.token_endpoint.clone(),
@@ -1320,6 +1422,7 @@ impl OAuthFlow {
     async fn authorize_target(
         &self,
         rec: &McpServerRecord,
+        account_scope: Option<&str>,
         metadata: &AuthorizationMetadata,
         resolved: OAuth2Auth,
         callback: &str,
@@ -1356,7 +1459,7 @@ impl OAuthFlow {
             return Ok((resolved, callback.to_string()));
         }
         let Some(replacement) = self
-            .register_replacement(rec, metadata, callback, &resolved.client_id)
+            .register_replacement(rec, account_scope, metadata, callback, &resolved.client_id)
             .await?
         else {
             return Ok((resolved, callback.to_string()));
@@ -1382,6 +1485,7 @@ impl OAuthFlow {
     async fn register_replacement(
         &self,
         rec: &McpServerRecord,
+        account_scope: Option<&str>,
         metadata: &AuthorizationMetadata,
         callback: &str,
         expected_client_id: &str,
@@ -1389,7 +1493,9 @@ impl OAuthFlow {
         let Some(backend) = self.client_configs.as_ref() else {
             return Ok(None);
         };
-        let lock = self.registration_lock(&rec.id).await;
+        let lock_key =
+            account_scope.map_or_else(|| rec.id.clone(), |id| format!("{}:{id}", rec.id));
+        let lock = self.registration_lock(&lock_key).await;
         let _guard = lock.lock().await;
         let scopes = rec
             .auth_config
@@ -1410,14 +1516,23 @@ impl OAuthFlow {
                 issued.token_url.clone_from(&existing.token_url);
             }
         }
-        let Ok(replaced) = backend
-            .replace_oauth2(&rec.id, expected_client_id, &issued)
-            .await
-        else {
+        let replaced = match account_scope {
+            Some(account_id) => {
+                backend
+                    .replace_oauth2_for_account(&rec.id, account_id, expected_client_id, &issued)
+                    .await
+            }
+            None => {
+                backend
+                    .replace_oauth2(&rec.id, expected_client_id, &issued)
+                    .await
+            }
+        };
+        let Ok(replaced) = replaced else {
             return Ok(None);
         };
         drop(_guard);
-        self.release_registration_lock(&rec.id).await;
+        self.release_registration_lock(&lock_key).await;
         tracing::info!(
             server = %rec.id,
             provider = %metadata.authorization_endpoint,
@@ -1497,6 +1612,29 @@ impl OAuthFlow {
         code: &str,
         state: &str,
     ) -> Result<String, UpstreamError> {
+        self.complete_code_flow_inner(expected_admin, code, state)
+            .await
+            .map(|(server_id, _)| server_id)
+    }
+
+    /// Complete the flow identified by `state` and return both the server
+    /// and the account whose credentials were written.
+    pub async fn complete_code_flow_for_account(
+        &self,
+        expected_admin: &str,
+        code: &str,
+        state: &str,
+    ) -> Result<(String, String), UpstreamError> {
+        self.complete_code_flow_inner(expected_admin, code, state)
+            .await
+    }
+
+    async fn complete_code_flow_inner(
+        &self,
+        expected_admin: &str,
+        code: &str,
+        state: &str,
+    ) -> Result<(String, String), UpstreamError> {
         self.pending.prune_expired().await;
         // Empty incoming state can never match a stored hash (begin rejects
         // providers that mint no state); the authoritative check is the
@@ -1504,11 +1642,12 @@ impl OAuthFlow {
         if state.is_empty() {
             return Err(UpstreamError::AuthRequired("oauth state mismatch".into()));
         }
-        let (server_id, entry) = self
+        let entry = self
             .pending
             .take_if_state_matches_for_admin(state, expected_admin)
             .await
             .ok_or_else(|| UpstreamError::AuthRequired("oauth state mismatch".into()))?;
+        let server_id = entry.server_id.clone();
         // Capture before the exchange: a disconnect during it bumps the
         // generation and the save below is dropped.
         let generation = self.credential_generation(&entry.server_id).await;
@@ -1555,9 +1694,9 @@ impl OAuthFlow {
         let mut stored = to_stored(&token, &entry.oauth.client_id);
         stored.client_secret = entry.oauth.client_secret.clone();
         // Fenced: a disconnect while the exchange was in flight wins.
-        self.save_fenced(&entry.server_id, &generation, &stored)
+        self.save_fenced(&entry.account_id, &generation, &stored)
             .await?;
-        Ok(server_id)
+        Ok((server_id, entry.account_id))
     }
 
     /// Client-credentials grant: POST to the discovered token endpoint,
@@ -1581,14 +1720,21 @@ impl OAuthFlow {
     /// Unbounded refresh core: refreshes the stored token over the
     /// guarded client and persists through the credential backend.
     /// Only ever called behind the CT bound in [`Self::refresh_ct`].
-    async fn refresh_inner(&self, rec: &McpServerRecord) -> Result<String, UpstreamError> {
+    async fn refresh_inner(
+        &self,
+        rec: &McpServerRecord,
+        credential_key: &str,
+    ) -> Result<String, UpstreamError> {
         // Stored client only — a background refresh must never
         // register a new client (its placeholder redirect URI would
         // not match the authorize callback).
-        let oauth = self.require_stored_client(rec).await?;
+        let account_scope = (credential_key != rec.id).then_some(credential_key);
+        let oauth = self
+            .require_stored_client_scoped(rec, account_scope)
+            .await?;
         let creds = self
             .backend
-            .load(&rec.id)
+            .load(credential_key)
             .await?
             .ok_or_else(|| UpstreamError::AuthRequired("no oauth credentials".into()))?;
         let refresh_token = creds
@@ -1617,7 +1763,8 @@ impl OAuthFlow {
             stored.refresh_token = creds.refresh_token.clone();
         }
         let access = stored.access_token.clone();
-        self.save_fenced(&rec.id, &generation, &stored).await?;
+        self.save_fenced(credential_key, &generation, &stored)
+            .await?;
         Ok(access)
     }
 
@@ -1636,6 +1783,27 @@ impl OAuthFlow {
         rec: &McpServerRecord,
         ct: &tokio_util::sync::CancellationToken,
     ) -> Result<String, UpstreamError> {
+        self.get_valid_token_for_key_ct(rec, &rec.id, ct).await
+    }
+
+    /// Account-scoped token vending for the per-account supervisor: reads
+    /// and refreshes the token stored under `account_id`, fenced by the
+    /// server so a server disconnect blocks in-flight saves.
+    pub async fn get_valid_token_for_account_ct(
+        &self,
+        rec: &McpServerRecord,
+        account_id: &str,
+        ct: &tokio_util::sync::CancellationToken,
+    ) -> Result<String, UpstreamError> {
+        self.get_valid_token_for_key_ct(rec, account_id, ct).await
+    }
+
+    async fn get_valid_token_for_key_ct(
+        &self,
+        rec: &McpServerRecord,
+        credential_key: &str,
+        ct: &tokio_util::sync::CancellationToken,
+    ) -> Result<String, UpstreamError> {
         // Bound the initial load by `ct` too: an unbounded DB read
         // here would outlive the probe/supervisor deadline about
         // which `refresh_ct` can do nothing. Cancellation maps to
@@ -1648,13 +1816,13 @@ impl OAuthFlow {
                     "oauth credential load cancelled".into(),
                 ));
             }
-            r = self.backend.load(&rec.id) => r?,
+            r = self.backend.load(credential_key) => r?,
         }
         .ok_or_else(|| UpstreamError::AuthRequired("no oauth credentials".into()))?;
         if !creds.is_expired(&fmcp_core::datetime::now_rfc3339()) {
             return Ok(creds.access_token.clone());
         }
-        self.refresh_ct(rec, ct).await
+        self.refresh_ct_for_key(rec, credential_key, ct).await
     }
 
     /// Bounded refresh core; see [`Self::get_valid_token_ct`].
@@ -1663,12 +1831,21 @@ impl OAuthFlow {
         rec: &McpServerRecord,
         ct: &tokio_util::sync::CancellationToken,
     ) -> Result<String, UpstreamError> {
+        self.refresh_ct_for_key(rec, &rec.id, ct).await
+    }
+
+    async fn refresh_ct_for_key(
+        &self,
+        rec: &McpServerRecord,
+        credential_key: &str,
+        ct: &tokio_util::sync::CancellationToken,
+    ) -> Result<String, UpstreamError> {
         tokio::select! {
             biased;
             _ = ct.cancelled() => Err(UpstreamError::Unavailable(
                 "oauth token refresh cancelled".into()
             )),
-            r = self.refresh_inner(rec) => r,
+            r = self.refresh_inner(rec, credential_key) => r,
         }
     }
 
@@ -1690,6 +1867,20 @@ impl OAuthFlow {
         let mut generation = fence.lock().await;
         *generation = generation.wrapping_add(1);
         self.backend.clear(server_id).await
+    }
+
+    /// Clear one account's credentials under its server's fence: a save
+    /// for that server that captured the old generation is dropped, and
+    /// only `account_id`'s stored token is removed.
+    pub async fn clear_account_credentials(
+        &self,
+        server_id: &str,
+        account_id: &str,
+    ) -> Result<(), UpstreamError> {
+        let fence = self.fence_for(server_id).await;
+        let mut generation = fence.lock().await;
+        *generation = generation.wrapping_add(1);
+        self.backend.clear(account_id).await
     }
 
     #[cfg(feature = "test-fixtures")]
@@ -2097,6 +2288,7 @@ mod prune_tests {
             let mut map = reg.inner.lock().await;
             let mk = |expires, server_id: &str| PendingEntry {
                 server_id: server_id.to_string(),
+                account_id: server_id.to_string(),
                 pkce_verifier: PkceCodeVerifier::new("v".repeat(43)),
                 oauth: OAuth2Auth::default(),
                 token_endpoint: "http://127.0.0.1:9/token".into(),
@@ -2129,6 +2321,7 @@ mod prune_tests {
                 "srv".into(),
                 PendingEntry {
                     server_id: "srv".into(),
+                    account_id: "srv".into(),
                     pkce_verifier: PkceCodeVerifier::new("v".repeat(43)),
                     oauth: OAuth2Auth::default(),
                     token_endpoint: "http://127.0.0.1:9/token".into(),

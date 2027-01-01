@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use fmcp_core::crypto::Crypto;
 use fmcp_core::error::FmcpError;
-use fmcp_mcp::types::AuthConfig;
+use fmcp_mcp::types::{AuthConfig, OAuth2Auth};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
@@ -474,6 +474,135 @@ impl AccountsRepo {
         Ok(AccountSecrets { auth_config, env })
     }
 
+    /// Stored OAuth client of one account (manual entry or DCR-issued),
+    /// `None` when the account has no oauth2 block or no client id.
+    pub async fn load_oauth2_for_account(
+        &self,
+        account_id: &str,
+    ) -> Result<Option<OAuth2Auth>, FmcpError> {
+        let enc: Option<String> =
+            sqlx::query_scalar("SELECT auth_config_enc FROM mcp_server_accounts WHERE id = ?")
+                .bind(account_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(FmcpError::Database)?;
+        let Some(enc) = enc else { return Ok(None) };
+        let cfg: AuthConfig = self.unseal(&enc, &Self::auth_context(account_id))?;
+        Ok(cfg.oauth2.filter(|o| !o.client_id.trim().is_empty()))
+    }
+
+    /// Persist an OAuth client on one account, preserving a manual client
+    /// already stored there (DCR never overwrites it) and keeping operator
+    /// pins/scopes the issued value left empty — same merge rules as the
+    /// legacy server-scoped save.
+    pub async fn save_oauth2_for_account(
+        &self,
+        server_id: &str,
+        account_id: &str,
+        oauth: &OAuth2Auth,
+    ) -> Result<OAuth2Auth, FmcpError> {
+        crate::immediate_tx(self.pool(), async |tx| {
+            let enc: Option<String> = sqlx::query_scalar(
+                "SELECT auth_config_enc FROM mcp_server_accounts \
+                 WHERE id = ? AND server_id = ?",
+            )
+            .bind(account_id)
+            .bind(server_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(FmcpError::Database)?;
+            let enc = enc.ok_or_else(|| FmcpError::NotFound("account".into()))?;
+            let mut cfg: AuthConfig = self.unseal(&enc, &Self::auth_context(account_id))?;
+            let mut merged = oauth.clone();
+            if let Some(existing) = cfg.oauth2.as_ref() {
+                if !existing.client_id.trim().is_empty() {
+                    merged.client_id.clone_from(&existing.client_id);
+                    merged.client_secret.clone_from(&existing.client_secret);
+                }
+                if merged.authorize_url.is_none() {
+                    merged.authorize_url.clone_from(&existing.authorize_url);
+                }
+                if merged.token_url.is_none() {
+                    merged.token_url.clone_from(&existing.token_url);
+                }
+                if merged.scopes.is_empty() {
+                    merged.scopes.clone_from(&existing.scopes);
+                }
+            }
+            cfg.oauth2 = Some(merged.clone());
+            let new_enc = self.seal(&cfg, &Self::auth_context(account_id))?;
+            sqlx::query(
+                "UPDATE mcp_server_accounts SET auth_config_enc = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(&new_enc)
+            .bind(crate::now_rfc3339()?)
+            .bind(account_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(map_db_error)?;
+            Ok(merged)
+        })
+        .await
+    }
+
+    /// Replace the stored OAuth client on one account only while its
+    /// `client_id` still equals `expected` (the repair path); a concurrent
+    /// manual edit wins with [`FmcpError::Conflict`].
+    pub async fn replace_oauth2_for_account(
+        &self,
+        server_id: &str,
+        account_id: &str,
+        expected_client_id: &str,
+        oauth: &OAuth2Auth,
+    ) -> Result<OAuth2Auth, FmcpError> {
+        crate::immediate_tx(self.pool(), async |tx| {
+            let enc: Option<String> = sqlx::query_scalar(
+                "SELECT auth_config_enc FROM mcp_server_accounts \
+                 WHERE id = ? AND server_id = ?",
+            )
+            .bind(account_id)
+            .bind(server_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(FmcpError::Database)?;
+            let enc = enc.ok_or_else(|| FmcpError::NotFound("account".into()))?;
+            let mut cfg: AuthConfig = self.unseal(&enc, &Self::auth_context(account_id))?;
+            let Some(existing) = cfg.oauth2.as_ref() else {
+                return Err(FmcpError::Conflict(
+                    "oauth client config changed concurrently; retry".into(),
+                ));
+            };
+            if existing.client_id != expected_client_id {
+                return Err(FmcpError::Conflict(
+                    "oauth client config changed concurrently; retry".into(),
+                ));
+            }
+            let mut merged = oauth.clone();
+            if merged.authorize_url.is_none() {
+                merged.authorize_url.clone_from(&existing.authorize_url);
+            }
+            if merged.token_url.is_none() {
+                merged.token_url.clone_from(&existing.token_url);
+            }
+            if merged.scopes.is_empty() {
+                merged.scopes.clone_from(&existing.scopes);
+            }
+            cfg.oauth2 = Some(merged.clone());
+            let new_enc = self.seal(&cfg, &Self::auth_context(account_id))?;
+            sqlx::query(
+                "UPDATE mcp_server_accounts SET auth_config_enc = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(&new_enc)
+            .bind(crate::now_rfc3339()?)
+            .bind(account_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(map_db_error)?;
+            Ok(merged)
+        })
+        .await
+    }
+
     /// Boot re-seal for accounts backfilled by migration 0018: their copied
     /// ciphertext is still bound to the legacy server contexts
     /// (`mcp_server:{server_id}:auth_config` / `:env`). Try the account
@@ -590,6 +719,22 @@ mod tests {
             .unwrap();
     }
 
+    /// Raw server row with no primary account (pre-0018 shape), so the
+    /// account repo's own primary-create/invariant tests exercise it.
+    async fn seed_bare_server(store: &crate::Store, id: &str, slug: &str) {
+        sqlx::query(
+            "INSERT INTO mcp_servers (id, slug, name, transport, url, command, args_json, \
+             env_enc, auth_mode, auth_config_enc, enabled, created_at, updated_at) \
+             VALUES (?, ?, 'Server', 'streamable_http', NULL, NULL, '[]', '', 'api_key', '', 1, \
+             '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z')",
+        )
+        .bind(id)
+        .bind(slug)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    }
+
     fn new_account(server_id: &str, name: &str) -> NewAccount {
         let mut env = BTreeMap::new();
         env.insert("ACCOUNT_TOKEN".into(), "account-env-secret".into());
@@ -613,7 +758,7 @@ mod tests {
     #[tokio::test]
     async fn account_crud_roundtrip_and_primary_invariants() {
         let (_dir, store) = open_store().await;
-        seed_server(&store, "srv-1", "server-one").await;
+        seed_bare_server(&store, "srv-1", "server-one").await;
         let accounts = AccountsRepo::new(store.pool().clone(), test_crypto());
 
         let primary = accounts
@@ -976,5 +1121,110 @@ mod tests {
         );
         assert_eq!(secrets.env.get("LEGACY_ENV").unwrap(), "legacy-env-secret");
         assert_eq!(accounts.migrate_legacy_account_secrets().await.unwrap(), 0);
+    }
+    #[tokio::test]
+    async fn account_oauth_client_config_is_per_account() {
+        use fmcp_mcp::types::OAuth2Auth;
+
+        let (_dir, store) = open_store().await;
+        seed_server(&store, "srv-oauth", "oauth-server").await;
+        let accounts = AccountsRepo::new(store.pool().clone(), test_crypto());
+        let primary = accounts
+            .primary_for_server("srv-oauth")
+            .await
+            .unwrap()
+            .unwrap();
+        let second = accounts
+            .insert(&NewAccount {
+                server_id: "srv-oauth".into(),
+                name: "Second".into(),
+                email: None,
+                enabled: true,
+                auth_config: AuthConfig::default(),
+                env: BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+
+        let issued = OAuth2Auth {
+            client_id: "dcr-second".into(),
+            client_secret: Some("dcr-secret".into()),
+            scopes: vec!["read".into()],
+            authorize_url: Some("https://example.invalid/authorize".into()),
+            token_url: None,
+        };
+        let saved = accounts
+            .save_oauth2_for_account("srv-oauth", &second.id, &issued)
+            .await
+            .unwrap();
+        assert_eq!(saved.client_id, "dcr-second");
+        assert_eq!(
+            accounts
+                .load_oauth2_for_account(&second.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .client_id,
+            "dcr-second"
+        );
+        assert!(
+            accounts
+                .load_oauth2_for_account(&primary.id)
+                .await
+                .unwrap()
+                .is_none(),
+            "second account registration must not touch the primary"
+        );
+
+        // A manual client already on the account wins over DCR.
+        let manual = OAuth2Auth {
+            client_id: "manual-second".into(),
+            client_secret: Some("manual-secret".into()),
+            scopes: vec!["write".into()],
+            authorize_url: None,
+            token_url: Some("https://example.invalid/token".into()),
+        };
+        accounts
+            .update(
+                &second.id,
+                &UpdateAccount {
+                    auth_config: Some(AuthConfig {
+                        oauth2: Some(manual.clone()),
+                        ..AuthConfig::default()
+                    }),
+                    ..UpdateAccount::default()
+                },
+            )
+            .await
+            .unwrap();
+        let preserved = accounts
+            .save_oauth2_for_account("srv-oauth", &second.id, &issued)
+            .await
+            .unwrap();
+        assert_eq!(preserved.client_id, "manual-second");
+        assert_eq!(preserved.client_secret.as_deref(), Some("manual-secret"));
+        assert_eq!(preserved.scopes, vec!["read".to_string()]);
+        assert_eq!(
+            preserved.token_url.as_deref(),
+            Some("https://example.invalid/token"),
+            "an empty issued pin keeps the manual token URL"
+        );
+
+        // Replace only when the expected client still matches.
+        let replacement = OAuth2Auth {
+            client_id: "replacement".into(),
+            ..manual.clone()
+        };
+        assert!(matches!(
+            accounts
+                .replace_oauth2_for_account("srv-oauth", &second.id, "stale-client", &replacement)
+                .await,
+            Err(FmcpError::Conflict(_))
+        ));
+        let replaced = accounts
+            .replace_oauth2_for_account("srv-oauth", &second.id, "manual-second", &replacement)
+            .await
+            .unwrap();
+        assert_eq!(replaced.client_id, "replacement");
     }
 }

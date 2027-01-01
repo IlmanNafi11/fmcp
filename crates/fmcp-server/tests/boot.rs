@@ -433,9 +433,12 @@ async fn boot_reseal_failure_leaves_every_row_legacy() {
         .await
         .unwrap();
     let creds_before = sealed_columns(&store, "srv-n14-good").await.2;
+    sqlx::query("DELETE FROM oauth_credentials WHERE server_id = 'srv-n14-good'")
+        .execute(store.pool())
+        .await
+        .unwrap();
     sqlx::query(
-        "INSERT INTO oauth_credentials (server_id, credentials_enc, updated_at) VALUES ('srv-n14-good', ?, 't') \
-         ON CONFLICT (server_id) DO UPDATE SET credentials_enc = excluded.credentials_enc",
+        "INSERT INTO oauth_credentials (server_id, credentials_enc, updated_at) VALUES ('srv-n14-good', ?, 't')",
     )
     .bind(corrupt)
     .execute(store.pool())
@@ -450,4 +453,78 @@ async fn boot_reseal_failure_leaves_every_row_legacy() {
         "a failed credentials pass reseals nothing, including the row it replaced"
     );
     assert_ne!(creds_before, corrupt);
+}
+
+/// U9: a pre-U9 OAuth credential row (old `oauth_cred:{server_id}` AAD) is
+/// re-sealed at boot under `oauth_cred:{account_id}` for the server's primary
+/// account and loads through the account-keyed repo; the old context no
+/// longer decrypts it.
+#[tokio::test]
+async fn boot_reseals_pre_u9_oauth_row_to_primary_account_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, state) = fresh_state(&dir).await;
+    let rec = McpServerRecord {
+        id: "srv-u9".into(),
+        slug: "srv-u9".into(),
+        name: "U9 OAuth".into(),
+        transport: Transport::StreamableHttp,
+        url: Some("http://127.0.0.1:9/mcp".into()),
+        command: None,
+        args: vec![],
+        env: Default::default(),
+        auth_mode: AuthMode::OAuth2Code,
+        auth_config: AuthConfig::default(),
+        enabled: false,
+        created_at: "2027-01-01T00:00:00Z".into(),
+        updated_at: "2027-01-01T00:00:00Z".into(),
+        verified_at: None,
+    };
+    state.mcp_servers_repo().insert(&rec).await.unwrap();
+    let primary = state
+        .accounts_repo()
+        .primary_for_server("srv-u9")
+        .await
+        .unwrap()
+        .expect("primary account");
+    let crypto = Crypto::resolve(None, dir.path()).unwrap();
+    let creds = fmcp_mcp::types::StoredCredentials {
+        client_id: "legacy-client".into(),
+        client_secret: None,
+        access_token: "tok-legacy".into(),
+        refresh_token: Some("refresh-legacy".into()),
+        expires_at: "2999-01-01T00:00:00Z".into(),
+        scope: None,
+        token_type: Some("Bearer".into()),
+    };
+    let old = crypto
+        .encrypt_ctx(&serde_json::to_string(&creds).unwrap(), "oauth_cred:srv-u9")
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO oauth_credentials (account_id, server_id, credentials_enc, updated_at) \
+         VALUES (?, 'srv-u9', ?, 't')",
+    )
+    .bind(&primary.id)
+    .bind(&old)
+    .execute(store.pool())
+    .await
+    .unwrap();
+
+    run_boot(&state).await.unwrap();
+
+    let enc: String =
+        sqlx::query_scalar("SELECT credentials_enc FROM oauth_credentials WHERE account_id = ?")
+            .bind(&primary.id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_ne!(enc, old, "boot must re-seal under the account context");
+    assert!(enc.starts_with("v2:"));
+    assert!(
+        crypto.decrypt_ctx(&enc, "oauth_cred:srv-u9").is_err(),
+        "old server context must no longer decrypt the re-sealed row"
+    );
+    let repo = fmcp_store::OAuthCredentialRepo::new(store.pool().clone(), Arc::new(crypto));
+    let loaded = repo.load(&primary.id).await.unwrap().expect("account row");
+    assert_eq!(loaded.access_token, "tok-legacy");
+    assert_eq!(loaded.refresh_token.as_deref(), Some("refresh-legacy"));
 }

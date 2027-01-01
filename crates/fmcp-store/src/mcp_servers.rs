@@ -589,6 +589,47 @@ impl McpServersRepo {
     /// new oauth2 block, seal, and write only when the ciphertext is
     /// unchanged. Retries are bounded so a constantly-mutated row fails
     /// loudly (DR12).
+    /// Expand-phase mirror: keep the legacy server row's oauth2 block in
+    /// step with the primary account's DCR-issued client so old readers and
+    /// server settings see the same client. CAS on `auth_config_enc` so a
+    /// concurrent server edit is never overwritten.
+    async fn mirror_server_oauth2(
+        &self,
+        server_id: &str,
+        oauth: &OAuth2Auth,
+    ) -> Result<(), fmcp_mcp::error::UpstreamError> {
+        for _ in 0..SAVE_OAUTH2_MAX_ATTEMPTS {
+            let row: Option<Row> =
+                sqlx::query_as(&format!("SELECT {COLUMNS} FROM mcp_servers WHERE id = ?"))
+                    .bind(server_id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(|_| client_config_unavailable())?;
+            let row = row.ok_or_else(client_config_unavailable)?;
+            let previous_ciphertext = row.auth_config_enc.clone();
+            let mut rec = self
+                .row_to_record(&row)
+                .map_err(|_| client_config_unavailable())?;
+            rec.auth_config.oauth2 = Some(oauth.clone());
+            let (auth_enc, _, _) = self
+                .sealed_row(&rec)
+                .map_err(|_| client_config_unavailable())?;
+            let result = sqlx::query(
+                "UPDATE mcp_servers SET auth_config_enc = ? WHERE id = ? AND auth_config_enc = ?",
+            )
+            .bind(auth_enc)
+            .bind(server_id)
+            .bind(previous_ciphertext)
+            .execute(&self.pool)
+            .await
+            .map_err(|_| client_config_unavailable())?;
+            if result.rows_affected() == 1 {
+                return Ok(());
+            }
+        }
+        Err(client_config_conflict())
+    }
+
     async fn cas_oauth2(
         &self,
         server_id: &str,
@@ -719,6 +760,67 @@ impl fmcp_mcp::auth::ClientConfigBackend for McpServersRepo {
             None => Err(client_config_conflict()),
         })
         .await
+    }
+
+    async fn load_oauth2_for_account(
+        &self,
+        _server_id: &str,
+        account_id: &str,
+    ) -> Result<Option<OAuth2Auth>, fmcp_mcp::error::UpstreamError> {
+        crate::AccountsRepo::new(self.pool.clone(), self.crypto.clone())
+            .load_oauth2_for_account(account_id)
+            .await
+            .map_err(|_| client_config_unavailable())
+    }
+
+    async fn save_oauth2_for_account(
+        &self,
+        server_id: &str,
+        account_id: &str,
+        oauth: &OAuth2Auth,
+    ) -> Result<OAuth2Auth, fmcp_mcp::error::UpstreamError> {
+        let accounts = crate::AccountsRepo::new(self.pool.clone(), self.crypto.clone());
+        let saved = accounts
+            .save_oauth2_for_account(server_id, account_id, oauth)
+            .await
+            .map_err(map_client_config_error)?;
+        let account = accounts
+            .get(account_id)
+            .await
+            .map_err(|_| client_config_unavailable())?;
+        if account.is_some_and(|a| a.is_primary) {
+            self.mirror_server_oauth2(server_id, &saved).await?;
+        }
+        Ok(saved)
+    }
+
+    async fn replace_oauth2_for_account(
+        &self,
+        server_id: &str,
+        account_id: &str,
+        expected_client_id: &str,
+        oauth: &OAuth2Auth,
+    ) -> Result<OAuth2Auth, fmcp_mcp::error::UpstreamError> {
+        let accounts = crate::AccountsRepo::new(self.pool.clone(), self.crypto.clone());
+        let replaced = accounts
+            .replace_oauth2_for_account(server_id, account_id, expected_client_id, oauth)
+            .await
+            .map_err(map_client_config_error)?;
+        let account = accounts
+            .get(account_id)
+            .await
+            .map_err(|_| client_config_unavailable())?;
+        if account.is_some_and(|a| a.is_primary) {
+            self.mirror_server_oauth2(server_id, &replaced).await?;
+        }
+        Ok(replaced)
+    }
+}
+
+fn map_client_config_error(err: FmcpError) -> fmcp_mcp::error::UpstreamError {
+    match err {
+        FmcpError::Conflict(_) => client_config_conflict(),
+        _ => client_config_unavailable(),
     }
 }
 

@@ -122,7 +122,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Result:** added `handlers/mcp_servers/accounts.rs` with list/get/create/update/delete account endpoints and secret-free `AccountView` (status + OAuth client summary), wired routes in `lib.rs`, added `AppState::accounts_repo`, and made `McpServersRepo` create the primary account atomically with a server row and mirror legacy `auth`/`env` into it on update (covers disconnect too); boot re-seals legacy account ciphertext to account AAD. Added `tests/mcp_server_accounts_routes.rs` (5 tests: primary auto-create/list, second account create/edit/delete with primary-delete 409 `primary_account`, no-auth rejection, field-named validation/404, OAuth secret-free summary + server-update mirror).
   **Depends on:** U7
 
-- [ ] U9: OAuth credentials and flow per account + legacy re-seal
+- [x] U9: OAuth credentials and flow per account + legacy re-seal
 
   **Does:** rekeys `OAuthCredentialRepo` from `server_id` to `account_id` with AAD `oauth_cred:{account_id}`; adds a boot re-seal in `crates/fmcp-server/src/boot.rs` that decrypts legacy rows under the old context and re-encrypts them to the server's primary account inside one `immediate_tx`; threads `account_id` through `OAuthFlow` pending state/begin/complete and the authorize/callback/complete handlers; adds per-account authorize/reauthorize route tests.
 
@@ -132,6 +132,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Touches:** `crates/fmcp-store/src/oauth_credentials.rs`, `crates/fmcp-mcp/src/auth.rs`, `crates/fmcp-server/src/handlers/mcp_servers/oauth.rs`, `crates/fmcp-server/src/boot.rs`, `crates/fmcp-server/tests/oauth_routes.rs`
 
+  **Result:** rebuilt `oauth_credentials` in migration 0018 with `account_id` FK cascade, nullable server_id and partial unique account index; `OAuthCredentialRepo` now resolves exact account id / primary-by-server / expand-phase legacy fallback, seals under `oauth_cred:{account_id}`, and boot re-seals old-context or NULL-account rows to the primary account in one `immediate_tx` (store + boot tests cover re-seal and old-context rejection). `OAuthFlow` keys pending entries by account, records `account_id` per flow, supports `begin_code_flow_for_account` / `complete_code_flow_for_account`, clears per-account credentials under the server fence, and resolves per-account OAuth client configs (`AccountsRepo` methods + `ClientConfigBackend` account hooks; primary DCR mirrors to the legacy server row). Added `POST /api/mcp-servers/{id}/accounts/{account_id}/oauth/authorize`, account_id in authorize/complete responses, server-level authorize resolving the primary account, and disconnect clearing every account. Tests: per-account concurrent flows write only the named account, stale state fails without consuming sibling flow, reauthorize keeps id/handle, server-level resolves primary; old `oauth_routes` (33) green.
   **Depends on:** U8
 
 **Checkpoint:** `bash scripts/verify.sh` and `mise exec -- cargo test --workspace` green before U10 starts.
