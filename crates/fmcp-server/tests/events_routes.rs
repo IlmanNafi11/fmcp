@@ -45,6 +45,7 @@ struct Seed<'a> {
     kind: &'a str,
     server: Option<&'a str>,
     vmcp: Option<&'a str>,
+    account: Option<(&'a str, &'a str)>,
     endpoint: Option<&'a str>,
     key: Option<(&'a str, &'a str)>,
     duration: Option<i64>,
@@ -57,15 +58,17 @@ async fn seed(state: &AppState, row: Seed<'_>) {
     let day = fmcp_store::events::current_utc_day();
     let at = format!("{day}T{:02}:00:00Z", row.hour);
     sqlx::query(
-        "INSERT INTO events (at, level, kind, server_id, vmcp_id, endpoint, \
-         virtual_key_id, virtual_key_display_id, duration_ms, outcome, message) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO events (at, level, kind, server_id, vmcp_id, account_id, account_label, \
+         endpoint, virtual_key_id, virtual_key_display_id, duration_ms, outcome, message) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&at)
     .bind(row.level)
     .bind(row.kind)
     .bind(row.server)
     .bind(row.vmcp)
+    .bind(row.account.map(|a| a.0))
+    .bind(row.account.map(|a| a.1))
     .bind(row.endpoint)
     .bind(row.key.map(|k| k.0))
     .bind(row.key.map(|k| k.1))
@@ -281,6 +284,7 @@ async fn empty_database_returns_zero_envelope() {
     );
     assert_eq!(body["facets"]["source"], json!([]));
     assert_eq!(body["facets"]["virtual_key"], json!([]));
+    assert_eq!(body["facets"]["account"], json!([]));
 }
 
 #[tokio::test]
@@ -303,6 +307,8 @@ async fn contract_envelope_lists_ten_rows_newest_first_with_facets() {
     let lifecycle = &items[0];
     assert_eq!(lifecycle["kind"], "lifecycle");
     assert_eq!(lifecycle["endpoint"], Value::Null);
+    assert_eq!(lifecycle["account_id"], Value::Null);
+    assert_eq!(lifecycle["account_label"], Value::Null);
     assert_eq!(lifecycle["virtual_key_id"], Value::Null);
     assert_eq!(lifecycle["virtual_key_display_id"], Value::Null);
     assert_eq!(lifecycle["duration_ms"], Value::Null);
@@ -524,6 +530,126 @@ async fn invalid_params_are_400_with_documented_codes() {
     assert_eq!(status, StatusCode::OK);
 }
 
+#[tokio::test]
+async fn account_identity_filter_and_facet_on_events_route() {
+    let (_dir, router, state) = test_state().await;
+    let cookie = login(&router).await;
+    for row in [
+        Seed {
+            hour: 1,
+            level: "info",
+            kind: "gateway",
+            server: Some("srv-canva"),
+            account: Some(("acct-a", "Canva old")),
+            endpoint: Some("server"),
+            key: Some(("key-1", "fmk_…4f2a")),
+            duration: Some(10),
+            outcome: Some("ok"),
+            message: "a-old",
+            ..Default::default()
+        },
+        Seed {
+            hour: 2,
+            level: "info",
+            kind: "gateway",
+            server: Some("srv-canva"),
+            account: Some(("acct-a", "Canva work")),
+            endpoint: Some("server"),
+            key: Some(("key-1", "fmk_…4f2a")),
+            duration: Some(20),
+            outcome: Some("ok"),
+            message: "a-new",
+            ..Default::default()
+        },
+        Seed {
+            hour: 3,
+            level: "error",
+            kind: "gateway",
+            server: Some("srv-notion"),
+            account: Some(("acct-b", "Canva personal")),
+            endpoint: Some("vmcp"),
+            key: Some(("key-2", "fmk_…9c1b")),
+            duration: Some(30),
+            outcome: Some("error"),
+            message: "b",
+            ..Default::default()
+        },
+        Seed {
+            hour: 4,
+            level: "info",
+            kind: "lifecycle",
+            server: Some("srv-canva"),
+            message: "life",
+            ..Default::default()
+        },
+    ] {
+        seed(&state, row).await;
+    }
+
+    let (status, body) = req_json(&router, Some(&cookie), "/api/events").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["total"], 4);
+    let items = body["items"].as_array().unwrap();
+    let life = items.iter().find(|e| e["message"] == "life").unwrap();
+    assert_eq!(life["account_id"], Value::Null);
+    assert_eq!(life["account_label"], Value::Null);
+    let a_new = items.iter().find(|e| e["message"] == "a-new").unwrap();
+    assert_eq!(a_new["account_id"], "acct-a");
+    assert_eq!(a_new["account_label"], "Canva work");
+    assert_eq!(
+        body["facets"]["account"],
+        json!([
+            {"id": "acct-a", "label": "Canva work", "count": 2},
+            {"id": "acct-b", "label": "Canva personal", "count": 1}
+        ]),
+        "account facet uses the newest frozen label snapshot per account"
+    );
+
+    let (status, filtered) =
+        req_json(&router, Some(&cookie), "/api/events?account_id=acct-a").await;
+    assert_eq!(status, StatusCode::OK, "body: {filtered}");
+    assert_eq!(filtered["filtered_total"], 2);
+    assert_eq!(messages(&filtered), vec!["a-new", "a-old"]);
+    assert!(
+        filtered["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["account_id"] == "acct-a")
+    );
+    assert_eq!(filtered["facets"]["level"]["info"], 2);
+    assert_eq!(filtered["facets"]["level"]["error"], 0);
+    assert_eq!(
+        filtered["facets"]["account"],
+        json!([
+            {"id": "acct-a", "label": "Canva work", "count": 2},
+            {"id": "acct-b", "label": "Canva personal", "count": 1}
+        ]),
+        "account facet ignores the account filter"
+    );
+
+    let (status, cross) = req_json(
+        &router,
+        Some(&cookie),
+        "/api/events?account_id=acct-a&level=error",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {cross}");
+    assert_eq!(cross["filtered_total"], 0);
+    assert_eq!(
+        cross["facets"]["account"],
+        json!([
+            {"id": "acct-a", "label": "Canva work", "count": 0},
+            {"id": "acct-b", "label": "Canva personal", "count": 1}
+        ]),
+        "account facet respects level but not the account filter"
+    );
+
+    let (status, ignored) = req_json(&router, Some(&cookie), "/api/events?account_id=").await;
+    assert_eq!(status, StatusCode::OK, "body: {ignored}");
+    assert_eq!(ignored["filtered_total"], 4);
+}
+
 // ---------------------------------------------------------------------------
 // Gateway telemetry (contracts §25): authenticated MCP requests become rows.
 // ---------------------------------------------------------------------------
@@ -541,7 +667,7 @@ mod telemetry_drive {
     use fmcp_store::r#virtual::{
         Grant, GrantMode, GrantTarget, NewKey, NewVmcp, RuleMode, VirtualRepo, VmcpToolRule,
     };
-    use fmcp_store::{McpServersRepo, Store};
+    use fmcp_store::{McpServersRepo, Store, UpdateAccount};
     use serde_json::{Value, json};
     use tokio_util::sync::CancellationToken;
 
@@ -879,6 +1005,108 @@ mod telemetry_drive {
     }
 
     #[tokio::test]
+    async fn telemetry_tool_call_snapshots_account_identity_across_rename() {
+        let fx = fixture(None).await;
+        let primary = fx
+            .state
+            .accounts_repo()
+            .primary_for_server(&fx.server_id)
+            .await
+            .unwrap()
+            .expect("primary account");
+        assert_eq!(primary.name, "Echo1");
+        let client = reqwest::Client::new();
+        let url = format!("{}/mcp", fx.base);
+        let (status, sid, _, text) = init_session(&client, &url, &fx.token).await;
+        assert_eq!(status, 200, "init: {text}");
+        let (status, _, _, _) = post_rpc(
+            &client,
+            &url,
+            Some(&fx.token),
+            &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            Some(&sid),
+        )
+        .await;
+        assert_eq!(status, 202);
+        let (_, _, datas, text) = post_rpc(
+            &client,
+            &url,
+            Some(&fx.token),
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {"name": "__echo1__echo", "arguments": {"text": "one"}}}),
+            Some(&sid),
+        )
+        .await;
+        assert_eq!(datas[0]["result"]["content"][0]["text"], "one", "{text}");
+
+        let rows = wait_gateway_rows(&fx, 2).await;
+        let init = rows
+            .iter()
+            .find(|e| e["message"] == "initialize")
+            .expect("initialize row");
+        assert_eq!(init["account_id"], Value::Null);
+        assert_eq!(init["account_label"], Value::Null);
+        let first_call = rows
+            .iter()
+            .find(|e| e["message"] == "tools/call __echo1__echo completed")
+            .expect("first call row");
+        assert_eq!(first_call["account_id"], primary.id);
+        assert_eq!(first_call["account_label"], "Echo1");
+
+        fx.state
+            .accounts_repo()
+            .update(
+                &primary.id,
+                &UpdateAccount {
+                    name: Some("Echo1 renamed".into()),
+                    ..UpdateAccount::default()
+                },
+            )
+            .await
+            .unwrap();
+        let (_, _, datas, text) = post_rpc(
+            &client,
+            &url,
+            Some(&fx.token),
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": {"name": "__echo1__echo", "arguments": {"text": "two"}}}),
+            Some(&sid),
+        )
+        .await;
+        assert_eq!(datas[0]["result"]["content"][0]["text"], "two", "{text}");
+
+        let rows = wait_gateway_rows(&fx, 3).await;
+        let calls: Vec<&Value> = rows
+            .iter()
+            .filter(|e| e["message"] == "tools/call __echo1__echo completed")
+            .collect();
+        assert_eq!(calls.len(), 2, "two tool-call rows: {rows:?}");
+        assert_eq!(calls[0]["account_id"], primary.id);
+        assert_eq!(
+            calls[0]["account_label"], "Echo1 renamed",
+            "newest call freezes the current account label"
+        );
+        assert_eq!(calls[1]["account_id"], primary.id);
+        assert_eq!(
+            calls[1]["account_label"], "Echo1",
+            "earlier row keeps its frozen label after rename"
+        );
+
+        let (status, body) = req_json(
+            &fx.admin,
+            Some(&fx.cookie),
+            &format!("/api/events?account_id={}", primary.id),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "events: {body}");
+        assert_eq!(body["filtered_total"], 2);
+        assert_eq!(
+            body["facets"]["account"],
+            json!([{"id": primary.id, "label": "Echo1 renamed", "count": 2}])
+        );
+    }
+
+    #[tokio::test]
     async fn telemetry_slug_vmcp_request_records_endpoint_and_target() {
         let fx = fixture(None).await;
         let client = reqwest::Client::new();
@@ -1098,6 +1326,8 @@ mod telemetry_drive {
         assert_eq!(ungranted["endpoint"], "vmcp");
         assert_eq!(ungranted["vmcp_id"], fx.vmcp_id);
         assert_eq!(ungranted["virtual_key_id"], fx.key_id);
+        assert_eq!(ungranted["account_id"], Value::Null);
+        assert_eq!(ungranted["account_label"], Value::Null);
         let unknown_row = rows
             .iter()
             .find(|e| e["message"] == "request rejected: forbidden" && e["vmcp_id"] == Value::Null)

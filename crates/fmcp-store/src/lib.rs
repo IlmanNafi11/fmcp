@@ -448,11 +448,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(events, 1);
+        let legacy_accounts: (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT account_id, account_label FROM events WHERE message = 'boot'")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            legacy_accounts,
+            (None, None),
+            "0019 adds nullable event account columns; old rows keep null"
+        );
+        let account_index: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_events_account'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(account_index, 1);
         let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
             .fetch_one(store.pool())
             .await
             .unwrap();
-        assert_eq!(version, 18);
+        assert_eq!(version, 19);
     }
 
     #[test]

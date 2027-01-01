@@ -59,6 +59,8 @@ fn request_gateway_context(extensions: &rmcp::model::Extensions) -> Option<Gatew
 struct GatewayReport {
     server_id: Option<String>,
     vmcp_id: Option<String>,
+    account_id: Option<String>,
+    account_label: Option<String>,
     level: EventLevel,
     outcome: EventOutcome,
     message: String,
@@ -745,21 +747,40 @@ where
     /// Emit one gateway telemetry row (contracts §25) without awaiting:
     /// the sink is a bounded queue and drops under pressure.
     fn emit_gateway(&self, base: &GatewayContext, report: GatewayReport, started: Instant) {
+        let GatewayReport {
+            server_id,
+            vmcp_id,
+            account_id,
+            account_label,
+            level,
+            outcome,
+            message,
+        } = report;
         let context = GatewayContext {
             endpoint: base.endpoint,
-            server_id: report.server_id,
-            vmcp_id: report.vmcp_id,
+            server_id,
+            vmcp_id,
             key_id: base.key_id.clone(),
             key_display_id: base.key_display_id.clone(),
         };
         let elapsed = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
-        self.deps.gateway_sink.emit(NewEvent::gateway(
-            &context,
-            report.level,
-            elapsed,
-            report.outcome,
-            report.message,
-        ));
+        let mut event = NewEvent::gateway(&context, level, elapsed, outcome, message);
+        event.account_id = account_id;
+        event.account_label = account_label;
+        self.deps.gateway_sink.emit(event);
+    }
+
+    /// Current display label for one selected account, read at emit time so
+    /// the event freezes the account name as it was when the call ran.
+    async fn account_label_for(&self, server_id: &str, account_id: &str) -> Option<String> {
+        self.deps
+            .upstreams
+            .accounts_for_server(server_id)
+            .await
+            .ok()?
+            .into_iter()
+            .find(|account| account.id == account_id)
+            .map(|account| account.name)
     }
 
     /// Report with the request's resolved source carried through unchanged.
@@ -772,6 +793,8 @@ where
         GatewayReport {
             server_id: base.server_id.clone(),
             vmcp_id: base.vmcp_id.clone(),
+            account_id: None,
+            account_label: None,
             level,
             outcome,
             message,
@@ -971,6 +994,8 @@ where
                     GatewayReport {
                         server_id,
                         vmcp_id,
+                        account_id: None,
+                        account_label: None,
                         level: EventLevel::Warn,
                         outcome: EventOutcome::Error,
                         message,
@@ -989,6 +1014,11 @@ where
             ToolSource::Vmcp(_, id, account_id, raw) => {
                 (id.clone(), account_id.clone(), raw.clone())
             }
+        };
+        let account_label = if gateway.is_some() {
+            self.account_label_for(&server_id, &account_id).await
+        } else {
+            None
         };
         let request_id = context.id.to_string();
         self.relay.note_request(&request_id, &account_id).await;
@@ -1033,6 +1063,8 @@ where
                         GatewayReport {
                             server_id: Some(server_id.clone()),
                             vmcp_id: None,
+                            account_id: Some(account_id.clone()),
+                            account_label: account_label.clone(),
                             level: EventLevel::Error,
                             outcome: EventOutcome::Error,
                             message: format!("tools/call failed: {}", error_category(&err)),
@@ -1049,6 +1081,8 @@ where
                 GatewayReport {
                     server_id: Some(server_id.clone()),
                     vmcp_id: None,
+                    account_id: Some(account_id.clone()),
+                    account_label: account_label.clone(),
                     level: EventLevel::Info,
                     outcome: EventOutcome::Ok,
                     message: format!("tools/call {exposed} completed"),

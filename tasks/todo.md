@@ -243,7 +243,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Depends on:** U15
 
-- [ ] U17: Events account identity backend (migration 0019)
+- [x] U17: Events account identity backend (migration 0019)
 
   **Does:** adds migration `0019_event_account_identity.sql` with nullable `account_id` and `account_label` snapshot columns on `events`; extends `Event`/`NewEvent`; updates store read/write/filter/facets (`account_id`), inbound handler telemetry stamping for tool-call events, and `GET /api/events` fields/filters; updates existing event tests.
 
@@ -252,6 +252,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Proof:** `mise exec -- cargo test -p fmcp-core events && mise exec -- cargo test -p fmcp-store events && mise exec -- cargo test -p fmcp-server --test events_routes`
 
   **Touches:** `crates/fmcp-store/migrations/0019_event_account_identity.sql`, `crates/fmcp-core/src/events.rs`, `crates/fmcp-store/src/events.rs`, `crates/fmcp-server/src/handlers/events.rs`, `crates/fmcp-mcp/src/inbound/handler.rs`
+
+  **Result:** migration 0019 adds nullable `account_id`/`account_label` columns plus `idx_events_account`; `Event`/`NewEvent` carry both fields, gateway tool-call rows freeze the selected account id and current display label at emit time while lifecycle and rejection rows stay null. Store writes/reads include the new columns; `EventFilter.account_id` narrows items/totals, and `facets.account` returns per-account newest label snapshots with cross-filtered counts. `GET /api/events` accepts `account_id` (empty ignored) and exposes both fields plus the account facet. Inbound handler telemetry resolves the account label at emit time and stamps tool-call success/error rows. Tests cover migration columns/index, core roundtrip, store facet/filter/cross-filter, route fields/filter/facet, live tool-call snapshot surviving account rename, and 401/host rejection writing no rows; proof suites pass (core events 5, store events 12, events routes 14), fmt/clippy clean.
 
   **Depends on:** U16
 
