@@ -1227,4 +1227,82 @@ mod tests {
             .unwrap();
         assert_eq!(replaced.client_id, "replacement");
     }
+    #[tokio::test]
+    async fn server_repo_exposes_accounts_and_secrets_for_runtime() {
+        use fmcp_mcp::manager::ServerRepo as _;
+
+        let (_dir, store) = open_store().await;
+        let crypto = test_crypto();
+        let repo = crate::McpServersRepo::new(store.pool().clone(), crypto.clone());
+        let mut rec = sample_server("srv-multi", "multi", AuthMode::ApiKey);
+        rec.auth_config.api_key.as_mut().unwrap().value = "server-mirror".into();
+        repo.insert(&rec).await.unwrap();
+        let accounts = AccountsRepo::new(store.pool().clone(), crypto);
+        let primary = accounts
+            .primary_for_server("srv-multi")
+            .await
+            .unwrap()
+            .unwrap();
+        let second = accounts
+            .insert(&new_account("srv-multi", "Second"))
+            .await
+            .unwrap();
+
+        let listed = repo.accounts_for_server("srv-multi").await.unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, primary.id);
+        assert!(listed[0].is_primary);
+        assert_eq!(listed[1].id, second.id);
+        assert_eq!(
+            repo.get_account(&second.id).await.unwrap().unwrap().name,
+            "Second"
+        );
+        let secrets = repo.secrets_for_account(&second.id).await.unwrap();
+        assert_eq!(
+            secrets.auth_config.api_key.as_ref().unwrap().value,
+            "sk-account-1"
+        );
+        assert_eq!(
+            secrets.env.get("ACCOUNT_TOKEN").unwrap(),
+            "account-env-secret"
+        );
+
+        let runtime = repo.get_runtime_record("srv-multi").await.unwrap().unwrap();
+        assert_eq!(
+            runtime.auth_config,
+            AuthConfig::default(),
+            "runtime metadata skips decrypting the legacy server mirror"
+        );
+        assert!(runtime.env.is_empty());
+
+        let enabled = repo.enabled_accounts().await.unwrap();
+        assert_eq!(
+            enabled.iter().map(|a| a.id.clone()).collect::<Vec<_>>(),
+            vec![primary.id.clone(), second.id.clone()]
+        );
+        accounts
+            .update(
+                &second.id,
+                &UpdateAccount {
+                    enabled: Some(false),
+                    ..UpdateAccount::default()
+                },
+            )
+            .await
+            .unwrap();
+        let enabled = repo.enabled_accounts().await.unwrap();
+        assert_eq!(
+            enabled.iter().map(|a| a.id.clone()).collect::<Vec<_>>(),
+            vec![primary.id.clone()],
+            "disabled account excluded from boot"
+        );
+        sqlx::query("UPDATE mcp_servers SET enabled = 0 WHERE id = 'srv-multi'")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(
+            repo.enabled_accounts().await.unwrap().is_empty(),
+            "disabled server excludes all its accounts"
+        );
+    }
 }

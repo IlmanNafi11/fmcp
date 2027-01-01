@@ -139,7 +139,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
 ## Phase 2: Runtime, naming and gateway
 
-- [ ] U10: `UpstreamManager` per-account runtime
+- [x] U10: `UpstreamManager` per-account runtime
 
   **Does:** extends `ServerRepo` with account reads (`accounts_for_server`, `get_account`, `secrets_for_account`, `enabled_accounts`) and implements them in `fmcp-store`; refactors `UpstreamManager` to key supervisors, status, tool snapshots, sessions and `apply_change` by `account_id` (one layer-1 supervisor and layer-2 session per account), while keeping server-level aggregate helpers for the existing server handlers/inbound path until U12/U15; updates account/server change hooks and tests.
 
@@ -149,6 +149,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Touches:** `crates/fmcp-mcp/src/manager.rs`, `crates/fmcp-store/src/mcp_servers.rs`, `crates/fmcp-store/src/accounts.rs`, `crates/fmcp-store/src/lib.rs`, `crates/fmcp-mcp/tests/manager.rs`
 
+  **Result:** added `AccountRecord`/`AccountSecrets` and defaulted account methods on `ServerRepo` (legacy backends keep the single synthetic server-keyed account); `McpServersRepo` implements account list/get/secrets/enabled-accounts plus a metadata-only `get_runtime_record` so boot decrypts account secrets without touching the legacy server mirror. `UpstreamManager` now keys supervisors, handles, snapshots, tool versions, static-auth clients and layer-2 sessions by account, exposes `status_for_account`/`tools_for_account`/`tools_stamp_for_account`/`session_for_account`/`apply_account_change`, aggregates server status across accounts (healthy sibling never marked needs_reauth), reconciles all accounts on `apply_change`, and routes OAuth token vending per account. Tests: two accounts run independent supervisors/snapshots/sessions, disabling/removing one stops only it, server aggregate reflects accounts; existing manager and inbound suites stay green (boot enabled-query test updated to the two-query account boot shape).
   **Depends on:** U9
 
 - [ ] U11: Core A2 naming + hidden legacy aliases + 64/128 budget

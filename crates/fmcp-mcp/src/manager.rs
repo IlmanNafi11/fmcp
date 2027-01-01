@@ -33,7 +33,7 @@ use crate::connect::{
     AuthSecrets, CallToolOutcome, Connector, RelayClient, UpstreamConnection, lock_recover,
 };
 use crate::error::UpstreamError;
-use crate::types::{McpServerRecord, ServerStatus, ToolSnapshot};
+use crate::types::{AccountRecord, AccountSecrets, McpServerRecord, ServerStatus, ToolSnapshot};
 
 pub use backoff::Backoff;
 
@@ -80,6 +80,54 @@ pub trait ServerRepo: Send + Sync + 'static {
         &self,
         rec: &McpServerRecord,
     ) -> impl Future<Output = Result<AuthSecrets, FmcpError>> + Send;
+
+    /// Accounts of one server (ADR-013). Empty means the backend predates
+    /// accounts: the manager then runs the server record as one synthetic
+    /// primary account keyed by the server id (legacy compatibility).
+    fn accounts_for_server(
+        &self,
+        server_id: &str,
+    ) -> impl Future<Output = Result<Vec<AccountRecord>, FmcpError>> + Send {
+        let _ = server_id;
+        async move { Ok(Vec::new()) }
+    }
+
+    /// One account by id.
+    fn get_account(
+        &self,
+        account_id: &str,
+    ) -> impl Future<Output = Result<Option<AccountRecord>, FmcpError>> + Send {
+        let _ = account_id;
+        async move { Ok(None) }
+    }
+
+    /// Decrypted auth config + env for one account.
+    fn secrets_for_account(
+        &self,
+        account_id: &str,
+    ) -> impl Future<Output = Result<AccountSecrets, FmcpError>> + Send {
+        let _ = account_id;
+        async move { Err(FmcpError::NotFound("account".into())) }
+    }
+
+    /// Enabled accounts across enabled servers (boot set for
+    /// [`UpstreamManager::start_all`]). Empty falls back to the legacy
+    /// [`Self::enabled`] path.
+    fn enabled_accounts(
+        &self,
+    ) -> impl Future<Output = Result<Vec<AccountRecord>, FmcpError>> + Send {
+        async move { Ok(Vec::new()) }
+    }
+
+    /// Server metadata for runtime spawning. Backends with account storage
+    /// override this to avoid decrypting the legacy server credential
+    /// mirror; the default returns the full record.
+    fn get_runtime_record(
+        &self,
+        server_id: &str,
+    ) -> impl Future<Output = Result<Option<McpServerRecord>, FmcpError>> + Send {
+        async move { self.get(server_id).await }
+    }
 }
 
 /// Registry change driving `apply_change`. REST handlers write the DB
@@ -104,6 +152,9 @@ struct ServerHandle {
     cmd_tx: mpsc::Sender<Command>,
     status_tx: watch::Sender<ServerStatus>,
     status_rx: watch::Receiver<ServerStatus>,
+    server_id: String,
+    account_id: String,
+    is_primary: bool,
     ct: CancellationToken,
     /// Last time the supervisor task proved liveness (see
     /// [`SUPERVISOR_STALE_AFTER`]): bumped by a per-supervisor
@@ -277,7 +328,8 @@ impl<R: ServerRepo> UpstreamManager<R> {
     /// inside the same timestamp second still flip the fingerprint
     /// (/ship R1).
     pub fn tools_stamp(&self, server_id: &str) -> Option<u64> {
-        lock_recover(&self.tool_versions).get(server_id).copied()
+        let account_id = self.primary_account_id_for_server(server_id)?;
+        self.tools_stamp_for_account(&account_id)
     }
 
     /// Test-only: simulate a snapshot publish landing (bumps the tools
@@ -347,12 +399,141 @@ impl<R: ServerRepo> UpstreamManager<R> {
             .clone()
     }
 
+    fn synthetic_account(rec: &McpServerRecord) -> AccountRecord {
+        AccountRecord {
+            id: rec.id.clone(),
+            server_id: rec.id.clone(),
+            name: rec.name.clone(),
+            handle: rec.slug.clone(),
+            is_primary: true,
+            enabled: rec.enabled,
+        }
+    }
+
+    fn effective_record(server: &McpServerRecord, secrets: &AccountSecrets) -> McpServerRecord {
+        let mut rec = server.clone();
+        rec.auth_config = secrets.auth_config.clone();
+        for (key, value) in &secrets.env {
+            rec.env.insert(key.clone(), value.clone());
+        }
+        rec
+    }
+
+    fn auth_secrets_from_account(secrets: &AccountSecrets) -> AuthSecrets {
+        AuthSecrets {
+            api_key: secrets
+                .auth_config
+                .api_key
+                .as_ref()
+                .map(|key| key.value.clone()),
+            headers: secrets.auth_config.headers.clone(),
+        }
+    }
+
+    /// Runtime record + static secrets for one account. A synthetic legacy
+    /// account (id == server id) uses the server record's own secrets; a
+    /// real account overlays its decrypted auth/env on the server metadata.
+    async fn runtime_account(
+        &self,
+        account: &AccountRecord,
+        server: &McpServerRecord,
+    ) -> Result<(McpServerRecord, AuthSecrets), FmcpError> {
+        if account.id == server.id {
+            let secrets = self.repo.secrets(server).await?;
+            return Ok((server.clone(), secrets));
+        }
+        let secrets = self.repo.secrets_for_account(&account.id).await?;
+        let effective = Self::effective_record(server, &secrets);
+        Ok((effective, Self::auth_secrets_from_account(&secrets)))
+    }
+
+    fn account_ids_for_server(&self, server_id: &str) -> Vec<String> {
+        let mut ids: Vec<String> = lock_recover(&self.servers)
+            .iter()
+            .filter(|(_, handle)| handle.server_id == server_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        if ids.is_empty()
+            && (lock_recover(&self.sessions).contains_key(server_id)
+                || lock_recover(&self.snapshots).contains_key(server_id))
+        {
+            ids.push(server_id.to_string());
+        }
+        ids
+    }
+
+    fn primary_account_id_for_server(&self, server_id: &str) -> Option<String> {
+        let guard = lock_recover(&self.servers);
+        if let Some(handle) = guard.get(server_id)
+            && handle.account_id == server_id
+        {
+            return Some(server_id.to_string());
+        }
+        guard
+            .values()
+            .find(|handle| handle.server_id == server_id && handle.is_primary)
+            .or_else(|| guard.values().find(|handle| handle.server_id == server_id))
+            .map(|handle| handle.account_id.clone())
+    }
+
+    fn aggregate_status(statuses: &[ServerStatus]) -> Option<ServerStatus> {
+        if statuses.is_empty() {
+            return None;
+        }
+        if let Some((tools, since)) = statuses.iter().find_map(|status| match status {
+            ServerStatus::Connected { tools, since } => Some((*tools, since.clone())),
+            _ => None,
+        }) {
+            return Some(ServerStatus::Connected { tools, since });
+        }
+        if statuses
+            .iter()
+            .any(|status| matches!(status, ServerStatus::Connecting))
+        {
+            return Some(ServerStatus::Connecting);
+        }
+        if let Some(reconnecting) = statuses.iter().find_map(|status| match status {
+            ServerStatus::Reconnecting {
+                attempt,
+                last_error,
+            } => Some(ServerStatus::Reconnecting {
+                attempt: *attempt,
+                last_error: last_error.clone(),
+            }),
+            _ => None,
+        }) {
+            return Some(reconnecting);
+        }
+        if let Some(failed) = statuses.iter().find_map(|status| match status {
+            ServerStatus::Failed { last_error } => Some(ServerStatus::Failed {
+                last_error: last_error.clone(),
+            }),
+            _ => None,
+        }) {
+            return Some(failed);
+        }
+        if statuses
+            .iter()
+            .any(|status| matches!(status, ServerStatus::NeedsReauth))
+        {
+            return Some(ServerStatus::NeedsReauth);
+        }
+        if statuses
+            .iter()
+            .all(|status| matches!(status, ServerStatus::Disabled))
+        {
+            return Some(ServerStatus::Disabled);
+        }
+        statuses.first().cloned()
+    }
+
     /// Pooled client carrying this record's static auth headers (api key +
     /// custom headers). Falls back to the bare pooled client when the record
     /// has no static secrets. OAuth records are excluded: their bearer token
     /// rotates, so [`connect_with_oauth`] builds a client per connect.
     fn client_for_static(
         &self,
+        account_id: &str,
         rec: &McpServerRecord,
         secrets: &AuthSecrets,
     ) -> Result<reqwest::Client, UpstreamError> {
@@ -381,46 +562,103 @@ impl<R: ServerRepo> UpstreamManager<R> {
             h.finish()
         };
         let mut cache = lock_recover(&self.clients);
-        if let Some((cached_stamp, client)) = cache.get(&rec.id)
+        if let Some((cached_stamp, client)) = cache.get(account_id)
             && cached_stamp == &stamp
         {
             return Ok(client.clone());
         }
         let client =
             crate::connect::build_reqwest_client(rec, secrets, &self.upstream_allow_cidrs)?;
-        cache.insert(rec.id.clone(), (stamp, client.clone()));
+        cache.insert(account_id.to_string(), (stamp, client.clone()));
         Ok(client)
     }
 
-    /// Spawn one layer-1 supervisor per enabled server.
+    /// Spawn one layer-1 supervisor per enabled account (or one per
+    /// enabled server when the backend predates accounts).
     pub async fn start_all(&self, ct: CancellationToken) {
-        let servers = match self.repo.enabled().await {
+        let accounts = match self.repo.enabled_accounts().await {
             Ok(list) => list,
             Err(e) => {
-                tracing::error!(error = %e, "supervisor: loading enabled servers failed");
+                tracing::error!(error = %e, "supervisor: loading enabled accounts failed");
                 return;
             }
         };
-        for rec in servers {
-            let server_id = rec.id.clone();
-            let secrets = match self.repo.secrets(&rec).await {
-                Ok(secrets) => secrets,
+        if accounts.is_empty() {
+            let servers = match self.repo.enabled().await {
+                Ok(list) => list,
                 Err(e) => {
+                    tracing::error!(error = %e, "supervisor: loading enabled servers failed");
+                    return;
+                }
+            };
+            for rec in servers {
+                let server_id = rec.id.clone();
+                let secrets = match self.repo.secrets(&rec).await {
+                    Ok(secrets) => secrets,
+                    Err(e) => {
+                        tracing::error!(server_id = %server_id, error = %e, "supervisor spawn failed");
+                        continue;
+                    }
+                };
+                if let Err(e) = self
+                    .spawn_supervisor_with(
+                        server_id.clone(),
+                        true,
+                        rec.clone(),
+                        secrets,
+                        &rec,
+                        ct.clone(),
+                    )
+                    .await
+                {
                     tracing::error!(server_id = %server_id, error = %e, "supervisor spawn failed");
+                }
+            }
+            return;
+        }
+        let mut server_records: HashMap<String, McpServerRecord> = HashMap::new();
+        for account in accounts {
+            let server = match server_records.get(&account.server_id) {
+                Some(rec) => rec.clone(),
+                None => match self.repo.get_runtime_record(&account.server_id).await {
+                    Ok(Some(rec)) => {
+                        server_records.insert(account.server_id.clone(), rec.clone());
+                        rec
+                    }
+                    Ok(None) => {
+                        tracing::error!(server_id = %account.server_id, "supervisor spawn failed");
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::error!(server_id = %account.server_id, error = %e, "supervisor spawn failed");
+                        continue;
+                    }
+                },
+            };
+            if !server.enabled {
+                continue;
+            }
+            let (effective, secrets) = match self.runtime_account(&account, &server).await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    tracing::error!(server_id = %account.server_id, account_id = %account.id, error = %e, "supervisor spawn failed");
                     continue;
                 }
             };
-            if let Err(e) = self.spawn_supervisor_with(rec, secrets, ct.clone()).await {
-                tracing::error!(server_id = %server_id, error = %e, "supervisor spawn failed");
+            if let Err(e) = self
+                .spawn_supervisor_with(
+                    account.id.clone(),
+                    account.is_primary,
+                    effective,
+                    secrets,
+                    &server,
+                    ct.clone(),
+                )
+                .await
+            {
+                tracing::error!(server_id = %account.server_id, account_id = %account.id, error = %e, "supervisor spawn failed");
             }
         }
-    }
-
-    async fn load_record(&self, server_id: &str) -> Result<McpServerRecord, FmcpError> {
-        self.repo
-            .get(server_id)
-            .await?
-            .ok_or_else(|| FmcpError::NotFound(format!("mcp server {server_id}")))
     }
 
     /// Full records for the inbound handler (slug needed for exposed
@@ -464,9 +702,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
     /// registered layer-2 sessions and whether the stdio home exists.
     #[cfg(feature = "test-fixtures")]
     pub fn debug_server_state(&self, server_id: &str) -> (usize, bool) {
-        let sessions = lock_recover(&self.sessions)
-            .get(server_id)
-            .map_or(0, HashMap::len);
+        let sessions = self.debug_session_count(server_id);
         let stdio_home = self
             .runtime()
             .per_server_home(server_id)
@@ -480,12 +716,17 @@ impl<R: ServerRepo> UpstreamManager<R> {
         lock_recover(&self.clients).len()
     }
 
-    /// Registered layer-2 session tokens for one server.
+    /// Registered layer-2 session tokens for one server (all accounts).
     #[cfg(feature = "test-fixtures")]
     pub fn debug_session_count(&self, server_id: &str) -> usize {
-        lock_recover(&self.sessions)
-            .get(server_id)
-            .map_or(0, HashMap::len)
+        let mut ids = self.account_ids_for_server(server_id);
+        if !ids.iter().any(|id| id == server_id) {
+            ids.push(server_id.to_string());
+        }
+        let guard = lock_recover(&self.sessions);
+        ids.iter()
+            .map(|id| guard.get(id).map_or(0, HashMap::len))
+            .sum()
     }
 
     /// Spawn the supervisor for a record the caller already read (and
@@ -493,18 +734,21 @@ impl<R: ServerRepo> UpstreamManager<R> {
     /// change cost one record read, not two.
     async fn spawn_supervisor_with(
         &self,
+        account_id: String,
+        is_primary: bool,
         fresh: McpServerRecord,
         secrets: AuthSecrets,
+        view_rec: &McpServerRecord,
         ct: CancellationToken,
     ) -> Result<(), FmcpError> {
-        self.refresh_view_stamp(&fresh);
+        self.refresh_view_stamp(view_rec);
         if !fresh.enabled {
             return Ok(());
         }
         // All fallible preparation happens BEFORE the handle is inserted:
         // a failed client build must not leave an orphan `ServerHandle`
         // with no supervisor behind it.
-        let client = self.client_for_static(&fresh, &secrets)?;
+        let client = self.client_for_static(&account_id, &fresh, &secrets)?;
         let snapshots = self.snapshots.clone();
         let tool_versions = self.tool_versions.clone();
         let (status_tx, status_rx) = watch::channel(ServerStatus::Connecting);
@@ -526,6 +770,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
             self.oauth.clone(),
             client,
             SupervisorArgs {
+                account_id: account_id.clone(),
                 snapshots,
                 tool_versions,
                 status_tx: status_tx.clone(),
@@ -570,11 +815,14 @@ impl<R: ServerRepo> UpstreamManager<R> {
             });
         }
         lock_recover(&self.servers).insert(
-            server_id,
+            account_id.clone(),
             ServerHandle {
                 cmd_tx,
                 status_tx,
                 status_rx,
+                server_id,
+                account_id,
+                is_primary,
                 ct: supervisor_ct,
                 last_seen,
                 task,
@@ -583,7 +831,9 @@ impl<R: ServerRepo> UpstreamManager<R> {
         Ok(())
     }
 
-    /// Registry change hook: idempotent, re-reads the DB.
+    /// Registry change hook: idempotent, re-reads the DB. Reconciles every
+    /// account of the server: disabled/removed accounts are torn down,
+    /// enabled accounts get a fresh supervisor carrying their own secrets.
     pub async fn apply_change(&self, server_id: &str, action: Change) -> Result<(), FmcpError> {
         // Held across remove/teardown/spawn so concurrent changes for
         // this manager serialize and can never double-spawn.
@@ -597,7 +847,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
         lock_recover(&self.view_stamps).remove(server_id);
         match action {
             Change::Removed => {
-                self.teardown(server_id).await;
+                self.teardown_server(server_id).await;
                 // The record is gone for good: reclaim the managed stdio
                 // home (HOME/TMPDIR caches and credentials) it owned. A
                 // disabled server keeps its home, since re-enabling must
@@ -613,34 +863,130 @@ impl<R: ServerRepo> UpstreamManager<R> {
                 return Ok(());
             }
             Change::Disabled => {
-                self.teardown(server_id).await;
+                self.teardown_server(server_id).await;
                 return Ok(());
             }
             _ => {}
         }
         let rec = self
             .repo
-            .get(server_id)
+            .get_runtime_record(server_id)
             .await?
             .ok_or_else(|| FmcpError::NotFound(format!("mcp server {server_id}")))?;
         if !rec.enabled {
             {
                 let guard = lock_recover(&self.servers);
-                if let Some(h) = guard.get(server_id) {
-                    let _ = h.status_tx.send(ServerStatus::Disabled);
+                for handle in guard.values().filter(|h| h.server_id == server_id) {
+                    let _ = handle.status_tx.send(ServerStatus::Disabled);
                 }
             }
-            self.teardown(server_id).await;
+            self.teardown_server(server_id).await;
             return Ok(());
         }
-        let old = lock_recover(&self.servers).remove(server_id);
+        let accounts = self.repo.accounts_for_server(server_id).await?;
+        let legacy = accounts.is_empty();
+        let accounts = if legacy {
+            vec![Self::synthetic_account(&rec)]
+        } else {
+            accounts
+        };
+        let active: std::collections::HashSet<String> = accounts
+            .iter()
+            .filter(|account| account.enabled)
+            .map(|account| account.id.clone())
+            .collect();
+        let existing: Vec<String> = lock_recover(&self.servers)
+            .iter()
+            .filter(|(_, handle)| handle.server_id == server_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let bound = lock_recover(&self.teardown_bound).unwrap_or(QUIESCE_BOUND);
+        for account_id in existing {
+            if !active.contains(&account_id) {
+                self.teardown_account_bounded(&account_id, bound).await;
+                self.purge_account(&account_id);
+            }
+        }
+        for account in accounts.into_iter().filter(|account| account.enabled) {
+            let old = lock_recover(&self.servers).remove(&account.id);
+            if let Some(old) = old {
+                old.ct.cancel();
+            }
+            self.close_account_sessions(&account.id).await;
+            let (effective, secrets) = if legacy {
+                let secrets = self.repo.secrets(&rec).await?;
+                (rec.clone(), secrets)
+            } else {
+                self.runtime_account(&account, &rec).await?
+            };
+            self.spawn_supervisor_with(
+                account.id,
+                account.is_primary,
+                effective,
+                secrets,
+                &rec,
+                self.root_ct.clone(),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Per-account registry change: stops or respawns only `account_id`
+    /// without disturbing sibling accounts of the same server.
+    pub async fn apply_account_change(
+        &self,
+        account_id: &str,
+        action: Change,
+    ) -> Result<(), FmcpError> {
+        let _apply_guard = self.apply_lock.lock().await;
+        let bound = lock_recover(&self.teardown_bound).unwrap_or(QUIESCE_BOUND);
+        let existing_server = lock_recover(&self.servers)
+            .get(account_id)
+            .map(|handle| handle.server_id.clone());
+        if matches!(action, Change::Removed | Change::Disabled) {
+            if let Some(server_id) = existing_server {
+                lock_recover(&self.view_stamps).remove(&server_id);
+            }
+            self.teardown_account_bounded(account_id, bound).await;
+            self.purge_account(account_id);
+            return Ok(());
+        }
+        let Some(account) = self.repo.get_account(account_id).await? else {
+            if let Some(server_id) = existing_server {
+                lock_recover(&self.view_stamps).remove(&server_id);
+            }
+            self.teardown_account_bounded(account_id, bound).await;
+            self.purge_account(account_id);
+            return Ok(());
+        };
+        let server_id = account.server_id.clone();
+        lock_recover(&self.view_stamps).remove(&server_id);
+        let rec = self
+            .repo
+            .get_runtime_record(&server_id)
+            .await?
+            .ok_or_else(|| FmcpError::NotFound(format!("mcp server {server_id}")))?;
+        if !rec.enabled || !account.enabled {
+            self.teardown_account_bounded(account_id, bound).await;
+            self.purge_account(account_id);
+            return Ok(());
+        }
+        let old = lock_recover(&self.servers).remove(account_id);
         if let Some(old) = old {
             old.ct.cancel();
         }
-        self.close_sessions(server_id).await;
-        let secrets = self.repo.secrets(&rec).await?;
-        self.spawn_supervisor_with(rec, secrets, self.root_ct.clone())
-            .await
+        self.close_account_sessions(account_id).await;
+        let (effective, secrets) = self.runtime_account(&account, &rec).await?;
+        self.spawn_supervisor_with(
+            account_id.to_string(),
+            account.is_primary,
+            effective,
+            secrets,
+            &rec,
+            self.root_ct.clone(),
+        )
+        .await
     }
 
     /// Ask the live supervisor for `server_id` to reconnect and wait
@@ -665,10 +1011,10 @@ impl<R: ServerRepo> UpstreamManager<R> {
     /// an HTTP request; tests inject a shorter one.
     #[cfg(feature = "test-fixtures")]
     pub async fn quiesce_with_timeout(&self, server_id: &str, bound: Duration) {
-        self.quiesce_bounded(server_id, bound).await;
+        self.quiesce_server_bounded(server_id, bound).await;
     }
 
-    /// Registry-change bound for [`Self::teardown`], injectable so a
+    /// Registry-change bound for [`Self::teardown_server`], injectable so a
     /// test can prove the disable/remove path aborts a supervisor that
     /// ignores cancellation without waiting out the production bound.
     #[cfg(feature = "test-fixtures")]
@@ -677,52 +1023,73 @@ impl<R: ServerRepo> UpstreamManager<R> {
     }
 
     pub async fn quiesce(&self, server_id: &str) {
-        self.quiesce_bounded(server_id, QUIESCE_BOUND).await;
+        self.quiesce_server_bounded(server_id, QUIESCE_BOUND).await;
     }
 
-    async fn quiesce_bounded(&self, server_id: &str, bound: Duration) {
-        let old = lock_recover(&self.servers).remove(server_id);
-        if let Some(h) = old {
-            h.ct.cancel();
+    async fn stop_handle(&self, account_id: &str, bound: Duration) {
+        let old = lock_recover(&self.servers).remove(account_id);
+        if let Some(handle) = old {
+            handle.ct.cancel();
             // Timeout consumes the JoinHandle, and dropping it only
             // detaches the task; abort through a handle taken first.
-            let abort = h.task.abort_handle();
-            if tokio::time::timeout(bound, h.task).await.is_err() {
+            let abort = handle.task.abort_handle();
+            if tokio::time::timeout(bound, handle.task).await.is_err() {
                 abort.abort();
-                tracing::warn!(server_id = %server_id, "supervisor ignored cancel; aborted at bound");
+                tracing::warn!(account_id = %account_id, "supervisor ignored cancel; aborted at bound");
             }
         }
-        self.close_sessions(server_id).await;
+        self.close_account_sessions(account_id).await;
     }
 
-    /// Disable/remove path: quiesce the supervisor under the same bound
-    /// `quiesce` uses (cancel, wait, abort), then purge. Routing through
-    /// `quiesce_bounded` is what keeps a supervisor that ignores its
-    /// cancellation token from surviving its server; the old body only
-    /// cancelled and walked away.
-    async fn teardown(&self, server_id: &str) {
+    async fn quiesce_server_bounded(&self, server_id: &str, bound: Duration) {
+        let mut ids = self.account_ids_for_server(server_id);
+        if !ids.iter().any(|id| id == server_id)
+            && (lock_recover(&self.servers).contains_key(server_id)
+                || lock_recover(&self.sessions).contains_key(server_id))
+        {
+            ids.push(server_id.to_string());
+        }
+        for id in ids {
+            self.stop_handle(&id, bound).await;
+        }
+    }
+
+    /// Disable/remove path for one account: quiesce its supervisor under
+    /// the bound `quiesce` uses (cancel, wait, abort), then close sessions.
+    async fn teardown_account_bounded(&self, account_id: &str, bound: Duration) {
+        self.stop_handle(account_id, bound).await;
+    }
+
+    /// Disable/remove path for a whole server: stop every account
+    /// supervisor under the bound, close their sessions and purge caches.
+    async fn teardown_server(&self, server_id: &str) {
         lock_recover(&self.view_stamps).remove(server_id);
         let bound = lock_recover(&self.teardown_bound).unwrap_or(QUIESCE_BOUND);
-        self.quiesce_bounded(server_id, bound).await;
-        self.purge_server(server_id);
-    }
-
-    /// Drop every per-server cache entry: the view fingerprint, the
-    /// tool snapshot, its version and the pooled client that carries
-    /// the record's decrypted static secrets. One home for the purge so
-    /// a new per-server cache cannot be added without landing here.
-    fn purge_server(&self, server_id: &str) {
+        let mut ids = self.account_ids_for_server(server_id);
+        if !ids.iter().any(|id| id == server_id) {
+            ids.push(server_id.to_string());
+        }
+        for id in ids {
+            self.teardown_account_bounded(&id, bound).await;
+            self.purge_account(&id);
+        }
         lock_recover(&self.view_stamps).remove(server_id);
-        lock_recover(&self.snapshots).remove(server_id);
-        lock_recover(&self.tool_versions).remove(server_id);
-        lock_recover(&self.clients).remove(server_id);
     }
 
-    /// Close every layer-2 session for one server (Updated/Removed/Disabled).
-    async fn close_sessions(&self, server_id: &str) {
+    /// Drop every per-account cache entry: tool snapshot, its version and
+    /// the pooled client that carries the account's decrypted static
+    /// secrets.
+    fn purge_account(&self, account_id: &str) {
+        lock_recover(&self.snapshots).remove(account_id);
+        lock_recover(&self.tool_versions).remove(account_id);
+        lock_recover(&self.clients).remove(account_id);
+    }
+
+    /// Close every layer-2 session for one account.
+    async fn close_account_sessions(&self, account_id: &str) {
         let tokens: Vec<CancellationToken> = {
             let mut guard = lock_recover(&self.sessions);
-            match guard.remove(server_id) {
+            match guard.remove(account_id) {
                 Some(map) => map.into_values().collect(),
                 None => Vec::new(),
             }
@@ -734,8 +1101,23 @@ impl<R: ServerRepo> UpstreamManager<R> {
 
     pub fn status(&self, server_id: &str) -> Option<ServerStatus> {
         let guard = lock_recover(&self.servers);
-        let h = guard.get(server_id)?;
-        Some(h.effective_status())
+        if let Some(handle) = guard.get(server_id)
+            && handle.account_id == server_id
+        {
+            return Some(handle.effective_status());
+        }
+        let statuses: Vec<ServerStatus> = guard
+            .values()
+            .filter(|handle| handle.server_id == server_id)
+            .map(ServerHandle::effective_status)
+            .collect();
+        Self::aggregate_status(&statuses)
+    }
+
+    /// Per-account observable status (U10/U16).
+    pub fn status_for_account(&self, account_id: &str) -> Option<ServerStatus> {
+        let guard = lock_recover(&self.servers);
+        guard.get(account_id).map(ServerHandle::effective_status)
     }
 
     /// Fingerprint-ready status stamp hashed under the lock, without
@@ -746,11 +1128,10 @@ impl<R: ServerRepo> UpstreamManager<R> {
     /// =4+attempt, NeedsReauth=5, Failed=6.
     pub fn status_stamp(&self, server_id: &str) -> u64 {
         use std::hash::{Hash, Hasher};
-        let guard = lock_recover(&self.servers);
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        match guard.get(server_id).map(|h| h.status_rx.borrow()) {
+        match self.status(server_id) {
             None => 0u8.hash(&mut h),
-            Some(s) => match &*s {
+            Some(status) => match &status {
                 ServerStatus::Disabled => 1u8.hash(&mut h),
                 ServerStatus::Connecting => 2u8.hash(&mut h),
                 ServerStatus::Connected { tools, .. } => {
@@ -770,42 +1151,132 @@ impl<R: ServerRepo> UpstreamManager<R> {
 
     pub fn statuses(&self) -> Vec<(String, ServerStatus)> {
         let guard = lock_recover(&self.servers);
-        guard
-            .iter()
-            .map(|(id, h)| (id.clone(), h.effective_status()))
+        let mut by_server: HashMap<String, Vec<ServerStatus>> = HashMap::new();
+        for handle in guard.values() {
+            by_server
+                .entry(handle.server_id.clone())
+                .or_default()
+                .push(handle.effective_status());
+        }
+        by_server
+            .into_iter()
+            .filter_map(|(server_id, statuses)| {
+                Self::aggregate_status(&statuses).map(|status| (server_id, status))
+            })
             .collect()
     }
 
-    /// Layer-1 tool cache. `stale=true` while the server is not Connected.
-    pub fn tools(&self, server_id: &str) -> Option<ToolSnapshot> {
-        let snap = lock_recover(&self.snapshots).get(server_id)?.clone();
-        let connected = matches!(self.status(server_id), Some(ServerStatus::Connected { .. }));
+    /// Layer-1 tool cache for one account. `stale=true` while that
+    /// account is not Connected.
+    pub fn tools_for_account(&self, account_id: &str) -> Option<ToolSnapshot> {
+        let snap = lock_recover(&self.snapshots).get(account_id)?.clone();
+        let connected = matches!(
+            self.status_for_account(account_id),
+            Some(ServerStatus::Connected { .. })
+        );
         Some(ToolSnapshot {
             stale: !connected,
             ..snap
         })
     }
 
-    /// Layer-2: a fresh upstream session for one inbound session.
-    /// `inbound_id` keys the session table so `Updated`/`Removed` can
-    /// close every open session for a server.
+    /// Layer-1 tool cache (server-level aggregate helper): the primary
+    /// account's snapshot until U12 switches the inbound path to accounts.
+    pub fn tools(&self, server_id: &str) -> Option<ToolSnapshot> {
+        let account_id = self.primary_account_id_for_server(server_id)?;
+        self.tools_for_account(&account_id)
+    }
+
+    /// Per-account tools version (monotonic snapshot publish counter).
+    pub fn tools_stamp_for_account(&self, account_id: &str) -> Option<u64> {
+        lock_recover(&self.tool_versions).get(account_id).copied()
+    }
+
+    /// Layer-2: a fresh upstream session for one inbound session
+    /// (server-level helper: resolves the primary account).
     pub async fn session(
         &self,
         inbound_id: &str,
         server_id: &str,
         relay: RelayClient,
     ) -> Result<UpstreamConnection, UpstreamError> {
-        let rec = self.load_record(server_id).await.map_err(upstream_of)?;
+        let rec = self
+            .repo
+            .get_runtime_record(server_id)
+            .await
+            .map_err(upstream_of)?
+            .ok_or_else(|| UpstreamError::Unavailable(format!("mcp server {server_id}")))?;
+        let accounts = self
+            .repo
+            .accounts_for_server(server_id)
+            .await
+            .map_err(upstream_of)?;
+        let account = accounts
+            .iter()
+            .find(|account| account.is_primary)
+            .or_else(|| accounts.first())
+            .cloned()
+            .unwrap_or_else(|| Self::synthetic_account(&rec));
+        self.session_with_account(inbound_id, &rec, &account, relay)
+            .await
+    }
+
+    /// Layer-2: a fresh upstream session for one specific account of a
+    /// server. `inbound_id` keys the session table under the account so
+    /// `apply_account_change`/`close_account_sessions` can close exactly
+    /// that account's sessions.
+    pub async fn session_for_account(
+        &self,
+        inbound_id: &str,
+        server_id: &str,
+        account_id: &str,
+        relay: RelayClient,
+    ) -> Result<UpstreamConnection, UpstreamError> {
+        let rec = self
+            .repo
+            .get_runtime_record(server_id)
+            .await
+            .map_err(upstream_of)?
+            .ok_or_else(|| UpstreamError::Unavailable(format!("mcp server {server_id}")))?;
+        let accounts = self
+            .repo
+            .accounts_for_server(server_id)
+            .await
+            .map_err(upstream_of)?;
+        let account = if accounts.is_empty() {
+            if account_id != server_id {
+                return Err(UpstreamError::Unavailable("unknown account".into()));
+            }
+            Self::synthetic_account(&rec)
+        } else {
+            accounts
+                .into_iter()
+                .find(|account| account.id == account_id)
+                .ok_or_else(|| UpstreamError::Unavailable("unknown account".into()))?
+        };
+        self.session_with_account(inbound_id, &rec, &account, relay)
+            .await
+    }
+
+    async fn session_with_account(
+        &self,
+        inbound_id: &str,
+        rec: &McpServerRecord,
+        account: &AccountRecord,
+        relay: RelayClient,
+    ) -> Result<UpstreamConnection, UpstreamError> {
         if !rec.enabled {
             return Err(UpstreamError::Unavailable("server disabled".into()));
         }
-        let secrets = self
-            .repo
-            .secrets(&rec)
+        if !account.enabled {
+            return Err(UpstreamError::Unavailable("account disabled".into()));
+        }
+        let (effective, secrets) = self
+            .runtime_account(account, rec)
             .await
             .map_err(|e| UpstreamError::Config(e.to_string()))?;
         let client = self
-            .client_for_static(&rec, &secrets)
+            .client_for_static(&account.id, &effective, &secrets)
             .map_err(|e| UpstreamError::Config(e.to_string()))?;
         // The registered token IS the connection token (a child of
         // the supervisor's token is not reachable from here, so the
@@ -814,7 +1285,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
         // now really tears the session down.
         let session_ct = CancellationToken::new();
         let conn = connect_with_oauth(ConnectOauthArgs {
-            rec: &rec,
+            rec: &effective,
             secrets: &secrets,
             oauth: &self.oauth,
             relay,
@@ -822,10 +1293,11 @@ impl<R: ServerRepo> UpstreamManager<R> {
             allow_cidrs: &self.upstream_allow_cidrs,
             ct: session_ct.clone(),
             runtime: Some(&self.runtime()),
+            account_id: &account.id,
         })
         .await?;
         lock_recover(&self.sessions)
-            .entry(server_id.to_string())
+            .entry(account.id.clone())
             .or_default()
             .insert(inbound_id.to_string(), session_ct);
         Ok(conn)
@@ -855,30 +1327,49 @@ impl<R: ServerRepo> UpstreamManager<R> {
         let timeout = Duration::from_millis(450);
         let ct = CancellationToken::new();
         let loads = async {
-            let rec = self.load_record(server_id).await.map_err(upstream_of)?;
+            let rec = self
+                .repo
+                .get_runtime_record(server_id)
+                .await
+                .map_err(upstream_of)?
+                .ok_or_else(|| UpstreamError::Unavailable(format!("mcp server {server_id}")))?;
             if !rec.enabled {
                 return Err(UpstreamError::Unavailable("server disabled".into()));
             }
-            let secrets = self
+            let accounts = self
                 .repo
-                .secrets(&rec)
+                .accounts_for_server(server_id)
+                .await
+                .map_err(upstream_of)?;
+            let account = accounts
+                .iter()
+                .find(|account| account.is_primary)
+                .or_else(|| accounts.first())
+                .cloned()
+                .unwrap_or_else(|| Self::synthetic_account(&rec));
+            if !account.enabled {
+                return Err(UpstreamError::Unavailable("account disabled".into()));
+            }
+            let (effective, secrets) = self
+                .runtime_account(&account, &rec)
                 .await
                 .map_err(|e| UpstreamError::Config(e.to_string()))?;
-            Ok((rec, secrets))
+            Ok((account.id, effective, secrets))
         };
         let probe = async {
-            let (rec, secrets) = loads.await?;
+            let (account_id, rec, secrets) = loads.await?;
             let conn = connect_with_oauth(ConnectOauthArgs {
                 rec: &rec,
                 secrets: &secrets,
                 oauth: &self.oauth,
                 relay: RelayClient::new(),
                 shared_client: self
-                    .client_for_static(&rec, &secrets)
+                    .client_for_static(&account_id, &rec, &secrets)
                     .map_err(|e| UpstreamError::Config(e.to_string()))?,
                 allow_cidrs: &self.upstream_allow_cidrs,
                 ct: ct.clone(),
                 runtime: Some(&self.runtime()),
+                account_id: &account_id,
             })
             .await?;
             let outcome = conn.call_tool(tool, args).await;
@@ -928,7 +1419,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
         }
     }
 
-    /// Force an immediate reconnect attempt.
+    /// Force an immediate reconnect attempt for every account of the server.
     pub async fn reconnect_now(&self, server_id: &str) -> Result<(), UpstreamError> {
         self.reconnect_now_with_timeout(server_id, Duration::from_secs(15))
             .await
@@ -941,51 +1432,73 @@ impl<R: ServerRepo> UpstreamManager<R> {
         server_id: &str,
         ack_timeout: Duration,
     ) -> Result<(), UpstreamError> {
-        let (reply_tx, mut reply_rx) = mpsc::channel(1);
-        let cmd_tx = {
+        let targets: Vec<mpsc::Sender<Command>> = {
             let guard = lock_recover(&self.servers);
-            guard.get(server_id).map(|h| h.cmd_tx.clone())
+            guard
+                .iter()
+                .filter(|(key, handle)| key.as_str() == server_id || handle.server_id == server_id)
+                .map(|(_, handle)| handle.cmd_tx.clone())
+                .collect()
         };
-        let Some(cmd_tx) = cmd_tx else {
+        if targets.is_empty() {
             return Err(UpstreamError::Unavailable(
                 "no supervisor for server".into(),
             ));
-        };
-        // Bound the SEND too, with the same ack budget: a supervisor
-        // stuck in connect/download never drains `cmd_rx`, so once
-        // the channel (capacity 8) fills, an unbounded `send` hangs
-        // the handler before the reply bound below ever starts.
-        let sent = tokio::time::timeout(
-            ack_timeout,
-            cmd_tx.send(Command::ReconnectNow { reply: reply_tx }),
-        )
-        .await;
-        match sent {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => {
-                return Err(UpstreamError::Unavailable("supervisor stopped".into()));
-            }
-            Err(_) => {
-                return Err(UpstreamError::Unavailable(
-                    "reconnect command queue full; supervisor busy".into(),
-                ));
+        }
+        let mut first_error = None;
+        for cmd_tx in targets {
+            if let Err(err) = send_reconnect_command(cmd_tx, ack_timeout).await
+                && first_error.is_none()
+            {
+                first_error = Some(err);
             }
         }
-        // Bounded wait: the supervisor replies from its watch loop
-        // after a successful reconnect, from `park()` immediately
-        // when parked, or when a backoff sleep is cut short. Without
-        // this bound a request could hang on a supervisor stuck in
-        // a minutes-long first-connect download. 15 s comfortably
-        // exceeds a healthy reconnect's command acknowledgement
-        // while keeping HTTP handlers responsive; the supervisor
-        // still reconnects in the background either way.
-        match tokio::time::timeout(ack_timeout, reply_rx.recv()).await {
-            Ok(Some(result)) => result,
-            Ok(None) => Err(UpstreamError::Unavailable("supervisor stopped".into())),
-            Err(_) => Err(UpstreamError::Unavailable(
-                "reconnect acknowledgement timed out".into(),
-            )),
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
         }
+    }
+}
+
+async fn send_reconnect_command(
+    cmd_tx: mpsc::Sender<Command>,
+    ack_timeout: Duration,
+) -> Result<(), UpstreamError> {
+    let (reply_tx, mut reply_rx) = mpsc::channel(1);
+    // Bound the SEND too, with the same ack budget: a supervisor
+    // stuck in connect/download never drains `cmd_rx`, so once
+    // the channel (capacity 8) fills, an unbounded `send` hangs
+    // the handler before the reply bound below ever starts.
+    let sent = tokio::time::timeout(
+        ack_timeout,
+        cmd_tx.send(Command::ReconnectNow { reply: reply_tx }),
+    )
+    .await;
+    match sent {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+            return Err(UpstreamError::Unavailable("supervisor stopped".into()));
+        }
+        Err(_) => {
+            return Err(UpstreamError::Unavailable(
+                "reconnect command queue full; supervisor busy".into(),
+            ));
+        }
+    }
+    // Bounded wait: the supervisor replies from its watch loop
+    // after a successful reconnect, from `park()` immediately
+    // when parked, or when a backoff sleep is cut short. Without
+    // this bound a request could hang on a supervisor stuck in
+    // a minutes-long first-connect download. 15 s comfortably
+    // exceeds a healthy reconnect's command acknowledgement
+    // while keeping HTTP handlers responsive; the supervisor
+    // still reconnects in the background either way.
+    match tokio::time::timeout(ack_timeout, reply_rx.recv()).await {
+        Ok(Some(result)) => result,
+        Ok(None) => Err(UpstreamError::Unavailable("supervisor stopped".into())),
+        Err(_) => Err(UpstreamError::Unavailable(
+            "reconnect acknowledgement timed out".into(),
+        )),
     }
 }
 
@@ -1020,6 +1533,7 @@ struct ConnectOauthArgs<'a> {
     allow_cidrs: &'a [(std::net::IpAddr, u8)],
     ct: CancellationToken,
     runtime: Option<&'a crate::connect::runtime::RuntimeService>,
+    account_id: &'a str,
 }
 
 async fn connect_with_oauth(
@@ -1034,6 +1548,7 @@ async fn connect_with_oauth(
         allow_cidrs,
         ct,
         runtime,
+        account_id,
     } = args;
     match rec.auth_mode {
         crate::types::AuthMode::OAuth2ClientCredentials | crate::types::AuthMode::OAuth2Code => {
@@ -1052,7 +1567,13 @@ async fn connect_with_oauth(
                     .insert("Authorization".to_string(), format!("Bearer {token}"));
                 secrets
             };
-            let token = oauth.get_valid_token_ct(rec, &ct).await?;
+            let token = if account_id == rec.id {
+                oauth.get_valid_token_ct(rec, &ct).await?
+            } else {
+                oauth
+                    .get_valid_token_for_account_ct(rec, account_id, &ct)
+                    .await?
+            };
             match Connector::connect_with(
                 rec,
                 &attempt(token),
@@ -1072,7 +1593,11 @@ async fn connect_with_oauth(
                     // Refresh exactly once and retry exactly once; a
                     // failed refresh surfaces as AuthRequired (park in
                     // NeedsReauth), a failed retry surfaces as-is.
-                    let fresh = oauth.refresh_ct(rec, &ct).await?;
+                    let fresh = if account_id == rec.id {
+                        oauth.refresh_ct(rec, &ct).await?
+                    } else {
+                        oauth.refresh_for_account_ct(rec, account_id, &ct).await?
+                    };
                     Connector::connect_with(
                         rec,
                         &attempt(fresh),
@@ -1150,6 +1675,7 @@ const SUPERVISOR_STALE_AFTER: Duration = Duration::from_secs(90);
 /// schedule; `AuthRequired` parks in `NeedsReauth` and `Config` parks in
 /// `Failed` until a reconnect command (either never heals by waiting).
 struct SupervisorArgs {
+    account_id: String,
     snapshots: Arc<std::sync::Mutex<HashMap<String, ToolSnapshot>>>,
     tool_versions: Arc<std::sync::Mutex<HashMap<String, u64>>>,
     status_tx: watch::Sender<ServerStatus>,
@@ -1171,6 +1697,7 @@ async fn supervisor_loop(
     ct: CancellationToken,
 ) {
     let SupervisorArgs {
+        account_id,
         snapshots,
         tool_versions,
         status_tx,
@@ -1199,6 +1726,7 @@ async fn supervisor_loop(
             allow_cidrs: &upstream_allow_cidrs,
             ct: ct.child_token(),
             runtime: Some(&runtime),
+            account_id: &account_id,
         })
         .await
         {
@@ -1275,7 +1803,7 @@ async fn supervisor_loop(
                     tools: tool_count,
                     since: fmcp_core::datetime::now_rfc3339(),
                 });
-                publish_to(&snapshots, &tool_versions, &rec.id, tools);
+                publish_to(&snapshots, &tool_versions, &account_id, &rec.id, tools);
                 emit(
                     &event_sink,
                     EventLevel::Info,
@@ -1319,6 +1847,7 @@ async fn supervisor_loop(
                 snapshots: &snapshots,
                 tool_versions: &tool_versions,
                 rec_id: &rec.id,
+                account_id: &account_id,
                 event_sink: &event_sink,
                 status_tx: &status_tx,
                 health_interval,
@@ -1375,12 +1904,13 @@ fn bump_version(versions: &Arc<std::sync::Mutex<HashMap<String, u64>>>, server_i
 fn publish_to(
     snapshots: &Arc<std::sync::Mutex<HashMap<String, ToolSnapshot>>>,
     versions: &Arc<std::sync::Mutex<HashMap<String, u64>>>,
+    account_id: &str,
     server_id: &str,
     tools: Vec<crate::types::ToolDef>,
 ) {
-    bump_version(versions, server_id);
+    bump_version(versions, account_id);
     lock_recover(snapshots).insert(
-        server_id.to_string(),
+        account_id.to_string(),
         ToolSnapshot {
             server_id: server_id.to_string(),
             tools,
@@ -1450,6 +1980,7 @@ struct WatchArgs<'a> {
     snapshots: &'a Arc<std::sync::Mutex<HashMap<String, ToolSnapshot>>>,
     tool_versions: &'a Arc<std::sync::Mutex<HashMap<String, u64>>>,
     rec_id: &'a str,
+    account_id: &'a str,
     event_sink: &'a Arc<dyn EventSink>,
     status_tx: &'a watch::Sender<ServerStatus>,
     health_interval: Duration,
@@ -1463,6 +1994,7 @@ async fn watch_phase(conn: &UpstreamConnection, args: WatchArgs<'_>) -> Watch {
         snapshots,
         tool_versions,
         rec_id,
+        account_id,
         event_sink,
         status_tx,
         health_interval,
@@ -1484,7 +2016,7 @@ async fn watch_phase(conn: &UpstreamConnection, args: WatchArgs<'_>) -> Watch {
                     match conn.list_tools().await {
                         Ok(tools) => {
                             let tool_count = tools.len();
-                            publish_to(snapshots, tool_versions, rec_id, tools);
+                            publish_to(snapshots, tool_versions, account_id, rec_id, tools);
                             status_tx.send_replace(ServerStatus::Connected {
                                 tools: tool_count,
                                 since: fmcp_core::datetime::now_rfc3339(),
@@ -1637,7 +2169,7 @@ mod client_stamp_tests {
             api_key: Some("key-one".into()),
             headers: BTreeMap::new(),
         };
-        m.client_for_static(&rec1, &s1).unwrap();
+        m.client_for_static(&rec1.id, &rec1, &s1).unwrap();
         let stamp1 = lock_recover(&m.clients).get("srv-static").unwrap().0;
 
         // Same record timestamp, rotated secret value.
@@ -1647,12 +2179,12 @@ mod client_stamp_tests {
             api_key: Some("key-two".into()),
             headers: BTreeMap::new(),
         };
-        m.client_for_static(&rec2, &s2).unwrap();
+        m.client_for_static(&rec2.id, &rec2, &s2).unwrap();
         let stamp2 = lock_recover(&m.clients).get("srv-static").unwrap().0;
         assert_ne!(stamp1, stamp2, "secret rotation must flip the cache stamp");
 
         // Unchanged secrets reuse the cached client (stamp stable).
-        m.client_for_static(&rec2, &s2).unwrap();
+        m.client_for_static(&rec2.id, &rec2, &s2).unwrap();
         let stamp3 = lock_recover(&m.clients).get("srv-static").unwrap().0;
         assert_eq!(stamp2, stamp3, "unchanged secrets keep the cached client");
     }
@@ -1669,14 +2201,14 @@ mod client_stamp_tests {
             api_key: Some("key-one".into()),
             headers: BTreeMap::from([("x-tenant".to_owned(), "alpha".to_owned())]),
         };
-        m.client_for_static(&rec, &s1).unwrap();
+        m.client_for_static(&rec.id, &rec, &s1).unwrap();
         let stamp1 = lock_recover(&m.clients).get("srv-static").unwrap().0;
 
         let s2 = AuthSecrets {
             api_key: Some("key-one".into()),
             headers: BTreeMap::from([("x-tenant".to_owned(), "beta".to_owned())]),
         };
-        m.client_for_static(&rec, &s2).unwrap();
+        m.client_for_static(&rec.id, &rec, &s2).unwrap();
         let stamp2 = lock_recover(&m.clients).get("srv-static").unwrap().0;
         assert_ne!(stamp1, stamp2, "header rotation must flip the cache stamp");
 
@@ -1685,7 +2217,7 @@ mod client_stamp_tests {
             api_key: Some("key-one".into()),
             headers: BTreeMap::new(),
         };
-        m.client_for_static(&rec, &s3).unwrap();
+        m.client_for_static(&rec.id, &rec, &s3).unwrap();
         let stamp3 = lock_recover(&m.clients).get("srv-static").unwrap().0;
         assert_ne!(stamp2, stamp3, "header removal must flip the cache stamp");
     }
@@ -1702,7 +2234,7 @@ mod client_stamp_tests {
             api_key: Some("key-one".into()),
             headers: BTreeMap::new(),
         };
-        m.client_for_static(&rec, &s).unwrap();
+        m.client_for_static(&rec.id, &rec, &s).unwrap();
         assert_eq!(lock_recover(&m.clients).len(), 1, "client cached");
 
         m.apply_change("srv-static", Change::Removed).await.unwrap();
@@ -1754,6 +2286,9 @@ mod client_stamp_tests {
                     cmd_tx,
                     status_tx: tx.clone(),
                     status_rx: rx,
+                    server_id: "srv-static".into(),
+                    account_id: "srv-static".into(),
+                    is_primary: true,
                     ct: CancellationToken::new(),
                     last_seen: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
                     task: finished_task(),
@@ -1821,6 +2356,9 @@ mod client_stamp_tests {
                     cmd_tx,
                     status_tx: tx.clone(),
                     status_rx: rx,
+                    server_id: "srv-static".into(),
+                    account_id: "srv-static".into(),
+                    is_primary: true,
                     ct: CancellationToken::new(),
                     last_seen: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
                     task: finished_task(),
@@ -1868,6 +2406,9 @@ mod client_stamp_tests {
             cmd_tx: cmd_tx.clone(),
             status_tx,
             status_rx,
+            server_id: "srv-full".into(),
+            account_id: "srv-full".into(),
+            is_primary: true,
             ct: CancellationToken::new(),
             last_seen: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
             task: finished_task(),
@@ -1908,6 +2449,9 @@ mod client_stamp_tests {
             cmd_tx,
             status_tx,
             status_rx,
+            server_id: "srv-silent".into(),
+            account_id: "srv-silent".into(),
+            is_primary: true,
             ct: CancellationToken::new(),
             last_seen: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
             task: finished_task(),
@@ -1959,6 +2503,9 @@ mod client_stamp_tests {
                 cmd_tx,
                 status_tx,
                 status_rx,
+                server_id: "srv-parked".into(),
+                account_id: "srv-parked".into(),
+                is_primary: true,
                 ct,
                 last_seen: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
                 task,
@@ -1995,6 +2542,9 @@ mod client_stamp_tests {
                 cmd_tx,
                 status_tx,
                 status_rx,
+                server_id: "srv-stuck".into(),
+                account_id: "srv-stuck".into(),
+                is_primary: true,
                 ct: CancellationToken::new(),
                 last_seen: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
                 task,
@@ -2067,6 +2617,9 @@ mod teardown_bound_tests {
                 cmd_tx,
                 status_tx,
                 status_rx,
+                server_id: "srv-stuck".into(),
+                account_id: "srv-stuck".into(),
+                is_primary: true,
                 ct: CancellationToken::new(),
                 last_seen: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
                 task,
@@ -2108,5 +2661,107 @@ mod teardown_bound_tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod aggregate_status_tests {
+    use super::*;
+    use crate::connect::AuthSecrets;
+
+    struct Stub;
+
+    impl ServerRepo for Stub {
+        async fn get(
+            &self,
+            _id: &str,
+        ) -> Result<Option<McpServerRecord>, fmcp_core::error::FmcpError> {
+            Ok(None)
+        }
+        async fn enabled(&self) -> Result<Vec<McpServerRecord>, fmcp_core::error::FmcpError> {
+            Ok(Vec::new())
+        }
+        async fn secrets(
+            &self,
+            _rec: &McpServerRecord,
+        ) -> Result<AuthSecrets, fmcp_core::error::FmcpError> {
+            Ok(AuthSecrets::default())
+        }
+    }
+
+    fn handle(account_id: &str, status: ServerStatus) -> ServerHandle {
+        let (status_tx, status_rx) = watch::channel(status);
+        let (cmd_tx, _cmd_rx) = mpsc::channel(1);
+        ServerHandle {
+            cmd_tx,
+            status_tx,
+            status_rx,
+            server_id: "srv-1".into(),
+            account_id: account_id.into(),
+            is_primary: account_id == "acct-a",
+            ct: CancellationToken::new(),
+            last_seen: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
+            task: tokio::spawn(async {}),
+        }
+    }
+
+    #[tokio::test]
+    async fn aggregate_status_never_marks_healthy_server_needs_reauth() {
+        let mgr = crate::fixture::test_support::upstream_manager(
+            Stub,
+            Arc::new(fmcp_core::crypto::Crypto::from_raw_key([12u8; 32])),
+            Arc::new(crate::fixture::test_support::oauth_flow_from_backend(
+                Arc::new(crate::auth::InMemoryBackend::default()),
+                crate::auth::PendingAuthRegistry::new(),
+                None,
+            )),
+        );
+        {
+            let mut servers = lock_recover(&mgr.servers);
+            servers.insert(
+                "acct-a".into(),
+                handle(
+                    "acct-a",
+                    ServerStatus::Connected {
+                        tools: 2,
+                        since: "2027-01-01T00:00:00Z".into(),
+                    },
+                ),
+            );
+            servers.insert("acct-b".into(), handle("acct-b", ServerStatus::NeedsReauth));
+        }
+        assert!(
+            matches!(
+                mgr.status("srv-1"),
+                Some(ServerStatus::Connected { tools: 2, .. })
+            ),
+            "one healthy account keeps the server connected: {:?}",
+            mgr.status("srv-1")
+        );
+        lock_recover(&mgr.servers)
+            .get("acct-a")
+            .unwrap()
+            .status_tx
+            .send(ServerStatus::NeedsReauth)
+            .unwrap();
+        assert_eq!(mgr.status("srv-1"), Some(ServerStatus::NeedsReauth));
+        lock_recover(&mgr.servers)
+            .get("acct-a")
+            .unwrap()
+            .status_tx
+            .send(ServerStatus::Disabled)
+            .unwrap();
+        assert_eq!(
+            mgr.status("srv-1"),
+            Some(ServerStatus::NeedsReauth),
+            "disabled account is not healthy; the enabled account still needs reauth"
+        );
+        lock_recover(&mgr.servers)
+            .get("acct-b")
+            .unwrap()
+            .status_tx
+            .send(ServerStatus::Disabled)
+            .unwrap();
+        assert_eq!(mgr.status("srv-1"), Some(ServerStatus::Disabled));
     }
 }

@@ -1834,6 +1834,17 @@ impl OAuthFlow {
         self.refresh_ct_for_key(rec, &rec.id, ct).await
     }
 
+    /// Account-scoped bounded refresh; see
+    /// [`Self::get_valid_token_for_account_ct`].
+    pub async fn refresh_for_account_ct(
+        &self,
+        rec: &McpServerRecord,
+        account_id: &str,
+        ct: &tokio_util::sync::CancellationToken,
+    ) -> Result<String, UpstreamError> {
+        self.refresh_ct_for_key(rec, account_id, ct).await
+    }
+
     async fn refresh_ct_for_key(
         &self,
         rec: &McpServerRecord,

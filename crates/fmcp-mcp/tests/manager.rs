@@ -24,7 +24,8 @@ use fmcp_mcp::connect::{AuthSecrets, RelayClient};
 use fmcp_mcp::fixture::test_support;
 use fmcp_mcp::manager::{Change, ServerRepo, UpstreamManager};
 use fmcp_mcp::types::{
-    AuthConfig, AuthMode, McpServerRecord, OAuth2Auth, ServerStatus, StoredCredentials, Transport,
+    AccountRecord, AccountSecrets, AuthConfig, AuthMode, McpServerRecord, OAuth2Auth, ServerStatus,
+    StoredCredentials, Transport,
 };
 
 /// Echo upstream whose tool set can grow at runtime (for the
@@ -940,8 +941,8 @@ async fn start_all_unseals_only_enabled_servers() {
     let delta = &delta[before.len()..];
     assert_eq!(
         delta.matches("FROM mcp_servers").count(),
-        1,
-        "boot issues one query for the enabled set: {delta}"
+        2,
+        "boot issues the enabled-accounts query (subquery) plus one metadata query for the enabled server: {delta}"
     );
     assert!(
         delta.contains("WHERE enabled = 1"),
@@ -2248,4 +2249,281 @@ async fn session_table_growth_is_sessions_times_servers_then_zero() {
     let after = mgr.debug_session_count("srv-1");
     println!("layer-2 sessions after every inbound deregistered: {after}");
     assert_eq!(after, 0, "deregistering an inbound must purge its token");
+}
+
+/// U10: in-memory account-aware repo: one server record plus N accounts
+/// with independent enabled flags and secrets.
+#[derive(Clone)]
+struct MultiRepo {
+    rec: McpServerRecord,
+    accounts: Arc<std::sync::Mutex<Vec<AccountRecord>>>,
+}
+
+impl MultiRepo {
+    fn new(rec: McpServerRecord, accounts: Vec<AccountRecord>) -> Self {
+        Self {
+            rec,
+            accounts: Arc::new(std::sync::Mutex::new(accounts)),
+        }
+    }
+
+    fn set_enabled(&self, account_id: &str, enabled: bool) {
+        let mut accounts = self.accounts.lock().expect("accounts lock");
+        if let Some(account) = accounts.iter_mut().find(|a| a.id == account_id) {
+            account.enabled = enabled;
+        }
+    }
+
+    fn remove_account(&self, account_id: &str) {
+        self.accounts
+            .lock()
+            .expect("accounts lock")
+            .retain(|a| a.id != account_id);
+    }
+}
+
+impl ServerRepo for MultiRepo {
+    async fn get(&self, id: &str) -> Result<Option<McpServerRecord>, fmcp_core::error::FmcpError> {
+        Ok((self.rec.id == id).then(|| self.rec.clone()))
+    }
+
+    async fn enabled(&self) -> Result<Vec<McpServerRecord>, fmcp_core::error::FmcpError> {
+        Ok(if self.rec.enabled {
+            vec![self.rec.clone()]
+        } else {
+            Vec::new()
+        })
+    }
+
+    async fn secrets(
+        &self,
+        rec: &McpServerRecord,
+    ) -> Result<fmcp_mcp::connect::AuthSecrets, fmcp_core::error::FmcpError> {
+        Ok(fmcp_mcp::connect::AuthSecrets {
+            api_key: rec.auth_config.api_key.as_ref().map(|k| k.value.clone()),
+            headers: rec.auth_config.headers.clone(),
+        })
+    }
+
+    async fn accounts_for_server(
+        &self,
+        server_id: &str,
+    ) -> Result<Vec<AccountRecord>, fmcp_core::error::FmcpError> {
+        Ok(self
+            .accounts
+            .lock()
+            .expect("accounts lock")
+            .iter()
+            .filter(|a| a.server_id == server_id)
+            .cloned()
+            .collect())
+    }
+
+    async fn get_account(
+        &self,
+        account_id: &str,
+    ) -> Result<Option<AccountRecord>, fmcp_core::error::FmcpError> {
+        Ok(self
+            .accounts
+            .lock()
+            .expect("accounts lock")
+            .iter()
+            .find(|a| a.id == account_id)
+            .cloned())
+    }
+
+    async fn secrets_for_account(
+        &self,
+        _account_id: &str,
+    ) -> Result<AccountSecrets, fmcp_core::error::FmcpError> {
+        Ok(AccountSecrets {
+            auth_config: self.rec.auth_config.clone(),
+            env: self.rec.env.clone(),
+        })
+    }
+
+    async fn enabled_accounts(&self) -> Result<Vec<AccountRecord>, fmcp_core::error::FmcpError> {
+        if !self.rec.enabled {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .accounts
+            .lock()
+            .expect("accounts lock")
+            .iter()
+            .filter(|a| a.enabled)
+            .cloned()
+            .collect())
+    }
+}
+
+fn account(server_id: &str, id: &str, name: &str, handle: &str, is_primary: bool) -> AccountRecord {
+    AccountRecord {
+        id: id.into(),
+        server_id: server_id.into(),
+        name: name.into(),
+        handle: handle.into(),
+        is_primary,
+        enabled: true,
+    }
+}
+
+/// U10: two accounts of one server each run their own supervisor, status,
+/// tool snapshot and layer-2 session; disabling/removing one stops only it
+/// and the server aggregate reflects the remaining account.
+#[tokio::test]
+async fn per_account_supervisors_status_tools_and_sessions_are_isolated() {
+    let up = ToggleUpstream::start().await;
+    let rec = record(up.url.clone());
+    let repo = MultiRepo::new(
+        rec.clone(),
+        vec![
+            account("srv-1", "acct-a", "Work", "aaaaaaaa", true),
+            account("srv-1", "acct-b", "Personal", "bbbbbbbb", false),
+        ],
+    );
+    let mgr = test_support::upstream_manager(repo.clone(), crypto(), oauth());
+    let ct = CancellationToken::new();
+    mgr.start_all(ct.clone()).await;
+
+    assert!(
+        wait_for(Duration::from_secs(15), || {
+            matches!(
+                mgr.status_for_account("acct-a"),
+                Some(ServerStatus::Connected { .. })
+            ) && matches!(
+                mgr.status_for_account("acct-b"),
+                Some(ServerStatus::Connected { .. })
+            )
+        })
+        .await,
+        "both accounts must connect: a={:?} b={:?}",
+        mgr.status_for_account("acct-a"),
+        mgr.status_for_account("acct-b")
+    );
+    assert!(matches!(
+        mgr.status("srv-1"),
+        Some(ServerStatus::Connected { .. })
+    ));
+    assert!(mgr.tools_for_account("acct-a").is_some());
+    assert!(mgr.tools_for_account("acct-b").is_some());
+    assert_eq!(
+        mgr.tools("srv-1").expect("primary snapshot").server_id,
+        "srv-1"
+    );
+    assert_eq!(
+        mgr.tools_stamp("srv-1"),
+        mgr.tools_stamp_for_account("acct-a"),
+        "server-level tools helper resolves the primary account"
+    );
+
+    let s_a = mgr
+        .session_for_account("in-a", "srv-1", "acct-a", RelayClient::new())
+        .await
+        .expect("session acct-a");
+    let s_b = mgr
+        .session_for_account("in-b", "srv-1", "acct-b", RelayClient::new())
+        .await
+        .expect("session acct-b");
+    assert!(
+        s_a.list_tools()
+            .await
+            .unwrap()
+            .iter()
+            .any(|t| t.name == "echo")
+    );
+    assert!(
+        s_b.list_tools()
+            .await
+            .unwrap()
+            .iter()
+            .any(|t| t.name == "echo")
+    );
+    assert_eq!(mgr.debug_session_count("srv-1"), 2);
+    s_a.close().await;
+    s_b.close().await;
+
+    // Disable account B: only B stops and its session/snapshot vanish.
+    let s_b = mgr
+        .session_for_account("in-b2", "srv-1", "acct-b", RelayClient::new())
+        .await
+        .expect("session acct-b before disable");
+    repo.set_enabled("acct-b", false);
+    mgr.apply_account_change("acct-b", Change::Updated)
+        .await
+        .unwrap();
+    assert_eq!(mgr.status_for_account("acct-b"), None);
+    assert!(mgr.tools_for_account("acct-b").is_none());
+    assert_eq!(mgr.debug_session_count("srv-1"), 1);
+    assert!(matches!(
+        mgr.status_for_account("acct-a"),
+        Some(ServerStatus::Connected { .. })
+    ));
+    assert!(matches!(
+        mgr.status("srv-1"),
+        Some(ServerStatus::Connected { .. })
+    ));
+    s_b.close().await;
+
+    // Account A still opens sessions and lists tools.
+    let s_a = mgr
+        .session_for_account("in-a2", "srv-1", "acct-a", RelayClient::new())
+        .await
+        .expect("session acct-a after B disabled");
+    assert!(
+        s_a.list_tools()
+            .await
+            .unwrap()
+            .iter()
+            .any(|t| t.name == "echo")
+    );
+    s_a.close().await;
+    assert!(
+        mgr.session_for_account("in-b3", "srv-1", "acct-b", RelayClient::new())
+            .await
+            .is_err()
+    );
+
+    // Re-enable B: only B comes back.
+    repo.set_enabled("acct-b", true);
+    mgr.apply_account_change("acct-b", Change::Enabled)
+        .await
+        .unwrap();
+    assert!(
+        wait_for(Duration::from_secs(15), || {
+            matches!(
+                mgr.status_for_account("acct-b"),
+                Some(ServerStatus::Connected { .. })
+            )
+        })
+        .await,
+        "acct-b never reconnected: {:?}",
+        mgr.status_for_account("acct-b")
+    );
+    assert!(matches!(
+        mgr.status_for_account("acct-a"),
+        Some(ServerStatus::Connected { .. })
+    ));
+
+    // Remove B: only B is torn down; server aggregate stays connected.
+    repo.remove_account("acct-b");
+    mgr.apply_account_change("acct-b", Change::Removed)
+        .await
+        .unwrap();
+    assert_eq!(mgr.status_for_account("acct-b"), None);
+    assert!(matches!(
+        mgr.status_for_account("acct-a"),
+        Some(ServerStatus::Connected { .. })
+    ));
+    assert!(matches!(
+        mgr.status("srv-1"),
+        Some(ServerStatus::Connected { .. })
+    ));
+
+    // Server-level disable tears down every account.
+    mgr.apply_change("srv-1", Change::Disabled).await.unwrap();
+    assert_eq!(mgr.status_for_account("acct-a"), None);
+    assert_eq!(mgr.status_for_account("acct-b"), None);
+    assert_eq!(mgr.status("srv-1"), None);
+    ct.cancel();
 }

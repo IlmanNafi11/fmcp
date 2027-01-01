@@ -216,6 +216,27 @@ impl McpServersRepo {
         })
     }
 
+    fn row_to_metadata_record(&self, row: &Row) -> Result<McpServerRecord, FmcpError> {
+        let args: Vec<String> = serde_json::from_str(&row.args_json)
+            .map_err(|e| FmcpError::Storage(format!("stored args malformed: {e}")))?;
+        Ok(McpServerRecord {
+            id: row.id.clone(),
+            slug: row.slug.clone(),
+            name: row.name.clone(),
+            transport: wire_to_transport(&row.transport)?,
+            url: row.url.clone(),
+            command: row.command.clone(),
+            args,
+            env: BTreeMap::new(),
+            auth_mode: wire_to_auth_mode(&row.auth_mode)?,
+            auth_config: AuthConfig::default(),
+            enabled: row.enabled != 0,
+            created_at: row.created_at.clone(),
+            updated_at: row.updated_at.clone(),
+            verified_at: row.verified_at.clone(),
+        })
+    }
+
     fn reseal_legacy(&self, token: &str, context: &str) -> Result<Option<String>, FmcpError> {
         if !token.starts_with("v1:") {
             return Ok(None);
@@ -844,6 +865,102 @@ impl fmcp_mcp::manager::ServerRepo for McpServersRepo {
         rec: &McpServerRecord,
     ) -> Result<fmcp_mcp::connect::AuthSecrets, FmcpError> {
         self.secrets_for(rec).await
+    }
+
+    async fn accounts_for_server(
+        &self,
+        server_id: &str,
+    ) -> Result<Vec<fmcp_mcp::types::AccountRecord>, FmcpError> {
+        let rows: Vec<(String, String, String, String, i64, i64)> = sqlx::query_as(
+            "SELECT id, server_id, name, handle, is_primary, enabled \
+             FROM mcp_server_accounts WHERE server_id = ? \
+             ORDER BY is_primary DESC, created_at, id",
+        )
+        .bind(server_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(FmcpError::Database)?;
+        Ok(rows.into_iter().map(account_record_from_row).collect())
+    }
+
+    async fn get_account(
+        &self,
+        account_id: &str,
+    ) -> Result<Option<fmcp_mcp::types::AccountRecord>, FmcpError> {
+        let row: Option<(String, String, String, String, i64, i64)> = sqlx::query_as(
+            "SELECT id, server_id, name, handle, is_primary, enabled \
+             FROM mcp_server_accounts WHERE id = ?",
+        )
+        .bind(account_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(FmcpError::Database)?;
+        Ok(row.map(account_record_from_row))
+    }
+
+    async fn secrets_for_account(
+        &self,
+        account_id: &str,
+    ) -> Result<fmcp_mcp::types::AccountSecrets, FmcpError> {
+        let secrets = crate::AccountsRepo::new(self.pool.clone(), self.crypto.clone())
+            .secrets_for_account(account_id)
+            .await?;
+        Ok(fmcp_mcp::types::AccountSecrets {
+            auth_config: secrets.auth_config,
+            env: secrets.env,
+        })
+    }
+
+    async fn enabled_accounts(&self) -> Result<Vec<fmcp_mcp::types::AccountRecord>, FmcpError> {
+        let rows: Vec<(String, String, String, String, i64, i64)> = sqlx::query_as(
+            "SELECT a.id, a.server_id, a.name, a.handle, a.is_primary, a.enabled \
+             FROM mcp_server_accounts a \
+             WHERE a.enabled = 1 \
+               AND a.server_id IN (SELECT id FROM mcp_servers WHERE enabled = 1) \
+             ORDER BY a.server_id, a.is_primary DESC, a.created_at, a.id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(FmcpError::Database)?;
+        Ok(rows.into_iter().map(account_record_from_row).collect())
+    }
+
+    async fn get_runtime_record(
+        &self,
+        server_id: &str,
+    ) -> Result<Option<McpServerRecord>, FmcpError> {
+        let row: Option<Row> =
+            sqlx::query_as(&format!("SELECT {COLUMNS} FROM mcp_servers WHERE id = ?"))
+                .bind(server_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(FmcpError::Database)?;
+        let Some(row) = row else { return Ok(None) };
+        let account_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM mcp_server_accounts WHERE server_id = ?")
+                .bind(&row.id)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(FmcpError::Database)?;
+        if account_count == 0 {
+            self.row_to_record(&row).map(Some)
+        } else {
+            self.row_to_metadata_record(&row).map(Some)
+        }
+    }
+}
+
+fn account_record_from_row(
+    row: (String, String, String, String, i64, i64),
+) -> fmcp_mcp::types::AccountRecord {
+    let (id, server_id, name, handle, is_primary, enabled) = row;
+    fmcp_mcp::types::AccountRecord {
+        id,
+        server_id,
+        name,
+        handle,
+        is_primary: is_primary != 0,
+        enabled: enabled != 0,
     }
 }
 

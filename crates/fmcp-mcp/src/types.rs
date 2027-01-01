@@ -165,6 +165,35 @@ pub struct ToolSnapshot {
     pub stale: bool,
 }
 
+/// Secret-free account identity under one MCP server (ADR-013). The
+/// runtime keys supervisors, snapshots, sessions and credentials by `id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountRecord {
+    pub id: String,
+    pub server_id: String,
+    pub name: String,
+    pub handle: String,
+    pub is_primary: bool,
+    pub enabled: bool,
+}
+
+/// Decrypted per-account credentials (auth config + stdio env). Never
+/// serialized or logged.
+#[derive(Default, Clone)]
+pub struct AccountSecrets {
+    pub auth_config: AuthConfig,
+    pub env: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for AccountSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountSecrets")
+            .field("auth_config", &self.auth_config)
+            .field("env_keys", &self.env.keys().collect::<Vec<&String>>())
+            .finish()
+    }
+}
+
 /// OAuth tokens for one upstream server (encrypted at rest by `fmcp-store`).
 /// Carries secrets — never serialize to clients.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
