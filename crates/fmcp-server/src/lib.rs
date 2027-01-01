@@ -151,6 +151,17 @@ fn mcp_server_routes() -> Router<AppState> {
             axum::routing::post(handlers::mcp_servers::disconnect),
         )
         .route(
+            "/api/mcp-servers/{id}/accounts",
+            axum::routing::get(handlers::mcp_servers::accounts::list)
+                .post(handlers::mcp_servers::accounts::create),
+        )
+        .route(
+            "/api/mcp-servers/{id}/accounts/{account_id}",
+            axum::routing::get(handlers::mcp_servers::accounts::get)
+                .put(handlers::mcp_servers::accounts::update)
+                .delete(handlers::mcp_servers::accounts::delete),
+        )
+        .route(
             "/api/mcp-servers/{id}/tools",
             axum::routing::get(handlers::mcp_servers::tools),
         )

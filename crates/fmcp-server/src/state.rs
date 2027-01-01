@@ -73,6 +73,11 @@ impl AppState {
         fmcp_store::ServerIconRepo::new(self.store.pool().clone())
     }
 
+    /// Accounts handle (same pool + crypto for sealed account credentials).
+    pub fn accounts_repo(&self) -> fmcp_store::AccountsRepo {
+        fmcp_store::AccountsRepo::new(self.store.pool().clone(), self.crypto.clone())
+    }
+
     /// Cheap virtual-composition/keys handle for handler writes (same pool).
     pub fn virtual_repo(&self) -> fmcp_store::VirtualRepo {
         fmcp_store::VirtualRepo::new(self.store.pool().clone())

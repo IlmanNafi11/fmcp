@@ -312,6 +312,21 @@ impl McpServersRepo {
             .map_err(map_db_error)?;
             crate::slug_registry::claim(tx, &rec.slug, TargetKind::Server, &rec.id).await?;
             crate::server_icons::write(tx, &rec.id, icon).await?;
+            let accounts = crate::AccountsRepo::new(self.pool.clone(), self.crypto.clone());
+            accounts
+                .insert_on_tx(
+                    tx,
+                    &crate::NewAccount {
+                        server_id: rec.id.clone(),
+                        name: rec.name.clone(),
+                        email: None,
+                        enabled: rec.enabled,
+                        auth_config: rec.auth_config.clone(),
+                        env: rec.env.clone(),
+                    },
+                    true,
+                )
+                .await?;
             Ok(())
         })
         .await
@@ -396,6 +411,17 @@ impl McpServersRepo {
             }
             crate::slug_registry::rename(tx, &rec.slug, TargetKind::Server, &rec.id).await?;
             crate::server_icons::write(tx, &rec.id, icon).await?;
+            let accounts = crate::AccountsRepo::new(self.pool.clone(), self.crypto.clone());
+            accounts
+                .mirror_primary_on_tx(
+                    tx,
+                    &rec.id,
+                    &rec.name,
+                    rec.enabled,
+                    &rec.auth_config,
+                    &rec.env,
+                )
+                .await?;
             Ok(true)
         })
         .await?;

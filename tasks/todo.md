@@ -109,7 +109,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Result:** added `0018_multi_account.sql` (accounts table + indices, primary-account backfill from legacy sealed columns, account-aware rebuild of `virtual_mcp_tools`/`virtual_key_grants` with expression unique indexes and target-wide VMCP fan-out to primary accounts, nullable `oauth_credentials.account_id` + unique index), `accounts.rs` (`Account`, `NewAccount`, `UpdateAccount`, `AccountSecrets`, `AccountsRepo` CRUD/list/get/primary lookup/immutable handle/sealed credential read + boot legacy re-seal, primary delete/second-primary conflicts), exported from `lib.rs`; tests cover pre-0018 migration fixture and CRUD/roundtrip/secrets. Updated the migration 0017 table-list test for the new table/version.
   **Depends on:** U6
 
-- [ ] U8: Account CRUD API + primary-account auto-create
+- [x] U8: Account CRUD API + primary-account auto-create
 
   **Does:** adds `crates/fmcp-server/src/handlers/mcp_servers/accounts.rs` with `GET/POST /api/mcp-servers/{id}/accounts` and `GET/PUT/DELETE /api/mcp-servers/{id}/accounts/{account_id}` (required name, auto immutable handle, secret-free account view, auth-mode validation, reject a second account on a no-auth server); wires routes in `crates/fmcp-server/src/lib.rs`; updates server create/update in `crates/fmcp-server/src/handlers/mcp_servers.rs` to create/keep the primary account and mirror legacy `auth`/`env` into it; adds route tests in `crates/fmcp-server/tests/mcp_server_accounts_routes.rs`.
 
@@ -119,6 +119,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Touches:** `crates/fmcp-server/src/handlers/mcp_servers/accounts.rs`, `crates/fmcp-server/src/handlers/mcp_servers.rs`, `crates/fmcp-server/src/lib.rs`, `crates/fmcp-server/tests/mcp_server_accounts_routes.rs`, `crates/fmcp-store/src/accounts.rs`
 
+  **Result:** added `handlers/mcp_servers/accounts.rs` with list/get/create/update/delete account endpoints and secret-free `AccountView` (status + OAuth client summary), wired routes in `lib.rs`, added `AppState::accounts_repo`, and made `McpServersRepo` create the primary account atomically with a server row and mirror legacy `auth`/`env` into it on update (covers disconnect too); boot re-seals legacy account ciphertext to account AAD. Added `tests/mcp_server_accounts_routes.rs` (5 tests: primary auto-create/list, second account create/edit/delete with primary-delete 409 `primary_account`, no-auth rejection, field-named validation/404, OAuth secret-free summary + server-update mirror).
   **Depends on:** U7
 
 - [ ] U9: OAuth credentials and flow per account + legacy re-seal

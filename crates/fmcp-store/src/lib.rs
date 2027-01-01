@@ -432,7 +432,10 @@ mod tests {
         expected.retain(|t| t != "app_meta");
         expected.push("mcp_server_accounts".into());
         expected.sort();
-        assert_eq!(tables_after, expected, "app_meta dropped; 0018 adds accounts");
+        assert_eq!(
+            tables_after, expected,
+            "app_meta dropped; 0018 adds accounts"
+        );
         assert!(store.get_admin_by_id("a1").await.unwrap().is_some());
         assert!(store.get_session("s1").await.unwrap().is_some());
         let keys: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM virtual_keys")

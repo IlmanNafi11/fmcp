@@ -26,6 +26,7 @@ use crate::api_error::{ApiError, validate_slug, validation};
 use crate::middleware::AuthedAdmin;
 use crate::state::AppState;
 
+pub mod accounts;
 pub mod icon;
 pub mod oauth;
 
@@ -284,7 +285,11 @@ fn validate_wiring(
     Ok(())
 }
 
-fn validate_auth(state: &AppState, auth_mode: AuthMode, auth: &AuthConfig) -> Result<(), ApiError> {
+pub(crate) fn validate_auth(
+    state: &AppState,
+    auth_mode: AuthMode,
+    auth: &AuthConfig,
+) -> Result<(), ApiError> {
     match auth_mode {
         AuthMode::None => Ok(()),
         AuthMode::ApiKey => {

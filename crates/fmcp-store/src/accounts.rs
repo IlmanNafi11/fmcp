@@ -230,76 +230,145 @@ impl AccountsRepo {
         input: &NewAccount,
         is_primary: bool,
     ) -> Result<Account, FmcpError> {
+        validate_name(&input.name)?;
+        crate::immediate_tx(self.pool(), async |tx| {
+            self.insert_on_tx(tx, input, is_primary).await
+        })
+        .await
+    }
+
+    /// Insert an account inside the caller's transaction (server create uses
+    /// this to create the primary account atomically with the server row).
+    pub(crate) async fn insert_on_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        input: &NewAccount,
+        is_primary: bool,
+    ) -> Result<Account, FmcpError> {
         let name = validate_name(&input.name)?;
         let email = normalize_email(input.email.clone());
         let created_at = crate::now_rfc3339()?;
-        crate::immediate_tx(self.pool(), async |tx| {
-            let server_exists: Option<String> =
-                sqlx::query_scalar("SELECT id FROM mcp_servers WHERE id = ?")
-                    .bind(&input.server_id)
-                    .fetch_optional(&mut **tx)
-                    .await
-                    .map_err(FmcpError::Database)?;
-            if server_exists.is_none() {
-                return Err(FmcpError::NotFound(format!(
-                    "mcp server {}",
-                    input.server_id
-                )));
-            }
-            let mut generated = None;
-            for _ in 0..8 {
-                let id = uuid::Uuid::new_v4().to_string();
-                let handle = handle_for_id(&id);
-                let taken: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM mcp_server_accounts WHERE server_id = ? AND handle = ?",
-                )
+        let server_exists: Option<String> =
+            sqlx::query_scalar("SELECT id FROM mcp_servers WHERE id = ?")
                 .bind(&input.server_id)
-                .bind(&handle)
-                .fetch_one(&mut **tx)
+                .fetch_optional(&mut **tx)
                 .await
                 .map_err(FmcpError::Database)?;
-                if taken == 0 {
-                    generated = Some((id, handle));
-                    break;
-                }
-            }
-            let (id, handle) = generated
-                .ok_or_else(|| FmcpError::Internal("account handle generation failed".into()))?;
-            let auth_config_enc = self.seal(&input.auth_config, &Self::auth_context(&id))?;
-            let env_enc = self.seal(&input.env, &Self::env_context(&id))?;
-            sqlx::query(
-                "INSERT INTO mcp_server_accounts \
-                 (id, server_id, name, handle, is_primary, email, enabled, auth_config_enc, \
-                  env_enc, created_at, updated_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        if server_exists.is_none() {
+            return Err(FmcpError::NotFound(format!(
+                "mcp server {}",
+                input.server_id
+            )));
+        }
+        let mut generated = None;
+        for _ in 0..8 {
+            let id = uuid::Uuid::new_v4().to_string();
+            let handle = handle_for_id(&id);
+            let taken: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM mcp_server_accounts WHERE server_id = ? AND handle = ?",
             )
-            .bind(&id)
             .bind(&input.server_id)
-            .bind(&name)
             .bind(&handle)
-            .bind(i64::from(is_primary))
-            .bind(&email)
-            .bind(i64::from(input.enabled))
-            .bind(&auth_config_enc)
-            .bind(&env_enc)
-            .bind(&created_at)
-            .bind(&created_at)
-            .execute(&mut **tx)
+            .fetch_one(&mut **tx)
             .await
-            .map_err(map_db_error)?;
-            Ok(Account {
-                id,
-                server_id: input.server_id.clone(),
-                name,
-                handle,
-                is_primary,
-                email,
-                enabled: input.enabled,
-                created_at: created_at.clone(),
-                updated_at: created_at,
-            })
-        })
+            .map_err(FmcpError::Database)?;
+            if taken == 0 {
+                generated = Some((id, handle));
+                break;
+            }
+        }
+        let (id, handle) = generated
+            .ok_or_else(|| FmcpError::Internal("account handle generation failed".into()))?;
+        let auth_config_enc = self.seal(&input.auth_config, &Self::auth_context(&id))?;
+        let env_enc = self.seal(&input.env, &Self::env_context(&id))?;
+        sqlx::query(
+            "INSERT INTO mcp_server_accounts \
+             (id, server_id, name, handle, is_primary, email, enabled, auth_config_enc, \
+              env_enc, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(&input.server_id)
+        .bind(&name)
+        .bind(&handle)
+        .bind(i64::from(is_primary))
+        .bind(&email)
+        .bind(i64::from(input.enabled))
+        .bind(&auth_config_enc)
+        .bind(&env_enc)
+        .bind(&created_at)
+        .bind(&created_at)
+        .execute(&mut **tx)
         .await
+        .map_err(map_db_error)?;
+        Ok(Account {
+            id,
+            server_id: input.server_id.clone(),
+            name,
+            handle,
+            is_primary,
+            email,
+            enabled: input.enabled,
+            created_at: created_at.clone(),
+            updated_at: created_at,
+        })
+    }
+
+    /// Keep the primary account's sealed auth/env aligned with a server
+    /// write during the expand phase (server create/update/disconnect). If
+    /// the primary row is missing (only possible on hand-edited data), it is
+    /// created here.
+    pub(crate) async fn mirror_primary_on_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        server_id: &str,
+        name: &str,
+        enabled: bool,
+        auth_config: &AuthConfig,
+        env: &BTreeMap<String, String>,
+    ) -> Result<(), FmcpError> {
+        let sql = format!(
+            "SELECT {ACCOUNT_COLUMNS} FROM mcp_server_accounts \
+             WHERE server_id = ? AND is_primary = 1"
+        );
+        let primary: Option<Account> = sqlx::query_as(&sql)
+            .bind(server_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(FmcpError::Database)?;
+        match primary {
+            Some(account) => {
+                let auth_config_enc = self.seal(auth_config, &Self::auth_context(&account.id))?;
+                let env_enc = self.seal(env, &Self::env_context(&account.id))?;
+                sqlx::query(
+                    "UPDATE mcp_server_accounts SET auth_config_enc = ?, env_enc = ?, updated_at = ? \
+                     WHERE id = ?",
+                )
+                .bind(&auth_config_enc)
+                .bind(&env_enc)
+                .bind(crate::now_rfc3339()?)
+                .bind(&account.id)
+                .execute(&mut **tx)
+                .await
+                .map_err(map_db_error)?;
+                Ok(())
+            }
+            None => self
+                .insert_on_tx(
+                    tx,
+                    &NewAccount {
+                        server_id: server_id.to_owned(),
+                        name: name.to_owned(),
+                        email: None,
+                        enabled,
+                        auth_config: auth_config.clone(),
+                        env: env.clone(),
+                    },
+                    true,
+                )
+                .await
+                .map(|_| ()),
+        }
     }
 
     /// Update mutable fields; the id, server and handle never change.
