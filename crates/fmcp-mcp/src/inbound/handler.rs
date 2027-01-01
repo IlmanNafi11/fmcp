@@ -79,9 +79,9 @@ struct SessionRelayInner {
     /// Stable per-session id (UUID); keys the manager's layer-2 session
     /// table and is deregistered on `close()`.
     id: String,
-    /// server_id → live layer-2 session (shared; closed on drop).
+    /// account_id → live layer-2 session (shared; closed on drop).
     peers: Mutex<HashMap<String, Arc<UpstreamConnection>>>,
-    /// Inbound request id (string form) → owning upstream server id.
+    /// Inbound request id (string form) → owning account id (keys `peers`).
     request_server: Mutex<HashMap<String, String>>,
     /// inbound client peer, installed at `initialize` (T19 relay).
     client_peer: Mutex<Option<Peer<RoleServer>>>,
@@ -480,6 +480,7 @@ where
                 }
             }
             g.server_id.hash(&mut hasher);
+            g.account_id.hash(&mut hasher);
             g.tool_pattern.hash(&mut hasher);
             (g.mode as u8).hash(&mut hasher);
         }
@@ -541,6 +542,17 @@ where
                 self.deps.upstreams.view_stamp(id).hash(&mut h);
                 self.deps.upstreams.status_stamp(id).hash(&mut h);
                 self.deps.upstreams.tools_stamp(id).hash(&mut h);
+                for account_id in self.deps.upstreams.account_ids_for_server(id) {
+                    account_id.hash(&mut h);
+                    self.deps
+                        .upstreams
+                        .account_status_stamp(&account_id)
+                        .hash(&mut h);
+                    self.deps
+                        .upstreams
+                        .tools_stamp_for_account(&account_id)
+                        .hash(&mut h);
+                }
             }
             h.finish()
         };
@@ -566,39 +578,61 @@ where
         let mut upstreams: Vec<UpstreamTools> = Vec::new();
         for id in &ids {
             let Some(rec) = records.get(id) else { continue };
-            let status = self.deps.upstreams.status(id);
-            if !rec.enabled
-                || matches!(
+            if !rec.enabled {
+                continue;
+            }
+            let accounts = self
+                .deps
+                .upstreams
+                .accounts_for_server(id)
+                .await
+                .map_err(|e| UpstreamError::Unavailable(e.to_string()))?;
+            if accounts.is_empty() {
+                let status = self.deps.upstreams.status(id);
+                if matches!(
                     status,
                     Some(crate::types::ServerStatus::Disabled)
                         | Some(crate::types::ServerStatus::NeedsReauth)
-                )
-            {
+                ) {
+                    continue;
+                }
+                let tools = self.tools_from_snapshot(self.deps.upstreams.tools(id));
+                upstreams.push(UpstreamTools {
+                    server_id: rec.id.clone(),
+                    slug: rec.slug.clone(),
+                    account_id: rec.id.clone(),
+                    account_handle: rec.slug.clone(),
+                    account_is_primary: true,
+                    multi_account: false,
+                    tools,
+                });
                 continue;
             }
-            let snap = self.deps.upstreams.tools(id);
-            let tools = match snap {
-                Some(snap) => snap
-                    .tools
-                    .into_iter()
-                    .map(|t| CoreToolDef {
-                        name: t.name,
-                        title: t.title,
-                        description: t.description,
-                        input_schema: t.input_schema,
-                    })
-                    .collect(),
-                None => Vec::new(),
-            };
-            upstreams.push(UpstreamTools {
-                server_id: rec.id.clone(),
-                slug: rec.slug.clone(),
-                account_id: rec.id.clone(),
-                account_handle: rec.slug.clone(),
-                account_is_primary: true,
-                multi_account: false,
-                tools,
-            });
+            let multi_account = accounts.len() > 1;
+            for account in accounts {
+                if !account.enabled {
+                    continue;
+                }
+                let status = self.deps.upstreams.status_for_account(&account.id);
+                if matches!(
+                    status,
+                    Some(crate::types::ServerStatus::Disabled)
+                        | Some(crate::types::ServerStatus::NeedsReauth)
+                ) {
+                    continue;
+                }
+                let tools =
+                    self.tools_from_snapshot(self.deps.upstreams.tools_for_account(&account.id));
+                upstreams.push(UpstreamTools {
+                    server_id: rec.id.clone(),
+                    slug: rec.slug.clone(),
+                    account_id: account.id,
+                    account_handle: account.handle,
+                    account_is_primary: account.is_primary,
+                    multi_account,
+                    tools,
+                });
+            }
         }
         let all = visible_tools(grants, rules, &upstreams);
         // A slug endpoint serves exactly one target: a server slug keeps
@@ -629,12 +663,32 @@ where
         Ok(shared)
     }
 
-    /// Live layer-2 session for `server_id`, opened lazily and reused
-    /// for the rest of this inbound session.
-    async fn layer2(&self, server_id: &str) -> Result<Arc<UpstreamConnection>, UpstreamError> {
+    fn tools_from_snapshot(&self, snap: Option<crate::types::ToolSnapshot>) -> Vec<CoreToolDef> {
+        match snap {
+            Some(snap) => snap
+                .tools
+                .into_iter()
+                .map(|t| CoreToolDef {
+                    name: t.name,
+                    title: t.title,
+                    description: t.description,
+                    input_schema: t.input_schema,
+                })
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Live layer-2 session for one account of `server_id`, opened lazily
+    /// and reused for the rest of this inbound session.
+    async fn layer2(
+        &self,
+        server_id: &str,
+        account_id: &str,
+    ) -> Result<Arc<UpstreamConnection>, UpstreamError> {
         {
             let peers = self.relay.inner.peers.lock().await;
-            if let Some(conn) = peers.get(server_id)
+            if let Some(conn) = peers.get(account_id)
                 && !conn.is_transport_closed()
             {
                 return Ok(conn.clone());
@@ -648,10 +702,10 @@ where
         let conn = self
             .deps
             .upstreams
-            .session(&self.session_id(), server_id, relay_client)
+            .session_for_account(&self.session_id(), server_id, account_id, relay_client)
             .await?;
         let conn = Arc::new(conn);
-        let (winner, loser) = self.relay.install_peer(server_id, conn).await;
+        let (winner, loser) = self.relay.install_peer(account_id, conn).await;
         if let Some(loser) = loser {
             loser.kill_child().await;
         }
@@ -890,6 +944,11 @@ where
         let Some(tool) = visible_tools_list
             .iter()
             .find(|t| t.exposed_name == exposed)
+            .or_else(|| {
+                visible_tools_list
+                    .iter()
+                    .find(|t| t.legacy_aliases.iter().any(|alias| alias == exposed))
+            })
         else {
             if let Some(ctx) = &gateway {
                 let (server_id, vmcp_id, message) =
@@ -922,7 +981,7 @@ where
                 rmcp::model::CallToolRequestMethod,
             >());
         };
-        let (server_id, _account_id, raw) = match &tool.source {
+        let (server_id, account_id, raw) = match &tool.source {
             ToolSource::Server(id, account_id, raw) => {
                 (id.clone(), account_id.clone(), raw.clone())
             }
@@ -931,7 +990,7 @@ where
             }
         };
         let request_id = context.id.to_string();
-        self.relay.note_request(&request_id, &server_id).await;
+        self.relay.note_request(&request_id, &account_id).await;
         // Preserve the client's progress token verbatim (T19): register it
         // for filtering and pass it upstream unchanged.
         let client_token = context.meta.get_progress_token();
@@ -940,7 +999,7 @@ where
             .and_then(|t| serde_json::to_value(t).ok());
 
         let result = async {
-            let conn = self.layer2(&server_id).await?;
+            let conn = self.layer2(&server_id, &account_id).await?;
             // Bind the sink that registered the token so cleanup goes
             // through the same handle: the post-call session lookup could
             // miss when the session disappears mid-call (M3), and a
@@ -1011,10 +1070,10 @@ where
         _context: rmcp::service::NotificationContext<RoleServer>,
     ) {
         let rid = notification.request_id.to_string();
-        if let Some(server_id) = self.relay.server_for_request(&rid).await {
+        if let Some(account_id) = self.relay.server_for_request(&rid).await {
             // Clone the connection out, drop the peers guard, THEN await
             // the upstream notification (never await under the lock).
-            let conn = self.relay.session_for(&server_id).await;
+            let conn = self.relay.session_for(&account_id).await;
             if let Some(conn) = conn {
                 let _ = conn
                     .relay()
@@ -1270,13 +1329,13 @@ mod tests {
         let b1 = barrier.clone();
         let t1 = tokio::spawn(async move {
             b1.wait().await;
-            h1.layer2("srv-1").await
+            h1.layer2("srv-1", "srv-1").await
         });
         let h2 = handler.clone();
         let b2 = barrier.clone();
         let t2 = tokio::spawn(async move {
             b2.wait().await;
-            h2.layer2("srv-1").await
+            h2.layer2("srv-1", "srv-1").await
         });
         let w1 = t1.await.unwrap().expect("racer 1 layer2");
         let w2 = t2.await.unwrap().expect("racer 2 layer2");
@@ -1293,7 +1352,10 @@ mod tests {
         // table is indirect, so instead assert the installed peer is
         // the live winner and a follow-up fast-path call returns it.
 
-        let again = handler.layer2("srv-1").await.expect("fast-path layer2");
+        let again = handler
+            .layer2("srv-1", "srv-1")
+            .await
+            .expect("fast-path layer2");
         assert!(Arc::ptr_eq(&again, &w1), "fast path must reuse the winner");
         handler.close().await;
     }
@@ -1341,6 +1403,7 @@ mod tests {
             .extension(scope_with_grants(vec![super::super::ResolvedGrant {
                 target: fmcp_core::grants::GrantTarget::Server("srv-1".into()),
                 server_id: None,
+                account_id: None,
                 tool_pattern: None,
                 mode: fmcp_core::grants::GrantMode::All,
             }]))
@@ -1423,6 +1486,7 @@ mod tests {
                 grants: vec![super::super::ResolvedGrant {
                     target: fmcp_core::grants::GrantTarget::Server("srv-1".into()),
                     server_id: None,
+                    account_id: None,
                     tool_pattern: None,
                     mode: fmcp_core::grants::GrantMode::All,
                 }],
@@ -1545,6 +1609,7 @@ mod tests {
             grants: vec![super::super::ResolvedGrant {
                 target: fmcp_core::grants::GrantTarget::Vmcp("v1".into()),
                 server_id: Some(srv.into()),
+                account_id: None,
                 tool_pattern: Some("echo".into()),
                 mode: fmcp_core::grants::GrantMode::Include,
             }],
@@ -1694,6 +1759,7 @@ mod tests {
             .map(|id| super::super::ResolvedGrant {
                 target: fmcp_core::grants::GrantTarget::Server(id.into()),
                 server_id: None,
+                account_id: None,
                 tool_pattern: None,
                 mode: fmcp_core::grants::GrantMode::All,
             })
@@ -1830,6 +1896,7 @@ mod tests {
                 grants: vec![super::super::ResolvedGrant {
                     target: fmcp_core::grants::GrantTarget::Server("srv-1".into()),
                     server_id: None,
+                    account_id: None,
                     tool_pattern: None,
                     mode: fmcp_core::grants::GrantMode::All,
                 }],

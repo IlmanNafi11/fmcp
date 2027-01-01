@@ -325,7 +325,7 @@ async fn server_slug_serves_only_that_server_for_every_upstream_transport() {
             "__http-echo__echo".to_string(),
             "__sse-echo__echo".to_string(),
             "__stdio-echo__echo".to_string(),
-            "__writing__echo".to_string(),
+            "__writing__http-echo__echo".to_string(),
         ],
         "union view must stay unchanged"
     );
@@ -338,7 +338,7 @@ async fn vmcp_slug_serves_only_the_vmcp_view() {
     let names = list_tools(&client, &fx.base, "writing", &fx.token_all).await;
     assert_eq!(
         names,
-        vec!["__writing__echo".to_string()],
+        vec!["__writing__http-echo__echo".to_string()],
         "vmcp slug must serve the composed view only"
     );
 }
@@ -392,12 +392,12 @@ async fn disabled_vmcp_is_forbidden_on_slug_and_omitted_from_union() {
     // Baseline: enabled VMCP serves its slug and appears in the union.
     assert_eq!(
         list_tools(&client, &fx.base, "writing", &fx.token_all).await,
-        vec!["__writing__echo".to_string()]
+        vec!["__writing__http-echo__echo".to_string()]
     );
     assert!(
         union_tools(&fx, &client)
             .await
-            .contains(&"__writing__echo".to_string())
+            .contains(&"__writing__http-echo__echo".to_string())
     );
 
     vrepo.set_vmcp_enabled(&vmcp.id, false).await.unwrap();
@@ -447,13 +447,13 @@ async fn disabled_vmcp_is_forbidden_on_slug_and_omitted_from_union() {
     vrepo.set_vmcp_enabled(&vmcp.id, true).await.unwrap();
     assert_eq!(
         list_tools(&client, &fx.base, "writing", &fx.token_all).await,
-        vec!["__writing__echo".to_string()],
+        vec!["__writing__http-echo__echo".to_string()],
         "re-enable restores the slug without re-granting"
     );
     assert!(
         union_tools(&fx, &client)
             .await
-            .contains(&"__writing__echo".to_string()),
+            .contains(&"__writing__http-echo__echo".to_string()),
         "re-enable restores union membership"
     );
 }

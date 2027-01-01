@@ -120,6 +120,10 @@ pub struct ResolvedGrant {
     /// target. `Some(s)` applies only when evaluating server `s`'s tools,
     /// so an include can never leak a same-named tool from another server.
     pub server_id: Option<String>,
+    /// Originating account this grant is scoped to (ADR-013/Q5). `None`
+    /// applies to every account of the applicable server; `Some(a)` only
+    /// evaluates account `a`, so an account grant never widens to siblings.
+    pub account_id: Option<String>,
     pub tool_pattern: Option<String>,
     pub mode: GrantMode,
 }
@@ -173,6 +177,11 @@ pub struct ExposedTool {
     pub account_id: String,
     pub account_handle: String,
     pub multi_account: bool,
+    /// Hidden legacy names that resolve to this tool (never listed by
+    /// `tools/list`): direct `__<server>__<tool>` for a multi-account
+    /// primary, VMCP `__<vmcp>__<tool>` for the first attached server's
+    /// primary account.
+    pub legacy_aliases: Vec<String>,
     pub tool_def: ToolDef,
 }
 
@@ -334,10 +343,13 @@ fn pattern_matches(pattern: &CompiledPattern, name: &str) -> bool {
 fn key_grant_visible(
     grants: &[(&ResolvedGrant, &CompiledPattern)],
     server_id: &str,
+    account_id: &str,
     tool: &str,
 ) -> bool {
-    let applicable =
-        |g: &ResolvedGrant| g.server_id.is_none() || g.server_id.as_deref() == Some(server_id);
+    let applicable = |g: &ResolvedGrant| {
+        (g.server_id.is_none() || g.server_id.as_deref() == Some(server_id))
+            && (g.account_id.is_none() || g.account_id.as_deref() == Some(account_id))
+    };
     let mut has_include = false;
     let mut has_all = false;
     let mut has_scoped_grant_elsewhere = false;
@@ -411,11 +423,15 @@ pub fn visible_tools(
     }
     let mut rules_by_vmcp: HashMap<&str, Vec<(&ResolvedVmcpRule, CompiledPattern)>> =
         HashMap::new();
+    let mut first_server_by_vmcp: HashMap<&str, &str> = HashMap::new();
     for r in vmcp_rules {
         rules_by_vmcp
             .entry(r.vmcp_id.as_str())
             .or_default()
             .push((r, compile_pattern(&r.tool_pattern)));
+        first_server_by_vmcp
+            .entry(r.vmcp_id.as_str())
+            .or_insert(r.server_id.as_str());
     }
 
     let mut by_name: HashMap<String, ExposedTool> = HashMap::new();
@@ -454,9 +470,15 @@ pub fn visible_tools(
             if rules.is_empty() {
                 continue;
             }
+            let first_server = first_server_by_vmcp.get(vmcp_id).copied();
             for tool in &upstream.tools {
                 if rules_visible(&rules, &tool.name)
-                    && key_grant_visible(&grants, &upstream.server_id, &tool.name)
+                    && key_grant_visible(
+                        &grants,
+                        &upstream.server_id,
+                        &upstream.account_id,
+                        &tool.name,
+                    )
                 {
                     let exposed_name = vmcp_exposed_name(
                         &vmcp_slug,
@@ -465,6 +487,15 @@ pub fn visible_tools(
                         upstream.multi_account,
                         &tool.name,
                     );
+                    let mut legacy_aliases = Vec::new();
+                    if upstream.account_is_primary
+                        && first_server == Some(upstream.server_id.as_str())
+                    {
+                        let alias = build_exposed_name(&[&vmcp_slug, &tool.name]);
+                        if alias != exposed_name {
+                            legacy_aliases.push(alias);
+                        }
+                    }
                     // Built only when the name is still vacant: duplicates
                     // clone nothing (C7).
                     by_name
@@ -480,6 +511,7 @@ pub fn visible_tools(
                             account_id: upstream.account_id.clone(),
                             account_handle: upstream.account_handle.clone(),
                             multi_account: upstream.multi_account,
+                            legacy_aliases,
                             tool_def: tool.clone(),
                         });
                 }
@@ -497,13 +529,25 @@ pub fn visible_tools(
             continue;
         }
         for tool in &upstream.tools {
-            if key_grant_visible(&grants, &upstream.server_id, &tool.name) {
+            if key_grant_visible(
+                &grants,
+                &upstream.server_id,
+                &upstream.account_id,
+                &tool.name,
+            ) {
                 let exposed_name = direct_exposed_name(
                     &upstream.slug,
                     &upstream.account_handle,
                     upstream.multi_account,
                     &tool.name,
                 );
+                let mut legacy_aliases = Vec::new();
+                if upstream.multi_account && upstream.account_is_primary {
+                    let alias = build_exposed_name(&[&upstream.slug, &tool.name]);
+                    if alias != exposed_name {
+                        legacy_aliases.push(alias);
+                    }
+                }
                 by_name
                     .entry(exposed_name)
                     .or_insert_with_key(|name| ExposedTool {
@@ -516,6 +560,7 @@ pub fn visible_tools(
                         account_id: upstream.account_id.clone(),
                         account_handle: upstream.account_handle.clone(),
                         multi_account: upstream.multi_account,
+                        legacy_aliases,
                         tool_def: tool.clone(),
                     });
             }
@@ -579,6 +624,7 @@ mod tests {
         ResolvedGrant {
             target,
             server_id: None,
+            account_id: None,
             tool_pattern: pattern.map(str::to_owned),
             mode,
         }
@@ -593,6 +639,23 @@ mod tests {
         ResolvedGrant {
             target,
             server_id: Some(server_id.to_owned()),
+            account_id: None,
+            tool_pattern: pattern.map(str::to_owned),
+            mode,
+        }
+    }
+
+    fn grant_account_scoped(
+        target: GrantTarget,
+        server_id: Option<&str>,
+        account_id: &str,
+        pattern: Option<&str>,
+        mode: GrantMode,
+    ) -> ResolvedGrant {
+        ResolvedGrant {
+            target,
+            server_id: server_id.map(str::to_owned),
+            account_id: Some(account_id.to_owned()),
             tool_pattern: pattern.map(str::to_owned),
             mode,
         }
@@ -618,6 +681,78 @@ mod tests {
         let mut names: Vec<&str> = out.iter().map(|e| e.exposed_name.as_str()).collect();
         names.sort_unstable();
         names
+    }
+
+    #[test]
+    fn account_scoped_grants_only_expose_their_account() {
+        let upstreams = [
+            upstream_account("s1", "svc", "a1", "main", true, true, &["echo"]),
+            upstream_account("s1", "svc", "a2", "work", false, true, &["echo"]),
+        ];
+        let only_primary = [grant_account_scoped(
+            Server("s1".to_owned()),
+            None,
+            "a1",
+            None,
+            All,
+        )];
+        let out = visible_tools(&only_primary, &[], &upstreams);
+        assert_eq!(sorted(&out), ["__svc__main__echo"]);
+        assert_eq!(out[0].account_id, "a1");
+        assert_eq!(out[0].legacy_aliases, vec!["__svc__echo".to_owned()]);
+
+        let only_secondary = [grant_account_scoped(
+            Server("s1".to_owned()),
+            None,
+            "a2",
+            Some("echo"),
+            Include,
+        )];
+        let out = visible_tools(&only_secondary, &[], &upstreams);
+        assert_eq!(sorted(&out), ["__svc__work__echo"]);
+        assert!(out[0].legacy_aliases.is_empty());
+
+        let both = [grant(Server("s1".to_owned()), None, All)];
+        let out = visible_tools(&both, &[], &upstreams);
+        assert_eq!(sorted(&out), ["__svc__main__echo", "__svc__work__echo"]);
+        let primary = out
+            .iter()
+            .find(|e| e.exposed_name == "__svc__main__echo")
+            .expect("primary exposed");
+        assert_eq!(primary.legacy_aliases, vec!["__svc__echo".to_owned()]);
+        let secondary = out
+            .iter()
+            .find(|e| e.exposed_name == "__svc__work__echo")
+            .expect("secondary exposed");
+        assert!(secondary.legacy_aliases.is_empty());
+    }
+
+    #[test]
+    fn vmcp_legacy_alias_targets_first_attached_server_primary_only() {
+        let upstreams = [
+            upstream_account("s1", "svc_a", "a1", "main", true, false, &["echo"]),
+            upstream_account("s2", "svc_b", "b1", "main", true, false, &["echo"]),
+        ];
+        let rules = [
+            rule("v1", "vm1", "s1", None, All),
+            rule("v1", "vm1", "s2", None, All),
+        ];
+        let grants = [grant(Vmcp("v1".to_owned()), None, All)];
+        let out = visible_tools(&grants, &rules, &upstreams);
+        assert_eq!(
+            sorted(&out),
+            ["__vm1__svc_u_a__echo", "__vm1__svc_u_b__echo"]
+        );
+        let first = out
+            .iter()
+            .find(|e| e.exposed_name == "__vm1__svc_u_a__echo")
+            .expect("first server exposed");
+        assert_eq!(first.legacy_aliases, vec!["__vm1__echo".to_owned()]);
+        let second = out
+            .iter()
+            .find(|e| e.exposed_name == "__vm1__svc_u_b__echo")
+            .expect("second server exposed");
+        assert!(second.legacy_aliases.is_empty());
     }
 
     #[test]

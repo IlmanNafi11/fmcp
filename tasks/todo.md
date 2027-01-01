@@ -165,7 +165,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Result:** `UpstreamTools`/`ToolSource`/`ExposedTool` now carry account id/handle/primary/multi-account flags; added `direct_exposed_name`/`vmcp_exposed_name` implementing A2 names (single-account direct unchanged, multi-account adds account handle, VMCP always adds server segment plus account when multi), deterministic truncation over 64 chars with sha256-derived `__h<8hex>` suffix under the 128 hard bound, `split_exposed_parts`, and `resolve_legacy_alias` (direct server or first attached VMCP server, primary account). Updated handler/virtual-mcp call sites and benches; grant tests cover multi-account names, distinct VMCP server/account names, budget determinism and aliases.
   **Depends on:** U10
 
-- [ ] U12: Inbound handler account-aware visible view and call routing
+- [x] U12: Inbound handler account-aware visible view and call routing
 
   **Does:** updates `crates/fmcp-mcp/src/inbound/handler.rs` to build one `UpstreamTools` per granted account (from account records/snapshots/status), filter slug scopes to that server's accounts, resolve canonical names and hidden legacy aliases to `(server_id, account_id, raw tool)`, and open layer-2 sessions per account; updates `mount.rs` scope only if needed for account-bearing grants; adds handler tests for direct/VMCP/alias/ungranted-account cases.
 
@@ -174,6 +174,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Proof:** `mise exec -- cargo test -p fmcp-mcp inbound && mise exec -- cargo test -p fmcp-server --test inbound_slug && mise exec -- cargo test -p fmcp-server --test inbound_mount`
 
   **Touches:** `crates/fmcp-mcp/src/inbound/handler.rs`, `crates/fmcp-mcp/src/inbound/mod.rs`, `crates/fmcp-server/src/handlers/mount.rs`, `crates/fmcp-mcp/tests/manager.rs`, `crates/fmcp-server/tests/inbound_slug.rs`
+
+  **Result:** `ResolvedGrant.account_id` makes key visibility account-aware and `ExposedTool.legacy_aliases` carries hidden direct/VMCP aliases to the primary account/first attached server. Manager exposes `accounts_for_server` and `account_status_stamp`; the inbound view cache fingerprint folds per-account status/tools stamps and builds one `UpstreamTools` per enabled, available account (legacy synthetic account when the backend has no account rows), while slug scopes keep every account of their target server/VMCP. `tools/call` resolves canonical names and hidden aliases to `(server_id, account_id, raw tool)` and opens/reuses layer-2 sessions keyed by account. Tests cover account-isolated grants, both accounts listed with alias routing to primary (verified through session counts), VMCP `echo1`/`echo2` same raw tool, server slug serving only its accounts, and the old VMCP name expectations updated to A2 names; all inbound/slug/mount tests pass.
 
   **Depends on:** U11
 

@@ -75,6 +75,7 @@ fn grant(
     ResolvedGrant {
         target,
         server_id: server_id.map(str::to_owned),
+        account_id: None,
         tool_pattern: pattern.map(str::to_owned),
         mode,
     }

@@ -447,7 +447,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
         Ok((effective, Self::auth_secrets_from_account(&secrets)))
     }
 
-    fn account_ids_for_server(&self, server_id: &str) -> Vec<String> {
+    pub fn account_ids_for_server(&self, server_id: &str) -> Vec<String> {
         let mut ids: Vec<String> = lock_recover(&self.servers)
             .iter()
             .filter(|(_, handle)| handle.server_id == server_id)
@@ -459,7 +459,18 @@ impl<R: ServerRepo> UpstreamManager<R> {
         {
             ids.push(server_id.to_string());
         }
+        ids.sort();
         ids
+    }
+
+    /// Account rows for one server (inbound view builder, U12). Empty
+    /// means the backend predates accounts: callers use the legacy
+    /// synthetic server-keyed account.
+    pub async fn accounts_for_server(
+        &self,
+        server_id: &str,
+    ) -> Result<Vec<AccountRecord>, FmcpError> {
+        self.repo.accounts_for_server(server_id).await
     }
 
     fn primary_account_id_for_server(&self, server_id: &str) -> Option<String> {
@@ -1127,11 +1138,20 @@ impl<R: ServerRepo> UpstreamManager<R> {
     /// Connecting=2, Connected{tools}=3+tools, Reconnecting{attempt}
     /// =4+attempt, NeedsReauth=5, Failed=6.
     pub fn status_stamp(&self, server_id: &str) -> u64 {
+        Self::hash_status(self.status(server_id).as_ref())
+    }
+
+    /// Per-account status stamp for the inbound view fingerprint.
+    pub fn account_status_stamp(&self, account_id: &str) -> u64 {
+        Self::hash_status(self.status_for_account(account_id).as_ref())
+    }
+
+    fn hash_status(status: Option<&ServerStatus>) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        match self.status(server_id) {
+        match status {
             None => 0u8.hash(&mut h),
-            Some(status) => match &status {
+            Some(status) => match status {
                 ServerStatus::Disabled => 1u8.hash(&mut h),
                 ServerStatus::Connecting => 2u8.hash(&mut h),
                 ServerStatus::Connected { tools, .. } => {

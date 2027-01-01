@@ -294,6 +294,7 @@ pub(crate) async fn breakdown(
     let self_grant = vec![ResolvedGrant {
         target: CoreTarget::Vmcp(vmcp.id.clone()),
         server_id: None,
+        account_id: None,
         tool_pattern: None,
         mode: CoreMode::All,
     }];
@@ -572,6 +573,7 @@ pub async fn preview_tools(
     let self_grant = vec![ResolvedGrant {
         target: CoreTarget::Vmcp(vmcp.id.clone()),
         server_id: None,
+        account_id: None,
         tool_pattern: None,
         mode: CoreMode::All,
     }];

@@ -347,7 +347,11 @@ async fn per_slug_requires_vmcp_grant() {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(names, vec!["__writing__echo"], "slug list: {datas:?}");
+    assert_eq!(
+        names,
+        vec!["__writing__echo1__echo"],
+        "slug list: {datas:?}"
+    );
 }
 
 #[tokio::test]
