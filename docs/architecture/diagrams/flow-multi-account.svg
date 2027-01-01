@@ -1,0 +1,172 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="1060" viewBox="0 0 1120 1060" font-family="Helvetica, Arial, sans-serif">
+  <title>Flow for multi-account gateway resolution and A2 tool naming</title>
+  <desc>Fifteen steps: an admin adds or authorizes an account, the server validates and seals it, a per-account supervisor and tool snapshot start, key grants and VMCP rules target account ids, and a gateway tools/list or tools/call resolves either a canonical A2 name or a hidden legacy alias to one granted account before proxying and recording account identity.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#334155"/>
+    </marker>
+  </defs>
+
+  <g class="step" data-step="1" id="s1">
+    <rect x="380" y="20" width="360" height="56" rx="6" fill="#dbeafe" stroke="#334155" stroke-width="2"/>
+    <text x="560" y="44" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">1. Admin adds or authorizes account</text>
+    <text x="560" y="62" font-size="11" text-anchor="middle" fill="#475569">POST accounts or per-account OAuth authorize</text>
+  </g>
+
+  <g class="step decision" data-step="2" id="s2">
+    <rect x="380" y="110" width="360" height="60" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="560" y="134" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">2. Validate auth mode and seal credential</text>
+    <text x="560" y="152" font-size="11" text-anchor="middle" fill="#475569">required name, immutable handle, account-bound AAD</text>
+  </g>
+
+  <g class="step" data-step="3" id="s3" data-terminal="true">
+    <rect x="800" y="110" width="250" height="60" rx="6" fill="#fee2e2" stroke="#b91c1c" stroke-width="2"/>
+    <text x="925" y="134" font-size="12" font-weight="bold" text-anchor="middle" fill="#7f1d1d">3. 400 validation_error</text>
+    <text x="925" y="152" font-size="11" text-anchor="middle" fill="#7f1d1d">no-auth server already has one account</text>
+  </g>
+
+  <g class="step" data-step="4" id="s4">
+    <rect x="380" y="210" width="360" height="56" rx="6" fill="#dbeafe" stroke="#334155" stroke-width="2"/>
+    <text x="560" y="234" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">4. Store account + OAuth credential</text>
+    <text x="560" y="252" font-size="11" text-anchor="middle" fill="#475569">mcp_server_accounts row; oauth_credentials keyed account_id</text>
+  </g>
+
+  <g class="step" data-step="5" id="s5">
+    <rect x="380" y="300" width="360" height="56" rx="6" fill="#dbeafe" stroke="#334155" stroke-width="2"/>
+    <text x="560" y="324" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">5. Per-account supervisor and snapshot</text>
+    <text x="560" y="342" font-size="11" text-anchor="middle" fill="#475569">status, tools and layer-2 session keyed by account_id</text>
+  </g>
+
+  <g class="step" data-step="6" id="s6">
+    <rect x="380" y="390" width="360" height="56" rx="6" fill="#dbeafe" stroke="#334155" stroke-width="2"/>
+    <text x="560" y="414" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">6. Admin saves key grants and VMCP rules</text>
+    <text x="560" y="432" font-size="11" text-anchor="middle" fill="#475569">each row targets account_id with tool pattern and mode</text>
+  </g>
+
+  <g class="step decision" data-step="7" id="s7">
+    <rect x="380" y="480" width="360" height="60" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="560" y="504" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">7. Multi-account grant without account_id?</text>
+    <text x="560" y="522" font-size="11" text-anchor="middle" fill="#475569">single-account server resolves primary implicitly</text>
+  </g>
+
+  <g class="step" data-step="8" id="s8" data-terminal="true">
+    <rect x="800" y="480" width="250" height="60" rx="6" fill="#fee2e2" stroke="#b91c1c" stroke-width="2"/>
+    <text x="925" y="504" font-size="12" font-weight="bold" text-anchor="middle" fill="#7f1d1d">8. 400 validation_error</text>
+    <text x="925" y="522" font-size="11" text-anchor="middle" fill="#7f1d1d">account_id required for multi-account server</text>
+  </g>
+
+  <g class="step" data-step="9" id="s9">
+    <rect x="380" y="580" width="360" height="56" rx="6" fill="#e2e8f0" stroke="#334155" stroke-width="2"/>
+    <text x="560" y="604" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">9. Build per-account visible view</text>
+    <text x="560" y="622" font-size="11" text-anchor="middle" fill="#475569">direct grants + VMCP union scope per account</text>
+  </g>
+
+  <g class="step decision" data-step="10" id="s10">
+    <rect x="380" y="670" width="360" height="64" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="560" y="694" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">10. Canonical A2 name listed?</text>
+    <text x="560" y="712" font-size="11" text-anchor="middle" fill="#475569">direct __server__[account__]tool; VMCP __vmcp__server__[account__]tool</text>
+  </g>
+
+  <g class="step decision" data-step="11" id="s11">
+    <rect x="380" y="760" width="360" height="64" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="560" y="784" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">11. Resolved account granted and healthy?</text>
+    <text x="560" y="802" font-size="11" text-anchor="middle" fill="#475569">(server_id, account_id, raw tool) from name or alias</text>
+  </g>
+
+  <g class="step decision" data-step="12" id="s12">
+    <rect x="800" y="670" width="250" height="64" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="925" y="694" font-size="12" font-weight="bold" text-anchor="middle" fill="#0f172a">12. Hidden legacy alias?</text>
+    <text x="925" y="712" font-size="11" text-anchor="middle" fill="#475569">primary account / first attached server</text>
+  </g>
+
+  <g class="step" data-step="13" id="s13" data-terminal="true">
+    <rect x="800" y="780" width="250" height="60" rx="6" fill="#fee2e2" stroke="#b91c1c" stroke-width="2"/>
+    <text x="925" y="804" font-size="12" font-weight="bold" text-anchor="middle" fill="#7f1d1d">13. Tool not listed</text>
+    <text x="925" y="822" font-size="11" text-anchor="middle" fill="#7f1d1d">warn/error gateway row; no account called</text>
+  </g>
+
+  <g class="step" data-step="14" id="s14" data-terminal="true">
+    <rect x="800" y="900" width="250" height="64" rx="6" fill="#fee2e2" stroke="#b91c1c" stroke-width="2"/>
+    <text x="925" y="924" font-size="12" font-weight="bold" text-anchor="middle" fill="#7f1d1d">14. 403 forbidden or upstream error</text>
+    <text x="925" y="942" font-size="11" text-anchor="middle" fill="#7f1d1d">sibling accounts unaffected</text>
+  </g>
+
+  <g class="step" data-step="15" id="s15" data-terminal="true">
+    <rect x="380" y="880" width="360" height="76" rx="6" fill="#dcfce7" stroke="#15803d" stroke-width="2"/>
+    <text x="560" y="904" font-size="13" font-weight="bold" text-anchor="middle" fill="#14532d">15. Proxy, record and return result</text>
+    <text x="560" y="922" font-size="11" text-anchor="middle" fill="#14532d">call that account's layer-2 session; emit account_id + frozen label</text>
+    <text x="560" y="940" font-size="11" text-anchor="middle" fill="#14532d">tool result returned directly or through the VMCP</text>
+  </g>
+
+  <g class="edge" id="f1-2" data-from="1" data-to="2">
+    <title>submit account</title>
+    <line x1="560" y1="76" x2="560" y2="102" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+  <g class="edge" id="f2-3" data-from="2" data-to="3">
+    <title>no-auth second account</title>
+    <line x1="740" y1="140" x2="792" y2="140" stroke="#b91c1c" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="766" y="132" font-size="11" text-anchor="middle" fill="#b91c1c">no-auth</text>
+  </g>
+  <g class="edge" id="f2-4" data-from="2" data-to="4">
+    <title>auth-bearing</title>
+    <line x1="560" y1="170" x2="560" y2="202" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="570" y="190" font-size="11" fill="#334155">auth-bearing</text>
+  </g>
+  <g class="edge" id="f4-5" data-from="4" data-to="5">
+    <title>supervisor starts</title>
+    <line x1="560" y1="266" x2="560" y2="292" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+  <g class="edge" id="f5-6" data-from="5" data-to="6">
+    <title>admin configures access</title>
+    <line x1="560" y1="356" x2="560" y2="382" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+  <g class="edge" id="f6-7" data-from="6" data-to="7">
+    <title>validate targets</title>
+    <line x1="560" y1="446" x2="560" y2="472" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+  <g class="edge" id="f7-8" data-from="7" data-to="8">
+    <title>missing account</title>
+    <line x1="740" y1="510" x2="792" y2="510" stroke="#b91c1c" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="766" y="502" font-size="11" text-anchor="middle" fill="#b91c1c">missing</text>
+  </g>
+  <g class="edge" id="f7-9" data-from="7" data-to="9">
+    <title>account resolved</title>
+    <line x1="560" y1="540" x2="560" y2="572" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="570" y="560" font-size="11" fill="#334155">resolved</text>
+  </g>
+  <g class="edge" id="f9-10" data-from="9" data-to="10">
+    <title>gateway request</title>
+    <line x1="560" y1="636" x2="560" y2="662" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="570" y="654" font-size="11" fill="#334155">tools/list or tools/call</text>
+  </g>
+  <g class="edge" id="f10-11" data-from="10" data-to="11">
+    <title>listed name</title>
+    <line x1="560" y1="734" x2="560" y2="752" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="570" y="748" font-size="11" fill="#334155">listed name</text>
+  </g>
+  <g class="edge" id="f10-12" data-from="10" data-to="12">
+    <title>not listed</title>
+    <line x1="740" y1="702" x2="792" y2="702" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="766" y="694" font-size="11" text-anchor="middle" fill="#334155">not listed</text>
+  </g>
+  <g class="edge" id="f12-11" data-from="12" data-to="11">
+    <title>alias match</title>
+    <path d="M 800 702 L 780 702 L 780 792 L 748 792" fill="none" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="784" y="748" font-size="11" fill="#334155">alias</text>
+  </g>
+  <g class="edge" id="f12-13" data-from="12" data-to="13">
+    <title>unknown name</title>
+    <line x1="925" y1="734" x2="925" y2="772" stroke="#b91c1c" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="935" y="756" font-size="11" fill="#b91c1c">unknown</text>
+  </g>
+  <g class="edge" id="f11-14" data-from="11" data-to="14">
+    <title>ungranted or unhealthy</title>
+    <path d="M 740 792 L 770 792 L 770 932 L 792 932" fill="none" stroke="#b91c1c" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="754" y="884" font-size="11" text-anchor="middle" fill="#b91c1c">denied</text>
+  </g>
+  <g class="edge" id="f11-15" data-from="11" data-to="15">
+    <title>granted and healthy</title>
+    <line x1="560" y1="824" x2="560" y2="872" stroke="#15803d" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="570" y="854" font-size="11" fill="#15803d">granted and healthy</text>
+  </g>
+</svg>

@@ -53,7 +53,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Result:** appended `## Multi-account account operations (2027-01-01)` with §27–§33 covering account list/detail, create, update/delete (primary-account protection), per-account OAuth authorize/complete/callback with state carrying `account_id`, server account summary amendment, VMCP account rules/view, and virtual-key `account_id` grants plus gateway `tools/list` A2 naming and hidden legacy aliases; updated the contracts description in `architecture.md`.
   **Depends on:** U2
 
-- [ ] U4: Multi-account gateway flow diagram
+- [x] U4: Multi-account gateway flow diagram
 
   **Does:** adds `docs/architecture/diagrams/flow-multi-account.svg` as a numbered flow: admin adds/authorizes an account → per-account supervisor/status/tool snapshot → key/VMCP account grants/rules → `tools/list` canonical names + alias lookup → `tools/call` to the selected account; updates the index in `docs/architecture/architecture.md`.
 
@@ -63,6 +63,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Touches:** `docs/architecture/diagrams/flow-multi-account.svg`, `docs/architecture/architecture.md`
 
+  **Result:** added `docs/architecture/diagrams/flow-multi-account.svg` with 15 numbered steps (account add/authorize and seal, per-account supervisor/snapshot, account-scoped grants/VMCP rules, A2 canonical name vs hidden legacy alias, grant/health decision, proxy with account telemetry and terminals for validation errors, tool-not-listed, forbidden/upstream and success) and linked it in `architecture.md`.
   **Depends on:** U3
 
 - [ ] U5: Straye artboards — Servers accounts and Virtual MCP account groups (+390px)

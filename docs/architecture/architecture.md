@@ -31,6 +31,7 @@ Six passes over the same repository, all keeping the existing FMCP model and the
 - [diagrams/flow-virtual-mcp-disable.svg](./diagrams/flow-virtual-mcp-disable.svg) — numbered flow: Disable/Enable in the row menu to the partial PUT, commit or 500, row patch, then the next gateway call with the union branch, the enabled+granted decision, the generic 403 and the composed-tools terminals
 - [diagrams/flow-virtual-key-rotate.svg](./diagrams/flow-virtual-key-rotate.svg) — numbered flow: Rotate in the row menu to the confirm and POST, the Active check with its 409, the one-transaction revoke+replacement with its 500 rollback, the 201 no-store response, the Created dialog, then the next gateway call's old-key 401 and replacement-key 200 terminals
 - [diagrams/flow-gateway-telemetry.svg](./diagrams/flow-gateway-telemetry.svg) — numbered flow: client call to host/key/access decisions with their 403/401 no-event terminals, rejection and outcome event builders, the bounded non-blocking queue with its dropped terminal, the writer batch, and the Logs and Requests today read paths
+- [diagrams/flow-multi-account.svg](./diagrams/flow-multi-account.svg) — numbered flow: admin account add/authorize and credential seal, per-account supervisor/snapshot, account-scoped grants/VMCP rules, gateway A2 canonical name vs hidden legacy alias resolution, account grant/health decision, proxy with telemetry account identity and direct/VMCP terminals
 
 ## Decisions
 
