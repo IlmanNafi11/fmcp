@@ -51,6 +51,12 @@ function messageMatches(event: EventView, query: string): boolean {
   return event.message.toLowerCase().includes(needle);
 }
 
+/** Label of the selected filter value on one axis; `null` when unfiltered. */
+function selectedFilterLabel(options: FilterOption[], value: string): string | null {
+  if (value === "") return null;
+  return options.find((option) => option.value === value)?.label ?? null;
+}
+
 /** Single-line message; the cause after the first `: ` takes the level colour. */
 function LogMessage({ event }: { event: EventView }) {
   const { lead, cause } = splitMessage(event.message);
@@ -324,17 +330,8 @@ export function LogsList({
     searchRef.current?.focus();
   }
 
-  const selectedAccountLabel = (() => {
-    if (filters.accountId === "") return null;
-    return (
-      optionsByAxis.account.find((option) => option.value === filters.accountId)?.label ?? null
-    );
-  })();
-
-  const selectedKeyLabel = (() => {
-    if (filters.virtualKeyId === "") return null;
-    return optionsByAxis.key.find((option) => option.value === filters.virtualKeyId)?.label ?? null;
-  })();
+  const selectedAccountLabel = selectedFilterLabel(optionsByAxis.account, filters.accountId);
+  const selectedKeyLabel = selectedFilterLabel(optionsByAxis.key, filters.virtualKeyId);
 
   const noMatchText = noMatchDescription(
     filters,

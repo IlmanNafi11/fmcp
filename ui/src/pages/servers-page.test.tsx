@@ -400,6 +400,10 @@ interface AccountsCalls {
   deletes: string[];
   authorizes: string[];
   completes: string[];
+  /** Refetch the accounts query, as the dialog's 5 s poll does. */
+  refetchAccounts: (serverId: string) => Promise<void>;
+  /** Replace one stored account row the next GET serves. */
+  setAccountRow: (serverId: string, row: Record<string, unknown>) => void;
 }
 
 function stubAccountsFetch(options: {
@@ -418,6 +422,13 @@ function stubAccountsFetch(options: {
     deletes: [],
     authorizes: [],
     completes: [],
+    refetchAccounts: async () => {},
+    setAccountRow: (serverId, row) => {
+      const store = stores.get(serverId) ?? [];
+      const index = store.findIndex((existing) => existing.id === row.id);
+      if (index >= 0) store[index] = { ...store[index], ...row };
+      else store.push({ ...row });
+    },
   };
   const fetchStub = async (input: unknown, init?: RequestInit) => {
     const url = typeof input === "string" ? input : "";
@@ -545,10 +556,13 @@ async function mountAccountsPage(options: {
   accounts: Record<string, Record<string, unknown>[]>;
 }): Promise<AccountsCalls> {
   const calls = stubAccountsFetch(options);
+  const client = qc();
+  calls.refetchAccounts = (serverId) =>
+    client.invalidateQueries({ queryKey: ["mcp-server-accounts", serverId] });
   const { Servers } = await import("./Servers.tsx");
   await render(
     mounted,
-    <QueryClientProvider client={qc()}>
+    <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={["/servers"]}>
         <Servers />
       </MemoryRouter>
@@ -777,6 +791,66 @@ describe("Servers accounts dialog", () => {
     expect(await waitFor(() => calls.deletes.length === 1)).toBe(true);
     expect(calls.deletes).toEqual(["acc-2"]);
     expect(await waitFor(() => byTestId("account-row-acc-2") === null)).toBe(true);
+  });
+
+  test("open edit form follows the polled account, not the snapshot taken at openEdit", async () => {
+    const calls = await mountAccountsPage({
+      servers: [
+        serverView({
+          id: "srv-canva",
+          slug: "canva",
+          name: "Canva",
+          account_count: 1,
+        }),
+      ],
+      accounts: {
+        "srv-canva": [
+          accountView({
+            id: "acc-1",
+            server_id: "srv-canva",
+            name: "Canva work",
+            is_primary: true,
+            status: "connected",
+            oauth: {
+              configured: true,
+              client_id: "canva-client-1",
+              has_client_secret: true,
+              authorize_url: null,
+              token_url: null,
+              scopes: [],
+            },
+          }),
+        ],
+      },
+    });
+    await openAccounts("srv-canva");
+    await click("account-edit-acc-1");
+    expect(await waitFor(() => byTestId("account-form-oauth-summary-line") !== null)).toBe(true);
+    expect(byTestId("account-form-oauth-summary-line")?.textContent).toContain("canva-client-1");
+
+    // The 5 s poll serves a re-keyed row (an authorize completed elsewhere):
+    // the open form must reflect the polled list, not the AccountView frozen
+    // when the form opened.
+    calls.setAccountRow("srv-canva", {
+      id: "acc-1",
+      name: "Canva work",
+      oauth: {
+        configured: true,
+        client_id: "canva-client-2",
+        has_client_secret: true,
+        authorize_url: null,
+        token_url: null,
+        scopes: [],
+      },
+    });
+    await calls.refetchAccounts("srv-canva");
+    expect(
+      await waitFor(
+        () =>
+          byTestId("account-form-oauth-summary-line")?.textContent?.includes("canva-client-2") ===
+          true,
+      ),
+    ).toBe(true);
   });
 
   test("no-auth server hides Add account and keeps only the primary account", async () => {
