@@ -229,12 +229,12 @@ async fn boot_does_not_seed_admin_when_one_already_exists() {
 async fn boot_aborts_on_undecryptable_legacy_secret() {
     let dir = tempfile::tempdir().unwrap();
     let (store, state) = fresh_state(&dir).await;
-    // Insert a row whose sealed columns look legacy (v1:) but cannot be
-    // decrypted — reseal must propagate, and run_boot must abort.
+    // Insert an account whose sealed columns look legacy (v1:) but cannot
+    // be decrypted — reseal must propagate, and run_boot must abort.
     sqlx::query(
         "INSERT INTO mcp_servers \
-         (id, slug, name, transport, url, command, args_json, auth_mode, auth_config_enc, env_enc, enabled, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         (id, slug, name, transport, url, command, args_json, auth_mode, enabled, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind("srv-broken")
     .bind("broken")
@@ -244,11 +244,20 @@ async fn boot_aborts_on_undecryptable_legacy_secret() {
     .bind("")
     .bind("[]")
     .bind("none")
-    .bind("v1:notavalidnonce:notavalidct")
-    .bind("v1:notavalidnonce:notavalidct")
     .bind(0_i64)
     .bind("2026-01-01T00:00:00Z")
     .bind("2026-01-01T00:00:00Z")
+    .execute(store.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO mcp_server_accounts \
+         (id, server_id, name, handle, is_primary, email, enabled, auth_config_enc, env_enc, created_at, updated_at) \
+         VALUES ('acct-broken', 'srv-broken', 'Broken', 'acctbrok', 1, NULL, 1, ?, ?, \
+         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .bind("v1:notavalidnonce:notavalidct")
+    .bind("v1:notavalidnonce:notavalidct")
     .execute(store.pool())
     .await
     .unwrap();
@@ -284,9 +293,11 @@ fn legacy_creds(token: &str) -> String {
 /// current v2 rows under their row contexts.
 async fn seed_secrets_row(store: &Store, state: &fmcp_server::AppState, id: &str, legacy: bool) {
     let crypto = state.crypto.clone();
+    let account_id = format!("acct{}", id.replace('-', ""));
+    let handle = fmcp_store::accounts::handle_for_id(&account_id);
     let auth_json = serde_json::to_string(&AuthConfig::default()).unwrap();
-    let ctx_auth = format!("mcp_server:{id}:auth_config");
-    let ctx_env = format!("mcp_server:{id}:env");
+    let ctx_auth = format!("account_auth:{account_id}");
+    let ctx_env = format!("account_env:{account_id}");
     let (auth, env) = if legacy {
         (
             crypto.encrypt(&auth_json).unwrap(),
@@ -301,13 +312,24 @@ async fn seed_secrets_row(store: &Store, state: &fmcp_server::AppState, id: &str
     assert_eq!(auth.starts_with("v1:"), legacy, "fixture shape for {id}");
     sqlx::query(
         "INSERT INTO mcp_servers \
-         (id, slug, name, transport, url, command, args_json, env_enc, auth_mode, auth_config_enc, enabled, created_at, updated_at) \
-         VALUES (?, ?, 'N', 'streamable_http', 'http://127.0.0.1:9/mcp', NULL, '[]', ?, 'oauth2_code', ?, 0, 't', 't')",
+         (id, slug, name, transport, url, command, args_json, auth_mode, enabled, created_at, updated_at) \
+         VALUES (?, ?, 'N', 'streamable_http', 'http://127.0.0.1:9/mcp', NULL, '[]', 'oauth2_code', 0, 't', 't')",
     )
     .bind(id)
     .bind(id)
-    .bind(&env)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO mcp_server_accounts \
+         (id, server_id, name, handle, is_primary, email, enabled, auth_config_enc, env_enc, created_at, updated_at) \
+         VALUES (?, ?, 'N', ?, 1, NULL, 0, ?, ?, 't', 't')",
+    )
+    .bind(&account_id)
+    .bind(id)
+    .bind(&handle)
     .bind(&auth)
+    .bind(&env)
     .execute(store.pool())
     .await
     .unwrap();
@@ -317,14 +339,14 @@ async fn seed_secrets_row(store: &Store, state: &fmcp_server::AppState, id: &str
         crypto
             .encrypt_ctx(
                 &legacy_creds(&format!("tok-{id}")),
-                &format!("oauth_cred:{id}"),
+                &format!("oauth_cred:{account_id}"),
             )
             .unwrap()
     };
     sqlx::query(
-        "INSERT INTO oauth_credentials (server_id, credentials_enc, updated_at) VALUES (?, ?, 't')",
+        "INSERT INTO oauth_credentials (account_id, credentials_enc, updated_at) VALUES (?, ?, 't')",
     )
-    .bind(id)
+    .bind(&account_id)
     .bind(&sealed)
     .execute(store.pool())
     .await
@@ -332,18 +354,24 @@ async fn seed_secrets_row(store: &Store, state: &fmcp_server::AppState, id: &str
 }
 
 async fn sealed_columns(store: &Store, id: &str) -> (String, String, String) {
-    let server: (String, String) =
-        sqlx::query_as("SELECT auth_config_enc, env_enc FROM mcp_servers WHERE id = ?")
-            .bind(id)
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-    let creds: String =
-        sqlx::query_scalar("SELECT credentials_enc FROM oauth_credentials WHERE server_id = ?")
-            .bind(id)
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
+    let server: (String, String) = sqlx::query_as(
+        "SELECT a.auth_config_enc, a.env_enc FROM mcp_server_accounts a \
+         JOIN mcp_servers s ON s.id = a.server_id \
+         WHERE s.id = ? AND a.is_primary = 1",
+    )
+    .bind(id)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    let creds: String = sqlx::query_scalar(
+        "SELECT o.credentials_enc FROM oauth_credentials o \
+         JOIN mcp_server_accounts a ON a.id = o.account_id \
+         WHERE a.server_id = ? AND a.is_primary = 1",
+    )
+    .bind(id)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
     (server.0, server.1, creds)
 }
 
@@ -403,13 +431,21 @@ async fn boot_reseal_failure_leaves_every_row_legacy() {
     seed_secrets_row(&store, &state, "srv-n14-good", true).await;
     let good_before = sealed_columns(&store, "srv-n14-good").await;
 
-    // A second legacy row whose ciphertext cannot be decrypted: valid token
-    // shape, garbage bytes.
+    // A second legacy account whose ciphertext cannot be decrypted: valid
+    // token shape, garbage bytes.
     let corrupt = "v1:AAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     sqlx::query(
         "INSERT INTO mcp_servers \
-         (id, slug, name, transport, url, command, args_json, env_enc, auth_mode, auth_config_enc, enabled, created_at, updated_at) \
-         VALUES ('srv-n14-bad', 'srv-n14-bad', 'N', 'streamable_http', 'http://127.0.0.1:9/mcp', NULL, '[]', ?, 'none', ?, 0, 't', 't')",
+         (id, slug, name, transport, url, command, args_json, auth_mode, enabled, created_at, updated_at) \
+         VALUES ('srv-n14-bad', 'srv-n14-bad', 'N', 'streamable_http', 'http://127.0.0.1:9/mcp', NULL, '[]', 'none', 0, 't', 't')",
+    )
+    .execute(store.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO mcp_server_accounts \
+         (id, server_id, name, handle, is_primary, email, enabled, auth_config_enc, env_enc, created_at, updated_at) \
+         VALUES ('acctbadn14', 'srv-n14-bad', 'N', 'acctbadn', 1, NULL, 0, ?, ?, 't', 't')",
     )
     .bind(corrupt)
     .bind(corrupt)
@@ -420,10 +456,18 @@ async fn boot_reseal_failure_leaves_every_row_legacy() {
     run_boot(&state)
         .await
         .expect_err("an undecryptable legacy row must still abort boot");
+    let after_account_failure = sealed_columns(&store, "srv-n14-good").await;
     assert_eq!(
-        sealed_columns(&store, "srv-n14-good").await,
-        good_before,
-        "the failed pass must not reseal any row: the whole pass is one transaction"
+        (
+            after_account_failure.0.as_str(),
+            after_account_failure.1.as_str()
+        ),
+        (good_before.0.as_str(), good_before.1.as_str()),
+        "the failed account pass must not reseal any account row: one transaction"
+    );
+    assert!(
+        after_account_failure.2.starts_with("v2:"),
+        "the earlier OAuth pass commits in its own transaction"
     );
 
     // Same guarantee for the credentials pass: with the upstream row fixed,
@@ -433,13 +477,21 @@ async fn boot_reseal_failure_leaves_every_row_legacy() {
         .await
         .unwrap();
     let creds_before = sealed_columns(&store, "srv-n14-good").await.2;
-    sqlx::query("DELETE FROM oauth_credentials WHERE server_id = 'srv-n14-good'")
+    let good_account: String = sqlx::query_scalar(
+        "SELECT id FROM mcp_server_accounts WHERE server_id = 'srv-n14-good' AND is_primary = 1",
+    )
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM oauth_credentials WHERE account_id = ?")
+        .bind(&good_account)
         .execute(store.pool())
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO oauth_credentials (server_id, credentials_enc, updated_at) VALUES ('srv-n14-good', ?, 't')",
+        "INSERT INTO oauth_credentials (account_id, credentials_enc, updated_at) VALUES (?, ?, 't')",
     )
+    .bind(&good_account)
     .bind(corrupt)
     .execute(store.pool())
     .await
@@ -500,8 +552,8 @@ async fn boot_reseals_pre_u9_oauth_row_to_primary_account_context() {
         .encrypt_ctx(&serde_json::to_string(&creds).unwrap(), "oauth_cred:srv-u9")
         .unwrap();
     sqlx::query(
-        "INSERT INTO oauth_credentials (account_id, server_id, credentials_enc, updated_at) \
-         VALUES (?, 'srv-u9', ?, 't')",
+        "INSERT INTO oauth_credentials (account_id, credentials_enc, updated_at) \
+         VALUES (?, ?, 't')",
     )
     .bind(&primary.id)
     .bind(&old)

@@ -407,13 +407,10 @@ async fn validate_grants(
                             }
                         }
                         if !fanned_out {
-                            grants.push(Grant {
-                                target,
-                                server_id: None,
-                                account_id: None,
-                                tool_pattern,
-                                mode,
-                            });
+                            return Err(validation(
+                                "account_id",
+                                "virtual mcp has no member accounts to grant",
+                            ));
                         }
                     }
                 }

@@ -685,18 +685,23 @@ async fn get_key_detail_and_view_return_stored_scoped_grants() {
     assert_eq!(grants.len(), 2, "grants: {grants:?}");
     let scoped = grants
         .iter()
-        .find(|g| g["server_id"] == json!("srv-grants-1"))
+        .find(|g| g["tool_pattern"] == json!("get_users"))
         .expect("scoped grant present");
     assert_eq!(scoped["target"], json!({ "Vmcp": vmcp.id }));
+    assert_eq!(scoped["server_id"], json!("srv-grants-1"));
     assert_eq!(scoped["account_id"], json!(account_id));
-    assert_eq!(scoped["tool_pattern"], json!("get_users"));
     assert_eq!(scoped["mode"], json!("include"));
     let legacy = grants
         .iter()
-        .find(|g| g.get("server_id").is_none())
-        .expect("unscoped legacy grant carries no server_id field");
+        .find(|g| g["tool_pattern"] == json!("legacy_*"))
+        .expect("pattern grant present");
+    assert_eq!(
+        legacy["server_id"],
+        json!("srv-grants-1"),
+        "0020 derives server_id from account_id"
+    );
     assert_eq!(legacy["account_id"], json!(account_id));
-    assert_eq!(legacy["tool_pattern"], json!("legacy_*"));
+    assert_eq!(legacy["mode"], json!("exclude"));
 
     // View grants: one entry per distinct target in first-seen order, names
     // resolved from the store, all=false because patterns narrow it.
@@ -1441,7 +1446,12 @@ async fn create_with_server_and_vmcp_grants_and_empty_rejection() {
                 description: None,
                 enabled: true,
             },
-            None,
+            Some(&[fmcp_store::r#virtual::VmcpToolRule {
+                server_id: "srv-a".into(),
+                account_id: None,
+                tool_pattern: "*".into(),
+                mode: fmcp_store::r#virtual::RuleMode::Include,
+            }]),
         )
         .await
         .unwrap();
@@ -1808,6 +1818,13 @@ async fn view_keeps_deleted_target_with_nulls() {
     let _serial = query_log::serial().await;
     let (_dir, state, admin, _probe) = test_state().await;
     let cookie = login(&admin).await;
+    insert_server(&state, "srv-gone", "gonesvc", "Gone Svc", false).await;
+    let account = state
+        .accounts_repo()
+        .primary_for_server("srv-gone")
+        .await
+        .unwrap()
+        .unwrap();
     let vrepo = virtual_repo(&state);
     let vmcp = vrepo
         .create_vmcp(
@@ -1817,7 +1834,12 @@ async fn view_keeps_deleted_target_with_nulls() {
                 description: None,
                 enabled: true,
             },
-            None,
+            Some(&[fmcp_store::r#virtual::VmcpToolRule {
+                server_id: "srv-gone".into(),
+                account_id: None,
+                tool_pattern: "*".into(),
+                mode: fmcp_store::r#virtual::RuleMode::Include,
+            }]),
         )
         .await
         .unwrap();
@@ -1849,7 +1871,8 @@ async fn view_keeps_deleted_target_with_nulls() {
     assert_eq!(
         view["vmcps"],
         json!([{ "id": vmcp.id, "name": "Gone Soon", "slug": "gonesoon", "enabled": true,
-            "account_id": null, "account_name": null, "account_handle": null,
+            "account_id": account.id, "account_name": account.name,
+            "account_handle": account.handle,
             "tools": { "all": true, "include": [], "exclude": [] } }])
     );
 
@@ -1868,7 +1891,7 @@ async fn view_keeps_deleted_target_with_nulls() {
     assert_eq!(stale["name"], Value::Null);
     assert_eq!(stale["slug"], Value::Null);
     assert_eq!(stale["enabled"], false);
-    assert_eq!(stale["account_id"], Value::Null);
+    assert_eq!(stale["account_id"], json!(account.id));
 }
 
 /// §33: multi-account server grants require an explicit account, an
@@ -2348,7 +2371,12 @@ async fn key_view_costs_constant_statements_per_target_count() {
                     description: None,
                     enabled: true,
                 },
-                None,
+                Some(&[fmcp_store::r#virtual::VmcpToolRule {
+                    server_id: "srv-n5-0".into(),
+                    account_id: None,
+                    tool_pattern: "*".into(),
+                    mode: fmcp_store::r#virtual::RuleMode::Include,
+                }]),
             )
             .await
             .unwrap();
@@ -2466,7 +2494,7 @@ async fn grant_save_costs_one_insert_however_many_grants() {
         "delete first: {writes:?}"
     );
     assert_eq!(
-        writes[1].matches("(?, ?, ?, ?, ?, ?, ?, ?)").count(),
+        writes[1].matches("(?, ?, ?, ?, ?, ?, ?)").count(),
         50,
         "the single INSERT carries all 50 grant tuples: {}",
         writes[1]

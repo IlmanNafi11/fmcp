@@ -351,7 +351,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
 ## Phase 6: Contract cleanup
 
-- [ ] U24: Migration 0020 cleanup — drop legacy columns + full gate
+- [x] U24: Migration 0020 cleanup — drop legacy columns + full gate
 
   **Does:** adds `crates/fmcp-store/migrations/0020_multi_account_cleanup.sql` dropping legacy `mcp_servers.auth_config_enc`/`env_enc` (credentials now live on accounts) and the legacy `server_id` columns on `virtual_mcp_tools`, `virtual_key_grants`, `oauth_credentials`; updates the remaining store queries/tests to read accounts/account_id only; records the rollback notes; runs the full gate.
 
@@ -362,3 +362,5 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `crates/fmcp-store/migrations/0020_multi_account_cleanup.sql`, `crates/fmcp-store/src/mcp_servers.rs`, `crates/fmcp-store/src/oauth_credentials.rs`, `crates/fmcp-store/src/virtual/{mod,vmcp}.rs`, `crates/fmcp-store/src/virtual/keys.rs`
 
   **Depends on:** U23
+
+  **Result:** Added `0020_multi_account_cleanup.sql`, which rebuilds `oauth_credentials` (`account_id` primary key referencing `mcp_server_accounts` with `ON DELETE CASCADE`, drops `server_id`), `virtual_mcp_tools` and `virtual_key_grants` (`account_id NOT NULL`, drops `server_id`, scope unique indexes include `account_id`), then drops `mcp_servers.env_enc` and `mcp_servers.auth_config_enc`; the header records the pre-flight audit (`SELECT COUNT(*) FROM virtual_key_grants WHERE account_id IS NULL` must be zero, and copying every row unfiltered makes any NULL account abort the transaction rather than drop grants) and rollback notes (restore the pre-boot backup, or recreate the legacy columns from primary accounts and run the previous binary). Store production SQL now reads only `mcp_server_accounts`/`account_id` rows: `mcp_servers` joins the primary account, OAuth credentials and VMCP rules/tools/grants are account-scoped, grant reads derive `server_id` from the account, and virtual-key view keeps a constant statement count via one joined grant query. Added the pre-0018 fixture test `migration_0020_preserves_pre_0018_accounts_grants_rules_and_oauth` proving accounts, legacy ciphertext, OAuth, rules and grants survive 0018–0020 with order preserved, updated boot/account/route fixtures for the dropped columns, and appended the cleanup decision to `decisions.tsv`. `mise exec -- cargo test --workspace --no-fail-fast -- --test-threads=1` passed (`WS_STATUS=0`, 48 suites ok), `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` passed, and `bash scripts/verify.sh` passed.

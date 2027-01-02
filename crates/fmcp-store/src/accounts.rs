@@ -87,6 +87,10 @@ pub struct AccountsRepo {
 const ACCOUNT_COLUMNS: &str = "id, server_id, name, handle, is_primary, email, enabled, \
      created_at, updated_at";
 
+/// Bounded retries for the OAuth client compare-and-swap on one account's
+/// sealed auth config; a continuously rewritten row fails loudly.
+const OAUTH2_CAS_ATTEMPTS: usize = 5;
+
 /// Immutable short handle derived from the account id: the first eight
 /// lowercase alphanumeric characters of the id (hex for UUID ids).
 pub fn handle_for_id(id: &str) -> String {
@@ -458,6 +462,21 @@ impl AccountsRepo {
         .await
     }
 
+    /// Decrypt one account's sealed auth/env payloads from the stored
+    /// ciphertext columns; shared by account reads and the server-repo row
+    /// view that mirrors the primary account.
+    pub(crate) fn unseal_stored(
+        &self,
+        account_id: &str,
+        auth_config_enc: &str,
+        env_enc: &str,
+    ) -> Result<AccountSecrets, FmcpError> {
+        let auth_config: AuthConfig =
+            self.unseal(auth_config_enc, &Self::auth_context(account_id))?;
+        let env: BTreeMap<String, String> = self.unseal(env_enc, &Self::env_context(account_id))?;
+        Ok(AccountSecrets { auth_config, env })
+    }
+
     /// Decrypt the sealed auth/env payloads of one account.
     pub async fn secrets_for_account(&self, account_id: &str) -> Result<AccountSecrets, FmcpError> {
         let row: Option<SecretRow> =
@@ -467,11 +486,7 @@ impl AccountsRepo {
                 .await
                 .map_err(FmcpError::Database)?;
         let row = row.ok_or_else(|| FmcpError::NotFound("account".into()))?;
-        let auth_config: AuthConfig =
-            self.unseal(&row.auth_config_enc, &Self::auth_context(account_id))?;
-        let env: BTreeMap<String, String> =
-            self.unseal(&row.env_enc, &Self::env_context(account_id))?;
-        Ok(AccountSecrets { auth_config, env })
+        self.unseal_stored(account_id, &row.auth_config_enc, &row.env_enc)
     }
 
     /// Stored OAuth client of one account (manual entry or DCR-issued),
@@ -502,45 +517,55 @@ impl AccountsRepo {
         oauth: &OAuth2Auth,
     ) -> Result<OAuth2Auth, FmcpError> {
         crate::immediate_tx(self.pool(), async |tx| {
-            let enc: Option<String> = sqlx::query_scalar(
-                "SELECT auth_config_enc FROM mcp_server_accounts \
-                 WHERE id = ? AND server_id = ?",
-            )
-            .bind(account_id)
-            .bind(server_id)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(FmcpError::Database)?;
-            let enc = enc.ok_or_else(|| FmcpError::NotFound("account".into()))?;
-            let mut cfg: AuthConfig = self.unseal(&enc, &Self::auth_context(account_id))?;
-            let mut merged = oauth.clone();
-            if let Some(existing) = cfg.oauth2.as_ref() {
-                if !existing.client_id.trim().is_empty() {
-                    merged.client_id.clone_from(&existing.client_id);
-                    merged.client_secret.clone_from(&existing.client_secret);
+            for _ in 0..OAUTH2_CAS_ATTEMPTS {
+                let enc: Option<String> = sqlx::query_scalar(
+                    "SELECT auth_config_enc FROM mcp_server_accounts \
+                     WHERE id = ? AND server_id = ?",
+                )
+                .bind(account_id)
+                .bind(server_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(FmcpError::Database)?;
+                let enc = enc.ok_or_else(|| FmcpError::NotFound("account".into()))?;
+                let mut cfg: AuthConfig = self.unseal(&enc, &Self::auth_context(account_id))?;
+                let mut merged = oauth.clone();
+                if let Some(existing) = cfg.oauth2.as_ref() {
+                    if !existing.client_id.trim().is_empty() {
+                        merged.client_id.clone_from(&existing.client_id);
+                        merged.client_secret.clone_from(&existing.client_secret);
+                    }
+                    if merged.authorize_url.is_none() {
+                        merged.authorize_url.clone_from(&existing.authorize_url);
+                    }
+                    if merged.token_url.is_none() {
+                        merged.token_url.clone_from(&existing.token_url);
+                    }
+                    if merged.scopes.is_empty() {
+                        merged.scopes.clone_from(&existing.scopes);
+                    }
                 }
-                if merged.authorize_url.is_none() {
-                    merged.authorize_url.clone_from(&existing.authorize_url);
-                }
-                if merged.token_url.is_none() {
-                    merged.token_url.clone_from(&existing.token_url);
-                }
-                if merged.scopes.is_empty() {
-                    merged.scopes.clone_from(&existing.scopes);
+                cfg.oauth2 = Some(merged.clone());
+                let new_enc = self.seal(&cfg, &Self::auth_context(account_id))?;
+                let result = sqlx::query(
+                    "UPDATE mcp_server_accounts SET auth_config_enc = ?, updated_at = ? \
+                     WHERE id = ? AND server_id = ? AND auth_config_enc = ?",
+                )
+                .bind(&new_enc)
+                .bind(crate::now_rfc3339()?)
+                .bind(account_id)
+                .bind(server_id)
+                .bind(&enc)
+                .execute(&mut **tx)
+                .await
+                .map_err(map_db_error)?;
+                if result.rows_affected() == 1 {
+                    return Ok(merged);
                 }
             }
-            cfg.oauth2 = Some(merged.clone());
-            let new_enc = self.seal(&cfg, &Self::auth_context(account_id))?;
-            sqlx::query(
-                "UPDATE mcp_server_accounts SET auth_config_enc = ?, updated_at = ? WHERE id = ?",
-            )
-            .bind(&new_enc)
-            .bind(crate::now_rfc3339()?)
-            .bind(account_id)
-            .execute(&mut **tx)
-            .await
-            .map_err(map_db_error)?;
-            Ok(merged)
+            Err(FmcpError::Conflict(
+                "oauth client config changed concurrently; retry".into(),
+            ))
         })
         .await
     }
@@ -556,49 +581,59 @@ impl AccountsRepo {
         oauth: &OAuth2Auth,
     ) -> Result<OAuth2Auth, FmcpError> {
         crate::immediate_tx(self.pool(), async |tx| {
-            let enc: Option<String> = sqlx::query_scalar(
-                "SELECT auth_config_enc FROM mcp_server_accounts \
-                 WHERE id = ? AND server_id = ?",
-            )
-            .bind(account_id)
-            .bind(server_id)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(FmcpError::Database)?;
-            let enc = enc.ok_or_else(|| FmcpError::NotFound("account".into()))?;
-            let mut cfg: AuthConfig = self.unseal(&enc, &Self::auth_context(account_id))?;
-            let Some(existing) = cfg.oauth2.as_ref() else {
-                return Err(FmcpError::Conflict(
-                    "oauth client config changed concurrently; retry".into(),
-                ));
-            };
-            if existing.client_id != expected_client_id {
-                return Err(FmcpError::Conflict(
-                    "oauth client config changed concurrently; retry".into(),
-                ));
+            for _ in 0..OAUTH2_CAS_ATTEMPTS {
+                let enc: Option<String> = sqlx::query_scalar(
+                    "SELECT auth_config_enc FROM mcp_server_accounts \
+                     WHERE id = ? AND server_id = ?",
+                )
+                .bind(account_id)
+                .bind(server_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(FmcpError::Database)?;
+                let enc = enc.ok_or_else(|| FmcpError::NotFound("account".into()))?;
+                let mut cfg: AuthConfig = self.unseal(&enc, &Self::auth_context(account_id))?;
+                let Some(existing) = cfg.oauth2.as_ref() else {
+                    return Err(FmcpError::Conflict(
+                        "oauth client config changed concurrently; retry".into(),
+                    ));
+                };
+                if existing.client_id != expected_client_id {
+                    return Err(FmcpError::Conflict(
+                        "oauth client config changed concurrently; retry".into(),
+                    ));
+                }
+                let mut merged = oauth.clone();
+                if merged.authorize_url.is_none() {
+                    merged.authorize_url.clone_from(&existing.authorize_url);
+                }
+                if merged.token_url.is_none() {
+                    merged.token_url.clone_from(&existing.token_url);
+                }
+                if merged.scopes.is_empty() {
+                    merged.scopes.clone_from(&existing.scopes);
+                }
+                cfg.oauth2 = Some(merged.clone());
+                let new_enc = self.seal(&cfg, &Self::auth_context(account_id))?;
+                let result = sqlx::query(
+                    "UPDATE mcp_server_accounts SET auth_config_enc = ?, updated_at = ? \
+                     WHERE id = ? AND server_id = ? AND auth_config_enc = ?",
+                )
+                .bind(&new_enc)
+                .bind(crate::now_rfc3339()?)
+                .bind(account_id)
+                .bind(server_id)
+                .bind(&enc)
+                .execute(&mut **tx)
+                .await
+                .map_err(map_db_error)?;
+                if result.rows_affected() == 1 {
+                    return Ok(merged);
+                }
             }
-            let mut merged = oauth.clone();
-            if merged.authorize_url.is_none() {
-                merged.authorize_url.clone_from(&existing.authorize_url);
-            }
-            if merged.token_url.is_none() {
-                merged.token_url.clone_from(&existing.token_url);
-            }
-            if merged.scopes.is_empty() {
-                merged.scopes.clone_from(&existing.scopes);
-            }
-            cfg.oauth2 = Some(merged.clone());
-            let new_enc = self.seal(&cfg, &Self::auth_context(account_id))?;
-            sqlx::query(
-                "UPDATE mcp_server_accounts SET auth_config_enc = ?, updated_at = ? WHERE id = ?",
-            )
-            .bind(&new_enc)
-            .bind(crate::now_rfc3339()?)
-            .bind(account_id)
-            .execute(&mut **tx)
-            .await
-            .map_err(map_db_error)?;
-            Ok(merged)
+            Err(FmcpError::Conflict(
+                "oauth client config changed concurrently; retry".into(),
+            ))
         })
         .await
     }
@@ -660,7 +695,10 @@ impl AccountsRepo {
         if self.crypto.decrypt_ctx(token, account_context).is_ok() {
             return Ok(None);
         }
-        let json = self.crypto.decrypt_ctx(token, legacy_context)?;
+        let json = match self.crypto.decrypt_ctx(token, legacy_context) {
+            Ok(json) => json,
+            Err(_) => self.crypto.decrypt_ctx(token, "")?,
+        };
         Ok(Some(self.crypto.encrypt_ctx(&json, account_context)?))
     }
 }
@@ -719,13 +757,13 @@ mod tests {
             .unwrap();
     }
 
-    /// Raw server row with no primary account (pre-0018 shape), so the
+    /// Raw server row with no primary account (hand-edited shape), so the
     /// account repo's own primary-create/invariant tests exercise it.
     async fn seed_bare_server(store: &crate::Store, id: &str, slug: &str) {
         sqlx::query(
             "INSERT INTO mcp_servers (id, slug, name, transport, url, command, args_json, \
-             env_enc, auth_mode, auth_config_enc, enabled, created_at, updated_at) \
-             VALUES (?, ?, 'Server', 'streamable_http', NULL, NULL, '[]', '', 'api_key', '', 1, \
+             auth_mode, enabled, created_at, updated_at) \
+             VALUES (?, ?, 'Server', 'streamable_http', NULL, NULL, '[]', 'api_key', 1, \
              '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z')",
         )
         .bind(id)
@@ -1122,6 +1160,265 @@ mod tests {
         assert_eq!(secrets.env.get("LEGACY_ENV").unwrap(), "legacy-env-secret");
         assert_eq!(accounts.migrate_legacy_account_secrets().await.unwrap(), 0);
     }
+    #[tokio::test]
+    async fn migration_0020_preserves_pre_0018_accounts_grants_rules_and_oauth() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pre-0018.db");
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=rwc", path.display()))
+            .await
+            .unwrap();
+        let mut pre = sqlx::migrate!("./migrations");
+        pre.migrations = std::borrow::Cow::Owned(
+            pre.migrations
+                .iter()
+                .filter(|m| m.version <= 17)
+                .cloned()
+                .collect(),
+        );
+        pre.run(&pool).await.unwrap();
+
+        for (id, slug, name, mode) in [
+            ("srv-api", "api-key", "API server", "api_key"),
+            ("srv-oauth", "oauth", "OAuth server", "oauth2_code"),
+        ] {
+            sqlx::query(
+                "INSERT INTO mcp_servers (id, slug, name, transport, url, command, args_json, \
+                 env_enc, auth_mode, auth_config_enc, enabled, created_at, updated_at) \
+                 VALUES (?, ?, ?, 'streamable_http', NULL, NULL, '[]', ?, ?, ?, 1, 't0', 't1')",
+            )
+            .bind(id)
+            .bind(slug)
+            .bind(name)
+            .bind(format!("v2:legacy-env-{id}"))
+            .bind(mode)
+            .bind(format!("v2:legacy-auth-{id}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO oauth_credentials (server_id, credentials_enc, updated_at) \
+             VALUES ('srv-oauth', 'v2:legacy-oauth-ciphertext', 't0')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO virtual_mcps (id, slug, name, description, created_at, updated_at) \
+             VALUES ('vmcp-1', 'design', 'Design', NULL, 't0', 't0')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO virtual_mcp_tools (id, vmcp_id, server_id, tool_pattern, mode) \
+             VALUES ('rule-1', 'vmcp-1', 'srv-api', '*', 'include'), \
+                    ('rule-2', 'vmcp-1', 'srv-oauth', 'list', 'include')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO virtual_keys (id, name, token_hash, display_id, created_at) \
+             VALUES ('key-1', 'Key', 'hash-1', 'fmk_…abcd', 't0')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO virtual_key_grants \
+             (id, key_id, target_kind, target_id, server_id, tool_pattern, mode) \
+             VALUES ('g-server', 'key-1', 'server', 'srv-api', 'srv-api', '', 'all'), \
+                    ('g-vmcp-scoped', 'key-1', 'vmcp', 'vmcp-1', 'srv-oauth', 'list', 'include'), \
+                    ('g-vmcp-wide', 'key-1', 'vmcp', 'vmcp-1', '', '', 'all')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let store = crate::Store::open(&path).await.unwrap();
+        let pool = store.pool();
+        let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(version, 20);
+
+        let column_names = |table: &'static str| {
+            let pool = pool.clone();
+            async move {
+                let rows: Vec<(String,)> =
+                    sqlx::query_as("SELECT name FROM pragma_table_info(?) ORDER BY cid")
+                        .bind(table)
+                        .fetch_all(&pool)
+                        .await
+                        .unwrap();
+                rows.into_iter().map(|(name,)| name).collect::<Vec<_>>()
+            }
+        };
+        let server_columns = column_names("mcp_servers").await;
+        assert!(!server_columns.iter().any(|c| c == "auth_config_enc"));
+        assert!(!server_columns.iter().any(|c| c == "env_enc"));
+        for table in [
+            "oauth_credentials",
+            "virtual_mcp_tools",
+            "virtual_key_grants",
+        ] {
+            let columns = column_names(table).await;
+            assert!(
+                !columns.iter().any(|c| c == "server_id"),
+                "{table} still carries legacy server_id: {columns:?}"
+            );
+            let account_not_null: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pragma_table_info(?) \
+                 WHERE name = 'account_id' AND \"notnull\" = 1",
+            )
+            .bind(table)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                account_not_null, 1,
+                "{table}.account_id must be NOT NULL after 0020"
+            );
+        }
+        let oauth_pk: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('oauth_credentials') \
+             WHERE name = 'account_id' AND pk = 1",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(oauth_pk, 1, "oauth_credentials.account_id is the PK");
+
+        let accounts = AccountsRepo::new(pool.clone(), test_crypto());
+        let all = accounts.list_all().await.unwrap();
+        assert_eq!(all.len(), 2, "one primary account per pre-0018 server");
+        assert!(all.iter().all(|account| account.is_primary));
+        let api_primary = accounts
+            .primary_for_server("srv-api")
+            .await
+            .unwrap()
+            .unwrap();
+        let oauth_primary = accounts
+            .primary_for_server("srv-oauth")
+            .await
+            .unwrap()
+            .unwrap();
+        let api_enc: (String, String) =
+            sqlx::query_as("SELECT auth_config_enc, env_enc FROM mcp_server_accounts WHERE id = ?")
+                .bind(&api_primary.id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            api_enc,
+            (
+                "v2:legacy-auth-srv-api".to_string(),
+                "v2:legacy-env-srv-api".to_string()
+            ),
+            "legacy server ciphertext survives on the primary account"
+        );
+
+        let oauth_row: (String, String) =
+            sqlx::query_as("SELECT account_id, credentials_enc FROM oauth_credentials")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            oauth_row,
+            (
+                oauth_primary.id.clone(),
+                "v2:legacy-oauth-ciphertext".to_string()
+            ),
+            "OAuth row stays on the primary account with its ciphertext"
+        );
+
+        let rules: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT a.server_id, t.account_id, t.tool_pattern, t.mode \
+             FROM virtual_mcp_tools t \
+             JOIN mcp_server_accounts a ON a.id = t.account_id \
+             ORDER BY t.rowid",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rules,
+            vec![
+                (
+                    "srv-api".to_string(),
+                    api_primary.id.clone(),
+                    "*".to_string(),
+                    "include".to_string()
+                ),
+                (
+                    "srv-oauth".to_string(),
+                    oauth_primary.id.clone(),
+                    "list".to_string(),
+                    "include".to_string()
+                ),
+            ],
+            "every VMCP rule keeps its account and order"
+        );
+
+        let mut grants: Vec<(String, String, String, String, String, String)> = sqlx::query_as(
+            "SELECT g.target_kind, g.target_id, a.server_id, g.account_id, g.tool_pattern, g.mode \
+             FROM virtual_key_grants g \
+             JOIN mcp_server_accounts a ON a.id = g.account_id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        grants.sort();
+        let mut expected = vec![
+            (
+                "server".to_string(),
+                "srv-api".to_string(),
+                "srv-api".to_string(),
+                api_primary.id.clone(),
+                String::new(),
+                "all".to_string(),
+            ),
+            (
+                "vmcp".to_string(),
+                "vmcp-1".to_string(),
+                "srv-oauth".to_string(),
+                oauth_primary.id.clone(),
+                "list".to_string(),
+                "include".to_string(),
+            ),
+            (
+                "vmcp".to_string(),
+                "vmcp-1".to_string(),
+                "srv-api".to_string(),
+                api_primary.id.clone(),
+                String::new(),
+                "all".to_string(),
+            ),
+            (
+                "vmcp".to_string(),
+                "vmcp-1".to_string(),
+                "srv-oauth".to_string(),
+                oauth_primary.id.clone(),
+                String::new(),
+                "all".to_string(),
+            ),
+        ];
+        expected.sort();
+        assert_eq!(
+            grants, expected,
+            "server, scoped VMCP and fanned target-wide grants all survive"
+        );
+        let null_accounts: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM virtual_key_grants WHERE account_id IS NULL")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(null_accounts, 0, "cleanup audit query is zero after 0020");
+    }
+
     #[tokio::test]
     async fn account_oauth_client_config_is_per_account() {
         use fmcp_mcp::types::OAuth2Auth;

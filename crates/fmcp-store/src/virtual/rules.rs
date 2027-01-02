@@ -10,9 +10,9 @@ use sqlx::SqliteConnection;
 use crate::map_db_error;
 use crate::r#virtual::{Grant, GrantTarget, VmcpToolRule};
 
-/// Rows per multi-row INSERT. 8 columns per grant row and 6 per rule row,
-/// so 4000 keeps every chunk well under SQLite's bind-variable floor (999
-/// on the oldest builds) while fitting a big form save in one statement.
+/// Rows per multi-row INSERT. 7 columns per grant row and 5 per rule row,
+/// so 4000 keeps every chunk under SQLite's bind-variable limit while
+/// fitting a big form save in one statement.
 const ROWS_PER_INSERT: usize = 4000;
 
 /// Account lookups used while writing and reading account-scoped rows:
@@ -50,12 +50,12 @@ pub(super) async fn insert_grants(
 ) -> Result<(), FmcpError> {
     let accounts = load_account_maps(conn).await?;
     for chunk in grants.chunks(ROWS_PER_INSERT) {
-        let placeholders = std::iter::repeat_n("(?, ?, ?, ?, ?, ?, ?, ?)", chunk.len())
+        let placeholders = std::iter::repeat_n("(?, ?, ?, ?, ?, ?, ?)", chunk.len())
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
             "INSERT INTO virtual_key_grants \
-             (id, key_id, target_kind, target_id, server_id, account_id, tool_pattern, mode) \
+             (id, key_id, target_kind, target_id, account_id, tool_pattern, mode) \
              VALUES {placeholders}"
         );
         let mut query = sqlx::query(&sql);
@@ -77,7 +77,6 @@ pub(super) async fn insert_grants(
                 .bind(key_id)
                 .bind(kind)
                 .bind(target_id)
-                .bind(grant.server_id.as_deref().unwrap_or(""))
                 .bind(account_id)
                 .bind(grant.tool_pattern.as_deref().unwrap_or(""))
                 .bind(grant.mode_to_wire());
@@ -118,33 +117,22 @@ pub(super) async fn replace_rules(
         .map_err(FmcpError::Database)?;
     let accounts = load_account_maps(conn).await?;
     for chunk in rules.chunks(ROWS_PER_INSERT) {
-        let placeholders = std::iter::repeat_n("(?, ?, ?, ?, ?, ?)", chunk.len())
+        let placeholders = std::iter::repeat_n("(?, ?, ?, ?, ?)", chunk.len())
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
             "INSERT INTO virtual_mcp_tools \
-             (id, vmcp_id, server_id, account_id, tool_pattern, mode) VALUES {placeholders}"
+             (id, vmcp_id, account_id, tool_pattern, mode) VALUES {placeholders}"
         );
         let mut query = sqlx::query(&sql);
         for rule in chunk {
-            let (server_id, account_id) = match rule.account_id.as_deref() {
-                Some(account_id) => (
-                    accounts
-                        .server_by_account
-                        .get(account_id)
-                        .cloned()
-                        .unwrap_or_else(|| rule.server_id.clone()),
-                    Some(account_id.to_owned()),
-                ),
-                None => (
-                    rule.server_id.clone(),
-                    accounts.primary_by_server.get(&rule.server_id).cloned(),
-                ),
+            let account_id = match rule.account_id.as_deref() {
+                Some(account_id) => Some(account_id.to_owned()),
+                None => accounts.primary_by_server.get(&rule.server_id).cloned(),
             };
             query = query
                 .bind(uuid::Uuid::new_v4().to_string())
                 .bind(vmcp_id)
-                .bind(server_id)
                 .bind(account_id)
                 .bind(&rule.tool_pattern)
                 .bind(rule.mode_to_wire());

@@ -60,6 +60,13 @@ async fn fixture() -> Fx {
         verified_at: None,
     };
     registry.insert(&rec).await.unwrap();
+    let primary = state
+        .accounts_repo()
+        .primary_for_server(&rec.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
     let ct = CancellationToken::new();
     state.upstreams.start_all(ct.clone()).await;
     // Wait for tool cache.
@@ -135,8 +142,8 @@ async fn fixture() -> Fx {
             &key2.id,
             &[Grant {
                 target: GrantTarget::Vmcp(vmcp.id.clone()),
-                server_id: None,
-                account_id: None,
+                server_id: Some(rec.id.clone()),
+                account_id: Some(primary),
                 tool_pattern: None,
                 mode: GrantMode::All,
             }],

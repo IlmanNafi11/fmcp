@@ -51,7 +51,6 @@ async fn start_supervisors(state: &AppState) {
 /// propagates failures: booting on top of unreadable secrets would brick
 /// every pre-existing upstream silently.
 async fn migrate_legacy_secrets(state: &AppState) -> Result<(), FmcpError> {
-    let servers = state.mcp_servers_repo().migrate_legacy_secrets().await?;
     let oauth_creds =
         fmcp_store::OAuthCredentialRepo::new(state.store.pool().clone(), state.crypto.clone())
             .migrate_legacy_secrets()
@@ -60,13 +59,8 @@ async fn migrate_legacy_secrets(state: &AppState) -> Result<(), FmcpError> {
         .accounts_repo()
         .migrate_legacy_account_secrets()
         .await?;
-    if servers > 0 || oauth_creds > 0 || accounts > 0 {
-        tracing::info!(
-            servers,
-            oauth_creds,
-            accounts,
-            "re-sealed legacy secrets to v2"
-        );
+    if oauth_creds > 0 || accounts > 0 {
+        tracing::info!(oauth_creds, accounts, "re-sealed legacy secrets to v2");
     }
     Ok(())
 }

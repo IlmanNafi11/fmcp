@@ -15,7 +15,7 @@ use crate::r#virtual::{
     NewKeyWithGrants, UpdateKey, VirtualKey, VirtualRepo,
 };
 
-use super::rules::{AccountMaps, insert_grants, load_account_maps, replace_grants};
+use super::rules::{insert_grants, replace_grants};
 
 /// A fresh key row (id, display label, timestamps, lineage, token). The token
 /// is returned exactly once; only its SHA-256 hash is persisted.
@@ -73,72 +73,39 @@ async fn insert_key_row(
     Ok(())
 }
 
-/// Resolve a stored row's account: explicit `account_id` wins, otherwise a
-/// legacy server grant or server-scoped VMCP grant falls back to that
-/// server's primary account; a target-wide VMCP grant stays `None`.
-fn resolve_account_id(
-    stored: Option<String>,
-    target: &GrantTarget,
-    server_id: Option<&str>,
-    accounts: &AccountMaps,
-) -> Option<String> {
-    if let Some(account_id) = stored.filter(|id| !id.is_empty()) {
-        return Some(account_id);
-    }
-    match target {
-        GrantTarget::Server(id) => accounts.primary_by_server.get(id).cloned(),
-        GrantTarget::Vmcp(_) => server_id
-            .filter(|id| !id.is_empty())
-            .and_then(|id| accounts.primary_by_server.get(id).cloned()),
-    }
-}
-
 /// Stored grant summary row:
-/// `(target_kind, target_id, server_id, account_id, tool_pattern)`.
-type SummaryRow = (String, String, String, String, String);
+/// `(target_kind, target_id, account_id, tool_pattern)`.
+type SummaryRow = (String, String, String, String);
 
 /// Distinct target/account ids in first-seen order and the scoped-row count
 /// for one key's stored grant rows.
 fn summarize(rows: &[SummaryRow]) -> GrantsSummary {
     let mut summary = GrantsSummary::default();
-    for (kind, target_id, server_id, account_id, pattern) in rows {
-        summary.add_row(kind, target_id, server_id, account_id, pattern);
+    for (kind, target_id, account_id, pattern) in rows {
+        summary.add_row(kind, target_id, account_id, pattern);
     }
     summary
 }
 
 async fn load_grants(conn: &mut SqliteConnection, key_id: &str) -> Result<Vec<Grant>, FmcpError> {
-    let rows: Vec<(String, String, String, Option<String>, String, String)> = sqlx::query_as(
-        "SELECT target_kind, target_id, server_id, account_id, tool_pattern, mode \
-         FROM virtual_key_grants WHERE key_id = ? ORDER BY rowid",
+    let rows: Vec<(String, String, String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT g.target_kind, g.target_id, g.account_id, g.tool_pattern, g.mode, \
+                CASE WHEN g.target_kind = 'server' THEN g.target_id ELSE a.server_id END \
+         FROM virtual_key_grants g \
+         LEFT JOIN mcp_server_accounts a ON a.id = g.account_id \
+         WHERE g.key_id = ? ORDER BY g.rowid",
     )
     .bind(key_id)
     .fetch_all(&mut *conn)
     .await
     .map_err(FmcpError::Database)?;
-    let needs_accounts = rows.iter().any(|(kind, _, server_id, account_id, _, _)| {
-        account_id.as_deref().is_none_or(str::is_empty)
-            && match kind.as_str() {
-                "server" => true,
-                "vmcp" => !server_id.is_empty(),
-                _ => false,
-            }
-    });
-    let accounts = if needs_accounts {
-        load_account_maps(conn).await?
-    } else {
-        AccountMaps::default()
-    };
     rows.into_iter()
-        .map(|(kind, target_id, server_id, account_id, pattern, mode)| {
+        .map(|(kind, target_id, account_id, pattern, mode, server_id)| {
             let target = GrantTarget::from_wire(&kind, &target_id)?;
-            let server_id = Some(server_id).filter(|s| !s.is_empty());
-            let account_id =
-                resolve_account_id(account_id, &target, server_id.as_deref(), &accounts);
             Ok(Grant {
                 target,
                 server_id,
-                account_id,
+                account_id: Some(account_id),
                 tool_pattern: Some(pattern).filter(|p| !p.is_empty()),
                 mode: GrantMode::from_wire(&mode)?,
             })
@@ -346,24 +313,20 @@ impl VirtualRepo {
     pub async fn list_keys_with_summary(&self) -> Result<Vec<KeyWithSummary>, FmcpError> {
         let keys = self.list_keys().await?;
         let mut conn = self.pool.acquire().await.map_err(FmcpError::Database)?;
-        let accounts = load_account_maps(&mut conn).await?;
-        let rows: Vec<(String, String, String, String, Option<String>, String)> = sqlx::query_as(
-            "SELECT key_id, target_kind, target_id, server_id, account_id, tool_pattern \
+        let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
+            "SELECT key_id, target_kind, target_id, account_id, tool_pattern \
              FROM virtual_key_grants ORDER BY key_id, rowid",
         )
         .fetch_all(&mut *conn)
         .await
         .map_err(FmcpError::Database)?;
         let mut by_key: HashMap<String, Vec<SummaryRow>> = HashMap::new();
-        for (key_id, kind, target_id, server_id, account_id, pattern) in rows {
-            let target = GrantTarget::from_wire(&kind, &target_id)?;
-            let server = Some(server_id.clone()).filter(|s| !s.is_empty());
-            let account_id = resolve_account_id(account_id, &target, server.as_deref(), &accounts)
-                .unwrap_or_default();
+        for (key_id, kind, target_id, account_id, pattern) in rows {
+            GrantTarget::from_wire(&kind, &target_id)?;
             by_key
                 .entry(key_id)
                 .or_default()
-                .push((kind, target_id, server_id, account_id, pattern));
+                .push((kind, target_id, account_id, pattern));
         }
         Ok(keys
             .into_iter()

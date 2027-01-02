@@ -527,7 +527,21 @@ async fn union_lists_only_granted_tools() {
 #[tokio::test]
 async fn per_slug_lists_vmcp_tools() {
     let fx = fixture().await;
-    // Key needs a VMCP grant to see the VMCP view per-slug.
+    let primary_1: String = sqlx::query_scalar(
+        "SELECT id FROM mcp_server_accounts WHERE server_id = ? AND is_primary = 1",
+    )
+    .bind(&fx._echo1_id)
+    .fetch_one(fx._store.pool())
+    .await
+    .unwrap();
+    let primary_2: String = sqlx::query_scalar(
+        "SELECT id FROM mcp_server_accounts WHERE server_id = ? AND is_primary = 1",
+    )
+    .bind(&fx._echo2_id)
+    .fetch_one(fx._store.pool())
+    .await
+    .unwrap();
+    // Key needs a VMCP grant on both member accounts to see the VMCP view per-slug.
     fx.vrepo
         .set_grants(
             &fx.vrepo
@@ -538,13 +552,22 @@ async fn per_slug_lists_vmcp_tools() {
                 .find(|k| k.name == "inbound-test")
                 .unwrap()
                 .id,
-            &[Grant {
-                target: GrantTarget::Vmcp(fx.vmcp_id.clone()),
-                server_id: None,
-                account_id: None,
-                tool_pattern: None,
-                mode: GrantMode::All,
-            }],
+            &[
+                Grant {
+                    target: GrantTarget::Vmcp(fx.vmcp_id.clone()),
+                    server_id: Some(fx._echo1_id.clone()),
+                    account_id: Some(primary_1),
+                    tool_pattern: None,
+                    mode: GrantMode::All,
+                },
+                Grant {
+                    target: GrantTarget::Vmcp(fx.vmcp_id.clone()),
+                    server_id: Some(fx._echo2_id.clone()),
+                    account_id: Some(primary_2),
+                    tool_pattern: None,
+                    mode: GrantMode::All,
+                },
+            ],
         )
         .await
         .unwrap();

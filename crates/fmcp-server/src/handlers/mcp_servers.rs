@@ -798,6 +798,13 @@ pub async fn disconnect(
                 .map_err(FmcpError::from)?;
         }
         AuthMode::ApiKey => {
+            let mut cleared = existing.clone();
+            cleared.auth_config.api_key = None;
+            cleared.updated_at = fmcp_core::datetime::now_rfc3339();
+            state
+                .mcp_servers_repo()
+                .update_with_expected_auth(&cleared, &existing.auth_config)
+                .await?;
             let accounts = state.accounts_repo().list_for_server(&id).await?;
             for account in accounts {
                 let mut secrets = state
@@ -818,13 +825,6 @@ pub async fn disconnect(
                         .await?;
                 }
             }
-            let mut cleared = existing.clone();
-            cleared.auth_config.api_key = None;
-            cleared.updated_at = fmcp_core::datetime::now_rfc3339();
-            state
-                .mcp_servers_repo()
-                .update_with_expected_auth(&cleared, &existing.auth_config)
-                .await?;
         }
         AuthMode::None => unreachable!("rejected above"),
     }

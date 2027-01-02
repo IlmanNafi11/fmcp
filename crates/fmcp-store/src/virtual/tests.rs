@@ -52,6 +52,12 @@ async fn mcp_servers(repo: &VirtualRepo) -> McpServersRepo {
     McpServersRepo::new(repo.pool.clone(), test_crypto())
 }
 
+async fn seed_primary_server(repo: &VirtualRepo, server_id: &str) -> String {
+    let servers = mcp_servers(repo).await;
+    insert_server(&servers, server_id, &format!("slug-{server_id}")).await;
+    primary_account(repo, server_id).await
+}
+
 async fn primary_account(repo: &VirtualRepo, server_id: &str) -> String {
     sqlx::query_scalar("SELECT id FROM mcp_server_accounts WHERE server_id = ? AND is_primary = 1")
         .bind(server_id)

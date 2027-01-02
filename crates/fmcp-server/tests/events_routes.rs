@@ -796,6 +796,13 @@ mod telemetry_drive {
             )
             .await
             .unwrap();
+        let primary = state
+            .accounts_repo()
+            .primary_for_server(&rec.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
         let (key2, token_vmcp) = vrepo
             .create_key(&NewKey {
                 name: "vmcp".into(),
@@ -808,8 +815,8 @@ mod telemetry_drive {
                 &key2.id,
                 &[Grant {
                     target: GrantTarget::Vmcp(vmcp.id.clone()),
-                    server_id: None,
-                    account_id: None,
+                    server_id: Some(rec.id.clone()),
+                    account_id: Some(primary),
                     tool_pattern: None,
                     mode: GrantMode::All,
                 }],

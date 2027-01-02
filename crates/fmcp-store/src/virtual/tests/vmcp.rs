@@ -351,12 +351,13 @@ async fn set_vmcp_enabled_flips_only_the_row() {
         })
         .await
         .unwrap();
+    let primary = primary_account(&repo, "srv-1").await;
     repo.set_grants(
         &key.id,
         &[Grant {
             target: GrantTarget::Vmcp(vmcp.id.clone()),
-            server_id: None,
-            account_id: None,
+            server_id: Some("srv-1".into()),
+            account_id: Some(primary),
             tool_pattern: None,
             mode: GrantMode::All,
         }],
@@ -451,19 +452,25 @@ async fn rules_target_accounts_and_legacy_rows_map_primary() {
         Some(&rules)
     );
 
-    // A legacy row with NULL account_id reads as the server's primary.
-    sqlx::query(
-        "INSERT INTO virtual_mcp_tools (id, vmcp_id, server_id, account_id, tool_pattern, mode) \
-         VALUES ('legacy-row', ?, 'srv-2', NULL, '*', 'include')",
+    // 0020 requires account_id and drops the legacy server_id column.
+    let null_insert = sqlx::query(
+        "INSERT INTO virtual_mcp_tools (id, vmcp_id, account_id, tool_pattern, mode) \
+         VALUES ('legacy-row', ?, NULL, '*', 'include')",
     )
     .bind(&vmcp.id)
     .execute(repo.pool())
+    .await;
+    assert!(
+        null_insert.is_err(),
+        "virtual_mcp_tools.account_id is NOT NULL after 0020"
+    );
+    let legacy_columns: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('virtual_mcp_tools') WHERE name = 'server_id'",
+    )
+    .fetch_one(repo.pool())
     .await
     .unwrap();
-    let read = repo.tools_for_vmcp(&vmcp.id).await.unwrap();
-    assert_eq!(read.len(), 3);
-    assert_eq!(read[2].server_id, "srv-2");
-    assert_eq!(read[2].account_id, Some(other_primary.id.clone()));
+    assert_eq!(legacy_columns, 0, "0020 drops virtual_mcp_tools.server_id");
 
     // The server is derived from an explicit account even if server_id
     // disagrees.

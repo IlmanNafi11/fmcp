@@ -122,6 +122,13 @@ try {
     });
     if (!vmcpRes.ok) throw new Error(`seed vmcp: ${vmcpRes.status} ${await vmcpRes.text()}`);
     const vmcp = await vmcpRes.json();
+    const ruleRes = await fetch(`/api/virtual-mcp/${vmcp.id}/tools`, {
+      method: "PUT",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ tools: [{ server_id: echoId, tool_pattern: "*", mode: "include" }] }),
+    });
+    if (!ruleRes.ok) throw new Error(`seed vmcp rule: ${ruleRes.status} ${await ruleRes.text()}`);
     const mk = async (name, preset, grants) => {
       const res = await fetch("/api/virtual-keys", {
         method: "POST",

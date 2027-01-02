@@ -71,6 +71,7 @@ async fn revoke_keeps_record_and_hash_lookup_still_finds() {
 #[tokio::test]
 async fn key_delete_cascades_grants() {
     let (_d, repo) = open_repo().await;
+    let _primary = seed_primary_server(&repo, "srv-1").await;
     let (key, _token) = repo
         .create_key(&NewKey {
             name: "k".into(),
@@ -101,6 +102,7 @@ async fn key_delete_cascades_grants() {
 #[tokio::test]
 async fn grants_are_unique_per_key_target_pattern_mode() {
     let (_d, repo) = open_repo().await;
+    let _primary = seed_primary_server(&repo, "srv-1").await;
     let (key, _token) = repo
         .create_key(&NewKey {
             name: "k".into(),
@@ -145,6 +147,8 @@ async fn grants_are_unique_per_key_target_pattern_mode() {
 #[tokio::test]
 async fn scoped_grants_roundtrip_and_coexist() {
     let (_d, repo) = open_repo().await;
+    let primary_a = seed_primary_server(&repo, "srv-a").await;
+    let primary_b = seed_primary_server(&repo, "srv-b").await;
     let (key, _token) = repo
         .create_key(&NewKey {
             name: "k".into(),
@@ -155,35 +159,32 @@ async fn scoped_grants_roundtrip_and_coexist() {
     let scoped_a = Grant {
         target: GrantTarget::Vmcp("vmcp-1".into()),
         server_id: Some("srv-a".into()),
-        account_id: None,
+        account_id: Some(primary_a.clone()),
         tool_pattern: Some("get_users".into()),
         mode: GrantMode::Include,
     };
     let scoped_b = Grant {
         target: GrantTarget::Vmcp("vmcp-1".into()),
         server_id: Some("srv-b".into()),
-        account_id: None,
+        account_id: Some(primary_b.clone()),
         tool_pattern: Some("get_users".into()),
         mode: GrantMode::Include,
     };
-    let legacy = Grant {
+    let wide = Grant {
         target: GrantTarget::Vmcp("vmcp-1".into()),
-        server_id: None,
-        account_id: None,
+        server_id: Some("srv-a".into()),
+        account_id: Some(primary_a),
         tool_pattern: Some("get_*".into()),
         mode: GrantMode::Include,
     };
-    repo.set_grants(
-        &key.id,
-        &[scoped_a.clone(), scoped_b.clone(), legacy.clone()],
-    )
-    .await
-    .unwrap();
+    repo.set_grants(&key.id, &[scoped_a.clone(), scoped_b.clone(), wide.clone()])
+        .await
+        .unwrap();
     let grants = repo.grants_for_key(&key.id).await.unwrap();
     assert_eq!(grants.len(), 3);
     assert!(grants.contains(&scoped_a));
     assert!(grants.contains(&scoped_b));
-    assert!(grants.contains(&legacy));
+    assert!(grants.contains(&wide));
 
     // Exact duplicate of a scoped grant still conflicts.
     let err = repo
@@ -202,6 +203,7 @@ async fn scoped_grants_roundtrip_and_coexist() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn set_grants_survives_concurrent_writer_commits() {
     let (_d, repo) = open_repo().await;
+    let _primary = seed_primary_server(&repo, "srv-1").await;
     let (key, _token) = repo
         .create_key(&NewKey {
             name: "k".into(),
@@ -451,6 +453,37 @@ async fn migration_0010_0011_preserves_legacy_grants_and_extends_unique() {
         .await
         .unwrap();
     }
+    // Parent servers and a VMCP with one rule per server so migration 0018
+    // has accounts to backfill and 0020's NOT NULL rebuild succeeds.
+    for id in ["srv-a", "srv-b"] {
+        sqlx::query(
+            "INSERT INTO mcp_servers (id, slug, name, transport, url, command, args_json, \
+             env_enc, auth_mode, auth_config_enc, enabled, created_at, updated_at) \
+             VALUES (?, ?, 'Server', 'streamable_http', NULL, NULL, '[]', '', 'none', '', 1, \
+             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .bind(id)
+        .bind(format!("slug-{id}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO virtual_mcps (id, slug, name, description, created_at, updated_at) \
+         VALUES ('vmcp-1', 'design', 'Design', NULL, '2026-01-01T00:00:00Z', \
+         '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO virtual_mcp_tools (id, vmcp_id, server_id, tool_pattern, mode) \
+         VALUES ('rule-a', 'vmcp-1', 'srv-a', '*', 'include'), \
+                ('rule-b', 'vmcp-1', 'srv-b', '*', 'include')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     // Legacy grants in the pre-0011 shape (no server_id column):
     // an `all` grant, a pattern include, a pattern exclude, and
     // one on a revoked key — the rebuild must preserve all four.
@@ -488,56 +521,84 @@ async fn migration_0010_0011_preserves_legacy_grants_and_extends_unique() {
         include_str!("../../../migrations/0016_event_telemetry.sql"),
         include_str!("../../../migrations/0017_drop_app_meta.sql"),
         include_str!("../../../migrations/0018_multi_account.sql"),
+        include_str!("../../../migrations/0019_event_account_identity.sql"),
+        include_str!("../../../migrations/0020_multi_account_cleanup.sql"),
     ] {
         sqlx::raw_sql(sql).execute(&pool).await.unwrap();
     }
 
+    let primary_a: String = sqlx::query_scalar(
+        "SELECT id FROM mcp_server_accounts WHERE server_id = 'srv-a' AND is_primary = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let primary_b: String = sqlx::query_scalar(
+        "SELECT id FROM mcp_server_accounts WHERE server_id = 'srv-b' AND is_primary = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     let repo = VirtualRepo::new(pool);
     let migrated = repo.grants_for_key(key_id).await.unwrap();
-    assert_eq!(migrated.len(), 3, "all legacy grants survive: {migrated:?}");
-    assert!(
-        migrated.iter().all(|g| g.server_id.is_none()),
-        "legacy rows stay target-wide (None), never silently scoped: {migrated:?}"
+    assert_eq!(
+        migrated.len(),
+        6,
+        "three legacy grants fan out to both member primaries: {migrated:?}"
     );
-    assert!(migrated.contains(&Grant {
-        target: GrantTarget::Vmcp("vmcp-1".into()),
-        server_id: None,
-        account_id: None,
-        tool_pattern: None,
-        mode: GrantMode::All,
-    }));
-    assert!(migrated.contains(&Grant {
-        target: GrantTarget::Vmcp("vmcp-1".into()),
-        server_id: None,
-        account_id: None,
-        tool_pattern: Some("get_*".into()),
-        mode: GrantMode::Include,
-    }));
+    assert!(
+        migrated
+            .iter()
+            .all(|g| g.account_id.is_some() && g.server_id.is_some()),
+        "every migrated row targets an account and derives its server: {migrated:?}"
+    );
+    for (server_id, account_id) in [("srv-a", &primary_a), ("srv-b", &primary_b)] {
+        assert!(migrated.contains(&Grant {
+            target: GrantTarget::Vmcp("vmcp-1".into()),
+            server_id: Some(server_id.into()),
+            account_id: Some(account_id.clone()),
+            tool_pattern: None,
+            mode: GrantMode::All,
+        }));
+        assert!(migrated.contains(&Grant {
+            target: GrantTarget::Vmcp("vmcp-1".into()),
+            server_id: Some(server_id.into()),
+            account_id: Some(account_id.clone()),
+            tool_pattern: Some("get_*".into()),
+            mode: GrantMode::Include,
+        }));
+    }
     assert_eq!(
         repo.grants_for_key(revoked_id).await.unwrap().len(),
-        1,
+        2,
         "revoked key's grant survives the rebuild too"
     );
 
-    // The extended UNIQUE admits the same pattern on two servers…
-    let scoped = |srv: &str| Grant {
+    // The extended UNIQUE admits the same pattern on two accounts…
+    let scoped = |srv: &str, account: &str| Grant {
         target: GrantTarget::Vmcp("vmcp-1".into()),
         server_id: Some(srv.into()),
-        account_id: None,
+        account_id: Some(account.into()),
         tool_pattern: Some("get_users".into()),
         mode: GrantMode::Include,
     };
-    repo.set_grants(key_id, &[scoped("srv-a"), scoped("srv-b")])
-        .await
-        .unwrap();
+    repo.set_grants(
+        key_id,
+        &[scoped("srv-a", &primary_a), scoped("srv-b", &primary_b)],
+    )
+    .await
+    .unwrap();
     let after = repo.grants_for_key(key_id).await.unwrap();
     assert_eq!(after.len(), 2);
-    assert!(after.contains(&scoped("srv-a")));
-    assert!(after.contains(&scoped("srv-b")));
+    assert!(after.contains(&scoped("srv-a", &primary_a)));
+    assert!(after.contains(&scoped("srv-b", &primary_b)));
 
     // …while an exact duplicate still conflicts.
     let err = repo
-        .set_grants(key_id, &[scoped("srv-a"), scoped("srv-a")])
+        .set_grants(
+            key_id,
+            &[scoped("srv-a", &primary_a), scoped("srv-a", &primary_a)],
+        )
         .await
         .unwrap_err();
     assert!(matches!(err, fmcp_core::error::FmcpError::Conflict(_)));
@@ -663,6 +724,7 @@ async fn migration_0015_legacy_rows_read_null_preset_and_check_rejects_bad_prese
 #[tokio::test]
 async fn create_key_with_grants_writes_both_tables_and_refuses_empty() {
     let (_d, repo) = open_repo().await;
+    let primary = seed_primary_server(&repo, "srv-1").await;
     let input = NewKeyWithGrants {
         name: "design ops".into(),
         expiry_preset: Some("90d".into()),
@@ -672,8 +734,8 @@ async fn create_key_with_grants_writes_both_tables_and_refuses_empty() {
             all_grant(),
             Grant {
                 target: GrantTarget::Vmcp("vmcp-1".into()),
-                server_id: None,
-                account_id: None,
+                server_id: Some("srv-1".into()),
+                account_id: Some(primary),
                 tool_pattern: None,
                 mode: GrantMode::All,
             },
@@ -717,6 +779,7 @@ async fn create_key_with_grants_writes_both_tables_and_refuses_empty() {
 #[tokio::test]
 async fn create_key_with_grants_rolls_back_on_grant_failure() {
     let (_d, repo) = open_repo().await;
+    let _primary = seed_primary_server(&repo, "srv-1").await;
     let before = repo.list_keys().await.unwrap().len();
     let dup = all_grant();
     let input = NewKeyWithGrants {
@@ -746,6 +809,7 @@ async fn create_key_with_grants_rolls_back_on_grant_failure() {
 #[tokio::test]
 async fn update_key_keeps_expiry_for_same_preset_and_refuses_inactive_change() {
     let (_d, repo) = open_repo().await;
+    let primary = seed_primary_server(&repo, "srv-1").await;
     let original_expiry = "2099-03-24T09:00:00Z";
     let (key, _token) = repo
         .create_key_with_grants(&NewKeyWithGrants {
@@ -761,8 +825,8 @@ async fn update_key_keeps_expiry_for_same_preset_and_refuses_inactive_change() {
     // Same preset, new name, new grants: expiry kept byte-identical.
     let new_grant = Grant {
         target: GrantTarget::Vmcp("vmcp-1".into()),
-        server_id: None,
-        account_id: None,
+        server_id: Some("srv-1".into()),
+        account_id: Some(primary.clone()),
         tool_pattern: None,
         mode: GrantMode::All,
     };
@@ -821,8 +885,8 @@ async fn update_key_keeps_expiry_for_same_preset_and_refuses_inactive_change() {
                 expires_at: None,
                 grants: Some(vec![Grant {
                     target: GrantTarget::Vmcp("vmcp-1".into()),
-                    server_id: None,
-                    account_id: None,
+                    server_id: Some("srv-1".into()),
+                    account_id: Some(primary),
                     tool_pattern: None,
                     mode: GrantMode::All,
                 }]),
@@ -838,6 +902,7 @@ async fn update_key_keeps_expiry_for_same_preset_and_refuses_inactive_change() {
 #[tokio::test]
 async fn update_expired_key_is_conflict() {
     let (_d, repo) = open_repo().await;
+    let _primary = seed_primary_server(&repo, "srv-1").await;
     let (key, _token) = repo
         .create_key_with_grants(&NewKeyWithGrants {
             name: "old".into(),
@@ -872,10 +937,11 @@ async fn update_expired_key_is_conflict() {
 #[tokio::test]
 async fn rotate_key_mints_replacement_copies_grants_and_revokes_old() {
     let (_d, repo) = open_repo().await;
+    let primary = seed_primary_server(&repo, "srv-1").await;
     let scoped = Grant {
         target: GrantTarget::Vmcp("vmcp-1".into()),
         server_id: Some("srv-1".into()),
-        account_id: None,
+        account_id: Some(primary),
         tool_pattern: Some("search_*".into()),
         mode: GrantMode::Include,
     };
@@ -956,6 +1022,7 @@ async fn rotate_key_mints_replacement_copies_grants_and_revokes_old() {
 #[tokio::test]
 async fn rotate_key_failure_leaves_old_key_active() {
     let (_d, repo) = open_repo().await;
+    let _primary = seed_primary_server(&repo, "srv-1").await;
     let (old, _token) = repo
         .create_key_with_grants(&NewKeyWithGrants {
             name: "design ops".into(),
@@ -989,6 +1056,7 @@ async fn rotate_key_failure_leaves_old_key_active() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn racing_rotates_produce_one_replacement() {
     let (_d, repo) = open_repo().await;
+    let _primary = seed_primary_server(&repo, "srv-1").await;
     let (old, _token) = repo
         .create_key_with_grants(&NewKeyWithGrants {
             name: "race".into(),
@@ -1041,6 +1109,8 @@ async fn racing_rotates_produce_one_replacement() {
 #[tokio::test]
 async fn list_keys_with_summary_returns_distinct_ids_and_scoped_rows() {
     let (_d, repo) = open_repo().await;
+    let primary_1 = seed_primary_server(&repo, "srv-1").await;
+    let primary_2 = seed_primary_server(&repo, "srv-2").await;
     let (with_grants, _token) = repo
         .create_key_with_grants(&NewKeyWithGrants {
             name: "with grants".into(),
@@ -1059,22 +1129,22 @@ async fn list_keys_with_summary_returns_distinct_ids_and_scoped_rows() {
                 },
                 Grant {
                     target: GrantTarget::Vmcp("vmcp-1".into()),
-                    server_id: None,
-                    account_id: None,
+                    server_id: Some("srv-1".into()),
+                    account_id: Some(primary_1.clone()),
                     tool_pattern: None,
                     mode: GrantMode::All,
                 },
                 Grant {
                     target: GrantTarget::Vmcp("vmcp-1".into()),
-                    server_id: None,
-                    account_id: None,
+                    server_id: Some("srv-1".into()),
+                    account_id: Some(primary_1),
                     tool_pattern: Some("secret_*".into()),
                     mode: GrantMode::Exclude,
                 },
                 Grant {
                     target: GrantTarget::Vmcp("vmcp-2".into()),
                     server_id: Some("srv-2".into()),
-                    account_id: None,
+                    account_id: Some(primary_2),
                     tool_pattern: None,
                     mode: GrantMode::All,
                 },
@@ -1098,10 +1168,9 @@ async fn list_keys_with_summary_returns_distinct_ids_and_scoped_rows() {
         a.summary.vmcp_ids,
         vec!["vmcp-1".to_string(), "vmcp-2".to_string()]
     );
-    // scoped rows: srv-1 include pattern, vmcp-1 exclude pattern,
-    // vmcp-2 server-scoped row. Plain all rows (incl. server-target
-    // server_id == target_id) are not scoped.
-    assert_eq!(a.summary.scoped_rows, 3);
+    // scoped rows: srv-1 include pattern and vmcp-1 exclude pattern.
+    // Pattern-less all rows are not scoped after the server_id column drop.
+    assert_eq!(a.summary.scoped_rows, 2);
     let b = rows.iter().find(|r| r.key.id == no_grants.id).unwrap();
     assert_eq!(b.summary, GrantsSummary::default());
 }
@@ -1164,16 +1233,14 @@ async fn account_scoped_grants_roundtrip_summary_and_rotate() {
     assert_eq!(repo.grants_for_key(&replacement.id).await.unwrap(), grants);
 }
 
-/// Legacy rows with NULL account_id read as the server's primary account for
-/// server targets and server-scoped VMCP grants, stay target-wide when no
-/// scope exists, and legacy writes resolve the same way; rotate copies the
-/// resolved account ids and keeps the unscoped row NULL.
+/// Legacy account-less input resolves the server's primary account for both
+/// server targets and server-scoped VMCP grants; the resolved rows round-trip
+/// and rotate copies their account ids. Migration 0020 makes NULL account ids
+/// impossible.
 #[tokio::test]
 async fn legacy_grants_read_as_primary_and_rotate_preserves_scope() {
     let (_d, repo) = open_repo().await;
-    let servers = mcp_servers(&repo).await;
-    insert_server(&servers, "srv-a", "srva").await;
-    let primary = primary_account(&repo, "srv-a").await;
+    let primary = seed_primary_server(&repo, "srv-a").await;
 
     let legacy_grants = vec![
         Grant {
@@ -1190,13 +1257,6 @@ async fn legacy_grants_read_as_primary_and_rotate_preserves_scope() {
             tool_pattern: Some("get_*".into()),
             mode: GrantMode::Include,
         },
-        Grant {
-            target: GrantTarget::Vmcp("vmcp-2".into()),
-            server_id: None,
-            account_id: None,
-            tool_pattern: None,
-            mode: GrantMode::All,
-        },
     ];
     let (written, _token) = repo
         .create_key_with_grants(&NewKeyWithGrants {
@@ -1209,58 +1269,41 @@ async fn legacy_grants_read_as_primary_and_rotate_preserves_scope() {
         .await
         .unwrap();
     let resolved = repo.grants_for_key(&written.id).await.unwrap();
-    assert_eq!(resolved.len(), 3);
+    assert_eq!(resolved.len(), 2);
     assert_eq!(resolved[0].account_id.as_deref(), Some(primary.as_str()));
     assert_eq!(resolved[1].account_id.as_deref(), Some(primary.as_str()));
-    assert_eq!(resolved[2].account_id, None);
+    assert_eq!(resolved[0].server_id.as_deref(), Some("srv-a"));
+    assert_eq!(resolved[1].server_id.as_deref(), Some("srv-a"));
 
-    let (key, _token) = repo
-        .create_key(&NewKey {
-            name: "legacy raw".into(),
-            expires_at: None,
-        })
-        .await
-        .unwrap();
-    for (id, kind, target_id, server_id, pattern, mode) in [
-        ("g-server", "server", "srv-a", "srv-a", "", "all"),
-        ("g-scoped", "vmcp", "vmcp-1", "srv-a", "get_*", "include"),
-        ("g-wide", "vmcp", "vmcp-2", "", "", "all"),
-    ] {
-        sqlx::query(
-            "INSERT INTO virtual_key_grants \
-             (id, key_id, target_kind, target_id, server_id, account_id, tool_pattern, mode) \
-             VALUES (?, ?, ?, ?, ?, NULL, ?, ?)",
-        )
-        .bind(id)
-        .bind(&key.id)
-        .bind(kind)
-        .bind(target_id)
-        .bind(server_id)
-        .bind(pattern)
-        .bind(mode)
-        .execute(repo.pool())
-        .await
-        .unwrap();
-    }
-    let loaded = repo.grants_for_key(&key.id).await.unwrap();
-    assert_eq!(loaded.len(), 3);
-    assert_eq!(loaded[0].account_id.as_deref(), Some(primary.as_str()));
-    assert_eq!(loaded[1].account_id.as_deref(), Some(primary.as_str()));
-    assert_eq!(loaded[2].account_id, None);
-    assert_eq!(loaded[2].server_id, None);
+    let null_insert = sqlx::query(
+        "INSERT INTO virtual_key_grants \
+         (id, key_id, target_kind, target_id, account_id, tool_pattern, mode) \
+         VALUES ('g-null', ?, 'server', 'srv-a', NULL, '', 'all')",
+    )
+    .bind(&written.id)
+    .execute(repo.pool())
+    .await;
+    assert!(
+        null_insert.is_err(),
+        "0020 requires an account on every grant row"
+    );
 
     let rows = repo.list_keys_with_summary().await.unwrap();
     let summary = rows
         .iter()
-        .find(|row| row.key.id == key.id)
+        .find(|row| row.key.id == written.id)
         .unwrap()
         .summary
         .clone();
     assert_eq!(summary.account_ids, vec![primary.clone()]);
+    assert_eq!(summary.scoped_rows, 1);
 
-    let (replacement, _new_token) = repo.rotate_key(&key.id, None).await.unwrap();
-    assert_eq!(repo.grants_for_key(&replacement.id).await.unwrap(), loaded);
-    let stored: Vec<(String, Option<String>)> = sqlx::query_as(
+    let (replacement, _new_token) = repo.rotate_key(&written.id, None).await.unwrap();
+    assert_eq!(
+        repo.grants_for_key(&replacement.id).await.unwrap(),
+        resolved
+    );
+    let stored: Vec<(String, String)> = sqlx::query_as(
         "SELECT target_id, account_id FROM virtual_key_grants \
          WHERE key_id = ? ORDER BY rowid",
     )
@@ -1271,9 +1314,8 @@ async fn legacy_grants_read_as_primary_and_rotate_preserves_scope() {
     assert_eq!(
         stored,
         vec![
-            ("srv-a".to_string(), Some(primary.clone())),
-            ("vmcp-1".to_string(), Some(primary)),
-            ("vmcp-2".to_string(), None),
+            ("srv-a".to_string(), primary.clone()),
+            ("vmcp-1".to_string(), primary),
         ]
     );
 }

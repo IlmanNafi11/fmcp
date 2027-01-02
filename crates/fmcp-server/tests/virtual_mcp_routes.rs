@@ -965,7 +965,7 @@ async fn rule_save_costs_one_insert_however_many_rules() {
         "delete first: {writes:?}"
     );
     assert_eq!(
-        writes[1].matches("(?, ?, ?, ?, ?, ?)").count(),
+        writes[1].matches("(?, ?, ?, ?, ?)").count(),
         50,
         "the single INSERT carries all 50 rule tuples: {}",
         writes[1]

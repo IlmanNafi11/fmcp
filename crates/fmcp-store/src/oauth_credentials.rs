@@ -1,12 +1,10 @@
 //! Encrypted OAuth2 credential store (`oauth_credentials`).
 //!
 //! One row per account (ADR-013/Q6); the payload is JSON sealed with
-//! AES-256-GCM via [`Crypto`] under `oauth_cred:{account_id}`. During the
-//! expand phase the legacy `server_id` column is still written for old
-//! readers, and a key that names a server with no account row falls back to
-//! the legacy server-keyed row (`account_id IS NULL`, context
-//! `oauth_cred:{server_id}`) so pre-account data and boot recovery keep
-//! working. Migration 0020 drops that fallback with the legacy column.
+//! AES-256-GCM via [`Crypto`] under `oauth_cred:{account_id}`. A key that
+//! names a server id resolves to that server's primary account, so the
+//! existing server-keyed callers keep working against the account-keyed
+//! table; migration 0020 dropped the legacy `server_id` column and rows.
 
 use std::sync::Arc;
 
@@ -104,87 +102,39 @@ impl OAuthCredentialRepo {
     }
 
     /// Boot re-seal for OAuth rows: moves legacy ciphertext (old
-    /// `oauth_cred:{server_id}` context or pre-AAD `v1:`) and rows with a
-    /// NULL account id to the server's primary account and the
-    /// `oauth_cred:{account_id}` context, in one `BEGIN IMMEDIATE`
+    /// `oauth_cred:{server_id}` context or pre-AAD `v1:`) to the owning
+    /// account's `oauth_cred:{account_id}` context, in one `BEGIN IMMEDIATE`
     /// transaction. Already-current rows are untouched, so the pass is
     /// idempotent. Any decrypt failure propagates — boot must stop rather
     /// than serve unreadable credentials silently.
     pub async fn migrate_legacy_secrets(&self) -> Result<u64, FmcpError> {
         crate::immediate_tx(self.pool(), async |tx| {
-            let rows: Vec<(i64, Option<String>, String, String)> = sqlx::query_as(
-                "SELECT rowid, account_id, server_id, credentials_enc \
-                 FROM oauth_credentials ORDER BY rowid",
+            let rows: Vec<(String, String, String)> = sqlx::query_as(
+                "SELECT o.account_id, a.server_id, o.credentials_enc \
+                 FROM oauth_credentials o \
+                 JOIN mcp_server_accounts a ON a.id = o.account_id \
+                 ORDER BY o.rowid",
             )
             .fetch_all(&mut **tx)
             .await
             .map_err(FmcpError::Database)?;
             let mut updated = 0u64;
-            for (rowid, account_id, server_id, enc) in rows {
-                let was_null = account_id.is_none();
-                let target_account: Option<String> = match account_id {
-                    Some(id) => Some(id),
-                    None => sqlx::query_scalar(
-                        "SELECT id FROM mcp_server_accounts \
-                         WHERE server_id = ? AND is_primary = 1",
-                    )
-                    .bind(&server_id)
-                    .fetch_optional(&mut **tx)
-                    .await
-                    .map_err(FmcpError::Database)?,
-                };
-                match target_account {
-                    Some(account_id) => {
-                        let new_context = Self::context(&account_id);
-                        if self.decrypt_payload(&enc, &new_context).is_ok() {
-                            if was_null {
-                                sqlx::query(
-                                    "UPDATE oauth_credentials SET account_id = ? WHERE rowid = ?",
-                                )
-                                .bind(&account_id)
-                                .bind(rowid)
-                                .execute(&mut **tx)
-                                .await
-                                .map_err(FmcpError::Database)?;
-                                updated += 1;
-                            }
-                            continue;
-                        }
-                        let json = self.decrypt_with_fallback(&enc, &new_context, &server_id)?;
-                        let resealed = self.crypto.encrypt_ctx(&json, &new_context)?;
-                        sqlx::query(
-                            "UPDATE oauth_credentials SET account_id = ?, credentials_enc = ? \
-                             WHERE rowid = ?",
-                        )
-                        .bind(&account_id)
-                        .bind(&resealed)
-                        .bind(rowid)
-                        .execute(&mut **tx)
-                        .await
-                        .map_err(FmcpError::Database)?;
-                        updated += 1;
-                    }
-                    None => {
-                        // No account row exists (legacy fixture): keep the
-                        // server-keyed legacy row, upgrading v1 to the old
-                        // server context only.
-                        let legacy_context = Self::legacy_context(&server_id);
-                        if self.decrypt_payload(&enc, &legacy_context).is_ok() {
-                            continue;
-                        }
-                        let json = self.crypto.decrypt_ctx(&enc, "")?;
-                        let resealed = self.crypto.encrypt_ctx(&json, &legacy_context)?;
-                        sqlx::query(
-                            "UPDATE oauth_credentials SET credentials_enc = ? WHERE rowid = ?",
-                        )
-                        .bind(&resealed)
-                        .bind(rowid)
-                        .execute(&mut **tx)
-                        .await
-                        .map_err(FmcpError::Database)?;
-                        updated += 1;
-                    }
+            for (account_id, server_id, enc) in rows {
+                let new_context = Self::context(&account_id);
+                if self.decrypt_payload(&enc, &new_context).is_ok() {
+                    continue;
                 }
+                let json = self.decrypt_with_fallback(&enc, &new_context, &server_id)?;
+                let resealed = self.crypto.encrypt_ctx(&json, &new_context)?;
+                sqlx::query(
+                    "UPDATE oauth_credentials SET credentials_enc = ? WHERE account_id = ?",
+                )
+                .bind(&resealed)
+                .bind(&account_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(FmcpError::Database)?;
+                updated += 1;
             }
             Ok(updated)
         })
@@ -192,115 +142,52 @@ impl OAuthCredentialRepo {
     }
 
     pub async fn load(&self, key: &str) -> Result<Option<StoredCredentials>, FmcpError> {
-        match self.resolve_target(key).await? {
-            Some(target) => {
-                let enc: Option<String> = sqlx::query_scalar(
-                    "SELECT credentials_enc FROM oauth_credentials WHERE account_id = ?",
-                )
-                .bind(&target.account_id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(FmcpError::Database)?;
-                if let Some(enc) = enc {
-                    return self
-                        .decrypt_payload(&enc, &Self::context(&target.account_id))
-                        .map(Some);
-                }
-                // Pre-boot legacy row for this server (account link null).
-                let legacy: Option<String> = sqlx::query_scalar(
-                    "SELECT credentials_enc FROM oauth_credentials \
-                     WHERE server_id = ? AND account_id IS NULL",
-                )
-                .bind(&target.server_id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(FmcpError::Database)?;
-                match legacy {
-                    Some(enc) => self
-                        .decrypt_payload(&enc, &Self::legacy_context(&target.server_id))
-                        .map(Some),
-                    None => Ok(None),
-                }
-            }
-            None => {
-                let legacy: Option<String> = sqlx::query_scalar(
-                    "SELECT credentials_enc FROM oauth_credentials \
-                     WHERE server_id = ? AND account_id IS NULL",
-                )
-                .bind(key)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(FmcpError::Database)?;
-                match legacy {
-                    Some(enc) => self
-                        .decrypt_payload(&enc, &Self::legacy_context(key))
-                        .map(Some),
-                    None => Ok(None),
-                }
-            }
-        }
+        let Some(target) = self.resolve_target(key).await? else {
+            return Ok(None);
+        };
+        let enc: Option<String> = sqlx::query_scalar(
+            "SELECT credentials_enc FROM oauth_credentials WHERE account_id = ?",
+        )
+        .bind(&target.account_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(FmcpError::Database)?;
+        enc.map(|enc| self.decrypt_payload(&enc, &Self::context(&target.account_id)))
+            .transpose()
     }
 
     pub async fn save(&self, key: &str, creds: &StoredCredentials) -> Result<(), FmcpError> {
         let json = serde_json::to_string(creds)
             .map_err(|e| FmcpError::Storage(format!("serialize oauth credentials: {e}")))?;
         let now = crate::now_rfc3339()?;
-        match self.resolve_target(key).await? {
-            Some(target) => {
-                let enc = self
-                    .crypto
-                    .encrypt_ctx(&json, &Self::context(&target.account_id))?;
-                let updated = sqlx::query(
-                    "UPDATE oauth_credentials SET credentials_enc = ?, updated_at = ? \
-                     WHERE account_id = ?",
-                )
-                .bind(&enc)
-                .bind(&now)
-                .bind(&target.account_id)
-                .execute(&self.pool)
-                .await
-                .map_err(FmcpError::Database)?;
-                if updated.rows_affected() == 0 {
-                    sqlx::query(
-                        "INSERT INTO oauth_credentials \
-                         (account_id, server_id, credentials_enc, updated_at) \
-                         VALUES (?, ?, ?, ?)",
-                    )
-                    .bind(&target.account_id)
-                    .bind(&target.server_id)
-                    .bind(&enc)
-                    .bind(&now)
-                    .execute(&self.pool)
-                    .await
-                    .map_err(crate::map_db_error)?;
-                }
-            }
-            None => {
-                let enc = self.crypto.encrypt_ctx(&json, &Self::legacy_context(key))?;
-                let updated = sqlx::query(
-                    "UPDATE oauth_credentials SET credentials_enc = ?, updated_at = ? \
-                     WHERE server_id = ? AND account_id IS NULL",
-                )
-                .bind(&enc)
-                .bind(&now)
-                .bind(key)
-                .execute(&self.pool)
-                .await
-                .map_err(FmcpError::Database)?;
-                if updated.rows_affected() == 0 {
-                    sqlx::query(
-                        "INSERT INTO oauth_credentials \
-                         (account_id, server_id, credentials_enc, updated_at) \
-                         VALUES (NULL, ?, ?, ?)",
-                    )
-                    .bind(key)
-                    .bind(&enc)
-                    .bind(&now)
-                    .execute(&self.pool)
-                    .await
-                    .map_err(crate::map_db_error)?;
-                }
-            }
+        let target = self
+            .resolve_target(key)
+            .await?
+            .ok_or_else(|| FmcpError::NotFound("account".into()))?;
+        let enc = self
+            .crypto
+            .encrypt_ctx(&json, &Self::context(&target.account_id))?;
+        let updated = sqlx::query(
+            "UPDATE oauth_credentials SET credentials_enc = ?, updated_at = ? \
+             WHERE account_id = ?",
+        )
+        .bind(&enc)
+        .bind(&now)
+        .bind(&target.account_id)
+        .execute(&self.pool)
+        .await
+        .map_err(FmcpError::Database)?;
+        if updated.rows_affected() == 0 {
+            sqlx::query(
+                "INSERT INTO oauth_credentials (account_id, credentials_enc, updated_at) \
+                 VALUES (?, ?, ?)",
+            )
+            .bind(&target.account_id)
+            .bind(&enc)
+            .bind(&now)
+            .execute(&self.pool)
+            .await
+            .map_err(crate::map_db_error)?;
         }
         Ok(())
     }
@@ -315,23 +202,18 @@ impl OAuthCredentialRepo {
                     .map_err(FmcpError::Database)?;
             }
             Some(target) => {
-                // Server-id key resolved to the primary account: clear every
-                // row of that server (server-level disconnect path).
-                sqlx::query("DELETE FROM oauth_credentials WHERE server_id = ?")
-                    .bind(&target.server_id)
-                    .execute(&self.pool)
-                    .await
-                    .map_err(FmcpError::Database)?;
-            }
-            None => {
+                // Server-id key: clear every account row of that server
+                // (server-level disconnect path).
                 sqlx::query(
-                    "DELETE FROM oauth_credentials WHERE server_id = ? AND account_id IS NULL",
+                    "DELETE FROM oauth_credentials WHERE account_id IN \
+                     (SELECT id FROM mcp_server_accounts WHERE server_id = ?)",
                 )
-                .bind(key)
+                .bind(&target.server_id)
                 .execute(&self.pool)
                 .await
                 .map_err(FmcpError::Database)?;
             }
+            None => {}
         }
         Ok(())
     }
@@ -397,8 +279,8 @@ mod tests {
         // Slug is UNIQUE: derive it from the id so tests seeding two
         // parents (transplant test) do not collide.
         sqlx::query(
-            "INSERT INTO mcp_servers (id, slug, name, transport, url, command, args_json, env_enc, auth_mode, auth_config_enc, enabled, created_at, updated_at) \
-             VALUES (?,?,'N','streamable_http',NULL,NULL,'[]','','oauth2_code','',1,'t','t')",
+            "INSERT INTO mcp_servers (id, slug, name, transport, url, command, args_json, auth_mode, enabled, created_at, updated_at) \
+             VALUES (?,?,'N','streamable_http',NULL,NULL,'[]','oauth2_code',1,'t','t')",
         )
         .bind(id)
         .bind(format!("slug-{id}"))
@@ -437,9 +319,9 @@ mod tests {
 
     #[tokio::test]
     async fn roundtrip_and_clear() {
-        // FK: parent server row must exist (cascade target).
+        // FK: parent server and primary account rows must exist.
         let (_d, repo) = open_repo().await;
-        insert_parent(&repo, "srv-1").await;
+        let (primary_id, _second_id) = seed_accounts(&repo, "srv-1").await;
 
         assert!(repo.load("srv-1").await.unwrap().is_none());
         let creds = sample();
@@ -457,8 +339,9 @@ mod tests {
 
         // Ciphertext hides plaintext.
         let enc: String = sqlx::query_scalar(
-            "SELECT credentials_enc FROM oauth_credentials WHERE server_id='srv-1'",
+            "SELECT credentials_enc FROM oauth_credentials WHERE account_id = ?",
         )
+        .bind(&primary_id)
         .fetch_one(repo.pool())
         .await
         .unwrap();
@@ -486,7 +369,7 @@ mod tests {
         // Pre-AAD rows hold v1 payloads (no AAD). Contextual load must reject
         // them before migration and return the exact creds after re-seal.
         let (_d, repo) = open_repo().await;
-        insert_parent(&repo, "srv-1").await;
+        let (primary_id, _second_id) = seed_accounts(&repo, "srv-1").await;
         let creds = sample();
         let crypto = Crypto::from_raw_key([3u8; 32]);
         let legacy = crypto
@@ -497,9 +380,10 @@ mod tests {
             "expected legacy token, got {legacy}"
         );
         sqlx::query(
-            "INSERT INTO oauth_credentials (server_id, credentials_enc, updated_at) \
-             VALUES ('srv-1', ?, 't')",
+            "INSERT INTO oauth_credentials (account_id, credentials_enc, updated_at) \
+             VALUES (?, ?, 't')",
         )
+        .bind(&primary_id)
         .bind(&legacy)
         .execute(repo.pool())
         .await
@@ -534,11 +418,13 @@ mod tests {
             repo.load(&second_id).await.unwrap().unwrap().access_token,
             "tok-second"
         );
-        let rows: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM oauth_credentials WHERE server_id = 'srv-2'")
-                .fetch_one(repo.pool())
-                .await
-                .unwrap();
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM oauth_credentials WHERE account_id IN \
+             (SELECT id FROM mcp_server_accounts WHERE server_id = 'srv-2')",
+        )
+        .fetch_one(repo.pool())
+        .await
+        .unwrap();
         assert_eq!(rows, 2, "one row per account");
         repo.clear(&second_id).await.unwrap();
         assert!(repo.load(&second_id).await.unwrap().is_none());
@@ -554,8 +440,8 @@ mod tests {
             .encrypt_ctx(&serde_json::to_string(&creds).unwrap(), "oauth_cred:srv-3")
             .unwrap();
         sqlx::query(
-            "INSERT INTO oauth_credentials (account_id, server_id, credentials_enc, updated_at) \
-             VALUES (?, 'srv-3', ?, 't')",
+            "INSERT INTO oauth_credentials (account_id, credentials_enc, updated_at) \
+             VALUES (?, ?, 't')",
         )
         .bind(&primary_id)
         .bind(&old)
@@ -582,34 +468,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn null_account_link_row_is_linked_to_primary_account() {
+    async fn oauth_rows_require_account_id_and_drop_legacy_server_id() {
         let (_d, repo) = open_repo().await;
         let (primary_id, _second_id) = seed_accounts(&repo, "srv-4").await;
         let creds = sample();
         let old = crypto()
             .encrypt_ctx(&serde_json::to_string(&creds).unwrap(), "oauth_cred:srv-4")
             .unwrap();
-        sqlx::query(
-            "INSERT INTO oauth_credentials (account_id, server_id, credentials_enc, updated_at) \
-             VALUES (NULL, 'srv-4', ?, 't')",
+        let null_insert = sqlx::query(
+            "INSERT INTO oauth_credentials (account_id, credentials_enc, updated_at) \
+             VALUES (NULL, ?, 't')",
         )
+        .bind(&old)
+        .execute(repo.pool())
+        .await;
+        assert!(
+            null_insert.is_err(),
+            "0020 makes account_id NOT NULL with no legacy fallback"
+        );
+        let legacy_columns: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('oauth_credentials') \
+             WHERE name = 'server_id'",
+        )
+        .fetch_one(repo.pool())
+        .await
+        .unwrap();
+        assert_eq!(legacy_columns, 0, "0020 drops oauth_credentials.server_id");
+
+        sqlx::query(
+            "INSERT INTO oauth_credentials (account_id, credentials_enc, updated_at) \
+             VALUES (?, ?, 't')",
+        )
+        .bind(&primary_id)
         .bind(&old)
         .execute(repo.pool())
         .await
         .unwrap();
-
         assert_eq!(repo.migrate_legacy_secrets().await.unwrap(), 1);
         assert_eq!(
             repo.load(&primary_id).await.unwrap().unwrap().access_token,
             "tok-secret-123"
         );
-        let linked: Option<String> = sqlx::query_scalar(
-            "SELECT account_id FROM oauth_credentials WHERE server_id = 'srv-4'",
-        )
-        .fetch_one(repo.pool())
-        .await
-        .unwrap();
-        assert_eq!(linked.as_deref(), Some(primary_id.as_str()));
     }
 
     #[tokio::test]
@@ -617,12 +516,13 @@ mod tests {
         // AAD binds the payload to its account: srv-2's ciphertext copied
         // into srv-1's row must fail, not decrypt under the wrong account.
         let (_d, repo) = open_repo().await;
-        insert_parent(&repo, "srv-1").await;
-        insert_parent(&repo, "srv-2").await;
+        let (primary_1, _second_1) = seed_accounts(&repo, "srv-1").await;
+        let (primary_2, _second_2) = seed_accounts(&repo, "srv-2").await;
         repo.save("srv-2", &sample()).await.unwrap();
         let enc2: String = sqlx::query_scalar(
-            "SELECT credentials_enc FROM oauth_credentials WHERE server_id = 'srv-2'",
+            "SELECT credentials_enc FROM oauth_credentials WHERE account_id = ?",
         )
+        .bind(&primary_2)
         .fetch_one(repo.pool())
         .await
         .unwrap();
@@ -635,8 +535,9 @@ mod tests {
         )
         .await
         .unwrap();
-        sqlx::query("UPDATE oauth_credentials SET credentials_enc = ? WHERE server_id = 'srv-1'")
+        sqlx::query("UPDATE oauth_credentials SET credentials_enc = ? WHERE account_id = ?")
             .bind(&enc2)
+            .bind(&primary_1)
             .execute(repo.pool())
             .await
             .unwrap();

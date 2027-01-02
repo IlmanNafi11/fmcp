@@ -61,10 +61,15 @@ pub struct McpServersRepo {
     crypto: Arc<Crypto>,
 }
 
-const COLUMNS: &str = "id, slug, name, transport, url, command, args_json, env_enc, auth_mode, \
-     auth_config_enc, enabled, created_at, updated_at, verified_at";
+const COLUMNS: &str = "s.id, s.slug, s.name, s.transport, s.url, s.command, s.args_json, \
+     s.auth_mode, s.enabled, s.created_at, s.updated_at, s.verified_at, \
+     a.id AS primary_account_id, a.auth_config_enc, a.env_enc";
 
-/// Raw decrypted-capable row; sealed columns still hold ciphertext.
+const FROM_SERVERS: &str = "FROM mcp_servers s LEFT JOIN mcp_server_accounts a \
+     ON a.server_id = s.id AND a.is_primary = 1";
+
+/// Raw decrypted-capable row: server metadata plus the primary account's
+/// sealed columns (ciphertext; absent when the row has no primary account).
 struct Row {
     id: String,
     slug: String,
@@ -73,13 +78,14 @@ struct Row {
     url: Option<String>,
     command: Option<String>,
     args_json: String,
-    env_enc: String,
     auth_mode: String,
-    auth_config_enc: String,
     enabled: i64,
     created_at: String,
     updated_at: String,
     verified_at: Option<String>,
+    primary_account_id: Option<String>,
+    auth_config_enc: Option<String>,
+    env_enc: Option<String>,
 }
 
 impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for Row {
@@ -93,13 +99,14 @@ impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for Row {
             url: row.try_get("url")?,
             command: row.try_get("command")?,
             args_json: row.try_get("args_json")?,
-            env_enc: row.try_get("env_enc")?,
             auth_mode: row.try_get("auth_mode")?,
-            auth_config_enc: row.try_get("auth_config_enc")?,
             enabled: row.try_get("enabled")?,
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
             verified_at: row.try_get("verified_at")?,
+            primary_account_id: row.try_get("primary_account_id")?,
+            auth_config_enc: row.try_get("auth_config_enc")?,
+            env_enc: row.try_get("env_enc")?,
         })
     }
 }
@@ -149,53 +156,27 @@ impl McpServersRepo {
         &self.pool
     }
 
-    /// Seal a JSON value with AES-256-GCM bound to `context` as AAD. The only
-    /// encryption touchpoint; contexts are `mcp_server:{id}:auth_config` and
-    /// `mcp_server:{id}:env` so ciphertext cannot be transplanted between
-    /// rows or columns.
-    ///
-    /// Legacy `v1` rows are re-sealed to `v2` by
-    /// [`migrate_legacy_secrets`](Self::migrate_legacy_secrets) at boot,
-    /// before any contextual read happens.
-    fn seal_json_ctx<T: Serialize>(&self, value: &T, context: &str) -> Result<String, FmcpError> {
-        let json = serde_json::to_string(value)
-            .map_err(|e| FmcpError::Internal(format!("secret serialization failed: {e}")))?;
-        self.crypto.encrypt_ctx(&json, context)
+    fn accounts(&self) -> crate::AccountsRepo {
+        crate::AccountsRepo::new(self.pool.clone(), self.crypto.clone())
     }
 
-    fn unseal_json_ctx<T: for<'de> Deserialize<'de>>(
-        &self,
-        token: &str,
-        context: &str,
-    ) -> Result<T, FmcpError> {
-        let json = self.crypto.decrypt_ctx(token, context)?;
-        serde_json::from_str(&json)
-            .map_err(|e| FmcpError::Storage(format!("stored secret payload malformed: {e}")))
-    }
-
-    /// The three sealed/serialised columns every `mcp_servers` write
-    /// needs (DR13): auth ciphertext, env ciphertext and the args JSON.
-    fn sealed_row(&self, rec: &McpServerRecord) -> Result<(String, String, String), FmcpError> {
-        let auth_enc = self.seal_json_ctx(&rec.auth_config, &Self::auth_context(&rec.id))?;
-        let env_enc = self.seal_json_ctx(&rec.env, &Self::env_context(&rec.id))?;
-        let args_json = serde_json::to_string(&rec.args)
-            .map_err(|e| FmcpError::Internal(format!("args serialization failed: {e}")))?;
-        Ok((auth_enc, env_enc, args_json))
-    }
-
-    fn auth_context(id: &str) -> String {
-        format!("mcp_server:{id}:auth_config")
-    }
-
-    fn env_context(id: &str) -> String {
-        format!("mcp_server:{id}:env")
+    fn args_json(rec: &McpServerRecord) -> Result<String, FmcpError> {
+        serde_json::to_string(&rec.args)
+            .map_err(|e| FmcpError::Internal(format!("args serialization failed: {e}")))
     }
 
     fn row_to_record(&self, row: &Row) -> Result<McpServerRecord, FmcpError> {
-        let auth_config: AuthConfig =
-            self.unseal_json_ctx(&row.auth_config_enc, &Self::auth_context(&row.id))?;
-        let env: BTreeMap<String, String> =
-            self.unseal_json_ctx(&row.env_enc, &Self::env_context(&row.id))?;
+        let (auth_config, env) = match row.primary_account_id.as_deref() {
+            Some(account_id) => {
+                let secrets = self.accounts().unseal_stored(
+                    account_id,
+                    row.auth_config_enc.as_deref().unwrap_or(""),
+                    row.env_enc.as_deref().unwrap_or(""),
+                )?;
+                (secrets.auth_config, secrets.env)
+            }
+            None => (AuthConfig::default(), BTreeMap::new()),
+        };
         let args: Vec<String> = serde_json::from_str(&row.args_json)
             .map_err(|e| FmcpError::Storage(format!("stored args malformed: {e}")))?;
         Ok(McpServerRecord {
@@ -237,57 +218,6 @@ impl McpServersRepo {
         })
     }
 
-    fn reseal_legacy(&self, token: &str, context: &str) -> Result<Option<String>, FmcpError> {
-        if !token.starts_with("v1:") {
-            return Ok(None);
-        }
-        let json = self.crypto.decrypt_ctx(token, "")?;
-        Ok(Some(self.crypto.encrypt_ctx(&json, context)?))
-    }
-
-    /// One-shot v1→v2 re-seal of every legacy sealed column, run at boot
-    /// before serving. Rows sealed before AAD contexts landed hold `v1:`
-    /// tokens (no AAD); the contextual read path rejects them, which would
-    /// brick every pre-existing upstream secret after upgrade. Each column
-    /// is decrypted with the empty (v1) context and re-sealed under its row
-    /// context; already-v2 values are untouched, so the pass is idempotent.
-    /// Any decrypt failure propagates — boot must stop rather than serve
-    /// unreadable secrets silently.
-    pub async fn migrate_legacy_secrets(&self) -> Result<u64, FmcpError> {
-        // One transaction for the whole pass: boot either serves a fully
-        // resealed fleet or (on an undecryptable row) fails without having
-        // touched a single row. `immediate_tx` takes the write lock up front
-        // because the pass reads and then writes.
-        crate::immediate_tx(self.pool(), async |tx| {
-            let rows: Vec<(String, String, String)> = sqlx::query_as(
-                "SELECT id, auth_config_enc, env_enc FROM mcp_servers \
-                 WHERE auth_config_enc LIKE 'v1:%' OR env_enc LIKE 'v1:%'",
-            )
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(FmcpError::Database)?;
-            let mut updates = Vec::with_capacity(rows.len());
-            for (id, auth_enc, env_enc) in rows {
-                updates.push((
-                    id.clone(),
-                    vec![
-                        self.reseal_legacy(&auth_enc, &Self::auth_context(&id))?,
-                        self.reseal_legacy(&env_enc, &Self::env_context(&id))?,
-                    ],
-                ));
-            }
-            crate::reseal::reseal_and_update(
-                tx,
-                "UPDATE mcp_servers SET \
-                 auth_config_enc = COALESCE(?, auth_config_enc), \
-                 env_enc = COALESCE(?, env_enc) WHERE id = ?",
-                &updates,
-            )
-            .await
-        })
-        .await
-    }
-
     /// Insert a new record without an icon.
     pub async fn insert(&self, rec: &McpServerRecord) -> Result<(), FmcpError> {
         self.insert_with_icon(rec, IconChange::Keep).await
@@ -305,14 +235,14 @@ impl McpServersRepo {
         if !is_valid_slug(&rec.slug) {
             return Err(FmcpError::Storage(format!("invalid slug: {}", rec.slug)));
         }
-        let (auth_enc, env_enc, args_json) = self.sealed_row(rec)?;
+        let args_json = Self::args_json(rec)?;
         let transport = transport_to_wire(rec.transport)?;
         let auth_mode = auth_mode_to_wire(rec.auth_mode)?;
         crate::immediate_tx(self.pool(), async |tx| {
             sqlx::query(
                 "INSERT INTO mcp_servers (id, slug, name, transport, url, command, args_json, \
-                 env_enc, auth_mode, auth_config_enc, enabled, created_at, updated_at, verified_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 auth_mode, enabled, created_at, updated_at, verified_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&rec.id)
             .bind(&rec.slug)
@@ -321,9 +251,7 @@ impl McpServersRepo {
             .bind(&rec.url)
             .bind(&rec.command)
             .bind(&args_json)
-            .bind(&env_enc)
             .bind(&auth_mode)
-            .bind(&auth_enc)
             .bind(i64::from(rec.enabled))
             .bind(&rec.created_at)
             .bind(&rec.updated_at)
@@ -383,32 +311,43 @@ impl McpServersRepo {
         if !is_valid_slug(&rec.slug) {
             return Err(FmcpError::Storage(format!("invalid slug: {}", rec.slug)));
         }
-        let current_auth_enc: Option<String> =
-            sqlx::query_scalar("SELECT auth_config_enc FROM mcp_servers WHERE id = ?")
-                .bind(&rec.id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(FmcpError::Database)?;
-        let current_auth_enc = current_auth_enc
-            .ok_or_else(|| FmcpError::NotFound(format!("mcp server {}", rec.id)))?;
-        let current_auth: AuthConfig =
-            self.unseal_json_ctx(&current_auth_enc, &Self::auth_context(&rec.id))?;
-        if &current_auth != expected_auth {
-            return Err(FmcpError::Conflict(format!(
-                "mcp server {} auth configuration changed concurrently; reload before updating",
-                rec.id
-            )));
-        }
-        let (auth_enc, env_enc, args_json) = self.sealed_row(rec)?;
+        let args_json = Self::args_json(rec)?;
         let transport = transport_to_wire(rec.transport)?;
         let auth_mode = auth_mode_to_wire(rec.auth_mode)?;
-        // Row write and slug claim share one transaction: a rename onto a
-        // taken slug rolls both back, keeping the previous slug live.
-        let updated = crate::immediate_tx(self.pool(), async |tx| {
-            let result = sqlx::query(
+        // The primary account is the credential authority: compare its auth
+        // config, update the server metadata, then mirror the new secrets
+        // and slug/icon claims in one transaction.
+        crate::immediate_tx(self.pool(), async |tx| {
+            let current: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT a.id, a.auth_config_enc FROM mcp_servers s \
+                 LEFT JOIN mcp_server_accounts a \
+                 ON a.server_id = s.id AND a.is_primary = 1 \
+                 WHERE s.id = ?",
+            )
+            .bind(&rec.id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(FmcpError::Database)?;
+            let (primary_id, auth_enc) =
+                current.ok_or_else(|| FmcpError::NotFound(format!("mcp server {}", rec.id)))?;
+            let current_auth: AuthConfig = match primary_id.as_deref() {
+                Some(account_id) => {
+                    self.accounts()
+                        .unseal_stored(account_id, auth_enc.as_deref().unwrap_or(""), "")?
+                        .auth_config
+                }
+                None => AuthConfig::default(),
+            };
+            if &current_auth != expected_auth {
+                return Err(FmcpError::Conflict(format!(
+                    "mcp server {} auth configuration changed concurrently; reload before updating",
+                    rec.id
+                )));
+            }
+            sqlx::query(
                 "UPDATE mcp_servers SET slug = ?, name = ?, transport = ?, url = ?, command = ?, \
-                 args_json = ?, env_enc = ?, auth_mode = ?, auth_config_enc = ?, enabled = ?, \
-                 updated_at = ?, verified_at = ? WHERE id = ? AND auth_config_enc = ?",
+                 args_json = ?, auth_mode = ?, enabled = ?, updated_at = ?, verified_at = ? \
+                 WHERE id = ?",
             )
             .bind(&rec.slug)
             .bind(&rec.name)
@@ -416,24 +355,17 @@ impl McpServersRepo {
             .bind(&rec.url)
             .bind(&rec.command)
             .bind(&args_json)
-            .bind(&env_enc)
             .bind(&auth_mode)
-            .bind(&auth_enc)
             .bind(i64::from(rec.enabled))
             .bind(&rec.updated_at)
             .bind(&rec.verified_at)
             .bind(&rec.id)
-            .bind(&current_auth_enc)
             .execute(&mut **tx)
             .await
             .map_err(map_db_error)?;
-            if result.rows_affected() == 0 {
-                return Ok(false);
-            }
             crate::slug_registry::rename(tx, &rec.slug, TargetKind::Server, &rec.id).await?;
             crate::server_icons::write(tx, &rec.id, icon).await?;
-            let accounts = crate::AccountsRepo::new(self.pool.clone(), self.crypto.clone());
-            accounts
+            self.accounts()
                 .mirror_primary_on_tx(
                     tx,
                     &rec.id,
@@ -443,27 +375,9 @@ impl McpServersRepo {
                     &rec.env,
                 )
                 .await?;
-            Ok(true)
+            Ok(())
         })
-        .await?;
-        if !updated {
-            // Nothing was written, so no slug may be claimed either. The
-            // transaction is already closed; the read below runs on the pool.
-            let exists: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mcp_servers WHERE id = ?)")
-                    .bind(&rec.id)
-                    .fetch_one(&self.pool)
-                    .await
-                    .map_err(FmcpError::Database)?;
-            if exists {
-                return Err(FmcpError::Conflict(format!(
-                    "mcp server {} auth configuration changed concurrently; reload before updating",
-                    rec.id
-                )));
-            }
-            return Err(FmcpError::NotFound(format!("mcp server {}", rec.id)));
-        }
-        Ok(())
+        .await
     }
 
     pub async fn delete(&self, id: &str) -> Result<(), FmcpError> {
@@ -482,7 +396,7 @@ impl McpServersRepo {
     }
 
     pub async fn get(&self, id: &str) -> Result<Option<McpServerRecord>, FmcpError> {
-        let sql = format!("SELECT {COLUMNS} FROM mcp_servers WHERE id = ?");
+        let sql = format!("SELECT {COLUMNS} {FROM_SERVERS} WHERE s.id = ?");
         let row: Option<Row> = sqlx::query_as(&sql)
             .bind(id)
             .fetch_optional(&self.pool)
@@ -505,7 +419,7 @@ impl McpServersRepo {
             let placeholders = std::iter::repeat_n("?", chunk.len())
                 .collect::<Vec<_>>()
                 .join(",");
-            let sql = format!("SELECT {COLUMNS} FROM mcp_servers WHERE id IN ({placeholders})");
+            let sql = format!("SELECT {COLUMNS} {FROM_SERVERS} WHERE s.id IN ({placeholders})");
             let mut query = sqlx::query_as::<_, Row>(&sql);
             for id in chunk {
                 query = query.bind(id);
@@ -523,7 +437,7 @@ impl McpServersRepo {
     }
 
     pub async fn get_by_slug(&self, slug: &str) -> Result<Option<McpServerRecord>, FmcpError> {
-        let sql = format!("SELECT {COLUMNS} FROM mcp_servers WHERE slug = ?");
+        let sql = format!("SELECT {COLUMNS} {FROM_SERVERS} WHERE s.slug = ?");
         let row: Option<Row> = sqlx::query_as(&sql)
             .bind(slug)
             .fetch_optional(&self.pool)
@@ -542,11 +456,11 @@ impl McpServersRepo {
     /// decrypts per disabled row.
     async fn list_where(&self, enabled_only: bool) -> Result<Vec<McpServerRecord>, FmcpError> {
         let filter = if enabled_only {
-            " WHERE enabled = 1"
+            " WHERE s.enabled = 1"
         } else {
             ""
         };
-        let sql = format!("SELECT {COLUMNS} FROM mcp_servers{filter} ORDER BY created_at, slug");
+        let sql = format!("SELECT {COLUMNS} {FROM_SERVERS}{filter} ORDER BY s.created_at, s.slug");
         let rows: Vec<Row> = sqlx::query_as(&sql)
             .fetch_all(&self.pool)
             .await
@@ -604,95 +518,6 @@ impl McpServersRepo {
             headers: rec.auth_config.headers.clone(),
         })
     }
-
-    /// Compare-and-swap the encrypted auth config: read the row, let
-    /// `merge` turn the caller's `oauth` plus the stored block into the
-    /// new oauth2 block, seal, and write only when the ciphertext is
-    /// unchanged. Retries are bounded so a constantly-mutated row fails
-    /// loudly (DR12).
-    /// Expand-phase mirror: keep the legacy server row's oauth2 block in
-    /// step with the primary account's DCR-issued client so old readers and
-    /// server settings see the same client. CAS on `auth_config_enc` so a
-    /// concurrent server edit is never overwritten.
-    async fn mirror_server_oauth2(
-        &self,
-        server_id: &str,
-        oauth: &OAuth2Auth,
-    ) -> Result<(), fmcp_mcp::error::UpstreamError> {
-        for _ in 0..SAVE_OAUTH2_MAX_ATTEMPTS {
-            let row: Option<Row> =
-                sqlx::query_as(&format!("SELECT {COLUMNS} FROM mcp_servers WHERE id = ?"))
-                    .bind(server_id)
-                    .fetch_optional(&self.pool)
-                    .await
-                    .map_err(|_| client_config_unavailable())?;
-            let row = row.ok_or_else(client_config_unavailable)?;
-            let previous_ciphertext = row.auth_config_enc.clone();
-            let mut rec = self
-                .row_to_record(&row)
-                .map_err(|_| client_config_unavailable())?;
-            rec.auth_config.oauth2 = Some(oauth.clone());
-            let (auth_enc, _, _) = self
-                .sealed_row(&rec)
-                .map_err(|_| client_config_unavailable())?;
-            let result = sqlx::query(
-                "UPDATE mcp_servers SET auth_config_enc = ? WHERE id = ? AND auth_config_enc = ?",
-            )
-            .bind(auth_enc)
-            .bind(server_id)
-            .bind(previous_ciphertext)
-            .execute(&self.pool)
-            .await
-            .map_err(|_| client_config_unavailable())?;
-            if result.rows_affected() == 1 {
-                return Ok(());
-            }
-        }
-        Err(client_config_conflict())
-    }
-
-    async fn cas_oauth2(
-        &self,
-        server_id: &str,
-        oauth: &OAuth2Auth,
-        merge: impl Fn(
-            &mut OAuth2Auth,
-            Option<&OAuth2Auth>,
-        ) -> Result<(), fmcp_mcp::error::UpstreamError>,
-    ) -> Result<OAuth2Auth, fmcp_mcp::error::UpstreamError> {
-        for _ in 0..SAVE_OAUTH2_MAX_ATTEMPTS {
-            let row: Option<Row> =
-                sqlx::query_as(&format!("SELECT {COLUMNS} FROM mcp_servers WHERE id = ?"))
-                    .bind(server_id)
-                    .fetch_optional(&self.pool)
-                    .await
-                    .map_err(|_| client_config_unavailable())?;
-            let row = row.ok_or_else(client_config_unavailable)?;
-            let previous_ciphertext = row.auth_config_enc.clone();
-            let mut rec = self
-                .row_to_record(&row)
-                .map_err(|_| client_config_unavailable())?;
-            let mut merged = oauth.clone();
-            merge(&mut merged, rec.auth_config.oauth2.as_ref())?;
-            rec.auth_config.oauth2 = Some(merged.clone());
-            let (auth_enc, _, _) = self
-                .sealed_row(&rec)
-                .map_err(|_| client_config_unavailable())?;
-            let result = sqlx::query(
-                "UPDATE mcp_servers SET auth_config_enc = ? WHERE id = ? AND auth_config_enc = ?",
-            )
-            .bind(auth_enc)
-            .bind(server_id)
-            .bind(previous_ciphertext)
-            .execute(&self.pool)
-            .await
-            .map_err(|_| client_config_unavailable())?;
-            if result.rows_affected() == 1 {
-                return Ok(merged);
-            }
-        }
-        Err(client_config_conflict())
-    }
 }
 
 /// Static mapping for every store failure crossing the trait boundary:
@@ -700,11 +525,6 @@ impl McpServersRepo {
 fn client_config_unavailable() -> fmcp_mcp::error::UpstreamError {
     fmcp_mcp::error::UpstreamError::Config(fmcp_mcp::auth::CLIENT_CONFIG_UNAVAILABLE.into())
 }
-
-/// Bounded CAS retries for [`McpServersRepo::save_oauth2`]: a continuously
-/// changing row must surface an explicit retryable conflict rather than
-/// spin forever.
-const SAVE_OAUTH2_MAX_ATTEMPTS: usize = 5;
 
 fn client_config_conflict() -> fmcp_mcp::error::UpstreamError {
     fmcp_mcp::error::UpstreamError::Config("oauth client config changed concurrently; retry".into())
@@ -727,28 +547,16 @@ impl fmcp_mcp::auth::ClientConfigBackend for McpServersRepo {
         server_id: &str,
         oauth: &OAuth2Auth,
     ) -> Result<OAuth2Auth, fmcp_mcp::error::UpstreamError> {
-        // A concurrent settings update wins the first CAS; retry against
-        // its latest value so DCR cannot overwrite a manual client or
-        // unrelated auth fields.
-        self.cas_oauth2(server_id, oauth, |merged, existing| {
-            if let Some(existing) = existing {
-                if !existing.client_id.trim().is_empty() {
-                    merged.client_id.clone_from(&existing.client_id);
-                    merged.client_secret.clone_from(&existing.client_secret);
-                }
-                if merged.authorize_url.is_none() {
-                    merged.authorize_url.clone_from(&existing.authorize_url);
-                }
-                if merged.token_url.is_none() {
-                    merged.token_url.clone_from(&existing.token_url);
-                }
-                if merged.scopes.is_empty() {
-                    merged.scopes.clone_from(&existing.scopes);
-                }
-            }
-            Ok(())
-        })
-        .await
+        let accounts = self.accounts();
+        let primary = accounts
+            .primary_for_server(server_id)
+            .await
+            .map_err(|_| client_config_unavailable())?
+            .ok_or_else(client_config_unavailable)?;
+        accounts
+            .save_oauth2_for_account(server_id, &primary.id, oauth)
+            .await
+            .map_err(map_client_config_error)
     }
 
     async fn replace_oauth2(
@@ -757,30 +565,16 @@ impl fmcp_mcp::auth::ClientConfigBackend for McpServersRepo {
         expected_client_id: &str,
         oauth: &OAuth2Auth,
     ) -> Result<OAuth2Auth, fmcp_mcp::error::UpstreamError> {
-        // Same ciphertext CAS as `save_oauth2`, but the stored client is
-        // replaced instead of preserved. `expected_client_id` is
-        // compared inside the CAS window, so a concurrent manual edit
-        // wins and this cannot silently overwrite a client the admin
-        // just entered.
-        self.cas_oauth2(server_id, oauth, |merged, existing| match existing {
-            Some(existing) if existing.client_id != expected_client_id => {
-                Err(client_config_conflict())
-            }
-            Some(existing) => {
-                if merged.authorize_url.is_none() {
-                    merged.authorize_url.clone_from(&existing.authorize_url);
-                }
-                if merged.token_url.is_none() {
-                    merged.token_url.clone_from(&existing.token_url);
-                }
-                if merged.scopes.is_empty() {
-                    merged.scopes.clone_from(&existing.scopes);
-                }
-                Ok(())
-            }
-            None => Err(client_config_conflict()),
-        })
-        .await
+        let accounts = self.accounts();
+        let primary = accounts
+            .primary_for_server(server_id)
+            .await
+            .map_err(|_| client_config_unavailable())?
+            .ok_or_else(client_config_unavailable)?;
+        accounts
+            .replace_oauth2_for_account(server_id, &primary.id, expected_client_id, oauth)
+            .await
+            .map_err(map_client_config_error)
     }
 
     async fn load_oauth2_for_account(
@@ -800,19 +594,10 @@ impl fmcp_mcp::auth::ClientConfigBackend for McpServersRepo {
         account_id: &str,
         oauth: &OAuth2Auth,
     ) -> Result<OAuth2Auth, fmcp_mcp::error::UpstreamError> {
-        let accounts = crate::AccountsRepo::new(self.pool.clone(), self.crypto.clone());
-        let saved = accounts
+        self.accounts()
             .save_oauth2_for_account(server_id, account_id, oauth)
             .await
-            .map_err(map_client_config_error)?;
-        let account = accounts
-            .get(account_id)
-            .await
-            .map_err(|_| client_config_unavailable())?;
-        if account.is_some_and(|a| a.is_primary) {
-            self.mirror_server_oauth2(server_id, &saved).await?;
-        }
-        Ok(saved)
+            .map_err(map_client_config_error)
     }
 
     async fn replace_oauth2_for_account(
@@ -822,19 +607,10 @@ impl fmcp_mcp::auth::ClientConfigBackend for McpServersRepo {
         expected_client_id: &str,
         oauth: &OAuth2Auth,
     ) -> Result<OAuth2Auth, fmcp_mcp::error::UpstreamError> {
-        let accounts = crate::AccountsRepo::new(self.pool.clone(), self.crypto.clone());
-        let replaced = accounts
+        self.accounts()
             .replace_oauth2_for_account(server_id, account_id, expected_client_id, oauth)
             .await
-            .map_err(map_client_config_error)?;
-        let account = accounts
-            .get(account_id)
-            .await
-            .map_err(|_| client_config_unavailable())?;
-        if account.is_some_and(|a| a.is_primary) {
-            self.mirror_server_oauth2(server_id, &replaced).await?;
-        }
-        Ok(replaced)
+            .map_err(map_client_config_error)
     }
 }
 
@@ -930,7 +706,7 @@ impl fmcp_mcp::manager::ServerRepo for McpServersRepo {
         server_id: &str,
     ) -> Result<Option<McpServerRecord>, FmcpError> {
         let row: Option<Row> =
-            sqlx::query_as(&format!("SELECT {COLUMNS} FROM mcp_servers WHERE id = ?"))
+            sqlx::query_as(&format!("SELECT {COLUMNS} {FROM_SERVERS} WHERE s.id = ?"))
                 .bind(server_id)
                 .fetch_optional(&self.pool)
                 .await
@@ -1174,12 +950,14 @@ mod tests {
     async fn db_column_holds_ciphertext_not_plaintext() {
         let (_d, repo) = open_repo().await;
         repo.insert(&sample_record("id-1", "echo")).await.unwrap();
-        let (auth_enc, env_enc): (String, String) =
-            sqlx::query_as("SELECT auth_config_enc, env_enc FROM mcp_servers WHERE id = ?")
-                .bind("id-1")
-                .fetch_one(repo.pool())
-                .await
-                .unwrap();
+        let (auth_enc, env_enc): (String, String) = sqlx::query_as(
+            "SELECT auth_config_enc, env_enc FROM mcp_server_accounts \
+             WHERE server_id = ? AND is_primary = 1",
+        )
+        .bind("id-1")
+        .fetch_one(repo.pool())
+        .await
+        .unwrap();
         for secret in SECRETS {
             assert!(
                 !auth_enc.contains(secret),
@@ -1232,11 +1010,13 @@ mod tests {
         assert_eq!(repo.get("id-1").await.unwrap().as_ref(), Some(&expected));
 
         // The raw sealed column must not contain the issued secret.
-        let auth_enc: String =
-            sqlx::query_scalar("SELECT auth_config_enc FROM mcp_servers WHERE id = 'id-1'")
-                .fetch_one(repo.pool())
-                .await
-                .unwrap();
+        let auth_enc: String = sqlx::query_scalar(
+            "SELECT auth_config_enc FROM mcp_server_accounts \
+             WHERE server_id = 'id-1' AND is_primary = 1",
+        )
+        .fetch_one(repo.pool())
+        .await
+        .unwrap();
         assert!(
             !auth_enc.contains("dcr-issued-secret-zzz"),
             "auth_config_enc leaked the DCR-issued secret"
@@ -1414,9 +1194,16 @@ mod tests {
             token_url: None,
         });
         repo.insert(&rec).await.unwrap();
+        let account_id: String = sqlx::query_scalar(
+            "SELECT id FROM mcp_server_accounts WHERE server_id = 'id-race' AND is_primary = 1",
+        )
+        .fetch_one(repo.pool())
+        .await
+        .unwrap();
 
         let initial_ciphertext: String =
-            sqlx::query_scalar("SELECT auth_config_enc FROM mcp_servers WHERE id = 'id-race'")
+            sqlx::query_scalar("SELECT auth_config_enc FROM mcp_server_accounts WHERE id = ?")
+                .bind(&account_id)
                 .fetch_one(repo.pool())
                 .await
                 .unwrap();
@@ -1430,18 +1217,20 @@ mod tests {
             token_url: Some("https://idp.example/token".into()),
         });
         let manual_ciphertext = repo
-            .seal_json_ctx(
-                &manual_record.auth_config,
-                &McpServersRepo::auth_context("id-race"),
+            .crypto
+            .encrypt_ctx(
+                &serde_json::to_string(&manual_record.auth_config).unwrap(),
+                &format!("account_auth:{account_id}"),
             )
             .unwrap();
         let initial_literal = initial_ciphertext.replace('\'', "''");
         let manual_literal = manual_ciphertext.replace('\'', "''");
         sqlx::query(&format!(
-            "CREATE TRIGGER concurrent_manual_update BEFORE UPDATE OF auth_config_enc ON mcp_servers \
-             WHEN OLD.id = 'id-race' AND OLD.auth_config_enc = '{initial_literal}' \
-             BEGIN UPDATE mcp_servers SET auth_config_enc = '{manual_literal}' WHERE id = OLD.id; \
-             SELECT RAISE(IGNORE); END"
+            "CREATE TRIGGER concurrent_manual_update \
+             BEFORE UPDATE OF auth_config_enc ON mcp_server_accounts \
+             WHEN OLD.id = '{account_id}' AND OLD.auth_config_enc = '{initial_literal}' \
+             BEGIN UPDATE mcp_server_accounts SET auth_config_enc = '{manual_literal}' \
+             WHERE id = OLD.id; SELECT RAISE(IGNORE); END"
         ))
         .execute(repo.pool())
         .await
@@ -1538,15 +1327,21 @@ mod tests {
             token_url: None,
         });
         repo.insert(&rec).await.unwrap();
+        let account_id: String = sqlx::query_scalar(
+            "SELECT id FROM mcp_server_accounts WHERE server_id = 'id-spin' AND is_primary = 1",
+        )
+        .fetch_one(repo.pool())
+        .await
+        .unwrap();
 
-        // RAISE(IGNORE) aborts every row update for this id, so each
+        // RAISE(IGNORE) aborts every row update for this account, so each
         // CAS statement reports rows_affected = 0 and the loop must
         // exhaust its bounded attempts with an explicit conflict.
-        sqlx::query(
-            "CREATE TRIGGER always_race BEFORE UPDATE OF auth_config_enc ON mcp_servers \
-             WHEN OLD.id = 'id-spin' \
-             BEGIN SELECT RAISE(IGNORE); END",
-        )
+        sqlx::query(&format!(
+            "CREATE TRIGGER always_race BEFORE UPDATE OF auth_config_enc ON mcp_server_accounts \
+             WHEN OLD.id = '{account_id}' \
+             BEGIN SELECT RAISE(IGNORE); END"
+        ))
         .execute(repo.pool())
         .await
         .unwrap();
@@ -1591,15 +1386,21 @@ mod tests {
         let (_d, repo) = open_repo().await;
         repo.insert(&sample_record("id-1", "echo")).await.unwrap();
         repo.insert(&sample_record("id-2", "echo2")).await.unwrap();
-        let env2: String = sqlx::query_scalar("SELECT env_enc FROM mcp_servers WHERE id = 'id-2'")
-            .fetch_one(repo.pool())
-            .await
-            .unwrap();
-        sqlx::query("UPDATE mcp_servers SET env_enc = ? WHERE id = 'id-1'")
-            .bind(&env2)
-            .execute(repo.pool())
-            .await
-            .unwrap();
+        let env2: String = sqlx::query_scalar(
+            "SELECT env_enc FROM mcp_server_accounts \
+             WHERE server_id = 'id-2' AND is_primary = 1",
+        )
+        .fetch_one(repo.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE mcp_server_accounts SET env_enc = ? \
+             WHERE server_id = 'id-1' AND is_primary = 1",
+        )
+        .bind(&env2)
+        .execute(repo.pool())
+        .await
+        .unwrap();
         assert!(
             repo.get("id-1").await.is_err(),
             "transplanted env ciphertext must not decrypt under id-1 context"
@@ -1636,10 +1437,11 @@ mod tests {
     async fn legacy_v1_rows_are_resealed_to_v2_by_migration() {
         // Pre-AAD rows hold v1 tokens (empty context). The contextual read
         // path must reject them before migration, and read back the exact
-        // record after migrate_legacy_secrets re-seals them as v2.
+        // record after the account re-seal pass rewrites them as v2.
         let (_d, repo) = open_repo().await;
         let rec = sample_record("id-1", "echo");
         repo.insert(&rec).await.unwrap();
+        let accounts = crate::AccountsRepo::new(repo.pool.clone(), test_crypto());
         let crypto = test_crypto();
         let legacy_auth = crypto
             .encrypt(&serde_json::to_string(&rec.auth_config).unwrap())
@@ -1648,21 +1450,24 @@ mod tests {
             .encrypt(&serde_json::to_string(&rec.env).unwrap())
             .unwrap();
         assert!(legacy_auth.starts_with("v1:") && legacy_env.starts_with("v1:"));
-        sqlx::query("UPDATE mcp_servers SET auth_config_enc = ?, env_enc = ? WHERE id = 'id-1'")
-            .bind(&legacy_auth)
-            .bind(&legacy_env)
-            .execute(repo.pool())
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE mcp_server_accounts SET auth_config_enc = ?, env_enc = ? \
+             WHERE server_id = 'id-1' AND is_primary = 1",
+        )
+        .bind(&legacy_auth)
+        .bind(&legacy_env)
+        .execute(repo.pool())
+        .await
+        .unwrap();
 
         // Pre-migration: contextual read rejects the legacy tokens.
         assert!(repo.get("id-1").await.is_err());
 
-        assert_eq!(repo.migrate_legacy_secrets().await.unwrap(), 1);
+        assert_eq!(accounts.migrate_legacy_account_secrets().await.unwrap(), 1);
         assert_eq!(repo.get("id-1").await.unwrap().as_ref(), Some(&rec));
 
         // Idempotent: a second pass finds nothing to do and data survives.
-        assert_eq!(repo.migrate_legacy_secrets().await.unwrap(), 0);
+        assert_eq!(accounts.migrate_legacy_account_secrets().await.unwrap(), 0);
         assert_eq!(repo.get("id-1").await.unwrap().as_ref(), Some(&rec));
     }
 
@@ -1675,6 +1480,7 @@ mod tests {
         // pass finishes the job and a third is a no-op.
         let (_d, repo) = open_repo().await;
         let crypto = test_crypto();
+        let accounts = crate::AccountsRepo::new(repo.pool.clone(), test_crypto());
         let good = sample_record("id-good", "good");
         let bad = sample_record("id-bad", "bad");
         repo.insert(&good).await.unwrap();
@@ -1703,18 +1509,21 @@ mod tests {
             ("id-good", &good_auth, &good_env),
             ("id-bad", &corrupt, &bad_env),
         ] {
-            sqlx::query("UPDATE mcp_servers SET auth_config_enc = ?, env_enc = ? WHERE id = ?")
-                .bind(auth)
-                .bind(env)
-                .bind(id)
-                .execute(repo.pool())
-                .await
-                .unwrap();
+            sqlx::query(
+                "UPDATE mcp_server_accounts SET auth_config_enc = ?, env_enc = ? \
+                 WHERE server_id = ? AND is_primary = 1",
+            )
+            .bind(auth)
+            .bind(env)
+            .bind(id)
+            .execute(repo.pool())
+            .await
+            .unwrap();
         }
 
         // Pass 1: must fail on the corrupt row, not silently skip it.
         assert!(
-            repo.migrate_legacy_secrets().await.is_err(),
+            accounts.migrate_legacy_account_secrets().await.is_err(),
             "corrupt legacy row must abort the migration pass"
         );
         // The good row (resealed before the failure, order-independent:
@@ -1726,7 +1535,8 @@ mod tests {
             Err(_) => {
                 // Not yet reached: token must still be the untouched v1.
                 let enc: String = sqlx::query_scalar(
-                    "SELECT auth_config_enc FROM mcp_servers WHERE id = 'id-good'",
+                    "SELECT auth_config_enc FROM mcp_server_accounts \
+                     WHERE server_id = 'id-good' AND is_primary = 1",
                 )
                 .fetch_one(repo.pool())
                 .await
@@ -1738,16 +1548,19 @@ mod tests {
 
         // Repair the corrupt row with its true legacy ciphertext; pass 2
         // must now complete everything, pass 3 must be a no-op.
-        sqlx::query("UPDATE mcp_servers SET auth_config_enc = ? WHERE id = 'id-bad'")
-            .bind(&bad_auth)
-            .execute(repo.pool())
-            .await
-            .unwrap();
-        let migrated = repo.migrate_legacy_secrets().await.unwrap();
+        sqlx::query(
+            "UPDATE mcp_server_accounts SET auth_config_enc = ? \
+             WHERE server_id = 'id-bad' AND is_primary = 1",
+        )
+        .bind(&bad_auth)
+        .execute(repo.pool())
+        .await
+        .unwrap();
+        let migrated = accounts.migrate_legacy_account_secrets().await.unwrap();
         assert!(migrated >= 1, "pass 2 must finish the repaired row");
         assert_eq!(repo.get("id-good").await.unwrap().as_ref(), Some(&good));
         assert_eq!(repo.get("id-bad").await.unwrap().as_ref(), Some(&bad));
-        assert_eq!(repo.migrate_legacy_secrets().await.unwrap(), 0);
+        assert_eq!(accounts.migrate_legacy_account_secrets().await.unwrap(), 0);
     }
 
     #[tokio::test]
@@ -1757,16 +1570,21 @@ mod tests {
         let (_d, repo) = open_repo().await;
         repo.insert(&sample_record("id-1", "echo")).await.unwrap();
         repo.insert(&sample_record("id-2", "echo-2")).await.unwrap();
-        let auth2: String =
-            sqlx::query_scalar("SELECT auth_config_enc FROM mcp_servers WHERE id = 'id-2'")
-                .fetch_one(repo.pool())
-                .await
-                .unwrap();
-        sqlx::query("UPDATE mcp_servers SET auth_config_enc = ? WHERE id = 'id-1'")
-            .bind(&auth2)
-            .execute(repo.pool())
-            .await
-            .unwrap();
+        let auth2: String = sqlx::query_scalar(
+            "SELECT auth_config_enc FROM mcp_server_accounts \
+             WHERE server_id = 'id-2' AND is_primary = 1",
+        )
+        .fetch_one(repo.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE mcp_server_accounts SET auth_config_enc = ? \
+             WHERE server_id = 'id-1' AND is_primary = 1",
+        )
+        .bind(&auth2)
+        .execute(repo.pool())
+        .await
+        .unwrap();
         assert!(repo.get("id-1").await.is_err());
     }
 
@@ -1776,17 +1594,22 @@ mod tests {
         // auth_config_enc must fail (distinct AAD contexts per column).
         let (_d, repo) = open_repo().await;
         repo.insert(&sample_record("id-1", "echo")).await.unwrap();
-        let env_enc: String =
-            sqlx::query_scalar("SELECT env_enc FROM mcp_servers WHERE id = 'id-1'")
-                .fetch_one(repo.pool())
-                .await
-                .unwrap();
-        sqlx::query("UPDATE mcp_servers SET auth_config_enc = ?, env_enc = ? WHERE id = 'id-1'")
-            .bind(&env_enc)
-            .bind(&env_enc)
-            .execute(repo.pool())
-            .await
-            .unwrap();
+        let env_enc: String = sqlx::query_scalar(
+            "SELECT env_enc FROM mcp_server_accounts \
+             WHERE server_id = 'id-1' AND is_primary = 1",
+        )
+        .fetch_one(repo.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE mcp_server_accounts SET auth_config_enc = ?, env_enc = ? \
+             WHERE server_id = 'id-1' AND is_primary = 1",
+        )
+        .bind(&env_enc)
+        .bind(&env_enc)
+        .execute(repo.pool())
+        .await
+        .unwrap();
         assert!(repo.get("id-1").await.is_err());
     }
 }

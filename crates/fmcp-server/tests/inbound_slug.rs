@@ -113,6 +113,13 @@ async fn fixture() -> Fx {
     }
 
     let vrepo = VirtualRepo::new(state.store.pool().clone());
+    let http_primary = state
+        .accounts_repo()
+        .primary_for_server("srv-http")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
     let direct = |id: &str| Grant {
         target: GrantTarget::Server(id.into()),
         server_id: None,
@@ -160,8 +167,8 @@ async fn fixture() -> Fx {
                 direct("srv-stdio"),
                 Grant {
                     target: GrantTarget::Vmcp(vmcp.id.clone()),
-                    server_id: None,
-                    account_id: None,
+                    server_id: Some("srv-http".into()),
+                    account_id: Some(http_primary),
                     tool_pattern: None,
                     mode: GrantMode::All,
                 },

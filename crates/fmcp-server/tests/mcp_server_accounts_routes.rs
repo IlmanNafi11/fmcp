@@ -940,12 +940,20 @@ async fn deleting_account_and_server_cascades_grants_rules_and_oauth_credentials
                 description: None,
                 enabled: false,
             },
-            Some(&[VmcpToolRule {
-                server_id: id.clone(),
-                account_id: Some(second_id.clone()),
-                tool_pattern: "echo".into(),
-                mode: RuleMode::Include,
-            }]),
+            Some(&[
+                VmcpToolRule {
+                    server_id: id.clone(),
+                    account_id: Some(second_id.clone()),
+                    tool_pattern: "echo".into(),
+                    mode: RuleMode::Include,
+                },
+                VmcpToolRule {
+                    server_id: id.clone(),
+                    account_id: Some(primary_id.clone()),
+                    tool_pattern: "echo".into(),
+                    mode: RuleMode::Include,
+                },
+            ]),
         )
         .await
         .unwrap();
@@ -955,13 +963,22 @@ async fn deleting_account_and_server_cascades_grants_rules_and_oauth_credentials
             expiry_preset: None,
             expires_at: None,
             created_by_email: None,
-            grants: vec![Grant {
-                target: GrantTarget::Server(id.clone()),
-                server_id: Some(id.clone()),
-                account_id: Some(second_id.clone()),
-                tool_pattern: None,
-                mode: GrantMode::All,
-            }],
+            grants: vec![
+                Grant {
+                    target: GrantTarget::Server(id.clone()),
+                    server_id: Some(id.clone()),
+                    account_id: Some(second_id.clone()),
+                    tool_pattern: None,
+                    mode: GrantMode::All,
+                },
+                Grant {
+                    target: GrantTarget::Server(id.clone()),
+                    server_id: Some(id.clone()),
+                    account_id: Some(primary_id.clone()),
+                    tool_pattern: None,
+                    mode: GrantMode::All,
+                },
+            ],
         })
         .await
         .unwrap();
@@ -1033,6 +1050,22 @@ async fn deleting_account_and_server_cascades_grants_rules_and_oauth_credentials
         .await,
         1
     );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM virtual_mcp_tools WHERE account_id = ?",
+            primary_id.clone()
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM virtual_key_grants WHERE account_id = ?",
+            primary_id.clone()
+        )
+        .await,
+        1
+    );
 
     let (status, _) = req_json(
         &router,
@@ -1053,24 +1086,24 @@ async fn deleting_account_and_server_cascades_grants_rules_and_oauth_credentials
     );
     assert_eq!(
         count(
-            "SELECT COUNT(*) FROM oauth_credentials WHERE server_id = ?",
-            id.clone()
+            "SELECT COUNT(*) FROM oauth_credentials WHERE account_id = ?",
+            primary_id.clone()
         )
         .await,
         0
     );
     assert_eq!(
         count(
-            "SELECT COUNT(*) FROM virtual_mcp_tools WHERE server_id = ?",
-            id.clone()
+            "SELECT COUNT(*) FROM virtual_mcp_tools WHERE account_id = ?",
+            primary_id.clone()
         )
         .await,
         0
     );
     assert_eq!(
         count(
-            "SELECT COUNT(*) FROM virtual_key_grants WHERE server_id = ?",
-            id.clone()
+            "SELECT COUNT(*) FROM virtual_key_grants WHERE account_id = ?",
+            primary_id.clone()
         )
         .await,
         0

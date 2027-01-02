@@ -109,9 +109,9 @@ pub struct GrantsSummary {
 impl GrantsSummary {
     /// Summarize stored grant rows or a validated request grant list:
     /// distinct target and account ids in first-seen order; `scoped_rows`
-    /// counts rows carrying a tool pattern or a `server_id` scope other than
-    /// a server target's own id (D2 stores every server grant scoped to
-    /// itself).
+    /// counts rows carrying a tool pattern (the legacy `server_id` scope
+    /// column is gone after migration 0020; the server is derived from the
+    /// account).
     pub fn from_grants(grants: &[Grant]) -> Self {
         let mut summary = Self::default();
         for grant in grants {
@@ -119,7 +119,6 @@ impl GrantsSummary {
             summary.add_row(
                 kind,
                 target_id,
-                grant.server_id.as_deref().unwrap_or(""),
                 grant.account_id.as_deref().unwrap_or(""),
                 grant.tool_pattern.as_deref().unwrap_or(""),
             );
@@ -127,14 +126,7 @@ impl GrantsSummary {
         summary
     }
 
-    pub(crate) fn add_row(
-        &mut self,
-        kind: &str,
-        target_id: &str,
-        server_id: &str,
-        account_id: &str,
-        pattern: &str,
-    ) {
+    pub(crate) fn add_row(&mut self, kind: &str, target_id: &str, account_id: &str, pattern: &str) {
         let bucket = if kind == "server" {
             &mut self.server_ids
         } else {
@@ -146,8 +138,7 @@ impl GrantsSummary {
         if !account_id.is_empty() && !self.account_ids.iter().any(|id| id == account_id) {
             self.account_ids.push(account_id.to_owned());
         }
-        let scoped = !pattern.is_empty() || (!server_id.is_empty() && server_id != target_id);
-        if scoped {
+        if !pattern.is_empty() {
             self.scoped_rows += 1;
         }
     }
