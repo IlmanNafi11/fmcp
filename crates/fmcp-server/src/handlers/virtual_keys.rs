@@ -253,7 +253,13 @@ async fn validate_grants(
                             "required for a multi-account server",
                         ));
                     }
-                    None => primary_account(server_accounts.iter().copied()).map(|a| a.id.clone()),
+                    None => Some(
+                        primary_account(server_accounts.iter().copied())
+                            .map(|a| a.id.clone())
+                            .ok_or_else(|| {
+                                validation("account_id", "target server has no accounts to grant")
+                            })?,
+                    ),
                 };
                 let mode = match mode_str.as_str() {
                     "all" => GrantMode::All,
@@ -357,11 +363,17 @@ async fn validate_grants(
                         } else {
                             primary_account(server_accounts.iter().copied())
                                 .map(|a| a.id.clone())
+                                .ok_or_else(|| {
+                                    validation(
+                                        "account_id",
+                                        "scoped server has no accounts to grant",
+                                    )
+                                })?
                         };
                         grants.push(Grant {
                             target,
                             server_id: Some(scope.clone()),
-                            account_id: resolved_account,
+                            account_id: Some(resolved_account),
                             tool_pattern,
                             mode,
                         });
@@ -388,8 +400,7 @@ async fn validate_grants(
                                 .get(server_id)
                                 .map(Vec::as_slice)
                                 .unwrap_or(&[]);
-                            if let Some(account) =
-                                primary_account(server_accounts.iter().copied())
+                            if let Some(account) = primary_account(server_accounts.iter().copied())
                             {
                                 grants.push(Grant {
                                     target: target.clone(),

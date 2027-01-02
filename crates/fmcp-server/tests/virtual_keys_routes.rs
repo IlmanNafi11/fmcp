@@ -2515,3 +2515,39 @@ async fn grant_save_costs_one_insert_however_many_grants() {
     assert_eq!(stored[0]["target"], json!({ "Server": "srv-n13-0" }));
     assert_eq!(stored[49]["target"], json!({ "Server": "srv-n13-49" }));
 }
+
+/// A grant on a server whose accounts are gone (hand-edited or legacy data —
+/// unreachable through the API today) must be a field-level validation error
+/// on `account_id`, not a raw store failure from the grant INSERT.
+#[tokio::test]
+async fn grant_on_a_zero_account_server_is_a_field_error_not_a_db_error() {
+    let (dir, state, admin, _probe) = test_state().await;
+    let _ = &dir;
+    let cookie = login(&admin).await;
+    insert_server(&state, "srv-empty", "emptysvc", "Empty", true).await;
+    sqlx::query("DELETE FROM mcp_server_accounts WHERE server_id = 'srv-empty'")
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+
+    let (status, body) = req_json(
+        &admin,
+        &cookie,
+        "POST",
+        "/api/virtual-keys",
+        Some(json!({
+            "name": "k",
+            "expiry_preset": "never",
+            "grants": [{ "target_kind": "server", "target_id": "srv-empty", "mode": "all" }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(body["error"]["code"], "validation_error");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("account_id") && m.contains("no accounts")),
+        "field error names account_id and the cause: {body}"
+    );
+}
