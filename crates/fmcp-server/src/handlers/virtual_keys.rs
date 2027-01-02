@@ -23,6 +23,7 @@ use fmcp_store::r#virtual::{
 use fmcp_store::{Account, VirtualRepo};
 
 use crate::api_error::{ApiError, not_found, validation};
+use crate::handlers::virtual_mcp::primary_account;
 use crate::middleware::AuthedAdmin;
 use crate::state::AppState;
 
@@ -151,15 +152,6 @@ fn no_store_created(view: VirtualKeyView, token: String) -> Response {
         .into_response()
 }
 
-/// Primary account of a server list, falling back to the first account.
-fn primary_account<'a>(accounts: &[&'a Account]) -> Option<&'a Account> {
-    accounts
-        .iter()
-        .find(|a| a.is_primary)
-        .copied()
-        .or_else(|| accounts.first().copied())
-}
-
 /// Validate a grant array per the §22/§33 rules (target exists, server target
 /// scopes only to itself, VMCP scope is a member server, account exists and
 /// belongs to the target/member server, a multi-account server requires an
@@ -261,7 +253,7 @@ async fn validate_grants(
                             "required for a multi-account server",
                         ));
                     }
-                    None => primary_account(server_accounts).map(|a| a.id.clone()),
+                    None => primary_account(server_accounts.iter().copied()).map(|a| a.id.clone()),
                 };
                 let mode = match mode_str.as_str() {
                     "all" => GrantMode::All,
@@ -363,7 +355,8 @@ async fn validate_grants(
                                 "required for a multi-account server",
                             ));
                         } else {
-                            primary_account(server_accounts).map(|a| a.id.clone())
+                            primary_account(server_accounts.iter().copied())
+                                .map(|a| a.id.clone())
                         };
                         grants.push(Grant {
                             target,
@@ -395,7 +388,9 @@ async fn validate_grants(
                                 .get(server_id)
                                 .map(Vec::as_slice)
                                 .unwrap_or(&[]);
-                            if let Some(account) = primary_account(server_accounts) {
+                            if let Some(account) =
+                                primary_account(server_accounts.iter().copied())
+                            {
                                 grants.push(Grant {
                                     target: target.clone(),
                                     server_id: None,
