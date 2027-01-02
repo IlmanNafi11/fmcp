@@ -12,7 +12,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use fmcp_core::error::FmcpError;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
 pub mod mcp_servers;
 pub mod oauth_credentials;
@@ -124,6 +124,55 @@ pub(crate) fn now_rfc3339() -> Result<String, FmcpError> {
     }
 }
 
+/// The documented 0020 audit query (docs/architecture/data.md and the 0020
+/// header): grants with no account cannot survive the 0020 rebuild.
+const AUDIT_NULL_ACCOUNT_GRANTS: &str =
+    "SELECT COUNT(*) FROM virtual_key_grants WHERE account_id IS NULL";
+
+/// Run the 0020 audit before migrating when 0020 is still pending: a grant
+/// with no account surfaces as an explicit, actionable error naming the
+/// offending row count and the audit query, instead of an opaque NOT NULL
+/// crash mid-migration. The 0020 constraint itself stays the hard gate.
+async fn precheck_pending_0020(pool: &SqlitePool) -> Result<(), FmcpError> {
+    let has_migrations: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(FmcpError::Database)?;
+    if has_migrations == 0 {
+        return Ok(());
+    }
+    let applied: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+        .fetch_one(pool)
+        .await
+        .map_err(FmcpError::Database)?;
+    if applied >= 20 {
+        return Ok(());
+    }
+    let has_account_column: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('virtual_key_grants') WHERE name = 'account_id'",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(FmcpError::Database)?;
+    if has_account_column == 0 {
+        return Ok(());
+    }
+    let null_grants: i64 = sqlx::query_scalar(AUDIT_NULL_ACCOUNT_GRANTS)
+        .fetch_one(pool)
+        .await
+        .map_err(FmcpError::Database)?;
+    if null_grants > 0 {
+        return Err(FmcpError::Storage(format!(
+            "boot pre-check failed: {null_grants} virtual key grant(s) have no account \
+             (account_id IS NULL) and migration 0020 cannot rebuild them. Resolve or delete \
+             those grants before boot; audit query: {AUDIT_NULL_ACCOUNT_GRANTS}"
+        )));
+    }
+    Ok(())
+}
+
 impl Store {
     /// Shared pool for sibling repos (registry, oauth credentials, catalog).
     pub fn pool(&self) -> &sqlx::SqlitePool {
@@ -142,6 +191,7 @@ impl Store {
             .max_connections(5)
             .connect_with(options)
             .await?;
+        precheck_pending_0020(&pool).await?;
         sqlx::migrate!("./migrations")
             .run(&pool)
             .await
@@ -472,6 +522,68 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(version, 20);
+    }
+
+    #[tokio::test]
+    async fn boot_precheck_names_null_account_grants_before_0020_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pre-0020.db");
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=rwc", path.display()))
+            .await
+            .unwrap();
+
+        // Apply 0001-0019 only, then seed the shape migration 0020 cannot
+        // rebuild: a target-wide VMCP grant with no member servers, the
+        // expand window 0018 documents, leaves `account_id` NULL.
+        let mut pre = sqlx::migrate!("./migrations");
+        pre.migrations = std::borrow::Cow::Owned(
+            pre.migrations
+                .iter()
+                .filter(|m| m.version <= 19)
+                .cloned()
+                .collect(),
+        );
+        pre.run(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO virtual_keys (id, name, token_hash, display_id, created_at) \
+             VALUES ('k1', 'k', 'hash', 'fmk_…k1', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO virtual_mcps (id, slug, name, description, created_at, updated_at) \
+             VALUES ('vmcp-1', 'design', 'Design', NULL, '2026-01-01T00:00:00Z', \
+             '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO virtual_key_grants \
+             (id, key_id, target_kind, target_id, account_id, tool_pattern, mode) \
+             VALUES ('g1', 'k1', 'vmcp', 'vmcp-1', NULL, '', 'all')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        // Boot through Store::open: the pre-check must fail BEFORE 0020,
+        // naming the offending row count and the audit SQL, instead of an
+        // opaque NOT NULL crash mid-migration.
+        let err = Store::open(&path)
+            .await
+            .expect_err("NULL-account grant must stop boot before 0020");
+        let message = err.to_string();
+        assert!(
+            message.contains("1 virtual key grant"),
+            "pre-check must name the offending row count: {message}"
+        );
+        assert!(
+            message.contains("account_id IS NULL"),
+            "pre-check must name the audit query: {message}"
+        );
     }
 
     #[test]
