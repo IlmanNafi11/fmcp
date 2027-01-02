@@ -94,6 +94,7 @@ export function VirtualMcp() {
     slug: server.slug,
     name: server.name,
     toolCount: server.status.status === "connected" ? server.status.tools : undefined,
+    accounts: server.accounts ?? [],
   }));
 
   const shown = useMemo(() => {
@@ -305,7 +306,9 @@ export function VirtualMcp() {
             key={formMode.kind === "edit" ? formMode.vmcp.id : "create"}
             mode={formMode.kind === "create" ? "create" : "edit"}
             initial={
-              formMode.kind === "create" ? blankVmcpDialog() : dialogFromVmcp(formMode.vmcp)
+              formMode.kind === "create"
+                ? blankVmcpDialog()
+                : dialogFromVmcp(formMode.vmcp, serverOptions)
             }
             servers={serverOptions}
             endpointBase={origin}

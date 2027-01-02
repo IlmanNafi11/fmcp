@@ -305,7 +305,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
 **Checkpoint:** `bash scripts/verify.sh` and `mise exec -- cargo test --workspace` green before U21 starts.
 
-- [ ] U21: Virtual MCP account groups UI
+- [x] U21: Virtual MCP account groups UI
 
   **Does:** updates `VirtualMcpFormDialog.tsx` to render one group per account (server + account rows, Include/Exclude tool selection) and send `account_id` rules, updates `ToolGroup.tsx` and `VirtualMcpViewDialog.tsx` for per-account cards/counts, passes account options from `VirtualMcp.tsx`, and updates `virtual-mcp-form.test.tsx`.
 
@@ -316,6 +316,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `ui/src/pages/views/virtual-mcp/VirtualMcpFormDialog.tsx`, `ui/src/pages/views/virtual-mcp/ToolGroup.tsx`, `ui/src/pages/views/virtual-mcp/VirtualMcpViewDialog.tsx`, `ui/src/pages/VirtualMcp.tsx`, `ui/src/pages/virtual-mcp-form.test.tsx`
 
   **Depends on:** U18, U13
+
+  **Result:** `VirtualMcpFormDialog` now models attached account groups (`serverId` + optional explicit `accountId`): the picker offers one option per account of a multi-account server and a single option for single-account servers, rows and `ToolGroup`s use account-scoped testids/labels, each group owns its selection, removing one account keeps its sibling, and payloads send `{ account_id, tool_pattern, mode }` per explicit account while single-account groups keep `{ server_id, tool_pattern, mode }`. Edit prefills per-account groups from stored rules, resolving a legacy rule to the primary account. `VirtualMcp.tsx` passes `server.accounts` into the dialog. `VirtualMcpViewDialog` renders one card per account with account name/title, account-scoped card testids, a `N servers · M accounts` subtitle when multiple accounts are attached, and counts that sum to `tools_exposed`; the virtual-mcp smoke drive accepts account-scoped card ids. Tests cover two accounts of one server with distinct rules, sibling-preserving removal, per-account edit prefill/save, and per-account View cards; UI tests (84), both typechecks and component suite (184) pass.
 
 - [ ] U22: Logs/Dashboard account identity and filter UI
 

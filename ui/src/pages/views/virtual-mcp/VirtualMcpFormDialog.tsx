@@ -2,7 +2,7 @@ import { useMemo, useState, type ReactNode } from "react";
 import { useQueries } from "@tanstack/react-query";
 import { X } from "lucide-react";
 import type { VmcpServerOption, VmcpToolInput, VmcpView } from "../../../api/virtual";
-import { isExactToolName } from "../../../api/virtual";
+import { isExactToolName, toVmcpToolInput } from "../../../api/virtual";
 import { serverToolsQuery, type ServerToolDef } from "../../../api/servers";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -21,23 +21,42 @@ import { cn } from "@/lib/utils";
  * Create/Update dialog (`docs/design/specs/virtual-mcp.md` → Create
  * dialog): 600px surface, Name + Slug on row 1 (slug derived from name
  * until edited, locked `/mcp/` prefix, resolved endpoint in a 10px mono
- * line), Description with a `<n> / 200` counter, attached server rows
+ * line), Description with a `<n> / 200` counter, attached account rows
  * (`role="list"`, remove disabled at one) + "Add another server", one
- * `ToolGroup` per attached server, the live `<exposed> of <total>
+ * `ToolGroup` per attached account, the live `<exposed> of <total>
  * selected` summary, and a pinned footer with the Enable switch, Cancel
  * and the primary action.
  *
- * Selection model: an empty selection means every tool of that server, so
- * it submits `{ server_id, tool_pattern: "*", mode: "include" }` (spec →
- * "nothing checked in a group means every tool of that server is
- * exposed"; building-blocks direction rule). One submit sends the VMCP
- * fields, `enabled` and the full rule list in one POST/PUT.
+ * Selection model: an empty selection means every tool of that account, so
+ * it submits `{ server_id, tool_pattern: "*", mode: "include" }` for a
+ * single-account server or `{ account_id, tool_pattern: "*", mode:
+ * "include" }` for an explicit account (spec → "nothing checked in a
+ * group means every tool of that server is exposed"; building-blocks
+ * direction rule). One submit sends the VMCP fields, `enabled` and the
+ * full rule list in one POST/PUT.
  */
 
 export interface AttachedServerState {
   serverId: string;
+  /** Explicit account for a multi-account server; omitted for the implicit primary. */
+  accountId?: string;
   /** Checked tool names; empty = every tool of this server. */
   selected: string[];
+}
+
+/** Stable key for one attached account group (server-only when implicit). */
+export function attachedGroupKey(entry: AttachedServerState): string {
+  return entry.accountId !== undefined && entry.accountId.length > 0
+    ? `${entry.serverId}:${entry.accountId}`
+    : entry.serverId;
+}
+
+interface AccountPickerOption {
+  value: string;
+  testId: string;
+  label: string;
+  serverId: string;
+  accountId?: string;
 }
 
 /** One attached server's snapshot, as the dialog loads it. */
@@ -66,15 +85,33 @@ export function blankVmcpDialog(): VmcpFormValues {
  * checked tools, an `include *` rule prefill as "every tool" (empty
  * selection), and one attached row per distinct server in rule order.
  */
-export function dialogFromVmcp(vmcp: VmcpView): VmcpFormValues {
-  const byServer = new Map<string, AttachedServerState>();
+export function dialogFromVmcp(
+  vmcp: VmcpView,
+  servers: VmcpServerOption[] = [],
+): VmcpFormValues {
+  const serverById = new Map(servers.map((server) => [server.id, server]));
+  const byGroup = new Map<string, AttachedServerState>();
   for (const rule of vmcp.tools) {
     const serverId = rule.server_id.trim();
     if (serverId.length === 0) continue;
-    let entry = byServer.get(serverId);
+    const accounts = serverById.get(serverId)?.accounts ?? [];
+    let accountId: string | undefined;
+    if (accounts.length > 1) {
+      const explicit = rule.account_id?.trim() ?? "";
+      accountId =
+        explicit.length > 0
+          ? explicit
+          : (accounts.find((account) => account.is_primary) ?? accounts[0])?.id;
+    }
+    const entryTemplate: AttachedServerState =
+      accountId !== undefined && accountId.length > 0
+        ? { serverId, accountId, selected: [] }
+        : { serverId, selected: [] };
+    const key = attachedGroupKey(entryTemplate);
+    let entry = byGroup.get(key);
     if (entry === undefined) {
-      entry = { serverId, selected: [] };
-      byServer.set(serverId, entry);
+      entry = entryTemplate;
+      byGroup.set(key, entry);
     }
     if (
       rule.mode === "include" &&
@@ -85,14 +122,14 @@ export function dialogFromVmcp(vmcp: VmcpView): VmcpFormValues {
       if (!entry.selected.includes(pattern)) entry.selected.push(pattern);
     }
   }
-  // A server whose only rule was `include *` has an empty selection,
+  // A group whose only rule was `include *` has an empty selection,
   // which already means "every tool".
   return {
     slug: vmcp.slug,
     name: vmcp.name,
     description: vmcp.description ?? "",
     enabled: vmcp.enabled,
-    attached: [...byServer.values()],
+    attached: [...byGroup.values()],
   };
 }
 
@@ -119,11 +156,23 @@ export function dialogToVmcpPayload(
     const allSelected =
       attached.selected.length === 0 ||
       (names.length > 0 && names.every((name) => attached.selected.includes(name)));
+    const rule = (toolPattern: string): VmcpToolInput =>
+      attached.accountId !== undefined && attached.accountId.length > 0
+        ? toVmcpToolInput({
+            accountId: attached.accountId,
+            toolPattern,
+            mode: "include",
+          })
+        : toVmcpToolInput({
+            serverId: attached.serverId,
+            toolPattern,
+            mode: "include",
+          });
     if (allSelected) {
-      tools.push({ server_id: attached.serverId, tool_pattern: "*", mode: "include" });
+      tools.push(rule("*"));
     } else {
       for (const name of attached.selected) {
-        tools.push({ server_id: attached.serverId, tool_pattern: name, mode: "include" });
+        tools.push(rule(name));
       }
     }
   }
@@ -179,35 +228,59 @@ function Field({
   );
 }
 
-/** One attached server row: 24px mark, name, `<n> tools`, remove. */
+/** One attached account row: 24px mark, server + account name, `<n> tools`, remove. */
 function AttachedServerRow({
   server,
+  accountId,
+  accountName,
+  accountHandle,
   count,
   disabled,
   canRemove,
   onRemove,
 }: {
   server: VmcpServerOption;
+  accountId?: string;
+  accountName?: string;
+  accountHandle?: string;
   /** Snapshot tool count; `undefined` while the snapshot loads. */
   count: number | undefined;
   disabled: boolean;
   canRemove: boolean;
   onRemove: () => void;
 }) {
+  const hasAccount = accountId !== undefined && accountId.length > 0;
+  const groupId = hasAccount ? `${server.id}-${accountId}` : server.id;
+  const accountLabel =
+    accountName !== undefined && accountName.length > 0 ? accountName : accountId;
+  const label =
+    hasAccount && accountLabel !== undefined
+      ? `${server.name} · ${accountLabel}`
+      : server.name;
+  const title =
+    accountHandle !== undefined && accountHandle.length > 0
+      ? `${label} (${accountHandle})`
+      : label;
   return (
     <li
       className="flex h-10 items-center gap-2.5 rounded-lg border border-line bg-glass px-2.5"
-      data-testid={`vmcp-attached-${server.id}`}
+      data-testid={`vmcp-attached-${groupId}`}
+      title={title}
     >
       <ServerIcon name={server.name} slug={server.slug} size={24} />
-      <span className="min-w-0 flex-1 truncate text-[13px] text-ink">{server.name}</span>
+      <span className="min-w-0 flex-1 truncate text-[13px] text-ink">
+        {server.name}
+        {hasAccount && accountLabel !== undefined ? (
+          <span className="text-muted"> · {accountLabel}</span>
+        ) : null}
+      </span>
       <span className="shrink-0 font-mono text-[11px] text-faint">
         {count === undefined ? "… tools" : `${count} tools`}
       </span>
       <button
         type="button"
-        aria-label={`Remove ${server.name}`}
-        data-testid={`vmcp-attached-remove-${server.id}`}
+        aria-label={`Remove ${label}`}
+        data-testid={`vmcp-attached-remove-${groupId}`}
         disabled={disabled || !canRemove}
         onClick={onRemove}
         className="inline-flex size-7 items-center justify-center rounded-md text-muted hover:bg-glass-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
@@ -218,15 +291,19 @@ function AttachedServerRow({
   );
 }
 
-/** One attached server's ToolGroup, fed by the dialog's one snapshot. */
+/** One attached account's ToolGroup, fed by the dialog's one snapshot. */
 function AttachedServerGroup({
   server,
+  accountId,
+  accountName,
   entry,
   selected,
   disabled,
   onChange,
 }: {
   server: VmcpServerOption;
+  accountId?: string;
+  accountName?: string;
   entry: ServerToolsEntry;
   selected: string[];
   disabled: boolean;
@@ -237,6 +314,8 @@ function AttachedServerGroup({
       serverId={server.id}
       serverName={server.name}
       serverSlug={server.slug}
+      accountId={accountId}
+      accountName={accountName}
       tools={entry.tools}
       loading={entry.loading}
       error={entry.error}
@@ -279,19 +358,26 @@ export function VirtualMcpFormDialog({
     return map;
   }, [servers]);
 
-  // One query per attached server, read by both the row's count and the
-  // group's tool list. The observer indexes move with the attach list, so
-  // a removed server drops its subscription and a re-attached one reuses
-  // the same cache entry.
+  // One query per distinct attached server, shared by every account group
+  // of that server. The observer indexes move with the attach list, so a
+  // removed server drops its subscription and a re-attached one reuses the
+  // same cache entry.
+  const attachedServerIds = useMemo(() => {
+    const ids: string[] = [];
+    for (const entry of values.attached) {
+      if (!ids.includes(entry.serverId)) ids.push(entry.serverId);
+    }
+    return ids;
+  }, [values.attached]);
   const toolsQueries = useQueries({
-    queries: values.attached.map((entry) => serverToolsQuery(entry.serverId)),
+    queries: attachedServerIds.map((serverId) => serverToolsQuery(serverId)),
   });
   const serverTools = new Map<string, ServerToolsEntry>();
-  values.attached.forEach((entry, index) => {
+  attachedServerIds.forEach((serverId, index) => {
     const query = toolsQueries[index];
     if (query === undefined) return;
     const tools = query.data?.tools ?? [];
-    serverTools.set(entry.serverId, {
+    serverTools.set(serverId, {
       names: tools.map((tool) => tool.name),
       tools,
       loading: query.isPending,
@@ -301,12 +387,35 @@ export function VirtualMcpFormDialog({
   const knownTools: Record<string, string[]> = {};
   for (const [serverId, entry] of serverTools) knownTools[serverId] = entry.names;
 
-  const attachedIds = new Set(values.attached.map((entry) => entry.serverId));
-  // The picker lists connected servers not yet attached; a server with no
-  // live snapshot has no tool count to show and is left out.
-  const unattached = servers.filter(
-    (server) => !attachedIds.has(server.id) && server.toolCount !== undefined,
-  );
+  const attachedKeys = new Set(values.attached.map(attachedGroupKey));
+  // The picker lists connected accounts/servers not yet attached; a server
+  // with no live snapshot has no tool count to show and is left out.
+  const pickerOptions: AccountPickerOption[] = [];
+  for (const server of servers) {
+    if (server.toolCount === undefined) continue;
+    const accounts = server.accounts ?? [];
+    if (accounts.length > 1) {
+      for (const account of accounts) {
+        const key = `${server.id}:${account.id}`;
+        if (attachedKeys.has(key)) continue;
+        pickerOptions.push({
+          value: `account:${account.id}`,
+          testId: `vmcp-form-add-account-${account.id}`,
+          label: `${server.name} — ${account.name} (${account.handle}) — ${server.toolCount} tools`,
+          serverId: server.id,
+          accountId: account.id,
+        });
+      }
+    } else {
+      if (attachedKeys.has(server.id)) continue;
+      pickerOptions.push({
+        value: `server:${server.id}`,
+        testId: `vmcp-form-add-server-${server.id}`,
+        label: `${server.name} — ${server.toolCount} tools`,
+        serverId: server.id,
+      });
+    }
+  }
 
   // Summary is summed across groups: an empty selection counts every tool.
   let exposed = 0;
@@ -326,33 +435,40 @@ export function VirtualMcpFormDialog({
     }));
   }
 
-  function attachServer(serverId: string): void {
-    if (serverId.length === 0 || attachedIds.has(serverId)) return;
+  function attachOption(value: string): void {
+    const option = pickerOptions.find((item) => item.value === value);
+    if (option === undefined) return;
+    const next: AttachedServerState =
+      option.accountId !== undefined && option.accountId.length > 0
+        ? { serverId: option.serverId, accountId: option.accountId, selected: [] }
+        : { serverId: option.serverId, selected: [] };
+    const key = attachedGroupKey(next);
+    setValues((prev) =>
+      prev.attached.some((entry) => attachedGroupKey(entry) === key)
+        ? prev
+        : { ...prev, attached: [...prev.attached, next] },
+    );
+  }
+
+  function removeGroup(key: string): void {
     setValues((prev) => ({
       ...prev,
-      attached: [...prev.attached, { serverId, selected: [] }],
+      attached: prev.attached.filter((entry) => attachedGroupKey(entry) !== key),
     }));
   }
 
-  function removeServer(serverId: string): void {
-    setValues((prev) => ({
-      ...prev,
-      attached: prev.attached.filter((entry) => entry.serverId !== serverId),
-    }));
-  }
-
-  function setSelected(serverId: string, selected: string[]): void {
+  function setSelected(key: string, selected: string[]): void {
     setValues((prev) => ({
       ...prev,
       attached: prev.attached.map((entry) =>
-        entry.serverId === serverId ? { ...entry, selected } : entry,
+        attachedGroupKey(entry) === key ? { ...entry, selected } : entry,
       ),
     }));
   }
 
   function submit(): void {
     if (values.attached.length === 0) {
-      setLocalError("Attach at least one server");
+      setLocalError("Attach at least one server or account");
       return;
     }
     onSubmit(values, knownTools);
@@ -451,9 +567,9 @@ export function VirtualMcpFormDialog({
 
         <div>
           <div className="flex items-baseline justify-between gap-2">
-            <span className="text-[13px]/[18px] font-medium text-label">Servers</span>
+            <span className="text-[13px]/[18px] font-medium text-label">Accounts</span>
             <span className="text-[11px]/[16px] text-faint">
-              {values.attached.length} attached
+              {values.attached.length} attached · one group per account
             </span>
           </div>
           {values.attached.length === 0 ? (
@@ -462,21 +578,29 @@ export function VirtualMcpFormDialog({
               role={localError !== null ? "alert" : undefined}
               data-testid="vmcp-form-no-servers"
             >
-              {localError ?? "Attach at least one server"}
+              {localError ?? "Attach at least one server or account"}
             </p>
           ) : (
             <ul className="mt-1.5 flex flex-col gap-1.5" role="list" data-testid="vmcp-form-servers">
               {values.attached.map((entry) => {
                 const server = serverById.get(entry.serverId);
                 if (server === undefined) return null;
+                const key = attachedGroupKey(entry);
+                const account =
+                  entry.accountId !== undefined
+                    ? server.accounts?.find((item) => item.id === entry.accountId)
+                    : undefined;
                 return (
                   <AttachedServerRow
-                    key={entry.serverId}
+                    key={key}
                     server={server}
+                    accountId={entry.accountId}
+                    accountName={account?.name ?? entry.accountId}
+                    accountHandle={account?.handle}
                     count={serverTools.get(entry.serverId)?.names.length}
                     disabled={pending}
                     canRemove={values.attached.length > 1}
-                    onRemove={() => removeServer(entry.serverId)}
+                    onRemove={() => removeGroup(key)}
                   />
                 );
               })}
@@ -485,16 +609,16 @@ export function VirtualMcpFormDialog({
           <div className="mt-2 flex items-center gap-2">
             {/* Shared `Select` (Radix), not a native `<select>`: the picker
                 is a one-shot action, so it stays controlled-empty and the
-                chosen server appears as an attached row above.
+                chosen account appears as an attached row above.
                 It must be CONTROLLED at `""`, never `undefined`: an
                 uncontrolled Radix Select commits its chosen item, keeps it
                 rendered inside the (unmounted) content fragment, and
-                reports that item as selected — with every server attached
+                reports that item as selected — with every account attached
                 the next option then painted its check mark. */}
             <Select
               value=""
-              disabled={pending || unattached.length === 0}
-              onValueChange={(serverId) => attachServer(serverId)}
+              disabled={pending || pickerOptions.length === 0}
+              onValueChange={(value) => attachOption(value)}
             >
               <SelectTrigger
                 data-testid="vmcp-form-add-server"
@@ -504,13 +628,13 @@ export function VirtualMcpFormDialog({
                 <SelectValue placeholder="+ Add another server" />
               </SelectTrigger>
               <SelectContent align="start">
-                {unattached.map((server) => (
+                {pickerOptions.map((option) => (
                   <SelectItem
-                    key={server.id}
-                    value={server.id}
-                    data-testid={`vmcp-form-add-server-${server.id}`}
+                    key={option.value}
+                    value={option.value}
+                    data-testid={option.testId}
                   >
-                    {server.name} — {server.toolCount ?? 0} tools
+                    {option.label}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -530,21 +654,28 @@ export function VirtualMcpFormDialog({
             </span>
           </div>
           <p className="mt-1 text-[11px]/[16px] text-faint">
-            One group per server. Nothing checked in a group exposes every tool of that server.
+            One group per account. Nothing checked in a group exposes every tool of that account.
           </p>
           <div className="mt-2 flex flex-col gap-2" data-testid="vmcp-form-groups">
             {values.attached.map((entry) => {
               const server = serverById.get(entry.serverId);
               const tools = serverTools.get(entry.serverId);
               if (server === undefined || tools === undefined) return null;
+              const key = attachedGroupKey(entry);
+              const account =
+                entry.accountId !== undefined
+                  ? server.accounts?.find((item) => item.id === entry.accountId)
+                  : undefined;
               return (
                 <AttachedServerGroup
-                  key={entry.serverId}
+                  key={key}
                   server={server}
+                  accountId={entry.accountId}
+                  accountName={account?.name ?? entry.accountId}
                   entry={tools}
                   selected={entry.selected}
                   disabled={pending}
-                  onChange={(next) => setSelected(entry.serverId, next)}
+                  onChange={(next) => setSelected(key, next)}
                 />
               );
             })}
