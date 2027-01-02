@@ -410,6 +410,31 @@ impl<R: ServerRepo> UpstreamManager<R> {
         }
     }
 
+    /// Primary account of a loaded account list, falling back to the
+    /// first row; an empty list (backend predates accounts) resolves to
+    /// the record's synthetic legacy account.
+    fn primary_account_for(
+        rec: &McpServerRecord,
+        accounts: &[AccountRecord],
+    ) -> AccountRecord {
+        accounts
+            .iter()
+            .find(|account| account.is_primary)
+            .or_else(|| accounts.first())
+            .cloned()
+            .unwrap_or_else(|| Self::synthetic_account(rec))
+    }
+
+    /// Account ids for one server with the legacy server-id key appended
+    /// when no account handle carries it, so a backend that predates
+    /// accounts keeps governing its bare server-keyed supervisor.
+    fn with_legacy_id(mut ids: Vec<String>, server_id: &str) -> Vec<String> {
+        if !ids.iter().any(|id| id == server_id) {
+            ids.push(server_id.to_string());
+        }
+        ids
+    }
+
     fn effective_record(server: &McpServerRecord, secrets: &AccountSecrets) -> McpServerRecord {
         let mut rec = server.clone();
         rec.auth_config = secrets.auth_config.clone();
@@ -457,7 +482,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
             && (lock_recover(&self.sessions).contains_key(server_id)
                 || lock_recover(&self.snapshots).contains_key(server_id))
         {
-            ids.push(server_id.to_string());
+            ids = Self::with_legacy_id(ids, server_id);
         }
         ids.sort();
         ids
@@ -730,10 +755,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
     /// Registered layer-2 session tokens for one server (all accounts).
     #[cfg(feature = "test-fixtures")]
     pub fn debug_session_count(&self, server_id: &str) -> usize {
-        let mut ids = self.account_ids_for_server(server_id);
-        if !ids.iter().any(|id| id == server_id) {
-            ids.push(server_id.to_string());
-        }
+        let ids = Self::with_legacy_id(self.account_ids_for_server(server_id), server_id);
         let guard = lock_recover(&self.sessions);
         ids.iter()
             .map(|id| guard.get(id).map_or(0, HashMap::len))
@@ -1054,11 +1076,10 @@ impl<R: ServerRepo> UpstreamManager<R> {
 
     async fn quiesce_server_bounded(&self, server_id: &str, bound: Duration) {
         let mut ids = self.account_ids_for_server(server_id);
-        if !ids.iter().any(|id| id == server_id)
-            && (lock_recover(&self.servers).contains_key(server_id)
-                || lock_recover(&self.sessions).contains_key(server_id))
+        if lock_recover(&self.servers).contains_key(server_id)
+            || lock_recover(&self.sessions).contains_key(server_id)
         {
-            ids.push(server_id.to_string());
+            ids = Self::with_legacy_id(ids, server_id);
         }
         for id in ids {
             self.stop_handle(&id, bound).await;
@@ -1076,10 +1097,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
     async fn teardown_server(&self, server_id: &str) {
         lock_recover(&self.view_stamps).remove(server_id);
         let bound = lock_recover(&self.teardown_bound).unwrap_or(QUIESCE_BOUND);
-        let mut ids = self.account_ids_for_server(server_id);
-        if !ids.iter().any(|id| id == server_id) {
-            ids.push(server_id.to_string());
-        }
+        let ids = Self::with_legacy_id(self.account_ids_for_server(server_id), server_id);
         for id in ids {
             self.teardown_account_bounded(&id, bound).await;
             self.purge_account(&id);
@@ -1231,12 +1249,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
             .accounts_for_server(server_id)
             .await
             .map_err(upstream_of)?;
-        let account = accounts
-            .iter()
-            .find(|account| account.is_primary)
-            .or_else(|| accounts.first())
-            .cloned()
-            .unwrap_or_else(|| Self::synthetic_account(&rec));
+        let account = Self::primary_account_for(&rec, &accounts);
         self.session_with_account(inbound_id, &rec, &account, relay)
             .await
     }
@@ -1361,12 +1374,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
                 .accounts_for_server(server_id)
                 .await
                 .map_err(upstream_of)?;
-            let account = accounts
-                .iter()
-                .find(|account| account.is_primary)
-                .or_else(|| accounts.first())
-                .cloned()
-                .unwrap_or_else(|| Self::synthetic_account(&rec));
+            let account = Self::primary_account_for(&rec, &accounts);
             if !account.enabled {
                 return Err(UpstreamError::Unavailable("account disabled".into()));
             }
