@@ -8,7 +8,9 @@ import { cn } from "@/lib/utils";
 import { LogLevelBadge } from "./LogLevelBadge";
 import { LogFilterMenu, type FilterAxis } from "./LogFilterMenu";
 import {
+  accountOptions,
   displayIdTail,
+  eventAccountLabel,
   eventAriaLabel,
   eventKeyMask,
   formatTimeLocal,
@@ -40,6 +42,7 @@ const EMPTY_FACETS: EventFacets = {
   level: { debug: 0, info: 0, warn: 0, error: 0 },
   source: [],
   virtual_key: [],
+  account: [],
 };
 
 function messageMatches(event: EventView, query: string): boolean {
@@ -116,8 +119,13 @@ function DesktopRow({
   vmcpMap: Map<string, SourceTarget>;
 }) {
   const source = sourceCell(event, serverMap, vmcpMap);
+  const account = eventAccountLabel(event);
   const mask = eventKeyMask(event.virtual_key_display_id);
   const tail = displayIdTail(event.virtual_key_display_id);
+  const subline =
+    source.slug !== null && account !== null
+      ? `${source.slug} · ${account}`
+      : (source.slug ?? account);
   return (
     <tr
       data-testid="log-row"
@@ -141,9 +149,14 @@ function DesktopRow({
           <span className="truncate text-xs/[16px] text-label" title={source.name}>
             {source.name}
           </span>
-          {source.slug !== null ? (
-            <span className="hidden truncate font-mono text-[10px]/[14px] text-faint lg:block">
+          {subline !== null ? (
+            <span
+              className="hidden truncate font-mono text-[10px]/[14px] text-faint lg:block"
+              title={subline}
+            >
               {source.slug}
+              {source.slug !== null && account !== null ? " · " : ""}
+              {account !== null ? <span data-testid="log-row-account">{account}</span> : null}
             </span>
           ) : null}
         </div>
@@ -183,6 +196,7 @@ function MobileRow({
   vmcpMap: Map<string, SourceTarget>;
 }) {
   const source = sourceCell(event, serverMap, vmcpMap);
+  const account = eventAccountLabel(event);
   const mask = eventKeyMask(event.virtual_key_display_id);
   return (
     <div
@@ -203,9 +217,14 @@ function MobileRow({
         <span
           data-testid="log-row-server"
           className="min-w-0 flex-1 truncate text-xs/[16px] text-muted"
-          title={source.name}
+          title={account !== null ? `${source.name} · ${account}` : source.name}
         >
           {source.name}
+          {account !== null ? (
+            <span data-testid="log-row-account" className="text-faint">
+              {" "}· {account}
+            </span>
+          ) : null}
         </span>
         <span
           data-testid="log-row-key"
@@ -276,11 +295,13 @@ export function LogsList({
   const optionsByAxis: Record<FilterAxis, FilterOption[]> = {
     level: levelOptions(facets),
     source: sourceOptions(facets, serverMap, vmcpMap),
+    account: accountOptions(facets),
     key: keyOptions(facets),
   };
   const valueByAxis: Record<FilterAxis, string> = {
     level: filters.level,
     source: filters.source,
+    account: filters.accountId,
     key: filters.virtualKeyId,
   };
   const dimmedKeys = useMemo(() => {
@@ -303,6 +324,13 @@ export function LogsList({
     searchRef.current?.focus();
   }
 
+  const selectedAccountLabel = (() => {
+    if (filters.accountId === "") return null;
+    return (
+      optionsByAxis.account.find((option) => option.value === filters.accountId)?.label ?? null
+    );
+  })();
+
   const selectedKeyLabel = (() => {
     if (filters.virtualKeyId === "") return null;
     return optionsByAxis.key.find((option) => option.value === filters.virtualKeyId)?.label ?? null;
@@ -314,6 +342,7 @@ export function LogsList({
     serverMap,
     vmcpMap,
     total,
+    selectedAccountLabel,
     selectedKeyLabel,
   );
 
@@ -373,7 +402,7 @@ export function LogsList({
               />
             </div>
             <div className="flex items-center gap-2" data-testid="logs-filters">
-              {(["level", "source", "key"] as const).map((axis) => (
+              {(["level", "source", "account", "key"] as const).map((axis) => (
                 <LogFilterMenu
                   key={axis}
                   axis={axis}
@@ -417,7 +446,7 @@ export function LogsList({
               data-testid="logs-empty"
               icon={<ListTree className="size-7 text-faint" strokeWidth={1.6} aria-hidden="true" />}
               title="No events yet"
-              description="Time, level, server, message and virtual key appear here as events arrive."
+              description="Time, level, server, account, message and virtual key appear here as events arrive."
               hint="Logs are kept for 30 days, then dropped."
               hintClassName="text-[11px]/[16px]"
             />
@@ -484,13 +513,13 @@ export function LogsList({
                   <colgroup>
                     <col style={{ width: "88px" }} />
                     <col style={{ width: "76px" }} />
-                    <col style={{ width: "150px" }} />
+                    <col style={{ width: "210px" }} />
                     <col />
                     <col style={{ width: "150px" }} />
                   </colgroup>
                   <thead data-testid="logs-table-head">
                     <tr className="h-10 border-b border-hairline">
-                      {(["Time", "Level", "Server", "Message", "Virtual key"] as const).map(
+                      {(["Time", "Level", "Server · Account", "Message", "Virtual key"] as const).map(
                         (label, column) => (
                           <th
                             key={label}

@@ -8,7 +8,7 @@ import type { ActiveFilters, SourceTarget } from "./views/logs/display";
 /**
  * Logs page (`design-project/docs/design/specs/logs.md`, contracts §23):
  * feeds the day envelope from `GET /api/events` into the Logs screen and
- * owns the three filter axis values plus the Live tail toggle. The server
+ * owns the four filter axis values plus the Live tail toggle. The server
  * computes totals and facet counts; the list only narrows loaded rows by
  * the client-side message search.
  */
@@ -16,6 +16,7 @@ export function Logs() {
   const [filters, setFilters] = useState<ActiveFilters>({
     level: "",
     source: "",
+    accountId: "",
     virtualKeyId: "",
   });
   const [live, setLive] = useState(true);
@@ -27,6 +28,7 @@ export function Logs() {
   const eventFilters: EventFilters = {
     level: filters.level,
     source: filters.source,
+    accountId: filters.accountId,
     virtualKeyId: filters.virtualKeyId,
   };
   const { data: envelope, isPending, isError, error, pendingCount } = useEvents(eventFilters, {
@@ -34,16 +36,20 @@ export function Logs() {
     paused: !live,
   });
 
-  const onFilterChange = useCallback((axis: "level" | "source" | "key", value: string) => {
-    setFilters((current) => {
-      if (axis === "level") return { ...current, level: value as EventLevel | "" };
-      if (axis === "source") return { ...current, source: value };
-      return { ...current, virtualKeyId: value };
-    });
-  }, []);
+  const onFilterChange = useCallback(
+    (axis: "level" | "source" | "account" | "key", value: string) => {
+      setFilters((current) => {
+        if (axis === "level") return { ...current, level: value as EventLevel | "" };
+        if (axis === "source") return { ...current, source: value };
+        if (axis === "account") return { ...current, accountId: value };
+        return { ...current, virtualKeyId: value };
+      });
+    },
+    [],
+  );
 
   const onClearFilters = useCallback(() => {
-    setFilters({ level: "", source: "", virtualKeyId: "" });
+    setFilters({ level: "", source: "", accountId: "", virtualKeyId: "" });
   }, []);
 
   const serverTargets = useMemo<SourceTarget[]>(

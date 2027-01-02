@@ -79,7 +79,7 @@ try {
     const emptyCopy = await textOf(page, "logs-empty");
     for (const piece of [
       "No events yet",
-      "Time, level, server, message and virtual key",
+      "Time, level, server, account, message and virtual key",
       "Logs are kept for 30 days, then dropped.",
     ]) {
       if (!emptyCopy.includes(piece)) {
@@ -91,13 +91,13 @@ try {
     }
     if ((await count()) !== "0 of 0") throw new Error(`empty count must read "0 of 0": ${await count()}`);
     const emptyInputs = await page.evaluate(() =>
-      ["level", "source", "key"].map((axis) => ({
+      ["level", "source", "account", "key"].map((axis) => ({
         axis,
         present: document.querySelector(`[data-testid="logs-filter-${axis}-trigger"]`) !== null,
         label: document.querySelector(`[data-testid="logs-filter-${axis}-trigger"]`)?.textContent?.trim() ?? "",
       })));
-    if (emptyInputs.some((i) => !i.present) || emptyInputs.map((i) => i.label).join(",") !== "Level,Server,Virtual key") {
-      throw new Error(`the empty state keeps three filter inputs reading Level/Server/Virtual key: ${JSON.stringify(emptyInputs)}`);
+    if (emptyInputs.some((i) => !i.present) || emptyInputs.map((i) => i.label).join(",") !== "Level,Server,Account,Virtual key") {
+      throw new Error(`the empty state keeps four filter inputs reading Level/Server/Account/Virtual key: ${JSON.stringify(emptyInputs)}`);
     }
     await shot(page, `${outDir}00-empty-1440.png`);
     assertNoPageErrors(errors);

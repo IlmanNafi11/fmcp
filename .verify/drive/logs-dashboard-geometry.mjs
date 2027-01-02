@@ -89,12 +89,12 @@ try {
     })));
   if (cols.length !== 5) throw new Error(`table must have 5 columns: ${JSON.stringify(cols)}`);
   // The uppercase is CSS (`uppercase`), the DOM text stays title case.
-  if (cols.map((c) => c.label).join(",") !== "Time,Level,Server,Message,Virtual key") {
+  if (cols.map((c) => c.label).join(",") !== "Time,Level,Server · Account,Message,Virtual key") {
     throw new Error(`column labels: ${cols.map((c) => c.label).join(",")}`);
   }
   const widths = cols.map((c) => c.w);
-  if (widths.slice(0, 3).join(",") !== "88,76,150" || widths[4] !== 150) {
-    throw new Error(`fixed columns must be 88/76/150/flex/150: ${JSON.stringify(widths)}`);
+  if (widths.slice(0, 3).join(",") !== "88,76,210" || widths[4] !== 150) {
+    throw new Error(`fixed columns must be 88/76/210/flex/150: ${JSON.stringify(widths)}`);
   }
   const align = await page.evaluate(() => {
     return [...document.querySelectorAll('[data-testid="logs-table"] [data-testid="log-row"]')].map((tr) => ({
@@ -125,8 +125,8 @@ try {
   }
   console.log("logs geometry: bar 64, search 240x36, panel 52, head 40, row 48, columns", JSON.stringify(widths));
 
-  // --- 224px filter panels on all three axes -------------------------
-  for (const axis of ["level", "source", "key"]) {
+  // --- 224px filter panels on all four axes --------------------------
+  for (const axis of ["level", "source", "account", "key"]) {
     await clickTestId(page, `logs-filter-${axis}-trigger`);
     await waitTestId(page, `logs-filter-${axis}-panel`);
     const panel = await box(`[data-testid="logs-filter-${axis}-panel"]`);
@@ -150,7 +150,7 @@ try {
     await page.waitForFunction((a) => !document.querySelector(`[data-testid="logs-filter-${a}-panel"]`), { timeout: 5000 }, axis);
     await sleep(150);
   }
-  console.log("logs geometry: three 224px filter panels inside the header, 30px options");
+  console.log("logs geometry: four 224px filter panels inside the header, 30px options");
   await shot(page, `${outDir}10-logs-1440.png`);
 
   // --- level menu open (evidence screenshot) -------------------------
