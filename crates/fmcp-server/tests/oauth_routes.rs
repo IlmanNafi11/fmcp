@@ -74,14 +74,38 @@ async fn register() -> Json<serde_json::Value> {
 #[derive(serde::Deserialize)]
 struct TokenForm {
     grant_type: String,
+    #[serde(default)]
+    client_id: Option<String>,
+}
+
+fn basic_client_id(headers: &axum::http::HeaderMap) -> Option<String> {
+    use base64::Engine as _;
+    let raw = headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?;
+    let encoded = raw.strip_prefix("Basic ")?;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    let text = String::from_utf8(decoded).ok()?;
+    let (client_id, _) = text.split_once(':')?;
+    Some(client_id.to_string())
 }
 
 async fn token(
+    headers: axum::http::HeaderMap,
     axum::extract::Form(form): axum::extract::Form<TokenForm>,
 ) -> Json<serde_json::Value> {
+    let client_id = form.client_id.clone().or_else(|| basic_client_id(&headers));
+    let access_token = match client_id.as_deref() {
+        Some("client-a") => "tok-client-a",
+        Some("client-b") => "tok-client-b",
+        _ => "tok-1",
+    };
     match form.grant_type.as_str() {
         "authorization_code" => Json(json!({
-            "access_token": "tok-1",
+            "access_token": access_token,
             "token_type": "Bearer",
             "expires_in": 3600u64,
             "refresh_token": "refresh-1",
@@ -295,6 +319,35 @@ async fn authorize_via_api(router: &axum::Router, cookie: &str) -> String {
         .as_str()
         .expect("authorize_url")
         .to_string()
+}
+
+async fn authorize_account_via_api(
+    router: &axum::Router,
+    cookie: &str,
+    account_id: &str,
+) -> (String, String) {
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/mcp-servers/{SERVER_ID}/accounts/{account_id}/oauth/authorize"
+                ))
+                .method("POST")
+                .header("Cookie", cookie)
+                .header("host", "127.0.0.1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "account authorize status");
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    (
+        body["authorize_url"].as_str().unwrap().to_string(),
+        body["account_id"].as_str().unwrap().to_string(),
+    )
 }
 
 /// GET the global callback; returns (status, body text).
@@ -718,7 +771,18 @@ async fn paste_complete_disabled_server_consumes_without_reconnect() {
     let pasted = format!("http://127.0.0.1:9/api/oauth/callback?code=mock-code&state={flow_state}");
     let (status, body) = paste_complete(&router, &alice_cookie, &pasted).await;
     assert_eq!(status, StatusCode::OK, "disabled completion body: {body}");
-    assert_eq!(body, r#"{"status":"complete"}"#);
+    let primary = state
+        .accounts_repo()
+        .primary_for_server(SERVER_ID)
+        .await
+        .unwrap()
+        .expect("primary account");
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        parsed,
+        serde_json::json!({"status": "complete", "account_id": primary.id}),
+        "disabled completion body"
+    );
     assert!(!state.oauth_flow().has_pending(SERVER_ID).await);
 }
 
@@ -872,7 +936,13 @@ async fn paste_complete_apply_failure_keeps_saved_token_and_returns_safe_500() {
     let pasted = format!("code=mock-code&state={flow_state}");
 
     let (status, body) = paste_complete(&router, &alice_cookie, &pasted).await;
-    let credentials = token_backend.load(SERVER_ID).await.unwrap();
+    let primary = state
+        .accounts_repo()
+        .primary_for_server(SERVER_ID)
+        .await
+        .unwrap()
+        .expect("primary account");
+    let credentials = token_backend.load(&primary.id).await.unwrap();
     assert!(
         credentials.is_some(),
         "OAuth exchange did not persist token: status={status}, body={body}"
@@ -1305,8 +1375,14 @@ async fn callback_saved_not_applied_redirects_with_reauth_signal() {
             .and_then(|value| value.to_str().ok()),
         Some("/workspace/servers?reauth=saved_not_applied")
     );
+    let primary = state
+        .accounts_repo()
+        .primary_for_server(SERVER_ID)
+        .await
+        .unwrap()
+        .expect("primary account");
     assert!(
-        token_backend.load(SERVER_ID).await.unwrap().is_some(),
+        token_backend.load(&primary.id).await.unwrap().is_some(),
         "token must still be persisted"
     );
 }
@@ -1379,4 +1455,300 @@ async fn disconnect_cancels_pending_flow_and_old_state_cannot_complete() {
             .await
             .unwrap();
     assert!(creds.is_none(), "token row must stay empty, got {creds:?}");
+}
+
+fn oauth2_client(client_id: &str) -> AuthConfig {
+    AuthConfig {
+        oauth2: Some(OAuth2Auth {
+            client_id: client_id.into(),
+            client_secret: Some("cs-secret".into()),
+            scopes: vec!["read".into()],
+            authorize_url: None,
+            token_url: None,
+        }),
+        ..Default::default()
+    }
+}
+
+/// U9: two accounts of one server authorize concurrently; each flow state
+/// names its account and writes only that account's credential row, and
+/// reauthorizing an account updates the same account id/handle in place.
+#[tokio::test]
+async fn per_account_oauth_writes_only_named_account_and_reauthorizes_in_place() {
+    let base = spawn_mock_oauth().await;
+    let (dir, router, state) = test_app(&base).await;
+    let alice_cookie = login_cookie(&router, ALICE).await;
+    let accounts = state.accounts_repo();
+    let primary = accounts
+        .primary_for_server(SERVER_ID)
+        .await
+        .unwrap()
+        .expect("primary account");
+    let second = accounts
+        .insert(&fmcp_store::NewAccount {
+            server_id: SERVER_ID.into(),
+            name: "Second account".into(),
+            email: Some("second@example.com".into()),
+            enabled: true,
+            auth_config: oauth2_client("client-b"),
+            env: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+
+    // Start flows for both accounts of the same server before completing
+    // either: per-account pending entries must coexist.
+    let (url_primary, account_primary) =
+        authorize_account_via_api(&router, &alice_cookie, &primary.id).await;
+    assert_eq!(account_primary, primary.id);
+    assert!(
+        url_primary.contains("client_id=fmcp-client"),
+        "{url_primary}"
+    );
+    let (url_second, account_second) =
+        authorize_account_via_api(&router, &alice_cookie, &second.id).await;
+    assert_eq!(account_second, second.id);
+    assert!(url_second.contains("client_id=client-b"), "{url_second}");
+    let state_primary = state_of(&url_primary);
+    let state_second = state_of(&url_second);
+
+    // Complete the second account first.
+    let (status, body) = paste_complete(
+        &router,
+        &alice_cookie,
+        &format!("code=mock-code&state={state_second}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "second complete body: {body}");
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["status"], "complete");
+    assert_eq!(parsed["account_id"], second.id);
+
+    let creds = fmcp_store::OAuthCredentialRepo::new(
+        accounts.pool().clone(),
+        Arc::new(Crypto::resolve(None, dir.path()).unwrap()),
+    );
+    let stored_second = creds.load(&second.id).await.unwrap().expect("second row");
+    assert_eq!(stored_second.access_token, "tok-client-b");
+    assert!(
+        creds.load(&primary.id).await.unwrap().is_none(),
+        "completing the second account must not write the primary account"
+    );
+
+    // The primary flow is still pending and writes only the primary account.
+    let (status, body) = paste_complete(
+        &router,
+        &alice_cookie,
+        &format!("code=mock-code&state={state_primary}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "primary complete body: {body}");
+    let stored_primary = creds.load(&primary.id).await.unwrap().expect("primary row");
+    assert_eq!(stored_primary.access_token, "tok-1");
+    assert_eq!(
+        creds.load(&second.id).await.unwrap().unwrap().access_token,
+        "tok-client-b",
+        "primary completion must not overwrite the second account"
+    );
+
+    // Reauthorize the second account in place: same id and handle, only
+    // its row changes, no account is created.
+    let (url_reauth, account_reauth) =
+        authorize_account_via_api(&router, &alice_cookie, &second.id).await;
+    assert_eq!(account_reauth, second.id);
+    let (status, body) = paste_complete(
+        &router,
+        &alice_cookie,
+        &format!("code=mock-code&state={}", state_of(&url_reauth)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "reauthorize body: {body}");
+    let refreshed = accounts
+        .get_for_server(SERVER_ID, &second.id)
+        .await
+        .unwrap()
+        .expect("same account id");
+    assert_eq!(refreshed.handle, second.handle, "handle stays immutable");
+    assert_eq!(refreshed.name, second.name);
+    assert_eq!(accounts.list_for_server(SERVER_ID).await.unwrap().len(), 2);
+}
+
+/// U9: starting a new flow for one account makes that account's stale state
+/// unusable without touching the sibling account's live flow.
+#[tokio::test]
+async fn per_account_stale_state_fails_without_consuming_other_account_flow() {
+    let base = spawn_mock_oauth().await;
+    let (_dir, router, state) = test_app(&base).await;
+    let alice_cookie = login_cookie(&router, ALICE).await;
+    let accounts = state.accounts_repo();
+    let primary = accounts
+        .primary_for_server(SERVER_ID)
+        .await
+        .unwrap()
+        .expect("primary account");
+    let second = accounts
+        .insert(&fmcp_store::NewAccount {
+            server_id: SERVER_ID.into(),
+            name: "Second account".into(),
+            email: None,
+            enabled: true,
+            auth_config: oauth2_client("client-b"),
+            env: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+
+    let (url_first, _) = authorize_account_via_api(&router, &alice_cookie, &primary.id).await;
+    let stale_state = state_of(&url_first);
+    let (url_second, _) = authorize_account_via_api(&router, &alice_cookie, &primary.id).await;
+    let fresh_state = state_of(&url_second);
+    let (url_other, _) = authorize_account_via_api(&router, &alice_cookie, &second.id).await;
+    let other_state = state_of(&url_other);
+
+    let (status, _) = paste_complete(
+        &router,
+        &alice_cookie,
+        &format!("code=mock-code&state={stale_state}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "stale state must fail");
+    let (status, body) = paste_complete(
+        &router,
+        &alice_cookie,
+        &format!("code=mock-code&state={fresh_state}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "fresh state completes: {body}");
+    let (status, body) = paste_complete(
+        &router,
+        &alice_cookie,
+        &format!("code=mock-code&state={other_state}"),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "sibling account flow survives: {body}"
+    );
+}
+
+/// U9: the server-level authorize route stays compatible by resolving the
+/// primary account and returning its account_id.
+#[tokio::test]
+async fn server_level_authorize_resolves_primary_account() {
+    let base = spawn_mock_oauth().await;
+    let (_dir, router, state) = test_app(&base).await;
+    let alice_cookie = login_cookie(&router, ALICE).await;
+    let primary = state
+        .accounts_repo()
+        .primary_for_server(SERVER_ID)
+        .await
+        .unwrap()
+        .expect("primary account");
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/mcp-servers/{SERVER_ID}/oauth/authorize"))
+                .method("POST")
+                .header("Cookie", &alice_cookie)
+                .header("host", "127.0.0.1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["account_id"], primary.id);
+    assert!(
+        body["authorize_url"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("client_id=fmcp-client")
+    );
+}
+
+/// U16: completing one account's OAuth flow notifies the manager about that
+/// account; when that account is missing from the manager's view the saved
+/// token still persists and the route returns the safe `saved_not_applied`.
+#[tokio::test]
+async fn per_account_completion_saved_not_applied_keeps_saved_token() {
+    let base = spawn_mock_oauth().await;
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let cfg =
+        Config::from_parts(None, &[("FMCP_PUBLIC_BASE_URL", "http://127.0.0.1:19090")]).unwrap();
+    let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());
+    let store = Store::open(&dir.path().join("fmcp.sqlite")).await.unwrap();
+    store
+        .insert_admin(ALICE, &fmcp_core::crypto::hash_password(PASSWORD).unwrap())
+        .await
+        .unwrap();
+    let auth = Arc::new(AuthService::new(store.clone(), Duration::from_secs(3600)));
+    let repo = fmcp_store::McpServersRepo::new(store.pool().clone(), crypto.clone());
+    repo.insert(&record(&base)).await.unwrap();
+    let second = fmcp_store::AccountsRepo::new(store.pool().clone(), crypto.clone())
+        .insert(&fmcp_store::NewAccount {
+            server_id: SERVER_ID.into(),
+            name: "Second account".into(),
+            email: None,
+            enabled: true,
+            auth_config: oauth2_client("client-b"),
+            env: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+
+    let other_store = Store::open(&other.path().join("fmcp.sqlite"))
+        .await
+        .unwrap();
+    let detached_repo = fmcp_store::McpServersRepo::new(other_store.pool().clone(), crypto.clone());
+    detached_repo.insert(&record(&base)).await.unwrap();
+    let token_backend = Arc::new(InMemoryBackend::default());
+    let oauth = Arc::new(test_support::oauth_flow_from_backend(
+        token_backend.clone(),
+        PendingAuthRegistry::new(),
+        cfg.public_base_url.clone(),
+    ));
+    let upstreams = Arc::new(test_support::upstream_manager(
+        detached_repo,
+        crypto.clone(),
+        oauth.clone(),
+    ));
+    let state = AppStateBuilder::new()
+        .config(Arc::new(cfg))
+        .crypto(crypto)
+        .store(store)
+        .auth(auth)
+        .oauth_flow(oauth)
+        .upstreams(upstreams)
+        .build()
+        .unwrap();
+    let router = router(state);
+    let alice_cookie = login_cookie(&router, ALICE).await;
+    let (url, account_id) = authorize_account_via_api(&router, &alice_cookie, &second.id).await;
+    assert_eq!(account_id, second.id);
+    let (status, body) = paste_complete(
+        &router,
+        &alice_cookie,
+        &format!("code=mock-code&state={}", state_of(&url)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "body: {body}");
+    assert!(
+        body.contains("saved_not_applied"),
+        "safe apply failure: {body}"
+    );
+    assert!(
+        !body.contains("tok-client-b") && !body.contains("refresh-1"),
+        "token must not leak: {body}"
+    );
+    let saved = token_backend
+        .load(&second.id)
+        .await
+        .unwrap()
+        .expect("second account token saved");
+    assert_eq!(saved.access_token, "tok-client-b");
 }

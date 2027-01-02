@@ -289,7 +289,9 @@ try {
     })),
   );
   if (cards.length !== 2) throw new Error(`expected 2 cards, got ${cards.length}`);
-  if (cards[0].id !== `vmcp-view-card-${booksId}` || cards[1].id !== `vmcp-view-card-${notesId}`) {
+  const cardMatchesServer = (id, serverId) =>
+    id === `vmcp-view-card-${serverId}` || id.startsWith(`vmcp-view-card-${serverId}-`);
+  if (!cardMatchesServer(cards[0].id, booksId) || !cardMatchesServer(cards[1].id, notesId)) {
     throw new Error(`cards must be in attach order: ${cards.map((c) => c.id).join(",")}`);
   }
   if (!cards[0].text.includes("2 included") || !cards[0].text.includes("3 excluded")) {

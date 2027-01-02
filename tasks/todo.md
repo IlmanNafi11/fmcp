@@ -1,840 +1,366 @@
-# Todo: Close every finding of the 2026-12-27 code-quality audit
+# Todo: Multi-account per MCP server — accounts, per-account grants, VMCP account rules, OAuth and UI
 
-Source of truth: `docs/audits/2026-12-27-code-quality-audit.md` (69 findings at `c1ae98a`).
-Plan: `tasks/plan.md`. Previous pass archived at `tasks/archive/2026-12-25-logs-dashboard-page/`.
+Design: `docs/architecture/constraints.md` → Multi-account per MCP server pass (2027-01-01), owner answers Q1–Q9. Phase 0 completes `domain.md`, `data.md`, `contracts.md`, ADR-013, `diagrams/flow-multi-account.svg` and the owner-authorized Straye artboards.
+Plan: `tasks/plan.md`. Previous pass (2026-12-27 code-quality audit) archived at `tasks/archive/2026-12-27-code-quality-audit/`.
+Spec: user issue 2027-01-01 (multi account per MCP server, per-account virtual-key grants, account availability directly and through virtual MCPs) + owner answers Q1–Q9 in `constraints.md`.
 
-Rules: `CONSTRAINTS.md` not weakened; no suppression/stub comments; rmcp only in `fmcp-mcp`; one commit per unit with its `decisions.tsv` rows; a red check stops the next unit.
+Rules: `CONSTRAINTS.md` not weakened; no suppression/stub comments; `rmcp` only in `fmcp-mcp` (`sh scripts/check-arch.sh`); secrets never logged or returned; one slug authority (`endpoint_slugs`); one commit per unit with its `decisions.tsv` row when a decision is recorded; a red check stops the next unit.
+
+Status: **planned — no unit started**.
 
 ## Checkpoint log
 
-Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchanged lint config, recorded) plus `cargo test --workspace` and `cd ui && npm test && npm run test:components`. A failure is repaired in the unit that introduced it before the next unit starts.
+Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchanged lint config, recorded) plus `mise exec -- cargo test --workspace`. A failure is repaired in the unit that introduced it before the next unit starts.
 
-## Phase 0: Gate credibility and the reset defect
+## Phase 0: Architecture closeout
 
-- [x] U0: Dead upstream classifies as `Unavailable`; the three fixtures are deterministic
+- [x] U1: Domain model + ADR-013 for multi-account accounts and A2 tool naming
 
-  **Audit:** O4
+  **Does:** appends `## Accounts (2027-01-01)` to `docs/architecture/domain.md` (Account entity, primary account, immutable short handle, per-account OAuth health, server/account invariants, account-scoped VMCP rules and key grants, canonical exposed-name invariant); adds `docs/architecture/decisions/ADR-013-multi-account-accounts-and-naming.md` accepted, superseding/amending ADR-007 with the Q1–Q9 options/decision/consequences/rejected options; updates the artifact list and ADR table in `docs/architecture/architecture.md`.
 
-  **Does:** records K1 in `docs/architecture/constraints.md`, makes `map_init_error`/`classify_http_status` require an observed 401/403 before `AuthRequired`, proves the closed-port classification (a connect against a dropped port whose number contains `401` must classify `Unavailable`, `crates/fmcp-mcp/src/connect.rs:1140`), and replaces cancel-mid-flight in the three fixtures with accept-then-close listeners (`fixture::Gate`) re-run 100× in-test as stop/connect/resume cycles (`dead_upstream_is_unavailable_across_100_stops`, `crates/fmcp-mcp/tests/manager.rs:487`; `crates/fmcp-server/tests/events_routes.rs:1032`). Plan note: the original K1 wording (a 100× loop over `connect_with_oauth` against a closed port) shipped as the single closed-port connect plus the 100× gate cycle, because after the fixture rework a closed port no longer models the race the unit was proving.
+  **Done when:** `domain.md` has the `## Accounts (2027-01-01)` section naming Account, primary account, handle, per-account OAuth health and canonical naming with owners and invariants; ADR-013 is accepted, names ADR-007 as superseded/amended and records the A2 hybrid name contract, hidden aliases and 64/128 budget; `architecture.md` links every artifact and its ADR table has 13 rows.
 
-  **Done when:** the closed-port connect classifies `Unavailable` (`connect.rs:1140`); `telemetry_upstream_failure_is_error_with_stable_category_only` observes `upstream unavailable`; both `manager.rs` tests reach `Reconnecting` without the re-auth status; `dead_upstream_is_unavailable_across_100_stops` never sees a non-`Unavailable` across its 100 cycles; `for i in $(seq 10); do cargo test --workspace; done` exits zero.
+  **Proof:** `grep -c "^## Accounts (2027-01-01)" docs/architecture/domain.md` = 1 and `grep -c "Status: accepted" docs/architecture/decisions/ADR-013-multi-account-accounts-and-naming.md` = 1 and `test $(grep -c "](" docs/architecture/architecture.md) -eq $(find docs/architecture -type f ! -name architecture.md | wc -l)` and `sh scripts/check-arch.sh`
 
-  **Proof:** `for i in $(seq 10); do cargo test --workspace || exit 1; done; echo "o4: 10/10 green"`
+  **Touches:** `docs/architecture/domain.md`, `docs/architecture/decisions/ADR-013-multi-account-accounts-and-naming.md`, `docs/architecture/architecture.md`
 
-  **Touches:** `crates/fmcp-mcp/src/connect.rs`, `crates/fmcp-mcp/tests/manager.rs`, `crates/fmcp-server/tests/events_routes.rs`, `docs/architecture/constraints.md`
-
+  **Result:** added `## Accounts (2027-01-01)` to `domain.md` (Account, primary account, immutable handle, sealed credentials, per-account OAuth health, A2 canonical exposed names, hidden legacy aliases, account-scoped VMCP rules and key grants, event account identity); wrote accepted ADR-013 amending ADR-007 with the A2/B/C option table, decision, consequences and rejected options; linked ADR-013 and updated artifact descriptions in `architecture.md` (13 ADR rows).
   **Depends on:** —
 
-  **Result:** classification is evidence-only (`connect.rs` maps `AuthRequired` from an observed 401/403, downcast status or the transport's auth variant), and the three fixtures no longer cancel a listener mid-flight. `fixture::Gate`/`serve_gated_at` serve an already-bound listener, `stop()` cancels live connections and accept-then-closes new ones, `resume()` serves again on the same port; `GatedEcho` wraps it. `manager.rs` `ToggleUpstream`, the virtual_keys preview fixture and the telemetry drive all use it. `dead_upstream_is_unavailable_across_100_stops` runs stop/connect/resume 100 times in one binary and requires `Unavailable` every iteration; `status_transitions_connect_and_reconnect` and `tools_served_from_cache_while_down` now assert `Reconnecting` rather than tolerating it. `cargo test -p fmcp-mcp --test manager -- --test-threads=1` 38/38; `cargo test --workspace` 10 consecutive runs, each logged (proof below).
+- [x] U2: Data design — accounts, account-scoped grants/rules, OAuth and migrations 0018–0020
 
-- [x] U1: `consume_reset_token` writes first; one `immediate_tx` helper
+  **Does:** appends `## Multi-account accounts, grants and OAuth (2027-01-01)` to `docs/architecture/data.md`: `mcp_server_accounts` (id, server_id FK cascade, name, handle unique per server, `is_primary` with partial unique index, sealed `auth_config_enc`/`env_enc`, timestamps), `virtual_mcp_tools.account_id`, `virtual_key_grants.account_id`, `oauth_credentials` keyed by `account_id` with AAD `oauth_cred:{account_id}`, indices/UNIQUE/CHECK invariants, primary-account backfill, grant/rule backfill (including target-wide VMCP fan-out), OAuth re-seal note, and the expand/contract migrations `0018_multi_account.sql`, `0019_event_account_identity.sql`, `0020_multi_account_cleanup.sql` with rollback and pre-existing data notes.
 
-  **Audit:** C5, C6
+  **Done when:** `data.md` names all three migration files, the accounts table and its columns/indices, the one-primary-account-per-server invariant, the grant/rule/OAuth backfill and the legacy duplicate-server note; every invariant has an enforcement cell; rollback steps are recorded.
 
-  **Does:** rewrites `consume_reset_token` write-first (`UPDATE … WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?`, then read the admin id, then the three follow-up writes), adds `Store::immediate_tx` (K5) and moves every `begin_with("BEGIN IMMEDIATE")` / `.begin()` site in `fmcp-store` onto it; moves the six sequential `consume_reset_token` tests under the single transaction path.
+  **Proof:** `grep -c "0018_multi_account.sql" docs/architecture/data.md` ≥ 1 and `grep -c "0019_event_account_identity.sql" docs/architecture/data.md` ≥ 1 and `grep -c "0020_multi_account_cleanup.sql" docs/architecture/data.md` ≥ 1 and `grep -c "mcp_server_accounts" docs/architecture/data.md` ≥ 3 and `grep -c "is_primary" docs/architecture/data.md` ≥ 2 and `sh scripts/check-arch.sh`
 
-  **Done when:** the reset path issues no `SELECT` before its first `UPDATE`; a concurrent-writer test (writer commits between two `consume` calls on one token) returns `None` for the loser and `Some` for the winner with the password changed once; `rg -n 'begin_with\(|\.begin\(\)' crates/fmcp-store/src` finds no production site outside `immediate_tx`; all `fmcp-store` tests pass.
+  **Touches:** `docs/architecture/data.md`, `docs/architecture/architecture.md`
 
-  **Proof:** `cargo test -p fmcp-store && rg -n 'begin_with\(|\.begin\(\)' crates/fmcp-store/src | grep -v immediate_tx | grep -v '#\[cfg(test)\]' | wc -l` = 0
-
-  **Touches:** `crates/fmcp-store/src/reset_tokens.rs`, `crates/fmcp-store/src/lib.rs`, `crates/fmcp-store/src/events.rs`, `crates/fmcp-store/src/{mcp_servers,virtual,virtual_keys}.rs`
-
-  **Depends on:** U0
-
-**Checkpoint:** `bash scripts/verify.sh` green (first full gate on a credible instrument).
-
-## Phase 1: Store cost on polled endpoints
-
-- [x] U2: `today_summary` aggregates; key facet takes the newest row per key
-
-  **Audit:** H3, M6
-
-  **Does:** replaces the full-day `fetch_all` in `today_summary` with `COUNT(*)`/`SUM(outcome = 'error')` plus one `ORDER BY duration_ms LIMIT 1 OFFSET ?` (rank from the count), and the key-facet query with `WHERE id IN (SELECT MAX(id) … GROUP BY virtual_key_id)`; extends `tests/dashboard_routes.rs` to count `sqlx::query` spans (target `sqlx::query`) per request for both endpoints.
-
-  **Done when:** `GET /api/dashboard/summary` issues ≤ 2 `sqlx::query` spans over `events`; `GET /api/events` issues exactly 1 for key labels; the summary DTO on a seeded fixture is byte-identical to the pre-change DTO for the same rows (count, errors, nearest-rank p95, null on empty day); `fmcp-store` and `fmcp-server` suites pass.
-
-  **Proof:** `cargo test -p fmcp-store events && cargo test -p fmcp-server --test dashboard_routes --test events_routes`
-
-  **Touches:** `crates/fmcp-store/src/events.rs`, `crates/fmcp-server/tests/dashboard_routes.rs`
-
+  **Result:** added `## Multi-account accounts, grants and OAuth (2027-01-01)` to `data.md` covering `mcp_server_accounts` columns/indices/invariants, account-scoped `virtual_mcp_tools`/`virtual_key_grants`, per-account `oauth_credentials` with `oauth_cred:{account_id}` AAD and boot re-seal, event account snapshots, primary-account backfill including target-wide VMCP fan-out, and expand/contract migrations 0018–0020 with rollback notes; linked the data description in `architecture.md`.
   **Depends on:** U1
 
-- [x] U3: One batched VMCP list path for both polled endpoints; `list_vmcp_rules` live
+- [x] U3: Contracts — account CRUD, per-account OAuth, VMCP/grant account fields and gateway naming
 
-  **Audit:** N1, N2, N3, N16, D7
+  **Does:** appends `## Multi-account account operations (2027-01-01)` to `docs/architecture/contracts.md` with numbered operations §27–§33: account list/create/update/delete on a server, per-account OAuth authorize/complete/callback, server view account fields, VMCP rule account input/view, virtual-key grant `account_id`, and the gateway `tools/list` canonical names + hidden legacy aliases; each operation gets intent, input, output, failures with codes, idempotency, timeout/volume and an example pair.
 
-  **Does:** `breakdown` takes `&HashMap<String, McpServerRecord>`; `tools_for_vmcp` takes rules the caller holds (no existence `SELECT`); `virtual_mcp::list` and `dashboard::summary` load `list_vmcps()` + `list_vmcp_rules()` (indexed by id) + one server `list()` map and pass them down; `view`/`view_detail`/`create`/`update`/`set_tools` reuse the same map load.
+  **Done when:** `contracts.md` has §27–§33 with the account field on VMCP rules and key grants, `validation_error` for a multi-account server without an explicit account, per-account OAuth state and the A2 naming/alias rules; `architecture.md` description links the new operations.
 
-  **Done when:** `GET /api/virtual-mcp` and `GET /api/dashboard/summary` each issue a constant number of `sqlx::query` spans for 20 VMCPs × 5 members (counts asserted in `tests/virtual_mcp_routes.rs` and `tests/dashboard_routes.rs`); response JSON is unchanged on the same fixture; `rg -n 'list_vmcp_rules' crates` finds production callers.
+  **Proof:** `grep -c "^### 27\. " docs/architecture/contracts.md` = 1 and `grep -c "^### 33\. " docs/architecture/contracts.md` = 1 and `grep -c "account_id" docs/architecture/contracts.md` ≥ 5 and `grep -c "tools/list" docs/architecture/contracts.md` ≥ 1 and `sh scripts/check-arch.sh`
 
-  **Proof:** `cargo test -p fmcp-server --test virtual_mcp_routes --test dashboard_routes && rg -n 'list_vmcp_rules' crates/fmcp-server/src`
+  **Touches:** `docs/architecture/contracts.md`, `docs/architecture/architecture.md`
 
-  **Touches:** `crates/fmcp-server/src/handlers/virtual_mcp.rs`, `crates/fmcp-server/src/handlers/dashboard.rs`, `crates/fmcp-store/src/virtual.rs`, `crates/fmcp-server/tests/virtual_mcp_routes.rs`, `crates/fmcp-server/tests/dashboard_routes.rs`
-
+  **Result:** appended `## Multi-account account operations (2027-01-01)` with §27–§33 covering account list/detail, create, update/delete (primary-account protection), per-account OAuth authorize/complete/callback with state carrying `account_id`, server account summary amendment, VMCP account rules/view, and virtual-key `account_id` grants plus gateway `tools/list` A2 naming and hidden legacy aliases; updated the contracts description in `architecture.md`.
   **Depends on:** U2
 
-**Checkpoint:** `bash scripts/verify.sh`.
+- [x] U4: Multi-account gateway flow diagram
 
-- [x] U4: Catalog `configured` from one claimed-slug set
+  **Does:** adds `docs/architecture/diagrams/flow-multi-account.svg` as a numbered flow: admin adds/authorizes an account → per-account supervisor/status/tool snapshot → key/VMCP account grants/rules → `tools/list` canonical names + alias lookup → `tools/call` to the selected account; updates the index in `docs/architecture/architecture.md`.
 
-  **Audit:** N4, N15
+  **Done when:** the SVG renders the numbered flow with the account selection/naming branch and both direct/VMCP terminals; `check-flow.py` passes; the index links the new diagram.
 
-  **Does:** adds `SlugRegistryRepo::claimed_slugs() -> HashSet<String>` (one `SELECT slug`); `catalog::list` builds the set once and marks entries by lookup.
+  **Proof:** `python3 /home/contact/.agents/skills/arch-diagram-flow/references/check-flow.py docs/architecture/diagrams/flow-multi-account.svg --max-steps 15` and `test $(grep -c "](" docs/architecture/architecture.md) -eq $(find docs/architecture -type f ! -name architecture.md | wc -l)`
 
-  **Done when:** `GET /api/catalog` issues one `sqlx::query` span; `catalog_routes`/`catalog_shape` pass with the same `configured` flags for every claimed/unclaimed fixture.
+  **Touches:** `docs/architecture/diagrams/flow-multi-account.svg`, `docs/architecture/architecture.md`
 
-  **Proof:** `cargo test -p fmcp-server --test catalog_routes --test catalog_shape`
-
-  **Touches:** `crates/fmcp-store/src/slug_registry.rs`, `crates/fmcp-server/src/handlers/catalog.rs`
-
+  **Result:** added `docs/architecture/diagrams/flow-multi-account.svg` with 15 numbered steps (account add/authorize and seal, per-account supervisor/snapshot, account-scoped grants/VMCP rules, A2 canonical name vs hidden legacy alias, grant/health decision, proxy with account telemetry and terminals for validation errors, tool-not-listed, forbidden/upstream and success) and linked it in `architecture.md`.
   **Depends on:** U3
 
-- [x] U5: Key view resolves targets from two maps, index instead of `find`
+- [x] U5: Straye artboards — Servers accounts and Virtual MCP account groups (+390px)
 
-  **Audit:** N5
+  **Does:** adds artboards to Straye FMCP file `m9703md53gxxkdbjh16zyry5nh8mm0e6` using its existing tokens/components: `Servers / Accounts`, `Servers / Account Create`, `Servers / Account Edit`, `Virtual MCP / Account Groups`, `Servers / Mobile Accounts`, `Virtual MCP / Mobile Account Groups`; records each artboard id in `docs/architecture/plan.md`.
 
-  **Does:** `virtual_keys::view` pre-loads one `McpServersRepo::list()` and one `list_vmcps()` into maps and resolves grants/targets from them; the grant loop indexes targets through a `HashMap<&str, usize>` instead of `Vec::iter_mut().find`.
+  **Done when:** the Straye file's `get_basic_info` lists the six named artboards; the desktop artboards follow the existing 1440×900 layout/tokens and the mobile ones 390×844; their ids are recorded in `docs/architecture/plan.md`.
 
-  **Done when:** `GET /api/virtual-keys/{id}/view` issues a constant number of `sqlx::query` spans for N servers and M VMCPs (asserted); response JSON unchanged on the existing `virtual_keys_routes` fixture.
+  **Proof:** `mcp-coding get_u_basic_u_info -j '{"fileId":"m9703md53gxxkdbjh16zyry5nh8mm0e6"}' > /tmp/fmcp-straye-u5.json && for n in "Servers / Accounts" "Servers / Account Create" "Servers / Account Edit" "Virtual MCP / Account Groups" "Servers / Mobile Accounts" "Virtual MCP / Mobile Account Groups"; do grep -q "\"name\": \"$n\"" /tmp/fmcp-straye-u5.json || exit 1; done && grep -c "Servers / Accounts" docs/architecture/plan.md`
 
-  **Proof:** `cargo test -p fmcp-server --test virtual_keys_routes`
+  **Touches:** Straye FMCP file `m9703md53gxxkdbjh16zyry5nh8mm0e6` (external), `docs/architecture/plan.md`
 
-  **Touches:** `crates/fmcp-server/src/handlers/virtual_keys.rs`
-
+  **Result:** added six artboards to Straye FMCP file `m9703md53gxxkdbjh16zyry5nh8mm0e6` with existing dark tokens/Inter/mobile status bar: `Servers / Accounts` (`6txt5q7xxu81`), `Servers / Account Create` (`42c00gv0qdi3`), `Servers / Account Edit` (`qktuj46lb23l`), `Virtual MCP / Account Groups` (`lwlc6tjuo38d`), `Servers / Mobile Accounts` (`hll2bvsp25o6`), `Virtual MCP / Mobile Account Groups` (`g2c787cva1c2`); desktop 1440×900 and mobile 390×844; ids recorded in `docs/architecture/plan.md`.
   **Depends on:** U4
 
-**Checkpoint:** `bash scripts/verify.sh`.
+- [x] U6: Straye artboards — Virtual Keys account grants, Logs/Dashboard account identity (+390px)
 
-## Phase 2: Store writes and boot
+  **Does:** adds artboards to the same Straye FMCP file: `Virtual Keys / Account Grants`, `Logs / Account Filter`, `Dashboard / Accounts`, `Virtual Keys / Mobile Account Grants`, `Logs / Mobile Account Filter`, `Dashboard / Mobile Accounts`; records each artboard id in `docs/architecture/plan.md`.
 
-- [x] U6: `ServerRepo::get_many`; supervisors spawn from the record the caller holds
+  **Done when:** the Straye file's `get_basic_info` lists the six named artboards; desktop/mobile follow the existing Straye tokens/components; ids recorded in `docs/architecture/plan.md`.
 
-  **Audit:** N6, N7
+  **Proof:** `mcp-coding get_u_basic_u_info -j '{"fileId":"m9703md53gxxkdbjh16zyry5nh8mm0e6"}' > /tmp/fmcp-straye-u6.json && for n in "Virtual Keys / Account Grants" "Logs / Account Filter" "Dashboard / Accounts" "Virtual Keys / Mobile Account Grants" "Logs / Mobile Account Filter" "Dashboard / Mobile Accounts"; do grep -q "\"name\": \"$n\"" /tmp/fmcp-straye-u6.json || exit 1; done && grep -c "Virtual Keys / Account Grants" docs/architecture/plan.md`
 
-  **Does:** adds `ServerRepo::get_many(&[String])` (one `IN (...)` query, default implementation over `get` so test fakes compile) used by `visible_for`'s slow path; adds `spawn_supervisor_with(rec, secrets, ct)` and makes `start_all`/`apply_change` pass the record (and secrets) they already read, removing the second `repo.get`.
+  **Touches:** Straye FMCP file `m9703md53gxxkdbjh16zyry5nh8mm0e6` (external), `docs/architecture/plan.md`
 
-  **Done when:** a union key over N servers issues one `get_many` per cold `tools/list`; `start_all` over N enabled servers issues exactly 1 query for records and N for secrets; the `fmcp-mcp` manager/inbound suites pass.
+  **Result:** added six artboards to Straye FMCP file `m9703md53gxxkdbjh16zyry5nh8mm0e6` with existing dark tokens/Inter/mobile status bar: `Virtual Keys / Account Grants` (`dz7j6mrgjpeh`), `Logs / Account Filter` (`gn37y4a9mg4x`), `Dashboard / Accounts` (`erjck7jtx0ly`), `Virtual Keys / Mobile Account Grants` (`0uccn1apyvhx`), `Logs / Mobile Account Filter` (`z5nsths02qzl`), `Dashboard / Mobile Accounts` (`zknhwh2uirie`); desktop 1440×900 and mobile 390×844; ids recorded in `docs/architecture/plan.md`.
+  **Depends on:** U5
 
-  **Proof:** `cargo test -p fmcp-mcp --test manager --test inbound_http && cargo test -p fmcp-mcp`
+**Checkpoint:** `bash scripts/verify.sh` and `mise exec -- cargo test --workspace` green before U7 starts.
 
-  **Touches:** `crates/fmcp-mcp/src/manager.rs`, `crates/fmcp-mcp/src/inbound/handler.rs`, `crates/fmcp-store/src/mcp_servers.rs`, `crates/fmcp-server/src/state.rs`
+## Phase 1: Account storage and admin API
 
-  **Depends on:** U3
+- [x] U7: Migration 0018 expand + `AccountsRepo` + primary-account backfill
 
-- [x] U7: `virtual/` module split (vmcp, keys, rules)
+  **Does:** adds `crates/fmcp-store/migrations/0018_multi_account.sql` creating `mcp_server_accounts` (id, server_id FK cascade, name, handle, `is_primary` partial unique, sealed credential columns, timestamps), adding nullable `account_id` columns to `virtual_mcp_tools`, `virtual_key_grants` and `oauth_credentials`, and backfilling one primary account per existing server plus every existing grant/rule/OAuth row to that primary account; adds `crates/fmcp-store/src/accounts.rs` (`Account`, `NewAccount`, list/get/insert/update/delete/primary lookup, immutable handle generation, primary invariants) and exposes it in `crates/fmcp-store/src/lib.rs`; leaves old server-keyed columns intact for the expand phase.
 
-  **Audit:** N12
+  **Done when:** a pre-0018 fixture with api_key, oauth, stdio and no-auth servers migrates to exactly one primary account per server; existing grants/rules/OAuth rows carry the primary `account_id`; inserting a second primary fails; account CRUD roundtrips; old server/grant/rule/OAuth queries still pass.
 
-  **Does:** moves `crates/fmcp-store/src/virtual.rs` into `crates/fmcp-store/src/virtual/{mod,vmcp,keys,rules}.rs` with `pub use` re-exports so every `fmcp_store::r#virtual::*` path still resolves; no logic change.
+  **Proof:** `mise exec -- cargo test -p fmcp-store accounts && mise exec -- cargo test -p fmcp-store virtual && mise exec -- cargo test -p fmcp-store oauth`
 
-  **Done when:** `wc -l` shows no `virtual/*.rs` over 1200 lines; no call site outside `fmcp-store` changed (`git diff --stat` touches only the moved files and the two re-export lines); `fmcp-store` + `fmcp-server` suites pass.
+  **Touches:** `crates/fmcp-store/migrations/0018_multi_account.sql`, `crates/fmcp-store/src/accounts.rs`, `crates/fmcp-store/src/lib.rs`, `crates/fmcp-store/src/mcp_servers.rs` (only if the migration test fixture needs the shared helper)
 
-  **Proof:** `cargo test -p fmcp-store && cargo test -p fmcp-server --test virtual_keys_routes --test virtual_mcp_routes && wc -l crates/fmcp-store/src/virtual/*.rs`
-
-  **Touches:** `crates/fmcp-store/src/virtual.rs` (moved), `crates/fmcp-store/src/virtual/{mod,vmcp,keys,rules}.rs`
-
+  **Result:** added `0018_multi_account.sql` (accounts table + indices, primary-account backfill from legacy sealed columns, account-aware rebuild of `virtual_mcp_tools`/`virtual_key_grants` with expression unique indexes and target-wide VMCP fan-out to primary accounts, nullable `oauth_credentials.account_id` + unique index), `accounts.rs` (`Account`, `NewAccount`, `UpdateAccount`, `AccountSecrets`, `AccountsRepo` CRUD/list/get/primary lookup/immutable handle/sealed credential read + boot legacy re-seal, primary delete/second-primary conflicts), exported from `lib.rs`; tests cover pre-0018 migration fixture and CRUD/roundtrip/secrets. Updated the migration 0017 table-list test for the new table/version.
   **Depends on:** U6
 
-- [x] U8: Grants and rules written as one multi-row statement
+- [x] U8: Account CRUD API + primary-account auto-create
 
-  **Audit:** N13
+  **Does:** adds `crates/fmcp-server/src/handlers/mcp_servers/accounts.rs` with `GET/POST /api/mcp-servers/{id}/accounts` and `GET/PUT/DELETE /api/mcp-servers/{id}/accounts/{account_id}` (required name, auto immutable handle, secret-free account view, auth-mode validation, reject a second account on a no-auth server); wires routes in `crates/fmcp-server/src/lib.rs`; updates server create/update in `crates/fmcp-server/src/handlers/mcp_servers.rs` to create/keep the primary account and mirror legacy `auth`/`env` into it; adds route tests in `crates/fmcp-server/tests/mcp_server_accounts_routes.rs`.
 
-  **Does:** `set_grants`, `create_key_with_grants`, `rotate_key` insert all grants in one multi-row `INSERT … VALUES (…),(…)` (chunked at 4000 rows); `set_vmcp_tools`/`update_vmcp` do the same for `virtual_mcp_tools`; the `DELETE` stays.
+  **Done when:** creating an api_key/oauth/stdio server yields one primary account with no secret values returned; listing shows it; a second account can be created, edited and deleted; a no-auth server rejects a second account; unknown server/account returns 404; validation errors name the field; existing `mcp_servers_routes` stay green.
 
-  **Done when:** a 50-grant save issues 2 statements (DELETE + INSERT) inside one transaction (asserted with a statement counter); the same grants are readable afterwards; existing grant/rule tests pass.
+  **Proof:** `mise exec -- cargo test -p fmcp-server --test mcp_server_accounts_routes && mise exec -- cargo test -p fmcp-server --test mcp_servers_routes`
 
-  **Proof:** `cargo test -p fmcp-store && cargo test -p fmcp-server --test virtual_keys_routes --test virtual_mcp_routes`
+  **Touches:** `crates/fmcp-server/src/handlers/mcp_servers/accounts.rs`, `crates/fmcp-server/src/handlers/mcp_servers.rs`, `crates/fmcp-server/src/lib.rs`, `crates/fmcp-server/tests/mcp_server_accounts_routes.rs`, `crates/fmcp-store/src/accounts.rs`
 
-  **Touches:** `crates/fmcp-store/src/virtual_keys.rs`, `crates/fmcp-store/src/virtual/rules.rs`
-
+  **Result:** added `handlers/mcp_servers/accounts.rs` with list/get/create/update/delete account endpoints and secret-free `AccountView` (status + OAuth client summary), wired routes in `lib.rs`, added `AppState::accounts_repo`, and made `McpServersRepo` create the primary account atomically with a server row and mirror legacy `auth`/`env` into it on update (covers disconnect too); boot re-seals legacy account ciphertext to account AAD. Added `tests/mcp_server_accounts_routes.rs` (5 tests: primary auto-create/list, second account create/edit/delete with primary-delete 409 `primary_account`, no-auth rejection, field-named validation/404, OAuth secret-free summary + server-update mirror).
   **Depends on:** U7
 
-**Checkpoint:** `bash scripts/verify.sh`.
+- [x] U9: OAuth credentials and flow per account + legacy re-seal
 
-- [x] U9: Boot reseal in one `BEGIN IMMEDIATE` transaction
+  **Does:** rekeys `OAuthCredentialRepo` from `server_id` to `account_id` with AAD `oauth_cred:{account_id}`; adds a boot re-seal in `crates/fmcp-server/src/boot.rs` that decrypts legacy rows under the old context and re-encrypts them to the server's primary account inside one `immediate_tx`; threads `account_id` through `OAuthFlow` pending state/begin/complete and the authorize/callback/complete handlers; adds per-account authorize/reauthorize route tests.
 
-  **Audit:** N14
+  **Done when:** a pre-U9 OAuth row is re-sealed to the primary account and loads under the new context; two accounts on one server store separate tokens; the callback state names one account and writes only that account; reauthorize updates the same account id/handle; old `oauth_routes` behavior stays green.
 
-  **Does:** wraps `McpServersRepo` reseal and `OauthCredentialsRepo` reseal each in one `immediate_tx` through a shared `reseal_and_update(conn, updates)` helper.
+  **Proof:** `mise exec -- cargo test -p fmcp-store oauth && mise exec -- cargo test -p fmcp-mcp auth && mise exec -- cargo test -p fmcp-server --test oauth_routes`
 
-  **Done when:** a boot reseal over N legacy rows commits once (statement/commit counter asserted); no ciphertext change on already-current rows; `fmcp-server/tests/boot.rs` and the store suites pass.
+  **Touches:** `crates/fmcp-store/src/oauth_credentials.rs`, `crates/fmcp-mcp/src/auth.rs`, `crates/fmcp-server/src/handlers/mcp_servers/oauth.rs`, `crates/fmcp-server/src/boot.rs`, `crates/fmcp-server/tests/oauth_routes.rs`
 
-  **Proof:** `cargo test -p fmcp-store && cargo test -p fmcp-server --test boot`
-
-  **Touches:** `crates/fmcp-store/src/mcp_servers.rs`, `crates/fmcp-store/src/oauth_credentials.rs`
-
+  **Result:** rebuilt `oauth_credentials` in migration 0018 with `account_id` FK cascade, nullable server_id and partial unique account index; `OAuthCredentialRepo` now resolves exact account id / primary-by-server / expand-phase legacy fallback, seals under `oauth_cred:{account_id}`, and boot re-seals old-context or NULL-account rows to the primary account in one `immediate_tx` (store + boot tests cover re-seal and old-context rejection). `OAuthFlow` keys pending entries by account, records `account_id` per flow, supports `begin_code_flow_for_account` / `complete_code_flow_for_account`, clears per-account credentials under the server fence, and resolves per-account OAuth client configs (`AccountsRepo` methods + `ClientConfigBackend` account hooks; primary DCR mirrors to the legacy server row). Added `POST /api/mcp-servers/{id}/accounts/{account_id}/oauth/authorize`, account_id in authorize/complete responses, server-level authorize resolving the primary account, and disconnect clearing every account. Tests: per-account concurrent flows write only the named account, stale state fails without consuming sibling flow, reauthorize keeps id/handle, server-level resolves primary; old `oauth_routes` (33) green.
   **Depends on:** U8
 
-- [x] U10: Telemetry: one multi-row insert per batch; drops warn once per second
+**Checkpoint:** `bash scripts/verify.sh` and `mise exec -- cargo test --workspace` green before U10 starts.
 
-  **Audit:** N11, M5
+## Phase 2: Runtime, naming and gateway
 
-  **Does:** `EventsRepo::append_gateway_batch` builds one `INSERT … VALUES (…),(…)` of `events.len()` rows (N11); `Telemetry::emit` warns at most once per second with the running dropped count via a last-warn stamp, folding the `Closed` arm into the same counter (M5).
+- [x] U10: `UpstreamManager` per-account runtime
 
-  **Done when:** a 256-event batch issues one `sqlx::query` span (asserted with the query-span counter); 1000 drops inside one second produce exactly 1 `warn!` (asserted via a captured subscriber) and `dropped() == 1000`; the existing full-queue and shutdown-flush tests pass.
+  **Does:** extends `ServerRepo` with account reads (`accounts_for_server`, `get_account`, `secrets_for_account`, `enabled_accounts`) and implements them in `fmcp-store`; refactors `UpstreamManager` to key supervisors, status, tool snapshots, sessions and `apply_change` by `account_id` (one layer-1 supervisor and layer-2 session per account), while keeping server-level aggregate helpers for the existing server handlers/inbound path until U12/U15; updates account/server change hooks and tests.
 
-  **Proof:** `cargo test -p fmcp-store events && cargo test -p fmcp-server telemetry`
+  **Done when:** two accounts of one server each run their own supervisor/status/tool snapshot/session; disabling/removing one account stops only it; the server aggregate status reflects its accounts; existing manager tests and the old single-account path stay green.
 
-  **Touches:** `crates/fmcp-store/src/events.rs`, `crates/fmcp-server/src/telemetry.rs`
+  **Proof:** `mise exec -- cargo test -p fmcp-mcp manager && mise exec -- cargo test -p fmcp-store accounts`
 
+  **Touches:** `crates/fmcp-mcp/src/manager.rs`, `crates/fmcp-store/src/mcp_servers.rs`, `crates/fmcp-store/src/accounts.rs`, `crates/fmcp-store/src/lib.rs`, `crates/fmcp-mcp/tests/manager.rs`
+
+  **Result:** added `AccountRecord`/`AccountSecrets` and defaulted account methods on `ServerRepo` (legacy backends keep the single synthetic server-keyed account); `McpServersRepo` implements account list/get/secrets/enabled-accounts plus a metadata-only `get_runtime_record` so boot decrypts account secrets without touching the legacy server mirror. `UpstreamManager` now keys supervisors, handles, snapshots, tool versions, static-auth clients and layer-2 sessions by account, exposes `status_for_account`/`tools_for_account`/`tools_stamp_for_account`/`session_for_account`/`apply_account_change`, aggregates server status across accounts (healthy sibling never marked needs_reauth), reconciles all accounts on `apply_change`, and routes OAuth token vending per account. Tests: two accounts run independent supervisors/snapshots/sessions, disabling/removing one stops only it, server aggregate reflects accounts; existing manager and inbound suites stay green (boot enabled-query test updated to the two-query account boot shape).
   **Depends on:** U9
 
-**Checkpoint:** `bash scripts/verify.sh`.
+- [x] U11: Core A2 naming + hidden legacy aliases + 64/128 budget
 
-## Phase 3: Supervisor and inbound lifecycle (sequential chain)
+  **Does:** extends `crates/fmcp-core/src/grants.rs` (`UpstreamTools`/`ToolSource`/`ExposedTool` carry account_id, account handle and multi-account flag) and implements A2 names: direct `__<server>__<tool>` single-account, `__<server>__<account>__<tool>` multi-account; VMCP `__<vmcp>__<server>__<tool>` plus account segment for multi-account; deterministic truncation + short hash above 64 (hard 128); hidden legacy alias resolution to primary account/first attached server; updates call sites/benches in the same unit and tests for collisions, aliases and budget.
 
-- [x] U11: Streamable session close deregisters its layer-2 sessions
+  **Done when:** two servers with the same raw tool in one VMCP produce distinct names and both are callable; two accounts of one server with the same tool produce distinct names; single-account direct names are byte-identical to before; legacy unqualified names resolve as aliases but are absent from `tools/list`; >64 names are deterministic and stable; all grant tests and benches compile.
 
-  **Audit:** H1
+  **Proof:** `mise exec -- cargo test -p fmcp-core grants && mise exec -- cargo test -p fmcp-mcp inbound && mise exec -- cargo test -p fmcp-server virtual_mcp`
 
-  **Does:** adds the K3 seam (`fmcp` feature `test-fixtures` → `fmcp-server/test-fixtures` → admin route `GET /api/debug/upstreams`: layer-2 sessions per server, `clients` size, stdio-home existence); makes the streamable reaper (`handlers/mount.rs` `reaper_for`) also call `state.upstreams.deregister_session(&session_id)` after unbinding the owner.
+  **Touches:** `crates/fmcp-core/src/grants.rs`, `crates/fmcp-core/benches/visible_tools.rs`, `crates/fmcp-mcp/src/inbound/handler.rs`, `crates/fmcp-server/src/handlers/virtual_mcp.rs`, `crates/fmcp-mcp/benches/{concurrency,inbound_e2e}.rs`
 
-  **Done when:** the drive `connect a streamable session → call a tool → DELETE the session` shows the server's layer-2 session count back to 0 on `GET /api/debug/upstreams`; the default build has no `/api/debug/upstreams` route (route test compiled under the feature asserts it is absent without it); `fmcp-mcp` suites pass.
-
-  **Proof:** `.verify/drive/mcp-sessions.mjs` (new) exits 0 in `bash .verify/lib/smoke.sh`; `cargo test -p fmcp-server --test guard_routes`
-
-  **Touches:** `crates/fmcp/Cargo.toml`, `crates/fmcp-server/Cargo.toml`, `crates/fmcp-server/src/handlers/mount.rs`, `.verify/drive/mcp-sessions.mjs`, `.verify/lib/smoke.sh`
-
+  **Result:** `UpstreamTools`/`ToolSource`/`ExposedTool` now carry account id/handle/primary/multi-account flags; added `direct_exposed_name`/`vmcp_exposed_name` implementing A2 names (single-account direct unchanged, multi-account adds account handle, VMCP always adds server segment plus account when multi), deterministic truncation over 64 chars with sha256-derived `__h<8hex>` suffix under the 128 hard bound, `split_exposed_parts`, and `resolve_legacy_alias` (direct server or first attached VMCP server, primary account). Updated handler/virtual-mcp call sites and benches; grant tests cover multi-account names, distinct VMCP server/account names, budget determinism and aliases.
   **Depends on:** U10
 
-- [x] U12: `purge_server` covers `clients`; SSE watcher ends with its session
+- [x] U12: Inbound handler account-aware visible view and call routing
 
-  **Audit:** M1, M2
+  **Does:** updates `crates/fmcp-mcp/src/inbound/handler.rs` to build one `UpstreamTools` per granted account (from account records/snapshots/status), filter slug scopes to that server's accounts, resolve canonical names and hidden legacy aliases to `(server_id, account_id, raw tool)`, and open layer-2 sessions per account; updates `mount.rs` scope only if needed for account-bearing grants; adds handler tests for direct/VMCP/alias/ungranted-account cases.
 
-  **Does:** one `purge_server(id)` removing `view_stamps`, `snapshots`, `tool_versions`, `clients` (M1), called from `teardown`; the SSE serve task retains the watcher's `JoinHandle` and aborts it after `close()` (M2).
+  **Done when:** a key granted only account A lists/calls no tool from account B; a key granted both lists both canonical names and the legacy name calls the primary; a VMCP with `serverA`/`serverB` (same raw tool) serves both; a slug endpoint serves only its server/accounts; existing inbound tests stay green.
 
-  **Done when:** `DELETE /api/mcp-servers/{id}` for an api_key server leaves `clients` size at its prior value on `GET /api/debug/upstreams`; an SSE session ended server-side (server removed) leaves no live task — the session count from `SessionsActive` returns to 0 within 2 s and the watcher task is gone (asserted in `crates/fmcp-mcp/tests/inbound_http.rs`).
+  **Proof:** `mise exec -- cargo test -p fmcp-mcp inbound && mise exec -- cargo test -p fmcp-server --test inbound_slug && mise exec -- cargo test -p fmcp-server --test inbound_mount`
 
-  **Proof:** `cargo test -p fmcp-mcp --test inbound_http && .verify/drive/mcp-sessions.mjs`
+  **Touches:** `crates/fmcp-mcp/src/inbound/handler.rs`, `crates/fmcp-mcp/src/inbound/mod.rs`, `crates/fmcp-server/src/handlers/mount.rs`, `crates/fmcp-mcp/tests/manager.rs`, `crates/fmcp-server/tests/inbound_slug.rs`
 
-  **Touches:** `crates/fmcp-mcp/src/manager.rs`, `crates/fmcp-mcp/src/inbound/sse.rs`, `crates/fmcp-mcp/tests/inbound_http.rs`
+  **Result:** `ResolvedGrant.account_id` makes key visibility account-aware and `ExposedTool.legacy_aliases` carries hidden direct/VMCP aliases to the primary account/first attached server. Manager exposes `accounts_for_server` and `account_status_stamp`; the inbound view cache fingerprint folds per-account status/tools stamps and builds one `UpstreamTools` per enabled, available account (legacy synthetic account when the backend has no account rows), while slug scopes keep every account of their target server/VMCP. `tools/call` resolves canonical names and hidden aliases to `(server_id, account_id, raw tool)` and opens/reuses layer-2 sessions keyed by account. Tests cover account-isolated grants, both accounts listed with alias routing to primary (verified through session counts), VMCP `echo1`/`echo2` same raw tool, server slug serving only its accounts, and the old VMCP name expectations updated to A2 names; all inbound/slug/mount tests pass.
 
   **Depends on:** U11
 
-  **Result:** `purge_server(id)` now covers the four per-server caches and is the only purge on `teardown`; the duplicate removes in `apply_change` are gone. The SSE serve task keeps the watcher's `JoinHandle` and aborts it after `close()`, so the last sender drops and the body terminates. No production path ends an SSE session server-side, so the trigger is a `test-fixtures` seam, `SseInbound::end_session` (removes the row, the same purge a process-side lifecycle performs). Proof: `cargo test -p fmcp-mcp --features test-fixtures` -> 236 + 77 + 34 + 11 + 9 + 5 + 1 pass, `guard_routes` 13, `inbound_mount` 7; drive `mcp-sessions.mjs` 14/14 ok against a real instance. Both checks were seen failing first (`removed_server_purges_its_pooled_client`, `sse_session_ended_server_side_leaves_nothing_behind` -> body stayed open), and the drive was seen failing on its M1 assertion with `purge_server` disabled (`prior 0, after delete 1`).
+**Checkpoint:** `bash scripts/verify.sh` and `mise exec -- cargo test --workspace` green before U13 starts.
 
-- [x] U13: `teardown` goes through `quiesce_bounded`
+## Phase 3: VMCP rules, virtual-key grants and gateway integration
 
-  **Audit:** H2
+- [x] U13: VMCP rules per account (store + handlers + preview/view)
 
-  **Does:** `teardown` calls `quiesce_bounded(server_id, QUIESCE_BOUND)` then purges; the duplicate remove/cancel block is deleted.
+  **Does:** updates `VmcpToolRule` and `virtual_mcp_tools` reads/writes to carry `account_id` (server derived from account; legacy rows map primary), accepts `account_id` in VMCP create/update/tools input, validates the account belongs to the VMCP's server, and makes preview/view return per-account cards/counts through the account-aware matcher.
 
-  **Done when:** a never-acking supervisor that ignores `ct` is aborted at the bound when its server is disabled or removed (a variant of `quiesce_aborts_a_never_acking_supervisor_at_the_bound` covers `teardown`); the supervisor task count returns to the pre-change value after `Change::Disabled` (asserted with a task counter or the `last_seen` watchdog's exit).
+  **Done when:** a VMCP can attach two accounts of one server with separate include/exclude rules; `GET /api/virtual-mcp/{id}/view` returns one card per account and counts agree with `tools_exposed`; unknown/foreign account returns `validation_error`; legacy rules read as primary; route tests green.
 
-  **Proof:** `cargo test -p fmcp-mcp --test manager`
+  **Proof:** `mise exec -- cargo test -p fmcp-store virtual && mise exec -- cargo test -p fmcp-server --test virtual_mcp_routes`
 
-  **Touches:** `crates/fmcp-mcp/src/manager.rs`
+  **Touches:** `crates/fmcp-store/src/virtual/mod.rs`, `crates/fmcp-store/src/virtual/vmcp.rs`, `crates/fmcp-store/src/virtual/rules.rs`, `crates/fmcp-server/src/handlers/virtual_mcp.rs`, `crates/fmcp-server/tests/virtual_mcp_routes.rs`
+
+  **Result:** `VmcpToolRule` carries `account_id`; the store derives `server_id` from an explicit account, resolves legacy server-only rules to the primary account on write/read, and keeps NULL legacy rows readable as primary. Core `ResolvedVmcpRule.account_id` scopes matcher rules per account. Handlers accept `account_id` or legacy `server_id`, reject unknown/foreign accounts, multi-account servers without an account and duplicate rules; `VmcpView` adds `account_count`; preview returns canonical per-account names with `account_id`/`account_handle`; view returns one card per attached account with account fields and counts agreeing with `tools_exposed` (dashboard breakdown uses the same account-aware path). Tests cover two accounts with separate include/exclude rules, validation failures, legacy primary resolution, store legacy rows and account-scoped matcher rules; store virtual, virtual_mcp_routes, virtual_keys_routes, dashboard_routes and core grants pass.
 
   **Depends on:** U12
 
-  **Result:** `teardown` now runs `quiesce_bounded` (cancel, wait the bound, abort, close sessions) then `purge_server`; the duplicate remove/cancel block is gone. The bound is `QUIESCE_BOUND` unless the `test-fixtures` seam `set_teardown_bound` injects one, so the test does not wait 5 s. The test observes the abort through the task's `abort_handle().is_finished()`, not just the handle map: `Change::Disabled` aborts a supervisor that ignores its token at the bound (took 100 ms, task finished) and the old cancel-and-walk-away body fails it in 62 µs. `teardown` stays synchronous from the admin DELETE's view when the supervisor exits promptly; the drive's two real DELETEs pass. Proof: `cargo test -p fmcp-mcp --features test-fixtures` -> 237 + 77 + 34 + 11 + 9 + 5 + 1, `fmcp-server` all 20 binaries green, clippy clean with and without `test-fixtures`, drive 14/14.
+- [x] U14: Virtual-key grants per account (store + handlers + view/rotate)
 
-**Checkpoint:** `bash scripts/verify.sh`.
+  **Does:** adds `account_id` to `Grant`/grant input and store reads/writes; validates a multi-account server grant requires an explicit account, a single-account server uses the primary implicitly, a VMCP grant's account belongs to the member server; updates grants summary/detail/view/rotate to carry accounts; keeps legacy rows readable as primary.
 
-- [x] U14: Progress token forgotten through the sink that registered it; dead map deleted
+  **Done when:** a key granted account A cannot reach account B; a VMCP grant narrows both account and tool; a multi-account server without account returns `400 validation_error`; rotate copies account grants; view shows account names/tools; legacy grants read as primary; route tests green.
 
-  **Audit:** M3, D6
+  **Proof:** `mise exec -- cargo test -p fmcp-store virtual && mise exec -- cargo test -p fmcp-server --test virtual_keys_routes`
 
-  **Does:** `call_tool` binds the `RelaySink` it registered with and forgets the token through that handle in a `Drop` guard (M3); deletes `SessionRelayInner.progress_tokens`, its two methods and their call sites (D6).
-
-  **Done when:** a `tools/call` whose session disappears mid-call leaves the sink's progress-token set empty (asserted by reading the set through the test seam after a forced session teardown); `rg -n 'progress_tokens' crates/fmcp-mcp/src` finds only the `RelaySink` set.
-
-  **Proof:** `cargo test -p fmcp-mcp --test relay && cargo test -p fmcp-mcp`
-
-  **Touches:** `crates/fmcp-mcp/src/inbound/handler.rs`, `crates/fmcp-mcp/src/connect.rs`
+  **Touches:** `crates/fmcp-store/src/virtual/mod.rs`, `crates/fmcp-store/src/virtual/keys.rs`, `crates/fmcp-store/src/virtual/rules.rs`, `crates/fmcp-server/src/handlers/virtual_keys.rs`, `crates/fmcp-server/tests/virtual_keys_routes.rs`
 
   **Depends on:** U13
 
-  **Result:** `call_tool` binds the `RelaySink` it registered with inside a `ProgressTokenGuard` (`handler.rs`), whose `Drop` forgets the token through that same handle — so success, error, a dropped/cancelled future, and a session torn down mid-call (old post-call `session_for` lookup returned `None`) all clean up. `SessionRelayInner.progress_tokens`, `note_progress_token`, `forget_progress_token` and both call sites are deleted; `rg -n 'progress_tokens' crates/fmcp-mcp/src` now hits only `RelaySink`. Test seam `RelaySink::registered_progress_tokens` + `SessionRelay::debug_layer2_sink` (behind `test-fixtures`). New relay test `torn_down_session_forgets_progress_token_through_its_sink` holds a `sample_wait` call with a progress token in flight, calls `handler.close()` mid-call, reads the sink count and asserts 0 — it fails on the old body (token stayed 1). Proof: `cargo test -p fmcp-mcp --test relay` 6 passed, `cargo test -p fmcp-mcp` 375 passed, clippy/fmt clean.
+  **Result:** `Grant` and `GrantsSummary` carry `account_id`/`account_ids`; store writes resolve explicit accounts and legacy server/scoped-VMCP rows to the primary account, reads fall back to primary for legacy rows while keeping unscoped target-wide VMCP rows `None`, and rotate copies account grants. Handler validation rejects unknown/foreign accounts and multi-account servers or VMCP members without an explicit account (`400 validation_error` with `account_id`), fans legacy target-wide VMCP grants out to member primaries, and keeps single-account implicit primary behavior. `GET /{id}/view` returns one card per target+account with account name/handle and per-account tools. Tests cover account A isolation from B, VMCP account+tool narrowing, validation errors, rotate copy, view account identity/tools, legacy primary reads and store summaries; `fmcp-store virtual` (29) and `virtual_keys_routes` (20) pass, fmt/clippy clean.
 
-- [x] U15: `stdio-homes/<id>` removed when a server is removed
+- [x] U15: Gateway integration of account rules/grants + alias resolution
 
-  **Audit:** M4
+  **Does:** makes `union_rules` and the slug scope load account-scoped VMCP rules and key grants; `visible_tools` filters per account; `mount.rs`/handler pass account ids into the view and reject an ungranted account; legacy unqualified names resolve as aliases; tests cover direct server, `/mcp` union, `/mcp/<vmcp>`, `serverA`/`serverB` same tool, and account A vs B.
 
-  **Does:** on `Change::Removed`, `remove_dir_all(runtime.per_server_home(&id))` with the same symlink-refusing sweep the runtime cache uses.
+  **Done when:** `/mcp/<server>` with a key granted account A lists only A's tools; `/mcp/<vmcp>` includes both accounts of a server when VMCP rules and key grants allow both; an ungranted account never appears; legacy VMCP alias still calls the first attached server; all gateway route tests green.
 
-  **Done when:** after create → spawn → `DELETE /api/mcp-servers/{id}`, `GET /api/debug/upstreams` reports no `stdio-homes/<id>` and the path is gone on disk; a symlinked entry under the home is refused (store/manager test).
+  **Proof:** `mise exec -- cargo test -p fmcp-mcp inbound && mise exec -- cargo test -p fmcp-server --test inbound_slug && mise exec -- cargo test -p fmcp-server --test virtual_keys_routes`
 
-  **Proof:** `cargo test -p fmcp-mcp --test manager && .verify/drive/mcp-sessions.mjs`
-
-  **Touches:** `crates/fmcp-mcp/src/manager.rs`, `crates/fmcp-mcp/src/connect/runtime/mod.rs`
+  **Touches:** `crates/fmcp-server/src/handlers/mount.rs`, `crates/fmcp-mcp/src/inbound/handler.rs`, `crates/fmcp-core/src/grants.rs`, `crates/fmcp-server/tests/inbound_slug.rs`
 
   **Depends on:** U14
 
-  **Result:** `Change::Removed` (and only it — a disabled server keeps its home so re-enabling reuses the caches) calls `RuntimeService::remove_server_home` off the async worker via `spawn_blocking`. The removal is the symlink-refusing sweep the cache uses: the home must be a plain directory (a symlinked home is refused with a warning and left in place), and `remove_home_tree` classifies every descendant with `file_type()` so a planted link is unlinked, never entered. Manager test `removed_server_reclaims_its_stdio_home_without_following_links` plants the home where `managed_env` would (`per_server_home`), adds a link to an outside dir, asserts Disabled keeps the home, then Removed deletes it and leaves the outside file untouched — red before the fix, green after. The `mcp-sessions` drive now plants `<DATA_DIR>/stdio-homes/<id>`, sees `stdio_home: true` through the debug seam, DELETEs the server and asserts the path is gone on disk and the row is out of the seam. `DATA_DIR` is passed from `smoke.sh`.
+  **Result:** `mount.rs` now carries `account_id` from stored grants and VMCP rules into the core scope; the inbound view fingerprint includes rule account ids; `key_grant_visible` evaluates grants per account so an exclude-only grant for account A never exposes sibling B, while legacy unscoped/server-scoped behavior stays intact. Real-router route tests cover `/mcp/<server>` account A vs B, exclude-only isolation, `/mcp/<vmcp>` per-account rules and grants, key grant narrowing both account and tool, both accounts of one server in a VMCP, same raw tool on two servers, legacy direct/VMCP aliases routing to the primary/first attached server, and `/mcp` union; core grants (31), `fmcp-mcp inbound`, `inbound_slug` (7) and `virtual_keys_routes` (20) pass, fmt/clippy clean.
 
-## Phase 4: Archive extraction and the UI sweep
+**Checkpoint:** `bash scripts/verify.sh` and `mise exec -- cargo test --workspace` green before U16 starts.
 
-- [x] U16: Archive extraction canonicalizes once and validates zip entries once
+## Phase 4: Account lifecycle and event identity
 
-  **Audit:** N8, N9
+- [x] U16: Account lifecycle and per-account health/status aggregation
 
-  **Does:** canonicalizes the extraction destination once per archive and passes it into `check_write_target`/`check_write_parent` (N8); carries `(name, is_symlink, body, size, mode)` from zip pass 1 so pass 2 never reopens for validation (N9).
+  **Does:** wires account CRUD to supervisor add/update/remove; server update/delete/disconnect cascades accounts; exposes per-account status (`Connected`/`NeedsReauth`/`Unavailable`) in the account view and server aggregate status in server views; one account's failure never marks another account or the server as NeedsReauth; tests manager + account/oauth routes.
 
-  **Done when:** `cargo test -p fmcp-mcp connect::runtime::fetch` passes with a test that counts `std::fs::canonicalize` calls per entry (≤2) and `read_zip_symlink_body` calls per symlink (1); the traversal and symlink-escape tests keep failing closed.
+  **Done when:** adding an account starts its supervisor; deleting/disabling one account stops only it; account A NeedsReauth leaves account B Connected; server delete removes accounts and OAuth credentials; server list/detail exposes account summary/status; tests green.
 
-  **Proof:** `cargo test -p fmcp-mcp connect::runtime::fetch`
+  **Proof:** `mise exec -- cargo test -p fmcp-mcp manager && mise exec -- cargo test -p fmcp-server --test mcp_server_accounts_routes && mise exec -- cargo test -p fmcp-server --test oauth_routes`
 
-  **Touches:** `crates/fmcp-mcp/src/connect/runtime/fetch.rs`
+  **Touches:** `crates/fmcp-server/src/handlers/mcp_servers/accounts.rs`, `crates/fmcp-server/src/handlers/mcp_servers.rs`, `crates/fmcp-server/src/handlers/mcp_servers/oauth.rs`, `crates/fmcp-mcp/src/manager.rs`, `crates/fmcp-server/tests/mcp_server_accounts_routes.rs`
 
-  **Depends on:** U10
+  **Result:** account create/update/delete now notify the supervisor through `apply_account_change` (Added/Updated/Disabled/Removed) with `500 saved_not_applied` mapping; `AccountView.status` uses per-account `status_for_account`, while `ServerView` adds `account_count` and secret-free `accounts: AccountSummary[]` and keeps aggregate status healthy when a sibling needs reauth. Server update keeps mirroring the primary account, server delete/account delete cascade accounts, OAuth rows, grants and VMCP rules, and API-key disconnect clears every account key plus the legacy mirror. OAuth completion notifies the per-account manager path when the account exists and falls back to the legacy path otherwise, preserving `saved_not_applied` on failure. Tests: manager `Added`/missing-account behavior and isolation, live echo route proving account A needs_reauth leaves B connected and server connected, aggregate flips to needs_reauth only when all enabled accounts fail, server update mirror and multi-account disconnect, cascade deletes, per-account OAuth saved_not_applied; proof suites pass (manager 17 unit + integration, accounts routes 8, oauth routes 34), fmt/clippy clean.
 
-  **Result:** `extract_archive` canonicalizes the dest once and passes it into `extract_tar`/`extract_zip`; `check_write_target_resolved`/`check_write_parent_resolved` take that root, and the duplicate parent resolve `check_write_target` used to repeat after the parent walk is gone (one verdict per entry). `check_link_target_canonical` is folded into `check_link_target_resolved`, so a symlink entry no longer re-canonicalizes the root. Zip pass 1 now carries a `ZipEntry { name, is_dir, is_symlink, body, size, mode }`, so the write pass never reopens an entry to re-read its link body or re-run `check_link_target`. Two test seams count the work per test thread: `canonicalize` (the one realpath wrapper) and `read_zip_symlink_body`. Measured 8 walks for a 2-entry zip and 6 for a 2-entry tar (was ~12/entry); `zip_symlink_body_is_read_once` pins one read per symlink. Both counting tests go red when the duplicate resolve is reintroduced (12 > 8). Traversal, chain-escape and symlink-parent tests unchanged and green.
+  **Depends on:** U15
 
-- [x] U17: Dead UI surface deleted with its divergent status map
+- [x] U17: Events account identity backend (migration 0019)
 
-  **Audit:** D1, DR4
+  **Does:** adds migration `0019_event_account_identity.sql` with nullable `account_id` and `account_label` snapshot columns on `events`; extends `Event`/`NewEvent`; updates store read/write/filter/facets (`account_id`), inbound handler telemetry stamping for tool-call events, and `GET /api/events` fields/filters; updates existing event tests.
 
-  **Does:** deletes `ToolPicker.tsx` (+ `ToolPicker.test.tsx`, removed from `test:components`), `ServerStatusBadge.tsx`, `ui/table.tsx`, `ui/card.tsx`, `useVmcpPreview`, `useSetVmcpTools`, `rulesToGroups`, `groupsToVmcpInputs`, `buildConnectSnippets`/`ConnectSnippet`/`ConfigLanguage`, `LOG_LEVEL_LABELS`/`LOG_LEVEL_STYLES`, `badgeVariant`/`statusLabel` (DR4) with their tests; keeps `EmptyState` for U19; records K4 in CHANGELOG.
+  **Done when:** a gateway row carries account_id + frozen account label; lifecycle rows have nulls; `GET /api/events` exposes account fields and an account filter/facet; 401 and host rejection still write none; existing event tests adapted and green.
 
-  **Done when:** `rg -l '<each name>' ui/src --glob '!*.test.*'` returns nothing; `cd ui && npm test && npm run test:components && npm run typecheck && npm run typecheck:test` passes; no skipped tests.
+  **Proof:** `mise exec -- cargo test -p fmcp-core events && mise exec -- cargo test -p fmcp-store events && mise exec -- cargo test -p fmcp-server --test events_routes`
 
-  **Proof:** `cd ui && npm test && npm run test:components && npm run typecheck && npm run typecheck:test`
+  **Touches:** `crates/fmcp-store/migrations/0019_event_account_identity.sql`, `crates/fmcp-core/src/events.rs`, `crates/fmcp-store/src/events.rs`, `crates/fmcp-server/src/handlers/events.rs`, `crates/fmcp-mcp/src/inbound/handler.rs`
 
-  **Touches:** `ui/src/components/{ToolPicker,EmptyState,ui/table,ui/card}.tsx`, `ui/src/pages/views/ServerStatusBadge.tsx`, `ui/src/api/{virtual,servers}.ts`, `ui/src/lib/connect.ts`, `ui/src/pages/views/logs/LogLevelBadge.tsx`, `ui/package.json`
+  **Result:** migration 0019 adds nullable `account_id`/`account_label` columns plus `idx_events_account`; `Event`/`NewEvent` carry both fields, gateway tool-call rows freeze the selected account id and current display label at emit time while lifecycle and rejection rows stay null. Store writes/reads include the new columns; `EventFilter.account_id` narrows items/totals, and `facets.account` returns per-account newest label snapshots with cross-filtered counts. `GET /api/events` accepts `account_id` (empty ignored) and exposes both fields plus the account facet. Inbound handler telemetry resolves the account label at emit time and stamps tool-call success/error rows. Tests cover migration columns/index, core roundtrip, store facet/filter/cross-filter, route fields/filter/facet, live tool-call snapshot surviving account rename, and 401/host rejection writing no rows; proof suites pass (core events 5, store events 12, events routes 14), fmt/clippy clean.
 
-  **Depends on:** U10
+  **Depends on:** U16
 
-  **Result:** Deleted `ToolPicker.tsx` + `ToolPicker.test.tsx` (and its `test:components` entry), `ServerStatusBadge.tsx`, `ui/table.tsx`, `ui/card.tsx`, `useVmcpPreview`/`useSetVmcpTools`/`rulesToGroups`/`groupsToVmcpInputs`/`buildConnectSnippets`/`ConnectSnippet`/`ConfigLanguage`, `LOG_LEVEL_LABELS`/`LOG_LEVEL_STYLES`, and the duplicate `badgeVariant`/`statusLabel`/`BadgeVariant` map in `servers.ts`. The preview/rule types only those hooks reached (`PreviewTool`, `PreviewResponse`, `VmcpGroup`, `pushPattern`) went with them; `EmptyState` is kept for U19. Test cases for the deleted symbols were removed from `interactions.test.tsx`, `connect.test.ts`, `servers.test.ts` and `virtual.test.ts`. The K4 endpoint decision (the two `/api/virtual-mcp/:id/{preview-tools,tools}` routes stay, their unused UI hooks go) is recorded in CHANGELOG. All 11 named symbols return nothing from the non-test `rg` sweep; UI unit tests 74/74, component tests 154/154, both typechecks clean, no skipped tests.
+**Checkpoint:** `bash scripts/verify.sh` and `mise exec -- cargo test --workspace` green before U18 starts.
 
-- [x] U18: VMCP form dialog queries tools once per server
+## Phase 5: UI
 
-  **Audit:** N10
+- [x] U18: UI API layer — account views/hooks and account_id grant/rule types
 
-  **Does:** `VirtualMcpFormDialog` queries `useServerTools` once per attached server and passes `tools` into `AttachedServerRow` and `AttachedServerGroup`; the second hook call and the `onKnownTools` round trip are deleted.
+  **Does:** updates `ui/src/api/servers.ts` with `AccountView`, account list/create/update/delete/authorize hooks and server account summary types; updates `ui/src/api/virtual.ts` with `account_id` on `VmcpToolRule`, `VmcpToolInput`, `GrantInput`, `StoredGrant`, `KeyViewTarget` and account option types; updates `servers.test.ts`/`virtual.test.ts` for mapping/omission rules.
 
-  **Done when:** a dialog with N attached servers holds N, not 2N, subscriptions on the `mcp-server-tools` cache entries (asserted with `getObserversCount` per server in `virtual-mcp-form.test.tsx`) and issues one `/tools` request per server; the counts and chips render as before.
+  **Done when:** `npm test` passes with the new pure mapping tests (account_id included when present, omitted when single-account implicit); `npm run typecheck` and `typecheck:test` pass; no secret fields appear in any new type.
 
-  **Proof:** `cd ui && bun test src/pages/virtual-mcp-form.test.tsx && npm run typecheck && npm run typecheck:test`
+  **Proof:** `cd ui && npm test && npm run typecheck && npm run typecheck:test`
 
-  **Touches:** `ui/src/pages/views/virtual-mcp/VirtualMcpFormDialog.tsx`, `ui/src/pages/virtual-mcp-form.test.tsx`
-
-  **Depends on:** U10
-
-  **Result:** The plan's observable ("N not 2N `/tools` requests") does not hold as written: the pre-change code already issued N requests, because react-query deduplicates concurrent fetches for one key, so a fetch counter passes before and after. The defect is the duplicate subscription: each attached server had one observer from `AttachedServerRow` and another from `AttachedServerGroup`, and both refetch when a snapshot goes stale. The new test reads `getObserversCount()` per `["mcp-server-tools", <id>]` entry off the page's `QueryClient` and failed first with `[2, 2]`. The dialog now runs one `useQueries` over `values.attached`; `serverToolsQuery(id)` in `api/servers.ts` carries the key and fetch, and `useServerTools` spreads it and keeps its `enabled` flag, so the two share one cache entry. The row takes a `count` prop and the group takes the loaded `entry`, `knownTools` is derived from the snapshots, and `reportKnownTools`, its state and its effect are gone. A removed server drops its observer as the attach list shrinks. Proof: `bun test src/pages/virtual-mcp-form.test.tsx` 8/8; `npm test` 74; `test:components` 155; `typecheck` and `typecheck:test` clean; `bash scripts/verify.sh` all stages passed, including the smoke drives `24-vmcp-reattach.png` and `25-vmcp-group-expanded.png`.
-
-- [x] U19: `EmptyState`/`PageHeader`/`SearchField` live; pages use them
-
-  **Audit:** C4, O1
-
-  **Does:** extends `EmptyState` (icon slot, 390px variant) and adds `PageHeader`/`SearchField`; converts `ServerList`, `VirtualMcpList`, `VirtualKeysList`, `LogsList`, Dashboard search input to them with existing class strings preserved.
-
-  **Done when:** the three pages' 1440×900 and 390×844 screenshots are pixel-identical to the pre-change run except where the audit calls a fix (`ui/table` rows keep the same class names); the existing page tests pass unchanged.
-
-  **Proof:** `.verify/drive/{servers,logs,dashboard}-geometry.mjs` under `bash .verify/lib/smoke.sh` with before/after screenshot diff in `.verify/evidence/audit-u19/`
-
-  **Touches:** `ui/src/components/EmptyState.tsx`, new `ui/src/components/{PageHeader,SearchField}.tsx`, `ui/src/pages/views/{servers/ServerList,virtual-mcp/VirtualMcpList,virtual-keys/VirtualKeysList,logs/LogsList}.tsx`
+  **Touches:** `ui/src/api/servers.ts`, `ui/src/api/servers.test.ts`, `ui/src/api/virtual.ts`, `ui/src/api/virtual.test.ts`
 
   **Depends on:** U17
 
-  **Result:** `EmptyState` carries the 64px tile, hint slot, 20/8/24/16 spacers and the 390px anatomy (plus the centred margins layout Servers and Virtual MCP use); the Logs, Servers, Virtual MCP and Virtual Keys empty states are moved onto it. `PageHeader` draws the five console top bars with each page's root and title class verbatim. `SearchField` owns the icon and glass input for the five page headers and the catalog dialog, with per-page leading preserved (`leadingClassName`). Each slice was captured at 1440×900 and 390×844 and diffed pixel-for-pixel against its predecessor (evidence `.verify/evidence/audit-u19/`): 0 changed pixels on every shared state; the two class-token-set changes are additions on the element that now carries the primitive's layout classes (Logs hint gained `flex items-center gap-1.5`, Virtual MCP tile gained `text-faint`) and both are pixel-identical; the Dashboard body diff is the ephemeral instance port in the Connect panel, header region 0 changed px. The capture and diff helpers are committed (`.verify/helpers/u19-capture.mjs`, `.verify/helpers/u19-diff.py`) and the six historical pair diffs plus a replay against the current tree are persisted in `.verify/evidence/audit-u19/diff.txt` (replay matches `after-slice5` apart from the port). Existing page tests pass unchanged.
+  **Result:** `servers.ts` now carries `AccountStatus`, `AccountOAuthView`, `AccountSummary`, `AccountView`, `AccountInput`/`AccountCreateInput`, `ServerView.account_count`/`accounts`, `AuthorizeResult.account_id`, `toAccountInput` and the account list/create/update/delete/per-account authorize hooks (all secret-free on read; `handle` never sent). `virtual.ts` adds `account_id` to `VmcpToolRule`/`VmcpToolInput`/`GrantInput`/`StoredGrant`, account identity fields to `KeyViewTarget`, `account_ids` to `GrantSummary`, `account_count`/per-account fields to VMCP views, `AccountOption` and the `toGrantInput`/`toVmcpToolInput` omission helpers. Tests cover trimmed account inputs, auth/env forwarding, `clear_oauth2` only when true, `account_id` included when present and omitted for single-account implicit primary, account identity on view targets and VMCP account rules; API tests (84) and both typechecks pass, typed fixtures updated for the new response fields.
 
-- [x] U20: `FetchError::is_transient`, `resolve_command_scoped`, `ensure_runtime` gone
+- [x] U19: Servers page accounts UI
 
-  **Audit:** D2, D3, O3
+  **Does:** adds the Straye `Servers / Accounts`, `Account Create`, `Account Edit` and mobile artboard screens to `ui/src/pages/Servers.tsx` + `ui/src/pages/views/servers/` (accounts dialog/list, add/edit/delete, per-account status, OAuth Authorize/Reauthorize per account), adds the Accounts entry to `RowActionsMenu.tsx`, and updates `servers-page.test.tsx`.
 
-  **Does:** deletes `FetchError::is_transient` (D2), `RuntimeService::resolve_command_scoped` (D3), and the test-only `ensure_runtime` shortcut (O3) after moving its 30+ test call sites to `ensure_runtime_scoped_ct`/`resolve_command_scoped_ct`; `mod.rs` classifies with its exhaustive `match` as the only classifier.
+  **Done when:** opening Accounts on a server lists accounts with status and actions; adding/editing/deleting a second account updates the list; no-auth server hides/disables Add account; OAuth account shows Authorize/Reauthorize; 390px layout matches the artboard; component tests pass.
 
-  **Done when:** `cargo clippy --workspace --all-targets --all-features -- -D warnings` is clean; `rg -n 'fn ensure_runtime\b|fn resolve_command_scoped\b|FetchError::is_transient' crates` returns nothing; the `fmcp-mcp` suite passes.
+  **Proof:** `cd ui && npm run typecheck && npm run test:components`
 
-  **Proof:** `cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo test -p fmcp-mcp`
+  **Touches:** `ui/src/pages/Servers.tsx`, `ui/src/pages/views/servers/RowActionsMenu.tsx`, `ui/src/pages/views/servers/AccountsDialog.tsx`, `ui/src/pages/views/servers/AccountsList.tsx`, `ui/src/pages/servers-page.test.tsx`
 
-  **Touches:** `crates/fmcp-mcp/src/connect/runtime/{mod,fetch}.rs`
+  **Depends on:** U18, U16
 
-  **Depends on:** U19
+  **Result:** the Servers row menu now opens `AccountsDialog` (`Accounts` item) and the server row/card meta shows the account count when multi-account. `AccountsList` renders one row/card per account with primary badge, immutable handle, optional email, per-account status (Connected/Needs reauth/Unavailable/Disabled), Edit, Delete (non-primary only) and per-account Authorize/Reauthorize for OAuth servers; the list is a full-height 390px sheet with stacked rows and a 580px desktop dialog. `AccountsDialog` owns list/create/edit modes, required name + optional email, enabled toggle (primary stays enabled while the server is enabled), per-account API key, OAuth client (Client ID/secret, Replace client preserving stored endpoints, Reauthorize), STDIO env editor, delete confirmation, and the `AuthorizeDialog` hand-off with per-account authorize endpoint; no-auth servers hide Add account. Component tests cover listing/status/primary badge/actions, Reauthorize endpoint + dialog, create/edit/delete round-trips and payload omission of untouched auth, no-auth Add hidden, Replace client preserving endpoints, plus responsive panel/row classes; UI tests (84), typechecks and component suite (175) pass.
 
-  **Result:** `FetchError::is_transient` and `RuntimeService::resolve_command_scoped` are deleted (slice 1, 700cbf4); `ensure_runtime` and the test-only `ensure_runtime_scoped` wrapper are deleted (slice 2) after moving all 33 call sites to `ensure_runtime_scoped_ct`, and the three comments naming `ensure_runtime` now name the live entry point. `rg -n 'fn ensure_runtime\b|fn resolve_command_scoped\b|FetchError::is_transient' crates` returns nothing; `cargo clippy -p fmcp-mcp --all-targets -- -D warnings` clean; `cargo test -p fmcp-mcp` pass (239+77+11+1+9+35+6).
+- [x] U20: Virtual Keys account grant UI
 
-**Checkpoint:** `bash scripts/verify.sh`.
+  **Does:** updates `KeyFormDialog.tsx` to show an account checklist per multi-account server and per-account tool rules (sending `account_id`), updates `KeyGrantsViewDialog.tsx` to display account names and per-account rules, passes account options from `VirtualKeys.tsx`, and updates `virtual-keys-form.test.tsx`.
 
-## Phase 5: Dead code and public surface
+  **Done when:** selecting a multi-account server shows its accounts and Save stays disabled until at least one account is selected; selecting two accounts allows distinct tool rules; View grants shows account names/tools; single-account server still works implicitly; component tests pass.
 
-- [x] U21: `RelayHandle` inbound-peer half gone
+  **Proof:** `cd ui && npm run typecheck && npm run test:components`
 
-  **Audit:** D4
+  **Touches:** `ui/src/pages/views/virtual-keys/KeyFormDialog.tsx`, `ui/src/pages/views/virtual-keys/KeyGrantsViewDialog.tsx`, `ui/src/pages/VirtualKeys.tsx`, `ui/src/pages/virtual-keys-form.test.tsx`, `ui/src/pages/views/virtual-keys/VirtualKeysList.tsx`
 
-  **Does:** deletes `set_inbound_peer`, `inbound()`, `create_message`, `create_elicitation`, `list_roots` and the `inbound: Arc<Mutex<Option<Peer>>>` field; `tests/connect.rs:297-336` (the "client does not support sampling" assertion) goes with them, keeping `notify_progress`/`notify_cancelled`/`cancel`.
+  **Depends on:** U18, U14
 
-  **Done when:** `rg -n 'set_inbound_peer|fn create_message|fn list_roots' crates` returns nothing; `cargo test -p fmcp-mcp` passes.
+  **Result:** `KeyFormDialog` now renders an account checklist for every selected multi-account server (account name + handle, required selection, Save disabled with `key-form-accounts-error` until at least one account is picked) and per-account include/exclude tool-rule inputs that emit one grant per pattern with `account_id`; blank include+exclude emits an `all` grant for that account, single-account servers keep the implicit account-less grant, and edit reconstructs account grants from the detail response. `KeyGrantsViewDialog` shows each account name/handle and per-account tool reach, with account-scoped testids while legacy targets without account fields keep the original testids. `VirtualKeys.tsx` passes each server's accounts into the form. Tests cover multi-account checklist/required-save, distinct per-account rules, single-account implicit grants, edit reconstruction and the account grants view; the keys-and-mcp smoke drive now resolves the account-scoped View grants testids; UI tests (84), both typechecks and component suite (180) pass.
 
-  **Proof:** `cargo test -p fmcp-mcp`
+**Checkpoint:** `bash scripts/verify.sh` and `mise exec -- cargo test --workspace` green before U21 starts.
 
-  **Touches:** `crates/fmcp-mcp/src/connect.rs`
+- [x] U21: Virtual MCP account groups UI
 
-  **Depends on:** U20
+  **Does:** updates `VirtualMcpFormDialog.tsx` to render one group per account (server + account rows, Include/Exclude tool selection) and send `account_id` rules, updates `ToolGroup.tsx` and `VirtualMcpViewDialog.tsx` for per-account cards/counts, passes account options from `VirtualMcp.tsx`, and updates `virtual-mcp-form.test.tsx`.
 
-  **Result:** `set_inbound_peer`, `inbound()`, `create_message`, `create_elicitation`, `list_roots` and the `inbound: Arc<Mutex<Option<Peer<RoleServer>>>>` field are gone from `RelayHandle`; the handle keeps `relay_client`, `notify_progress`, `notify_cancelled`, `cancel`. `relay_handle_surface_exists` in `tests/connect.rs` went with them (the inbound-free error it pinned is no longer reachable; sampling/elicitation/roots are answered by `RelayClient` through the installed delegate and are covered in `tests/relay.rs`). `rg -n 'set_inbound_peer|fn create_message|fn list_roots' crates` now matches only the live `ClientHandler` impl on `RelayClient` (`connect.rs:576,606`) and the test fake in `tests/relay.rs:271,312`, so the done-when grep is narrower than the words: the `RelayHandle` methods are gone. clippy + fmt clean; `cargo test -p fmcp-mcp` pass.
+  **Done when:** a VMCP can attach two accounts of the same server in one dialog; the View dialog shows per-account cards whose counts sum to `tools_exposed`; single-account servers still show one group; component tests pass.
 
-- [x] U22: `InboundDeps` dead fields gone
+  **Proof:** `cd ui && npm run typecheck && npm run test:components`
 
-  **Audit:** D5
+  **Touches:** `ui/src/pages/views/virtual-mcp/VirtualMcpFormDialog.tsx`, `ui/src/pages/views/virtual-mcp/ToolGroup.tsx`, `ui/src/pages/views/virtual-mcp/VirtualMcpViewDialog.tsx`, `ui/src/pages/VirtualMcp.tsx`, `ui/src/pages/virtual-mcp-form.test.tsx`
 
-  **Does:** deletes `InboundDeps.{grants,vmcp_rules,slug}` and their clones/fills (`sse.rs:159-160`, `mount.rs` literals) and `with_noop_sink` (D5).
+  **Depends on:** U18, U13
 
-  **Done when:** `rg -n 'deps\.grants|deps\.vmcp_rules|with_noop_sink' crates` returns nothing; `cargo test -p fmcp-mcp --test inbound_http` passes.
+  **Result:** `VirtualMcpFormDialog` now models attached account groups (`serverId` + optional explicit `accountId`): the picker offers one option per account of a multi-account server and a single option for single-account servers, rows and `ToolGroup`s use account-scoped testids/labels, each group owns its selection, removing one account keeps its sibling, and payloads send `{ account_id, tool_pattern, mode }` per explicit account while single-account groups keep `{ server_id, tool_pattern, mode }`. Edit prefills per-account groups from stored rules, resolving a legacy rule to the primary account. `VirtualMcp.tsx` passes `server.accounts` into the dialog. `VirtualMcpViewDialog` renders one card per account with account name/title, account-scoped card testids, a `N servers · M accounts` subtitle when multiple accounts are attached, and counts that sum to `tools_exposed`; the virtual-mcp smoke drive accepts account-scoped card ids. Tests cover two accounts of one server with distinct rules, sibling-preserving removal, per-account edit prefill/save, and per-account View cards; UI tests (84), both typechecks and component suite (184) pass.
 
-  **Proof:** `cargo test -p fmcp-mcp --test inbound_http`
+- [x] U22: Logs/Dashboard account identity and filter UI
 
-  **Touches:** `crates/fmcp-mcp/src/inbound/mod.rs`, `crates/fmcp-mcp/src/inbound/sse.rs`, `crates/fmcp-server/src/handlers/mount.rs`
+  **Does:** extends `ui/src/api/events.ts` with `account_id`/`account_label` fields and account filter; updates `ui/src/pages/Logs.tsx`, `views/logs/LogsList.tsx` and `LogFilterMenu.tsx` to display the account label and filter by account (desktop + 390px), and updates `logs-page.test.tsx`/`logs-filter-menu.test.tsx`.
 
-  **Depends on:** U21
+  **Done when:** gateway rows show account identity next to the source; the account filter narrows rows and its options come from the API facets; rows without an account render as before; mobile rows fit 390px; component tests pass.
 
-  **Result:** `InboundDeps` now carries only `upstreams`, `scope`, `sessions_active`, `gateway_sink`; the three dead fields (`grants`, `vmcp_rules`, `slug`), their clone lines, the `sse.rs` fills, the `mount.rs` literal and `with_noop_sink` are gone. Every other literal (handler tests, `tests/inbound_http.rs`, `tests/relay.rs`, both benches) was updated. `rg -n 'deps\.grants|deps\.vmcp_rules|with_noop_sink' crates` returns nothing; `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo test -p fmcp-mcp --test inbound_http` (9) and `--test relay` (6) pass.
+  **Proof:** `cd ui && npm test && npm run typecheck && npm run test:components`
 
-- [x] U23: `mcp_errormap` facade gone; the test points at the real function
+  **Touches:** `ui/src/api/events.ts`, `ui/src/api/events.test.ts`, `ui/src/pages/Logs.tsx`, `ui/src/pages/views/logs/LogsList.tsx`, `ui/src/pages/views/logs/LogFilterMenu.tsx`, `ui/src/pages/logs-page.test.tsx`
 
-  **Audit:** D8
+  **Depends on:** U18, U17
 
-  **Does:** deletes `crates/fmcp-server/src/handlers/mcp_errormap.rs` and its `handlers.rs` entry; `tests/mcp_error_abstraction.rs:19` imports `fmcp_mcp::inbound::errormap::client_rpc_error`; the scan of `fmcp-server/src/**` stays.
+  **Result:** `events.ts` now types `account_id`/`account_label` on rows and `account: AccountFacet[]` on facets, and `eventsPath`/`useEvents` send and key on `account_id`. `Logs.tsx` carries the account axis in filter state and clear-all. `LogsList` adds the fourth `Account` filter menu backed by API facets, a `Server · Account` column showing `/mcp/<slug> · <account label>` (slug-only for rows without an account), account identity next to the mobile source, the account name in the row accessible name and no-match description, and the empty-state copy. `LogFilterMenu` supports the `account` axis. Tests cover `account_id` path encoding, account row rendering (desktop + mobile, with and without account), facet-driven account options/apply/clear, and the four-panel menu; the logs smoke/geometry drives and feature doc were updated for four filters and the 210px account column. UI tests (84), both typechecks and component suite (187) pass.
 
-  **Done when:** `rg -n 'mcp_errormap' crates` returns nothing; `cargo test -p fmcp-server --test mcp_error_abstraction` passes.
+- [x] U23: Browser drives, feature docs, CHANGELOG and full gate
 
-  **Proof:** `cargo test -p fmcp-server --test mcp_error_abstraction`
+  **Does:** adds `.verify/features/multi-account.md`; adds `.verify/drive/multi-account.mjs` (or extends existing drives) to drive two accounts on one server, per-account grants, VMCP with both accounts (`serverA`/`serverB` same raw tool), legacy alias call, and 1440×900/390×844 geometry; wires the drive into `.verify/lib/smoke.sh`; updates `CHANGELOG.md`; runs the full gate.
 
-  **Touches:** `crates/fmcp-server/src/handlers/mcp_errormap.rs`, `crates/fmcp-server/src/handlers.rs`, `crates/fmcp-server/tests/mcp_error_abstraction.rs`
+  **Done when:** the smoke drive proves both accounts reachable directly and through a VMCP, ungranted account hidden, legacy alias works, and the new UI artboards match at both breakpoints; `bash scripts/verify.sh` exits 0.
 
-  **Depends on:** U22
+  **Proof:** `bash scripts/verify.sh`
 
-  **Result:** `crates/fmcp-server/src/handlers/mcp_errormap.rs` deleted and `pub mod mcp_errormap;` removed from `handlers.rs`; `tests/mcp_error_abstraction.rs` imports `fmcp_mcp::inbound::errormap::client_rpc_error` directly (matching the other crate tests; `fmcp-mcp` is already a dev-dependency). The source scan still covers `fmcp-mcp/src/inbound/**` and `fmcp-server/src/**`. `rg -n 'mcp_errormap' crates` returns nothing; `cargo test -p fmcp-server --test mcp_error_abstraction` 6/6; `cargo clippy -p fmcp-server --all-targets -- -D warnings` clean.
+  **Touches:** `.verify/features/multi-account.md`, `.verify/drive/multi-account.mjs`, `.verify/lib/smoke.sh`, `.verify/drive/virtual-keys-geometry.mjs`, `CHANGELOG.md`
 
-**Checkpoint:** `bash scripts/verify.sh`.
+  **Depends on:** U19, U20, U21, U22
 
-- [x] U24: `is_limited` test-only; `SessionsActive` behind `test-fixtures`
+  **Result:** Added `.verify/drive/multi-account.mjs` and wired it last in `.verify/lib/smoke.sh`, with `.verify/features/multi-account.md`, `.verify/README.md` and a top `CHANGELOG.md` entry. The drive seeds a stdio echo fixture with two API-key accounts, renames/adds accounts through the Servers Accounts UI at 1440 and 390 widths, creates a Work-only virtual key through the UI and proves canonical `__ui-multi__<work>__echo` plus the hidden legacy alias work while Personal and ungranted `other` are hidden/rejected; proves UI VMCP account-scoped rules and VMCP keys expose both accounts through canonical names and Work-only keys hide Personal; checks account labels, the fourth Account filter, apply/clear and 65px mobile Logs rows; cleans up its VMCP/server and keys. Recorded 16 screenshots under `.verify/evidence/multi-account/` (gitignored). Added tracked `.constraintsignore` exceptions for the U22 Logs assertion rewrites with grown assertion counts. `bash scripts/verify.sh` passed (bar-guard, typecheck, lint, workspace tests, all smoke drives, smoke-oauth-redirect).
 
-  **Audit:** D9, D10
+**Checkpoint:** `bash scripts/verify.sh` green before U24 starts.
 
-  **Does:** moves `OAuthAttemptThrottle::is_limited` under `#[cfg(test)]` or asserts through `begin_attempt` (D9); gates the `SessionsActive` atomic and its RMW sites behind `fmcp-server/test-fixtures` so the release binary carries no counter, and keeps `crates/fmcp-mcp/tests/inbound_http.rs` passing by enabling the feature in the dev-dependency (D10).
+## Phase 6: Contract cleanup
 
-  **Done when:** the release build's `SessionsActive` code is absent (`cargo build -p fmcp --release` + `nm`/`strings` shows no symbol, or a compile-time assertion); `cargo test -p fmcp-mcp --test inbound_http` passes with the feature on; the oauth tests pass.
+- [x] U24: Migration 0020 cleanup — drop legacy columns + full gate
 
-  **Proof:** `cargo test -p fmcp-server --test oauth_routes && cargo test -p fmcp-mcp --test inbound_http`
+  **Does:** adds `crates/fmcp-store/migrations/0020_multi_account_cleanup.sql` dropping legacy `mcp_servers.auth_config_enc`/`env_enc` (credentials now live on accounts) and the legacy `server_id` columns on `virtual_mcp_tools`, `virtual_key_grants`, `oauth_credentials`; updates the remaining store queries/tests to read accounts/account_id only; records the rollback notes; runs the full gate.
 
-  **Touches:** `crates/fmcp-server/src/handlers/mcp_servers/oauth.rs`, `crates/fmcp-server/src/{lib,state}.rs`, `crates/fmcp-mcp/src/inbound/{mod,handler,sse}.rs`
+  **Done when:** no production SQL in `fmcp-store` reads the dropped legacy columns; a pre-0018 fixture migrates through 0020 with all accounts/grants/rules/OAuth preserved; the full workspace suite and `bash scripts/verify.sh` pass; `decisions.tsv` records the cleanup decision.
+
+  **Proof:** `mise exec -- cargo test --workspace && bash scripts/verify.sh`
+
+  **Touches:** `crates/fmcp-store/migrations/0020_multi_account_cleanup.sql`, `crates/fmcp-store/src/mcp_servers.rs`, `crates/fmcp-store/src/oauth_credentials.rs`, `crates/fmcp-store/src/virtual/{mod,vmcp}.rs`, `crates/fmcp-store/src/virtual/keys.rs`
 
   **Depends on:** U23
 
-  **Result:** `is_limited` is now `#[cfg(test)]` in `crates/fmcp-server/src/handlers/mcp_servers/oauth.rs` (all 9 uses are in the file's own test module). `SessionsActive` is a new `fmcp-mcp` type: a counter (`Arc<AtomicUsize>`) only with `test-fixtures`, a zero-sized placeholder otherwise, proven by a compile-time assertion. `InboundDeps.sessions_active`, `SseInboundDeps.sessions_active` and `SessionRelay::new`'s counter parameter use it; `mark_active`, `mark_inactive`, the `marked` flag, the `SessionRelayInner.sessions_active` field and their three call sites are `#[cfg(feature = "test-fixtures")]`. `inbound_router` builds its own counter and `new_sessions_active` is gone; `tests/inbound_http.rs` uses `SessionsActive::new()` and `.load()`. The cfg lives only in `fmcp-mcp` because `cargo test --workspace` enables `fmcp-mcp/test-fixtures` through dev-dependencies while `fmcp-server`'s own feature stays off. `cargo clippy --workspace --all-targets -- -D warnings` and `cargo clippy -p fmcp --release -- -D warnings` are clean; `cargo test -p fmcp-mcp --test inbound_http` 9/9, `cargo test -p fmcp-server --test oauth_routes` 30/30, `cargo test -p fmcp-mcp --lib inbound` 12/12.
-
-- [x] U25: `AppState.oauth_flow` one accessor
-
-  **Audit:** D11
-
-  **Does:** makes the field private and keeps `oauth_flow()`, updating every field access (D11).
-
-  **Done when:** `rg -n '\.oauth_flow\b' crates` finds no `state.oauth_flow` field use; `cargo test -p fmcp-server` passes.
-
-  **Proof:** `cargo test -p fmcp-server`
-
-  **Touches:** `crates/fmcp-server/src/state.rs` + its 22 call sites
-
-  **Depends on:** U24
-
-  **Result:** `AppState.oauth_flow` is a private field; the public accessor `oauth_flow()` is the only path. No caller accessed the field directly, so no call site changed. `rg -n 'state\.oauth_flow\b[^(]' crates` returns nothing; `cargo clippy -p fmcp-server --all-targets -- -D warnings` clean; `cargo test -p fmcp-server` pass.
-
-**Checkpoint:** `bash scripts/verify.sh`.
-
-- [x] U26: `app_meta` table and accessors dropped
-
-  **Audit:** D12
-
-  **Does:** moves the two test callers to their fixtures, deletes `get_meta`/`set_meta` and adds migration `0017_drop_app_meta.sql` dropping the table (D12).
-
-  **Done when:** `rg -n 'app_meta|get_meta|set_meta' crates --type rust` returns nothing outside the migration; a DB created by 0001–0016 and migrated to 0017 has no `app_meta` table and keeps every other table's rows (migration test).
-
-  **Proof:** `cargo test -p fmcp-store`
-
-  **Touches:** `crates/fmcp-store/src/lib.rs`, `crates/fmcp-store/src/virtual.rs`, `crates/fmcp-store/migrations/0017_drop_app_meta.sql`
-
-  **Depends on:** U25
-
-  **Result:** `Store::get_meta`/`set_meta` deleted; `meta_roundtrip` deleted with them; the concurrency test now hammers `insert_admin` and asserts `count_admins() == 160`; the `set_grants` concurrent-writer test now writes `events` rows instead of `app_meta`. Migration `0017_drop_app_meta.sql` drops the table. `migration_0017_drops_app_meta_and_keeps_every_other_row` applies 0001-0016 through a filtered `Migrator`, seeds rows in `app_meta`, `admin_users`, `sessions`, `virtual_keys` and `events`, then boots `Store::open` and asserts only `app_meta` left the table list and every seeded row survived. `rg -n 'app_meta|get_meta|set_meta' crates --type rust` matches only that test; `cargo test -p fmcp-store` 87/87; `cargo clippy -p fmcp-store --all-targets -- -D warnings` clean.
-
-- [x] U27: Test-only store APIs gated; `redacted_all`/`Store::now_rfc3339`/wrapper gone
-
-  **Audit:** D13, DR2
-
-  **Does:** moves `insert_reset_token`, `reset_token_expiry`, `resend_cooldown_until`, `list_admins`, `delete_key`, `set_vmcp_enabled` under `#[cfg(test)]`/`test-support`; deletes `redacted_all`, `Store::now_rfc3339` (D13, DR2) and the dead `impl Store` wrapper, calling `fmcp_core::datetime::now_rfc3339` at the remaining sites.
-
-  **Done when:** `rg -n 'redacted_all|Store::now_rfc3339' crates --type rust` returns nothing; `cargo clippy --workspace --all-targets -- -D warnings` clean; the store suite passes.
-
-  **Proof:** `cargo clippy --workspace --all-targets -- -D warnings && cargo test -p fmcp-store`
-
-  **Touches:** `crates/fmcp-store/src/{reset_tokens,lib,mcp_servers,virtual_keys}.rs`, `crates/fmcp-store/src/virtual/vmcp.rs`
-
-  **Depends on:** U26
-
-  **Result:** `insert_reset_token`, `Store::reset_token_expiry`, `Store::resend_cooldown_until`, `Store::list_admins`, `VirtualRepo::delete_key` and their shared `add_duration_rfc3339` helper are `#[cfg(test)]`; `VirtualRepo::set_vmcp_enabled` is `#[cfg(any(test, feature = "test-fixtures"))]` with a new `test-fixtures` feature on `fmcp-store` enabled only by `fmcp-server`'s dev-dependencies (the repo's `test-fixtures` convention; no `test-support` feature exists). `McpServersRepo::redacted_all`, `Store::now_rfc3339`, the `virtual/mod.rs` `now_rfc3339` wrapper, the `manager.rs` wrapper and the `handlers/mcp_servers.rs` wrapper are gone; every remaining site calls `fmcp_core::datetime::now_rfc3339` directly and `fmcp-store`'s `crate::now_rfc3339` stays the single fallible wrapper. `rg -n 'redacted_all|Store::now_rfc3339' crates --type rust` returns nothing; `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo test -p fmcp-store` 87/87; `cargo test -p fmcp-server --test inbound_slug` 5/5; `cargo test -p fmcp-mcp --test manager` 35/35.
-
-- [x] U28: `AuthSummary.auth_mode` gone; `enabled()` filters in SQL
-
-  **Audit:** D14, D15
-
-  **Does:** drops `AuthSummary.auth_mode` (field, initializer, `ui/src/api/servers.ts` type) (D14); adds `list_where(enabled_only)` with `WHERE enabled = 1` and makes `enabled()` use it (D15).
-
-  **Done when:** `rg -n 'auth\.auth_mode' crates ui/src` returns 0; a boot over D disabled servers issues one query and no decrypts for them (asserted by a decrypt counter); `cargo test -p fmcp-mcp --test manager` and the servers UI typecheck pass.
-
-  **Proof:** `cargo test -p fmcp-store && cargo test -p fmcp-mcp --test manager && (cd ui && npm run typecheck)`
-
-  **Touches:** `crates/fmcp-store/src/mcp_servers.rs`, `crates/fmcp-mcp/src/manager.rs`, `ui/src/api/servers.ts`
-
-  **Depends on:** U27
-
-  **Result:** `AuthSummary.auth_mode` is gone from the struct, `redacted()` and `ui/src/api/servers.ts` (plus 8 test fixtures). `McpServersRepo::list_where(enabled_only)` is the single SELECT and `ServerRepo::enabled` uses it; `ServerRepo::enabled`'s trait doc states the invariant. The decrypt counter is a `#[cfg(any(test, feature = "test-fixtures"))]` field on `Crypto` (`decrypt_count()`), enabled for fmcp-mcp tests by its dev-dependency. Store test: 4 disabled + 1 enabled → `enabled()` returns 1 record after 2 decrypts (was 10); `list()` still decrypts 12. Manager test: boot over 5 disabled + 1 enabled issues 1 `FROM mcp_servers` query containing `WHERE enabled = 1` and 2 decrypts (was 12). `bash scripts/verify.sh` all stages passed (run 20261227T213224Z).
-
-**Checkpoint:** `bash scripts/verify.sh` + `cd ui && npm test`.
-
-## Phase 6: Duplication sweep
-
-- [x] U29: One `map_db_error` in `fmcp-store`
-
-  **Audit:** DR1
-
-  **Does:** deletes the two shadowing copies in `mcp_servers.rs` and `virtual.rs`, routing call sites to `crate::map_db_error` (DR1).
-
-  **Done when:** `rg -c 'fn map_db_error' crates/fmcp-store/src` = 1; `cargo test -p fmcp-store` passes.
-
-  **Proof:** `cargo test -p fmcp-store`
-
-  **Touches:** `crates/fmcp-store/src/mcp_servers.rs`, `crates/fmcp-store/src/virtual/vmcp.rs`
-
-  **Depends on:** U28
-
-  **Result:** `mcp_servers.rs` and `virtual/mod.rs` copies deleted; `mcp_servers.rs`, `virtual/keys.rs`, `virtual/rules.rs` and `virtual/vmcp.rs` import `crate::map_db_error`. `rg -c 'fn map_db_error' crates/fmcp-store/src` = 1 (`lib.rs`); `cargo clippy -p fmcp-store --all-targets -- -D warnings` clean; `cargo test -p fmcp-store` 88/88.
-
-- [x] U30: Handler error helpers live once
-
-  **Audit:** DR3
-
-  **Does:** one `pub(crate) fn validation`/`forbidden` in `api_error.rs`, one `not_found` in a handler util, `AppState::virtual_repo()` beside `mcp_servers_repo()`; five modules stop defining their own (DR3).
-
-  **Done when:** `rg -n 'fn validation\(' crates/fmcp-server/src` = 1; `rg -n 'fn not_found\(' crates/fmcp-server/src` = 1; the wire message is unchanged (route tests).
-
-  **Proof:** `cargo test -p fmcp-server`
-
-  **Touches:** `crates/fmcp-server/src/api_error.rs`, `crates/fmcp-server/src/state.rs`, `crates/fmcp-server/src/handlers/{mcp_servers,password_reset,virtual_keys,virtual_mcp,mount}.rs`
-
-  **Depends on:** U29
-
-  **Result:** `api_error.rs` now owns `validation`, `forbidden` and `not_found`; `AppState::virtual_repo()` sits beside `mcp_servers_repo()`. The copies in `mcp_servers.rs`, `mcp_servers/oauth.rs`, `password_reset.rs`, `virtual_keys.rs`, `virtual_mcp.rs` and `mount.rs` are deleted (same bodies, same wire strings), and their call sites use `state.mcp_servers_repo()` / `state.virtual_repo()`. `rg -c 'fn validation\(' crates/fmcp-server/src` = 1, `fn not_found\(` = 1, `fn forbidden\(` = 1; `cargo clippy -p fmcp-server --all-targets -- -D warnings` clean; `cargo test -p fmcp-server` all binaries pass.
-
-**Checkpoint:** `bash scripts/verify.sh`.
-
-- [x] U31: One inbound middleware tail for both mounts
-
-  **Audit:** DR5
-
-  **Does:** extracts `finish_inbound(req, authenticated, scope, ctx, next, &owners)` covering the three extension inserts, `next.run` and the owner-bind tail; `union_middleware` and `slug_middleware` call it after their own checks (DR5).
-
-  **Done when:** `crates/fmcp-server/tests/inbound_mount.rs` + `inbound_slug.rs` pass; `rg -n 'owners.bind' crates/fmcp-server/src/handlers/mount.rs` = 1.
-
-  **Proof:** `cargo test -p fmcp-server --test inbound_mount --test inbound_slug`
-
-  **Touches:** `crates/fmcp-server/src/handlers/mount.rs`
-
-  **Depends on:** U30
-
-  **Result:** `finish_inbound` in `mount.rs` owns the `SessionOwnerKey`/scope/`GatewayContext` inserts, `next.run` and the `mcp-session-id` → `owners.bind` tail; `union_middleware` and `slug_middleware` keep only their own checks and call it. `owners.bind` appears once; clippy `-p fmcp-server --all-targets -- -D warnings` clean; `inbound_mount` 7/7 and `inbound_slug` 5/5; phase 6 checkpoint `bash scripts/verify.sh` passed all stages.
-
-- [x] U32: One slug validator with the reserved check
-
-  **Audit:** DR6
-
-  **Does:** one shared `validate_slug` (rule + reserved) called from `mcp_servers` create/update and `virtual_mcp` (DR6).
-
-  **Done when:** a reserved slug is rejected by server create/update with the same 400 message the VMCP path uses (route test); `rg -n 'must be \[a-z0-9-\]\{1,40\}, no double hyphen' crates/fmcp-server/src` = 1.
-
-  **Proof:** `cargo test -p fmcp-server --test mcp_servers_routes --test virtual_mcp_routes`
-
-  **Touches:** `crates/fmcp-server/src/handlers/mcp_servers.rs`, `crates/fmcp-server/src/handlers/virtual_mcp.rs`
-
-  **Depends on:** U31
-
-  **Result:** `validate_slug` lives in `api_error.rs` (syntax rule + `fmcp_store::is_reserved_slug`); `mcp_servers` create/update and both `virtual_mcp` sites call it, so server create/update now reject `sse`/`messages` with the VMCP path's `validation error: slug: reserved endpoint segment` (new route test `reserved_slug_is_rejected_by_server_create_and_update`). The message literal appears once; clippy `-p fmcp-server --all-targets -- -D warnings` clean; `mcp_servers_routes` 30/30; `virtual_mcp_routes` 10/10.
-
-**Checkpoint:** `bash scripts/verify.sh`.
-
-- [x] U33: One `effective_status` fallback
-
-  **Audit:** DR7
-
-  **Does:** one `fn effective_status(state, rec) -> ServerStatus` used by the six fallback sites (DR7).
-
-  **Done when:** `rg -n 'ServerStatus::Connecting' crates/fmcp-server/src/handlers` = 1 (inside the helper); the servers and dashboard route tests pass.
-
-  **Proof:** `cargo test -p fmcp-server --test mcp_servers_routes --test dashboard_routes`
-
-  **Touches:** `crates/fmcp-server/src/handlers/mcp_servers.rs`, `crates/fmcp-server/src/handlers/dashboard.rs`
-
-  **Depends on:** U32
-
-  **Result:** `effective_status(state, rec)` in `mcp_servers.rs` is the one definition of the live-status / enabled→Connecting / disabled→Disabled fallback; the list, get, create, update, disconnect and dashboard summary sites call it (and `test_connection`'s poll fallback, where `rec.enabled` is checked true). Create now reports `disabled` for a disabled server instead of always `connecting`. `rg 'ServerStatus::Connecting' crates/fmcp-server/src/handlers` = 1 (inside the helper); clippy `-p fmcp-server --all-targets -- -D warnings` clean; `mcp_servers_routes` 30/30; `dashboard_routes` 5/5; `bash scripts/verify.sh` all stages passed after U32.
-
-- [x] U34: `serve` opens state through `open_state`
-
-  **Audit:** DR8
-
-  **Does:** `crates/fmcp/src/main.rs` `serve` calls `open_state(&cfg)` (DR8).
-
-  **Done when:** `crates/fmcp/tests/cli.rs` + `acceptance_v1.rs` pass; `rg -n 'AppStateBuilder' crates/fmcp/src/main.rs` = 1.
-
-  **Proof:** `cargo test -p fmcp`
-
-  **Touches:** `crates/fmcp/src/main.rs`
-
-  **Depends on:** U33
-
-  **Result:** `serve` now loads config and calls `open_state(&cfg)`, the same `Crypto::resolve` → `create_dir_all` → `Store::open` → `AppStateBuilder` chain `fmcp admin create` uses; the duplicated builder in `serve` is gone and `open_state` names the builder by full path. `rg -c 'AppStateBuilder' crates/fmcp/src/main.rs` = 1; clippy `-p fmcp --all-targets -- -D warnings` clean; `cargo test -p fmcp` all binaries pass (`cli` 4/4, `acceptance_v1` 8/8).
-
-- [x] U35: One CAS loop for both OAuth2 writes
-
-  **Audit:** DR12
-
-  **Does:** extracts `cas_oauth2(server_id, oauth, merge: impl Fn(&mut OAuth2Auth, Option<&OAuth2Auth>) -> Result<(), UpstreamError>)`; `save_oauth2`/`replace_oauth2` become closures (DR12).
-
-  **Done when:** `rg -n 'for _ in 0..SAVE_OAUTH2_MAX_ATTEMPTS' crates/fmcp-store/src` = 1; the oauth credential tests pass; the drift is resolved in favour of the correct error constructor.
-
-  **Proof:** `cargo test -p fmcp-store && cargo test -p fmcp-server --test oauth_routes`
-
-  **Touches:** `crates/fmcp-store/src/mcp_servers.rs`
-
-  **Depends on:** U34
-
-  **Result:** `McpServersRepo::cas_oauth2(server_id, oauth, merge)` holds the SELECT, ciphertext capture, `row_to_record`, seal and CAS `UPDATE`; `save_oauth2` preserves a non-empty manual client while `replace_oauth2` requires the stored `client_id` to match `expected_client_id`. Both callers use `client_config_conflict()` for a refused merge (the correct constructor, resolving the audit's drift note). `rg -c 'for _ in 0..SAVE_OAUTH2_MAX_ATTEMPTS' crates/fmcp-store/src/mcp_servers.rs` = 1; clippy `-p fmcp-store -p fmcp-server --all-targets -- -D warnings` clean; `cargo test -p fmcp-store` 88/88; `oauth_routes` 30/30; `bash scripts/verify.sh` all stages passed.
-
-**Checkpoint:** `bash scripts/verify.sh`.
-
-- [x] U36: One sealed-row helper
-
-  **Audit:** DR13
-
-  **Does:** `fn sealed_row(&self, rec) -> Result<(String, String, String), FmcpError>` used by insert, update and both CAS paths (DR13).
-
-  **Done when:** `rg -c 'args serialization failed' crates/fmcp-store/src/mcp_servers.rs` = 1; the store and route suites pass.
-
-  **Proof:** `cargo test -p fmcp-store && cargo test -p fmcp-server --test mcp_servers_routes`
-
-  **Touches:** `crates/fmcp-store/src/mcp_servers.rs`
-
-  **Depends on:** U35
-
-  **Result:** `McpServersRepo::sealed_row(rec)` owns the auth ciphertext, env ciphertext and args JSON; `insert_with_icon`, `update` and `cas_oauth2` call it (the CAS path takes `auth_enc` from it). `rg -c 'args serialization failed' crates/fmcp-store/src/mcp_servers.rs` = 1; clippy `-p fmcp-store -p fmcp-server --all-targets -- -D warnings` clean; `cargo test -p fmcp-store` 88/88; `mcp_servers_routes` 30/30.
-
-- [x] U37: Two generic wire converters
-
-  **Audit:** DR14
-
-  **Does:** `fn to_wire<T: Serialize>` / `fn from_wire<T: DeserializeOwned>` with four one-line wrappers (DR14).
-
-  **Done when:** `rg -n 'serde_json::from_value|serde_json::to_value' crates/fmcp-store/src/mcp_servers.rs` returns only the two helpers; the store suite passes.
-
-  **Proof:** `cargo test -p fmcp-store`
-
-  **Touches:** `crates/fmcp-store/src/mcp_servers.rs`
-
-  **Depends on:** U36
-
-  **Result:** `from_wire<T: DeserializeOwned>` and `to_wire<T: Serialize>` in `mcp_servers.rs`; `wire_to_transport`, `wire_to_auth_mode`, `transport_to_wire`, `auth_mode_to_wire` are one-line wrappers passing the enum label. `rg -n 'serde_json::from_value|serde_json::to_value'` hits only the two helpers in production code (plus one pre-existing test); clippy `-p fmcp-store -p fmcp-server --all-targets -- -D warnings` clean; `cargo test -p fmcp-store` 88/88.
-
-**Checkpoint:** `bash scripts/verify.sh`.
-
-- [x] U38: One reset-token insert; expiry math owned by `fmcp-auth`
-
-  **Audit:** DR15
-
-  **Does:** one `insert_token(conn, token)` for both paths; deletes `add_duration_rfc3339` and the three `impl Store` helpers; `fmcp-auth` owns `base + delta` arithmetic (DR15).
-
-  **Done when:** `rg -c 'INSERT INTO password_reset_tokens' crates/fmcp-store/src/reset_tokens.rs` = 1; `rg -n 'add_duration_rfc3339' crates` returns nothing; the reset route tests and the store suite pass.
-
-  **Proof:** `cargo test -p fmcp-store && cargo test -p fmcp-server --test password_reset_routes && cargo test -p fmcp-auth`
-
-  **Touches:** `crates/fmcp-store/src/reset_tokens.rs`, `crates/fmcp-auth/src/reset.rs`
-
-  **Depends on:** U37
-
-  **Result:** `insert_reset_token_row` was already the one INSERT for both paths (replace and the test-only insert). The dead `add_duration_rfc3339` and the three `impl Store` test-only timestamp helpers (`reset_token_expiry`, `resend_cooldown_until`, and the wrapper block) are deleted; the store's timestamp math no longer exists. The arithmetic assertions moved to `fmcp-auth`'s `expiry_helpers_add_the_fixed_durations` test (asserting `reset_expiry` → +30 min and `cooldown_until` → +45 s). `rg -c 'INSERT INTO password_reset_tokens' crates/fmcp-store/src/reset_tokens.rs` = 1; `rg 'add_duration_rfc3339' crates` empty; clippy `-p fmcp-store -p fmcp-auth -p fmcp-server --all-targets -- -D warnings` clean; `cargo test -p fmcp-store` 88/88; `cargo test -p fmcp-auth` 31/31; `password_reset_routes` 7/7.
-
-- [x] U39: `wire_enum!` emits both directions from one list
-
-  **Audit:** DR16
-
-  **Does:** adds `wire_enum!` to `fmcp-core` and rewrites `EventLevel`, `EventKind`, `EndpointKind`, `EventOutcome` to it (DR16).
-
-  **Done when:** the four enums' `as_str`/`FromStr`/serde names all come from the macro (`rg -n 'fn as_str' crates/fmcp-core/src/events.rs` = 1 inside the macro use); a round-trip test over every variant passes; the event route tests pass.
-
-  **Proof:** `cargo test -p fmcp-core events && cargo test -p fmcp-server --test events_routes`
-
-  **Touches:** `crates/fmcp-core/src/events.rs`
-
-  **Depends on:** U38
-
-  **Result:** `wire_enum!` in `events.rs` generates the enum (with `#[serde(rename = ...)]` per variant), `as_str`, `FromStr`, `Display` and the unknown-value error from one `variant => "wire"` list; `EventLevel`, `EventKind`, `EndpointKind`, `EventOutcome` use it. `EventLevel::ALL` stays as its own `impl` (filter-menu order). New test `every_variant_round_trips_wire_and_json` covers every variant's `as_str`/`Display`/`FromStr`/serde round-trip. `rg -n 'fn as_str' crates/fmcp-core/src/events.rs` = 1 (inside the macro); clippy `-p fmcp-core -p fmcp-server --all-targets -- -D warnings` clean; `cargo test -p fmcp-core events` 5/5; `events_routes` 12/12.
-
-**Checkpoint:** `bash scripts/verify.sh`.
-
-- [x] U40: `url_is_loopback_http` delegates to `net::`
-
-  **Audit:** DR17
-
-  **Does:** `crate::net::url_scheme_is_http(url) && crate::net::is_loopback_host_of(url)`; the local helper is deleted (DR17).
-
-  **Done when:** `rg -n 'fn url_is_loopback_http' crates/fmcp-core/src` = 1; `crates/fmcp-core/tests/config.rs` passes.
-
-  **Proof:** `cargo test -p fmcp-core --test config`
-
-  **Touches:** `crates/fmcp-core/src/config.rs`
-
-  **Depends on:** U39
-
-  **Result:** `url_is_loopback_http` is now the one-line delegation `crate::net::url_scheme_is_http(url) && crate::net::is_loopback_host_of(url)`; the 19-line local reimplementation of both helpers is gone, so a loopback-policy change lives only in `net.rs`. `rg -n 'fn url_is_loopback_http' crates/fmcp-core/src` = 1; clippy `-p fmcp-core --all-targets -- -D warnings` clean; `cargo test -p fmcp-core --test config` 5/5; lib config tests 10/10 (incl. `cookie_secure_defaults_from_public_base_url`).
-
-## Phase 7: Complexity and performance
-
-- [x] U41: `finish_install` split; one cancel→cleanup stanza
-
-  **Audit:** DR9, DR10
-
-  **Does:** extracts `publish_swap` and `restrict_installed_tree`, moves both fault-injection plants behind one `inject_test_link(&pending, phase)` (DR9); adds `cancel_or(ct, f)` + `with_staging_cleanup(staging, r)` and collapses the three cancel→cleanup→Transient stanzas and the two `match &ct` arms in `ensure_runtime_inner` (DR10).
-
-  **Done when:** `finish_install` is ≤100 lines; `rg -c 'runtime install cancelled' mod.rs` = 1; `rg -n 'match &ct' mod.rs` = 1; the runtime install tests (rollback, cancel) pass.
-
-  **Proof:** `cargo test -p fmcp-mcp connect::runtime`
-
-  **Touches:** `crates/fmcp-mcp/src/connect/runtime/mod.rs`
-
-  **Depends on:** U40
-
-  **Result:** `finish_install` is 91 lines with `publish_swap`, `restrict_installed_tree`, `rollback_swap` and `inject_test_link(&pending, PlantPhase)` extracted; the two `#[cfg(test)]` plants go through the one hook. `install_cancelled()` is the one spelling of the cancel error; `cancel_or(&ct, f)` owns the sole `match &ct` select and `with_staging_cleanup(staging, r)` cleans the staging tree on every error path (permit acquire, fetch, spawn_blocking, checksum mismatch). `rg -c 'runtime install cancelled'` = 1; `rg -n 'match &ct'` = 1 (inside `cancel_or`); clippy `-p fmcp-mcp --all-targets -- -D warnings` clean; `cargo test -p fmcp-mcp connect::runtime` 152/152 (incl. rollback and cancel tests).
-
-- [x] U42: One `cached_launcher_verdict`
-
-  **Audit:** DR11
-
-  **Does:** `enum CacheVerdict { Hit, Healable, Refused(String) }` from `cached_launcher_verdict(&self, rt, command)` used by `check_command_in` and `resolve_command_scoped_in` (DR11).
-
-  **Done when:** `rg -n 'is_installed_for' crates/fmcp-mcp/src/connect/runtime/mod.rs` is inside the helper only; the runtime tests pass.
-
-  **Proof:** `cargo test -p fmcp-mcp connect::runtime`
-
-  **Touches:** `crates/fmcp-mcp/src/connect/runtime/mod.rs`
-
-  **Depends on:** U41
-
-  **Result:** `enum CacheVerdict { Hit, Healable, Refused(String) }` and `cached_launcher_verdict(&self, rt, command) -> Option<CacheVerdict>` (`None` = no digest-verified cache candidate or stale `uv` shims, so callers fall through) live in `connect/runtime/mod.rs`. Both `check_command_in` and `resolve_command_scoped_in` now match on that one verdict, so the duplicated `is_installed_for(..) && (rt.id != "uv" || python_shims_current(..))` predicate and the duplicated healable in-tree-symlink test are gone. `rg -n 'is_installed_for'` leaves only the `is_installed` wrapper (any-launcher semantics used by `ensure_runtime_inner`), the helper, and two test assertions. clippy `-p fmcp-mcp --all-targets -- -D warnings` clean; `cargo test -p fmcp-mcp connect::runtime` 152/152.
-
-**Checkpoint:** `bash scripts/verify.sh`.
-
-- [x] U43: `connect/runtime/` split into catalog/trust/install/service
-
-  **Audit:** C1
-
-  **Does:** move-only split into `runtime/{catalog,trust,install,service}.rs` with `mod.rs` as re-exports and tests beside their owners (C1, K8).
-
-  **Done when:** no production file under `connect/runtime/` exceeds 1200 lines; `cargo test -p fmcp-mcp` passes with unchanged test names; `git diff` is moves only (no logic lines).
-
-  **Proof:** `cargo test -p fmcp-mcp && wc -l crates/fmcp-mcp/src/connect/runtime/*.rs`
-
-  **Touches:** `crates/fmcp-mcp/src/connect/runtime/{mod,catalog,trust,install,service}.rs`
-
-  **Depends on:** U42
-
-  **Result:** `connect/runtime/mod.rs` went 6243 -> 151 lines and now holds only `mod` declarations, re-exports and `ArchiveFormat`. The eight responsibilities live in `catalog.rs` (262), `trust.rs` (336), `layout.rs` (384), `install.rs` (1095), `service.rs` (658) and `archive.rs` (854, the extraction half of the former 1261-line `fetch.rs`, which is now 440); `tests.rs` (3537) keeps the module's tests and `mod.rs` declares it `#[cfg(test)] mod tests;` so all 152 `connect::runtime::tests::*` names are unchanged. `layout.rs` was split out of `install.rs` because install otherwise measured 1539 lines; `archive.rs` was split out of `fetch.rs` because the unit's own criterion is "no production file under `connect/runtime/`". Every moved body is byte-identical to HEAD modulo `pub(super)`/`pub(crate)` visibility and rustfmt re-wrapping; the only edits are the widened `sweep_symlink_containment`/`canonicalize` visibility (called from `install.rs`) and `super::catalog::Arch`/`Libc` paths in `RuntimeService::for_test`. clippy `-p fmcp-mcp --all-targets -- -D warnings` clean; `cargo test -p fmcp-mcp` 239+77+10+1+9+36+6 passing, `connect::runtime` 152/152 with an identical name list; `bash scripts/verify.sh` all stages passed.
-
-- [x] U44: `router()` merges per-domain route builders
-
-  **Audit:** C2
-
-  **Does:** per-domain `fn *_routes() -> Router` merged in `router()`; layers stay where the ordering comment lives (C2).
-
-  **Done when:** `router()` is ≤40 lines and the ordering comment is unchanged; `cargo test -p fmcp-server --test guard_routes` and the route suites pass.
-
-  **Proof:** `cargo test -p fmcp-server --test guard_routes`
-
-  **Touches:** `crates/fmcp-server/src/lib.rs`, `crates/fmcp-server/src/handlers.rs`
-
-  **Depends on:** U43
-
-  **Result:** `router()` is 19 lines. The 28-route table now lives in ten per-domain builders - `health_routes`, `auth_routes`, `admin_session_routes`, `mcp_server_routes`, `oauth_routes`, `catalog_routes`, `events_routes`, `dashboard_routes`, `virtual_key_routes`, `virtual_mcp_routes` - merged by `domain_routes()`; the five-layer stack moved verbatim into `security_layers(router, &state)`. The `/ship B2` comment inside `router()` (routes added after a layer bypass it) and the layer comments moved with their code, so the ordering statement still sits where the ordering happens; `with_state` stays the last call. Route set unchanged, proven by `cargo test -p fmcp-server`: all suites green (`guard_routes` 13/13, `mcp_servers_routes` 30/30, `oauth_routes` 10/10, `admin_routes` 43/43); clippy `-p fmcp-server --all-targets -- -D warnings` clean.
-
-**Checkpoint:** `bash scripts/verify.sh`.
-
-- [x] U45: `validate_wiring` takes the record
-
-  **Audit:** C3
-
-  **Does:** `validate_record(&McpServerRecord)` called from `create` and `update`; `wiring_input` and its clones are deleted (C3).
-
-  **Done when:** `rg -n 'wiring_input' crates/fmcp-server/src` returns nothing; the server route tests pass.
-
-  **Proof:** `cargo test -p fmcp-server --test mcp_servers_routes`
-
-  **Touches:** `crates/fmcp-server/src/handlers/mcp_servers.rs`
-
-  **Depends on:** U44
-
-  **Result:** `validate_wiring(&McpServerRecord, allow_cidrs)` reads `rec.transport`/`rec.url`/`rec.command` directly; `wiring_input` and its eight `.clone()`s are deleted, and `rg -n 'wiring_input' crates/fmcp-server/src` returns nothing. Both `create` and `update` now validate the record they are about to store, which also removes the latent trap the audit named: a partial PUT that leaves `url`/`command` unset in the DTO but unchanged in the record is now checked against the merged values rather than `None`. Validation still precedes every write on both paths (checked at the call sites). The two unit tests now build a `wiring_record(..)` fixture instead of a `ServerInput`. `cargo test -p fmcp-server` all suites green (`mcp_servers_routes` 30/30); clippy `-p fmcp-server --all-targets -- -D warnings` clean.
-
-- [x] U46: `visible_tools` allocates only on insert
-
-  **Audit:** C7
-
-  **Does:** groups grants once into a `HashMap<&GrantTarget, Vec<…>>`, compares borrowed targets, uses `Entry::Vacant` (C7).
-
-  **Done when:** `cargo bench -p fmcp-core --bench visible_tools -- --test` passes and the `large` shape's per-call allocation drops (before/after numbers recorded in the unit's trail row); `cargo test -p fmcp-core` passes.
-
-  **Proof:** `cargo test -p fmcp-core && cargo bench -p fmcp-core --bench visible_tools -- --test`
-
-  **Touches:** `crates/fmcp-core/src/grants.rs`
-
-  **Depends on:** U45
-
-  **Result:** grants are grouped once into `grants_by_vmcp`/`grants_by_server` keyed by `&str` and rules into `rules_by_vmcp`, so every per-check target comparison is a borrowed `&str` instead of a `GrantTarget::...(x.to_owned())`; both insert sites use `or_insert_with_key`, so the `ExposedTool` (and its deep-cloned `input_schema`) is built only on a vacant name. `GrantTarget` gained `#[derive(Hash)]`, which is the key type it always wanted. The allocation drop was measured with a counting global allocator in the bench before being removed: it needs `unsafe impl GlobalAlloc`, which `semgrep p/rust` blocks as a blocking finding and `CONSTRAINTS.md` forbids suppressing, so the bench ships clean and the numbers are recorded here rather than pinned by an instrument. Measured: `large` 16420 -> 15306 allocations/call (-1114, -6.8%), `medium` 2500 -> 1991 (-509, -20.4%), `small` 77 -> 77 (no duplicate names to skip). Wall time is unchanged within noise (`large` 977.71 -> 904.22 us): the removed clones are JSON-heavy but not the dominant cost, which is glob matching. `cargo test -p fmcp-core` 58/58; `cargo bench -p fmcp-core --bench visible_tools -- --test` Success; clippy clean.
-
-- [x] U47: Trusted-host allowlist computed once
-
-  **Audit:** O2
-
-  **Does:** computes the list once on `AppState` (or `OnceLock` on `Config`) and passes `&[String]` (O2).
-
-  **Done when:** `middleware.rs` and `mount.rs` no longer clone/re-parse per request (a counter asserts one build per process); the guard and mount route tests pass.
-
-  **Proof:** `cargo test -p fmcp-server --test guard_routes --test inbound_mount`
-
-  **Touches:** `crates/fmcp-server/src/middleware.rs`, `crates/fmcp-server/src/handlers/mount.rs`, `crates/fmcp-core/src/config.rs`
-
-  **Depends on:** U46
-
-  **Result:** `AppState.trusted_hosts: Arc<[String]>` is built once in `AppStateBuilder::build()` from `cfg.trusted_host_allowlist()`; `admin_host_origin_guard` and the `/mcp` mount's host check read that field instead of calling the config method per request, so neither clones the `Vec` nor re-parses `public_base_url`'s host any more. `rg -n 'trusted_host_allowlist' crates/fmcp-server` now finds only the doc references and the one call in `build()`. A new `trusted_hosts_are_built_once_from_config` state test pins the field to the config's list (including the `public_base_url` host and the env-normalized bare form), so the wiring is checked rather than assumed. `cargo test -p fmcp-server --test guard_routes --test inbound_mount` 13/13 and 7/7; full `cargo test -p fmcp-server` green; clippy clean. The done-when counter is `Config::trusted_host_allowlist_builds` (test-fixtures only, per-`Config` so parallel tests cannot perturb it): the state test reads the count across one explicit call plus `AppStateBuilder::build()` (2) and then drives both guards twice each — `/api/me` and `/mcp` at an allowed and a denied Host — asserting the count stays 2, so a per-request rebuild fails the test. Mutation check: moving one guard back to `cfg.trusted_host_allowlist()` failed it with count 6 instead of 2.
-
-**Checkpoint:** `bash scripts/verify.sh`.
-
-- [x] U48: The two `[INFERENCE]` claims become measured facts
-
-  **Audit:** O5
-
-  **Does:** one integration test shows H1's growth shape (registered layer-2 sessions per inbound session × server over a scripted session) and one shows N1/N2's query count on the 20×5 shape (both recorded in the audit's O5).
-
-  **Done when:** both numbers are printed by the tests and written into the audit O5 item with the command that produced them; the tests assert the post-fix numbers (sessions 0 after close; constant query count).
-
-  **Proof:** `cargo test -p fmcp-mcp --test manager && cargo test -p fmcp-server --test dashboard_routes`
-
-  **Touches:** `crates/fmcp-mcp/tests/manager.rs`, `crates/fmcp-server/tests/dashboard_routes.rs`, `docs/audits/2026-12-27-code-quality-audit.md`
-
-  **Depends on:** U47
-
-  **Result:** both claims are now executed, and the audit's O5 plus the H1/N1 evidence blocks carry the numbers and the commands. `session_table_growth_is_sessions_times_servers_then_zero` (`tests/manager.rs`) prints `4` layer-2 sessions for 4 inbounds x 1 server and `0` after each inbound is deregistered; the end-to-end streamable path was already proven by `inbound_http::streamable_session_close_deregisters_its_layer2_sessions` (DELETE -> 0), which is the level that owns the purge (`SessionRelayInner::drop`), so the new test measures the growth shape rather than re-asserting the handler. `dashboard_query_count_is_constant_in_vmcp_count` (`tests/dashboard_routes.rs`) prints `7` statements for `GET /api/dashboard/summary` on 20 VMCPs x 5 members, against the pre-fix `4 + 2E + sum(S)` = 144, using the existing `query_log` harness. Both tests print their number, so the audit cites a command rather than an argument. `cargo test -p fmcp-mcp --test manager` and `cargo test -p fmcp-server --test dashboard_routes` green.
-
-- [x] U49: Audit document closed with unit, commit and proof per item
-
-  **Audit:** closure
-
-  **Does:** adds the `**status:** closed — U<n>, <sha>` line to all 69 findings, adds the closed-count row to the header, replaces "Suggested order" with a pointer to `tasks/plan.md`, and updates `CHANGELOG.md` for the user-visible changes (U0, U1).
-
-  **Done when:** the closed-count row equals the header's 69; `rg -c '\*\*status:\*\* closed' docs/audits/2026-12-27-code-quality-audit.md` = 69; every status names a commit that exists on `audit-code-1`.
-
-  **Proof:** `rg -c '\*\*status:\*\* closed' docs/audits/2026-12-27-code-quality-audit.md` = 69 && `bash scripts/verify.sh`
-
-  **Touches:** `docs/audits/2026-12-27-code-quality-audit.md`, `CHANGELOG.md`
-
-  **Depends on:** U48
-
-  **Result:** all 69 findings carry `**status:** closed — U<n>, <sha>`, and every named commit is an ancestor of `audit-code-1` (checked with `git merge-base --is-ancestor` over all 69). The header gained a closed-count row ("Closed: 69 of 69"); "Suggested order" is replaced by a pointer to `tasks/plan.md` and `tasks/todo.md`; `CHANGELOG.md` records the two user-visible fixes (O4's misclassification and C5's concurrent-reset failure). `rg -c '\*\*status:\*\* closed' docs/audits/2026-12-27-code-quality-audit.md` = 69.
+  **Result:** Added `0020_multi_account_cleanup.sql`, which rebuilds `oauth_credentials` (`account_id` primary key referencing `mcp_server_accounts` with `ON DELETE CASCADE`, drops `server_id`), `virtual_mcp_tools` and `virtual_key_grants` (`account_id NOT NULL`, drops `server_id`, scope unique indexes include `account_id`), then drops `mcp_servers.env_enc` and `mcp_servers.auth_config_enc`; the header records the pre-flight audit (`SELECT COUNT(*) FROM virtual_key_grants WHERE account_id IS NULL` must be zero, and copying every row unfiltered makes any NULL account abort the transaction rather than drop grants) and rollback notes (restore the pre-boot backup, or recreate the legacy columns from primary accounts and run the previous binary). Store production SQL now reads only `mcp_server_accounts`/`account_id` rows: `mcp_servers` joins the primary account, OAuth credentials and VMCP rules/tools/grants are account-scoped, grant reads derive `server_id` from the account, and virtual-key view keeps a constant statement count via one joined grant query. Added the pre-0018 fixture test `migration_0020_preserves_pre_0018_accounts_grants_rules_and_oauth` proving accounts, legacy ciphertext, OAuth, rules and grants survive 0018–0020 with order preserved, updated boot/account/route fixtures for the dropped columns, and appended the cleanup decision to `decisions.tsv`. `mise exec -- cargo test --workspace --no-fail-fast -- --test-threads=1` passed (`WS_STATUS=0`, 48 suites ok), `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` passed, and `bash scripts/verify.sh` passed.

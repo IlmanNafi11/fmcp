@@ -134,6 +134,14 @@ drive console-round2 \
   env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
   BASE="$(cat "$SCRATCH/base")" ECHO_BIN="$ROOT/target/debug/fmcp-test-echo-mcp" \
   bun "$ROOT/.verify/drive/console-round2.mjs"
+# Multi-account end to end: seeds its own api_key stdio server with two
+# accounts, creates an account-scoped VMCP and keys, and cleans them up.
+# Last, so console-round2's all-servers-attach loop sees the single-account
+# registry and the drive's extra rows cannot disturb earlier counts.
+drive multi-account \
+  env VERIFY_CHROME="$CHROME_BIN" VERIFY_PUPPETEER="$PUPPETEER_CORE" \
+  BASE="$(cat "$SCRATCH/base")" ECHO_BIN="$ROOT/target/debug/fmcp-test-echo-mcp" \
+  bun "$ROOT/.verify/drive/multi-account.mjs"
 
 keep_evidence 0
 echo "smoke: ok"

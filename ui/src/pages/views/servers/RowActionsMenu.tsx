@@ -11,7 +11,7 @@ import { cn } from "@/lib/utils";
 
 /**
  * One row's action menu (`docs/design/components.md` → Dropdown Menu):
- * Edit, enable/disable, Test connection, Tools — rule — Authorize,
+ * Edit, Accounts, enable/disable, Test connection, Tools — rule — Authorize,
  * Disconnect account — rule — Delete server. Both rules keep their
  * positions even when a whole group is hidden, so Delete stays fenced off
  * as the destructive action. `align="end"` gives the spec's right-edge
@@ -27,6 +27,7 @@ export function RowActionsMenu({
   capabilities,
   pending,
   onEdit,
+  onAccounts,
   onToggleEnabled,
   onTest,
   onTools,
@@ -39,6 +40,7 @@ export function RowActionsMenu({
   capabilities: { tools: boolean; authorize: boolean; disconnect: boolean };
   pending: boolean;
   onEdit: () => void;
+  onAccounts: () => void;
   onToggleEnabled: () => void;
   onTest: () => void;
   onTools: () => void;
@@ -63,6 +65,9 @@ export function RowActionsMenu({
       <DropdownMenuContent align="end" sideOffset={8} className="w-[212px]">
         <DropdownMenuItem data-testid="server-edit" onSelect={onEdit}>
           Edit
+        </DropdownMenuItem>
+        <DropdownMenuItem data-testid="server-accounts" onSelect={onAccounts}>
+          Accounts
         </DropdownMenuItem>
         <DropdownMenuItem
           data-testid="server-toggle-enabled"

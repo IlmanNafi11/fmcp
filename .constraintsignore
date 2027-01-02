@@ -49,3 +49,13 @@ ui/src/components/connect.test.ts
 # called stay and keep their route tests (K4).
 ui/src/components/ToolPicker.test.tsx
 ui/src/api/servers.test.ts
+# Multi-account U22 (ADR-013, contracts §23): Logs rows gained the account
+# identity next to the source and the filter bar gained a fourth Account
+# axis. `logs-page.test.tsx` rewrites the header assertion from `Server` to
+# `Server · Account` and adds account row/filter tests; `logs-filter-menu.test.tsx`
+# rewrites the shared panel-total assertion for the account axis (5 of the
+# 10 fixture events carry an account) and adds the account menu test. Both
+# files' assertion counts grew; the replaced assertions pinned the retired
+# three-axis/Server header UI.
+ui/src/pages/logs-page.test.tsx
+ui/src/pages/logs-filter-menu.test.tsx

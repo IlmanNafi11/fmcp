@@ -60,6 +60,13 @@ async fn fixture() -> Fx {
         verified_at: None,
     };
     registry.insert(&rec).await.unwrap();
+    let primary = state
+        .accounts_repo()
+        .primary_for_server(&rec.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
     let ct = CancellationToken::new();
     state.upstreams.start_all(ct.clone()).await;
     // Wait for tool cache.
@@ -90,6 +97,7 @@ async fn fixture() -> Fx {
             &[Grant {
                 target: GrantTarget::Server(rec.id.clone()),
                 server_id: None,
+                account_id: None,
                 tool_pattern: None,
                 mode: GrantMode::All,
             }],
@@ -114,6 +122,7 @@ async fn fixture() -> Fx {
             &vmcp.id,
             &[VmcpToolRule {
                 server_id: rec.id.clone(),
+                account_id: None,
                 tool_pattern: "echo".into(),
                 mode: RuleMode::Include,
             }],
@@ -133,7 +142,8 @@ async fn fixture() -> Fx {
             &key2.id,
             &[Grant {
                 target: GrantTarget::Vmcp(vmcp.id.clone()),
-                server_id: None,
+                server_id: Some(rec.id.clone()),
+                account_id: Some(primary),
                 tool_pattern: None,
                 mode: GrantMode::All,
             }],
@@ -347,7 +357,11 @@ async fn per_slug_requires_vmcp_grant() {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(names, vec!["__writing__echo"], "slug list: {datas:?}");
+    assert_eq!(
+        names,
+        vec!["__writing__echo1__echo"],
+        "slug list: {datas:?}"
+    );
 }
 
 #[tokio::test]
@@ -581,6 +595,7 @@ async fn streamable_session_tracks_grant_narrowing_mid_session() {
             &[Grant {
                 target: GrantTarget::Server(server_id),
                 server_id: None,
+                account_id: None,
                 tool_pattern: Some("echo".into()),
                 mode: GrantMode::Exclude,
             }],
@@ -707,6 +722,7 @@ async fn sse_session_tracks_grant_narrowing_mid_session() {
             &[Grant {
                 target: GrantTarget::Server(server_id),
                 server_id: None,
+                account_id: None,
                 tool_pattern: Some("echo".into()),
                 mode: GrantMode::Exclude,
             }],

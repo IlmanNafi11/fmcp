@@ -72,7 +72,10 @@ async function click(id: string): Promise<void> {
 }
 
 /** Open a filter input, pick an option and press Apply. */
-async function applyFilter(axis: "level" | "source" | "key", optionValue: string): Promise<void> {
+async function applyFilter(
+  axis: "level" | "source" | "account" | "key",
+  optionValue: string,
+): Promise<void> {
   await click(`logs-filter-${axis}-trigger`);
   await click(`logs-filter-option-${axis}-${optionValue || "all"}`);
   await click(`logs-filter-${axis}-apply`);
@@ -192,6 +195,8 @@ function fixtureEvents(): EventView[] {
     endpoint: "union",
     virtual_key_id: null,
     virtual_key_display_id: null,
+    account_id: null,
+    account_label: null,
     duration_ms: 40 + index,
     outcome: "ok",
     detail: null,
@@ -285,6 +290,14 @@ function fixtureEvents(): EventView[] {
 
 // A lifecycle row without a key, to check the `—` cell and that rows with
 // no key are excluded from the key facet options.
+function accountEvents(): EventView[] {
+  const events = fixtureEvents();
+  events[0] = { ...events[0], account_id: "acct-work", account_label: "Canva work" };
+  events[4] = { ...events[4], account_id: "acct-work", account_label: "Canva work" };
+  events[8] = { ...events[8], account_id: "acct-personal", account_label: "Canva personal" };
+  return events;
+}
+
 function lifecycleRow(): EventView {
   return {
     id: 50,
@@ -296,6 +309,8 @@ function lifecycleRow(): EventView {
     endpoint: null,
     virtual_key_id: null,
     virtual_key_display_id: null,
+    account_id: null,
+    account_label: null,
     duration_ms: null,
     outcome: null,
     message: "connection lost: stream closed",
@@ -312,6 +327,7 @@ interface Store {
 function envelopeFor(events: EventView[], params: URLSearchParams): EventsEnvelope {
   const level = params.get("level");
   const source = params.get("source");
+  const account = params.get("account_id");
   const key = params.get("virtual_key_id");
   const bucket = (event: EventView): string => {
     if (event.server_id !== null) return `server:${event.server_id}`;
@@ -319,9 +335,10 @@ function envelopeFor(events: EventView[], params: URLSearchParams): EventsEnvelo
     if (event.endpoint === "union") return "union";
     return "gateway";
   };
-  const matches = (event: EventView, ignore?: "level" | "source" | "key"): boolean =>
+  const matches = (event: EventView, ignore?: "level" | "source" | "account" | "key"): boolean =>
     (ignore === "level" || level === null || event.level === level) &&
     (ignore === "source" || source === null || bucket(event) === source) &&
+    (ignore === "account" || account === null || event.account_id === account) &&
     (ignore === "key" || key === null || event.virtual_key_id === key);
 
   const items = events
@@ -355,6 +372,19 @@ function envelopeFor(events: EventView[], params: URLSearchParams): EventsEnvelo
     }
   }
 
+  const accountLabels = new Map<string, string>();
+  for (const event of [...events].sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : a.id - b.id))) {
+    if (event.account_id !== null && event.account_label !== null) {
+      accountLabels.set(event.account_id, event.account_label);
+    }
+  }
+  const accountCounts = new Map<string, number>();
+  for (const event of events) {
+    if (event.account_id !== null && matches(event, "account")) {
+      accountCounts.set(event.account_id, (accountCounts.get(event.account_id) ?? 0) + 1);
+    }
+  }
+
   const facets: EventFacets = {
     level: {
       debug: levelCounts.debug,
@@ -368,6 +398,9 @@ function envelopeFor(events: EventView[], params: URLSearchParams): EventsEnvelo
       display_id,
       count: keyCounts.get(id) ?? 0,
     })),
+    account: [...accountLabels.entries()]
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([id, label]) => ({ id, label, count: accountCounts.get(id) ?? 0 })),
   };
 
   return {
@@ -466,6 +499,7 @@ describe("Logs page", () => {
     // Inputs are still present and usable.
     expect(byTestId("logs-filter-level")).not.toBeNull();
     expect(byTestId("logs-filter-source")).not.toBeNull();
+    expect(byTestId("logs-filter-account")).not.toBeNull();
     expect(byTestId("logs-filter-key")).not.toBeNull();
   });
 
@@ -480,7 +514,7 @@ describe("Logs page", () => {
     const heads = Array.from(
       document.querySelectorAll('[data-testid="logs-table-head"] th'),
     ).map((th) => th.textContent?.trim());
-    expect(heads).toEqual(["Time", "Level", "Server", "Message", "Virtual key"]);
+    expect(heads).toEqual(["Time", "Level", "Server · Account", "Message", "Virtual key"]);
 
     // Five cells per row, 48px row class.
     for (const row of rows) {
@@ -754,5 +788,71 @@ describe("Logs page", () => {
     expect(cardText).toContain("Canva");
     expect(cardText).toContain("502");
     expect(cardText).toContain("4f2a");
+  });
+
+  test("gateway rows show account identity next to the source; rows without an account render as before", async () => {
+    await mountPage({ events: accountEvents() });
+    expect(await waitFor(() => desktopRows().length === 10)).toBe(true);
+
+    const withAccount = desktopRows().find((row) => row.textContent?.includes("502"))!;
+    const serverCell = withAccount.querySelector('[data-testid="log-row-server"]')!;
+    expect(serverCell.textContent).toContain("Canva");
+    expect(serverCell.textContent).toContain("/mcp/canva");
+    expect(serverCell.textContent).toContain("Canva work");
+    expect(serverCell.querySelector('[data-testid="log-row-account"]')?.textContent).toBe(
+      "Canva work",
+    );
+
+    const withoutAccount = desktopRows().find((row) => row.textContent?.includes("timed out"))!;
+    const plainCell = withoutAccount.querySelector('[data-testid="log-row-server"]')!;
+    expect(plainCell.textContent).toContain("Notion");
+    expect(plainCell.textContent).toContain("/mcp/notion");
+    expect(plainCell.querySelector('[data-testid="log-row-account"]')).toBeNull();
+
+    const cards = allTestId("log-row").filter((row) => row.tagName === "DIV");
+    const mobileAccount = cards.find((row) => row.textContent?.includes("502"))!;
+    expect(mobileAccount.querySelector('[data-testid="log-row-account"]')?.textContent).toContain(
+      "Canva work",
+    );
+    const mobilePlain = cards.find((row) => row.textContent?.includes("timed out"))!;
+    expect(mobilePlain.querySelector('[data-testid="log-row-account"]')).toBeNull();
+  });
+
+  test("account filter options come from the envelope facets and narrow rows", async () => {
+    const store = await mountPage({ events: accountEvents() });
+    expect(await waitFor(() => desktopRows().length === 10)).toBe(true);
+
+    await click("logs-filter-account-trigger");
+    const options = Array.from(
+      byTestId("logs-filter-account-panel")!.querySelectorAll('[role="option"]'),
+    ) as HTMLElement[];
+    expect(options.map((option) => option.getAttribute("aria-label"))).toEqual([
+      "All accounts, 3 events, selected",
+      "Canva personal, 1 event",
+      "Canva work, 2 events",
+    ]);
+
+    await click("logs-filter-option-account-acct-work");
+    await click("logs-filter-account-apply");
+    expect(await waitFor(() => desktopRows().length === 2)).toBe(true);
+    expect(store.calls.some((url) => url.includes("account_id=acct-work"))).toBe(true);
+    expect(byTestId("logs-filter-account-trigger")?.textContent).toContain("Canva work");
+    expect(
+      desktopRows().every(
+        (row) =>
+          row.querySelector('[data-testid="log-row-account"]')?.textContent === "Canva work",
+      ),
+    ).toBe(true);
+
+    // No-match description names the active account filter; Clear filters resets it.
+    await applyFilter("level", "warn");
+    expect(await waitFor(() => byTestId("logs-no-match") !== null)).toBe(true);
+    expect(byTestId("logs-no-match-description")?.textContent).toContain(
+      "Account Canva work",
+    );
+    await click("logs-no-match-clear");
+    expect(await waitFor(() => desktopRows().length === 10)).toBe(true);
+    expect(byTestId("logs-filter-account-trigger")?.textContent).toContain("Account");
+    expect(byTestId("logs-filter-level-trigger")?.textContent).toContain("Level");
   });
 });

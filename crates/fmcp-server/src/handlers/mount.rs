@@ -42,6 +42,7 @@ fn core_grants(grants: Vec<fmcp_store::r#virtual::Grant>) -> Vec<ResolvedGrant> 
                 StoreTarget::Vmcp(id) => CoreTarget::Vmcp(id),
             },
             server_id: g.server_id,
+            account_id: g.account_id,
             tool_pattern: g.tool_pattern,
             mode: match g.mode {
                 fmcp_store::r#virtual::GrantMode::All => CoreMode::All,
@@ -59,6 +60,7 @@ fn core_rules(vmcp_id: &str, vmcp_slug: &str, rules: Vec<VmcpToolRule>) -> Vec<R
             vmcp_id: vmcp_id.to_owned(),
             vmcp_slug: vmcp_slug.to_owned(),
             server_id: r.server_id,
+            account_id: r.account_id,
             tool_pattern: Some(r.tool_pattern),
             mode: match r.mode {
                 fmcp_store::r#virtual::RuleMode::Include => CoreMode::Include,

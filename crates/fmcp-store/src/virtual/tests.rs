@@ -52,6 +52,36 @@ async fn mcp_servers(repo: &VirtualRepo) -> McpServersRepo {
     McpServersRepo::new(repo.pool.clone(), test_crypto())
 }
 
+async fn seed_primary_server(repo: &VirtualRepo, server_id: &str) -> String {
+    let servers = mcp_servers(repo).await;
+    insert_server(&servers, server_id, &format!("slug-{server_id}")).await;
+    primary_account(repo, server_id).await
+}
+
+async fn primary_account(repo: &VirtualRepo, server_id: &str) -> String {
+    sqlx::query_scalar("SELECT id FROM mcp_server_accounts WHERE server_id = ? AND is_primary = 1")
+        .bind(server_id)
+        .fetch_one(repo.pool())
+        .await
+        .unwrap()
+}
+
+async fn insert_extra_account(repo: &VirtualRepo, server_id: &str, name: &str) -> String {
+    let accounts = crate::AccountsRepo::new(repo.pool.clone(), test_crypto());
+    accounts
+        .insert(&crate::NewAccount {
+            server_id: server_id.to_owned(),
+            name: name.to_owned(),
+            email: None,
+            enabled: true,
+            auth_config: AuthConfig::default(),
+            env: Default::default(),
+        })
+        .await
+        .unwrap()
+        .id
+}
+
 async fn vmcp_tool_rows(repo: &VirtualRepo, vmcp_id: &str) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM virtual_mcp_tools WHERE vmcp_id = ?")
         .bind(vmcp_id)

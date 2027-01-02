@@ -138,6 +138,12 @@ pub struct Event {
     pub server_id: Option<String>,
     /// Virtual MCP id on a VMCP-originated path or rejection.
     pub vmcp_id: Option<String>,
+    /// Selected upstream account id on gateway tool-call rows; `None` on
+    /// lifecycle rows and rows with no selected account.
+    pub account_id: Option<String>,
+    /// Frozen account display-name snapshot captured at emit time; survives
+    /// account rename or deletion; `None` when `account_id` is `None`.
+    pub account_label: Option<String>,
     /// Arrival route kind of a gateway request; `None` on lifecycle rows.
     pub endpoint: Option<EndpointKind>,
     /// Authenticated virtual key id on gateway rows.
@@ -172,6 +178,8 @@ pub struct NewEvent {
     pub kind: EventKind,
     pub server_id: Option<String>,
     pub vmcp_id: Option<String>,
+    pub account_id: Option<String>,
+    pub account_label: Option<String>,
     pub endpoint: Option<EndpointKind>,
     pub virtual_key_id: Option<String>,
     pub virtual_key_display_id: Option<String>,
@@ -194,6 +202,8 @@ impl NewEvent {
             kind: EventKind::Lifecycle,
             server_id,
             vmcp_id: None,
+            account_id: None,
+            account_label: None,
             endpoint: None,
             virtual_key_id: None,
             virtual_key_display_id: None,
@@ -218,6 +228,8 @@ impl NewEvent {
             kind: EventKind::Gateway,
             server_id: context.server_id.clone(),
             vmcp_id: context.vmcp_id.clone(),
+            account_id: None,
+            account_label: None,
             endpoint: Some(context.endpoint),
             virtual_key_id: Some(context.key_id.clone()),
             virtual_key_display_id: Some(context.key_display_id.clone()),
@@ -352,6 +364,8 @@ mod tests {
             kind: EventKind::Lifecycle,
             server_id: Some("srv-1".into()),
             vmcp_id: None,
+            account_id: None,
+            account_label: None,
             endpoint: None,
             virtual_key_id: None,
             virtual_key_display_id: None,
@@ -383,6 +397,8 @@ mod tests {
         assert!(lifecycle.duration_ms.is_none());
         assert!(lifecycle.outcome.is_none());
         assert!(lifecycle.vmcp_id.is_none());
+        assert!(lifecycle.account_id.is_none());
+        assert!(lifecycle.account_label.is_none());
 
         let ctx = GatewayContext {
             endpoint: EndpointKind::Union,
@@ -405,6 +421,8 @@ mod tests {
         assert_eq!(gateway.duration_ms, Some(41));
         assert_eq!(gateway.outcome, Some(EventOutcome::Ok));
         assert_eq!(gateway.server_id.as_deref(), Some("srv-1"));
+        assert_eq!(gateway.account_id, None);
+        assert_eq!(gateway.account_label, None);
         assert_eq!(gateway.message, "tools/call demo completed");
 
         let clamped = NewEvent::gateway(&ctx, EventLevel::Debug, -5, EventOutcome::Ok, "x");

@@ -18,6 +18,7 @@ import { cn } from "@/lib/utils";
 
 export interface RowHandlers {
   onEdit: (server: ServerView) => void;
+  onAccounts: (server: ServerView) => void;
   onToggleEnabled: (server: ServerView) => void;
   onTest: (server: ServerView) => void;
   onTools: (server: ServerView) => void;
@@ -114,6 +115,7 @@ export function ServerRow({
             </p>
             <p className="truncate text-[11px]/[16px] text-faint">
               {authLabel(server.auth_mode)}
+              {(server.account_count ?? 1) > 1 ? ` · ${server.account_count} accounts` : ""}
             </p>
             {reason !== null && (
               <p
@@ -156,6 +158,7 @@ export function ServerRow({
           capabilities={menuCapabilities(server)}
           pending={pending}
           onEdit={() => handlers.onEdit(server)}
+          onAccounts={() => handlers.onAccounts(server)}
           onToggleEnabled={() => handlers.onToggleEnabled(server)}
           onTest={() => handlers.onTest(server)}
           onTools={() => handlers.onTools(server)}
@@ -289,6 +292,7 @@ export function ServerCard({
           </p>
           <p className="truncate text-[11px]/[16px] text-faint">
             {transportLabel(server.transport)} · {authLabel(server.auth_mode)}
+            {(server.account_count ?? 1) > 1 ? ` · ${server.account_count} accounts` : ""}
           </p>
         </div>
         <RowActionsMenu
@@ -297,6 +301,7 @@ export function ServerCard({
           capabilities={menuCapabilities(server)}
           pending={pending}
           onEdit={() => handlers.onEdit(server)}
+          onAccounts={() => handlers.onAccounts(server)}
           onToggleEnabled={() => handlers.onToggleEnabled(server)}
           onTest={() => handlers.onTest(server)}
           onTools={() => handlers.onTools(server)}

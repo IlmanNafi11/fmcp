@@ -15,6 +15,7 @@ use fmcp_core::grants::{
     ToolDef as CoreToolDef, ToolSource, UpstreamTools, visible_tools,
 };
 use fmcp_mcp::types::McpServerRecord;
+use fmcp_store::Account;
 use fmcp_store::r#virtual::{NewVmcp, RuleMode, Vmcp, VmcpToolRule};
 
 use crate::api_error::{ApiError, not_found, validate_slug, validation};
@@ -38,6 +39,30 @@ pub(crate) async fn server_map(state: &AppState) -> Result<ServerMap, ApiError> 
         .collect())
 }
 
+/// Every account grouped by server, loaded once per request.
+pub(crate) type AccountMap = std::collections::HashMap<String, Vec<Account>>;
+
+pub(crate) async fn account_map(state: &AppState) -> Result<AccountMap, ApiError> {
+    let mut map: AccountMap = std::collections::HashMap::new();
+    for account in state.accounts_repo().list_all().await? {
+        map.entry(account.server_id.clone())
+            .or_default()
+            .push(account);
+    }
+    Ok(map)
+}
+
+fn primary_account(accounts: &[Account]) -> Option<&Account> {
+    accounts
+        .iter()
+        .find(|a| a.is_primary)
+        .or_else(|| accounts.first())
+}
+
+fn find_account<'a>(accounts: &'a AccountMap, account_id: &str) -> Option<&'a Account> {
+    accounts.values().flatten().find(|a| a.id == account_id)
+}
+
 /// VMCP + its rules; rule mode serializes as `include`/`exclude`.
 #[derive(Debug, Clone, Serialize)]
 pub struct VmcpView {
@@ -45,6 +70,7 @@ pub struct VmcpView {
     pub vmcp: Vmcp,
     pub base_url: Option<String>,
     pub server_count: usize,
+    pub account_count: usize,
     pub tools_exposed: usize,
     pub tools_total: usize,
     pub tools: Vec<VmcpToolRule>,
@@ -71,7 +97,8 @@ pub struct VmcpInput {
 
 #[derive(Debug, Clone)]
 pub struct VmcpToolInput {
-    pub server_id: String,
+    pub account_id: Option<String>,
+    pub server_id: Option<String>,
     pub tool_pattern: String,
     pub mode: String,
 }
@@ -101,6 +128,8 @@ pub struct PreviewTool {
     pub exposed_name: String,
     pub server_slug: String,
     pub server_id: String,
+    pub account_id: String,
+    pub account_handle: String,
     pub tool: String,
     /// Originating server's Layer-1 snapshot freshness (same flag the
     /// server-tools endpoint exposes), so the grants editor never
@@ -114,6 +143,9 @@ pub struct VmcpServerView {
     pub server_id: String,
     pub server_slug: String,
     pub server_name: String,
+    pub account_id: String,
+    pub account_name: String,
+    pub account_handle: String,
     pub status: &'static str,
     pub tools_total: usize,
     pub included: Vec<String>,
@@ -129,6 +161,7 @@ pub struct VmcpDetailView {
 pub(crate) struct Breakdown {
     pub(crate) servers: Vec<VmcpServerView>,
     server_count: usize,
+    account_count: usize,
     pub(crate) tools_exposed: usize,
     tools_total: usize,
 }
@@ -188,8 +221,21 @@ fn parse_tools_value(raw: &serde_json::Value) -> Result<Vec<VmcpToolInput>, ApiE
                 .map(str::to_owned)
                 .ok_or_else(|| validation(name, "must be a string"))
         };
+        let optional = |name: &str| -> Result<Option<String>, ApiError> {
+            match item.get(name) {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(serde_json::Value::String(v)) => Ok(Some(v.clone())),
+                Some(_) => Err(validation(name, "must be a string")),
+            }
+        };
+        let account_id = optional("account_id")?;
+        let server_id = optional("server_id")?;
+        if account_id.is_none() && server_id.is_none() {
+            return Err(validation("server_id", "required"));
+        }
         out.push(VmcpToolInput {
-            server_id: field("server_id")?,
+            account_id,
+            server_id,
             tool_pattern: field("tool_pattern")?,
             mode: field("mode")?,
         });
@@ -197,15 +243,18 @@ fn parse_tools_value(raw: &serde_json::Value) -> Result<Vec<VmcpToolInput>, ApiE
     Ok(out)
 }
 
-/// Validate and convert `VmcpToolInput` rows into store rules, reusing a
-/// per-request server-existence cache (same N+1 guard as `set_tools`).
+/// Validate and convert `VmcpToolInput` rows into store rules. Rules name
+/// an account (preferred; the server is derived from it) or a legacy
+/// `server_id`, which resolves to that server's primary account; a
+/// multi-account server without an account is rejected.
 async fn build_rules(
     state: &AppState,
     tools: &[VmcpToolInput],
 ) -> Result<Vec<VmcpToolRule>, ApiError> {
     let mut rules = Vec::with_capacity(tools.len());
-    let servers = state.mcp_servers_repo();
-    let mut server_exists: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
+    let servers = server_map(state).await?;
+    let accounts = account_map(state).await?;
+    let mut seen: Vec<(String, String, String, String)> = Vec::new();
     for r in tools {
         Pattern::parse(&r.tool_pattern)
             .map_err(|_| validation("tool_pattern", "invalid glob pattern"))?;
@@ -214,19 +263,55 @@ async fn build_rules(
             "exclude" => RuleMode::Exclude,
             _ => return Err(validation("mode", "must be include or exclude")),
         };
-        let exists = match server_exists.get(r.server_id.as_str()) {
-            Some(&e) => e,
-            None => {
-                let e = servers.get(&r.server_id).await?.is_some();
-                server_exists.insert(r.server_id.as_str(), e);
-                e
+        let account = match (&r.account_id, &r.server_id) {
+            (Some(account_id), server_id) => {
+                let Some(account) = find_account(&accounts, account_id) else {
+                    return Err(validation("account_id", "unknown account"));
+                };
+                if let Some(server_id) = server_id
+                    && server_id != &account.server_id
+                {
+                    return Err(validation(
+                        "account_id",
+                        "account does not belong to server",
+                    ));
+                }
+                if !servers.contains_key(&account.server_id) {
+                    return Err(validation("server_id", "unknown server"));
+                }
+                account.clone()
             }
+            (None, Some(server_id)) => {
+                if !servers.contains_key(server_id) {
+                    return Err(validation("server_id", "unknown server"));
+                }
+                let list = accounts.get(server_id).map(Vec::as_slice).unwrap_or(&[]);
+                if list.len() > 1 {
+                    return Err(validation(
+                        "account_id",
+                        "required for multi-account server",
+                    ));
+                }
+                let Some(account) = primary_account(list) else {
+                    return Err(validation("account_id", "required"));
+                };
+                account.clone()
+            }
+            (None, None) => return Err(validation("server_id", "required")),
         };
-        if !exists {
-            return Err(validation("server_id", "unknown server"));
+        let key = (
+            account.server_id.clone(),
+            account.id.clone(),
+            r.tool_pattern.clone(),
+            r.mode.clone(),
+        );
+        if seen.contains(&key) {
+            return Err(validation("tools", "duplicate rule"));
         }
+        seen.push(key);
         rules.push(VmcpToolRule {
-            server_id: r.server_id.clone(),
+            server_id: account.server_id,
+            account_id: Some(account.id),
             tool_pattern: r.tool_pattern.clone(),
             mode,
         });
@@ -234,36 +319,112 @@ async fn build_rules(
     Ok(rules)
 }
 
-/// Per-server rule breakdown from the same matcher the gateway uses.
-/// Disabled VMCPs report zero counts (ADR-006) while keeping the cards'
-/// status honest.
-pub(crate) async fn breakdown(
+struct AttachedAccount {
+    server_id: String,
+    account_id: String,
+    server_slug: String,
+    server_name: String,
+    account_name: String,
+    account_handle: String,
+    account_is_primary: bool,
+    multi_account: bool,
+    names: Option<Vec<String>>,
+    stale: bool,
+}
+
+fn attached_accounts(
     state: &AppState,
-    vmcp: &Vmcp,
     rules: &[VmcpToolRule],
     servers: &ServerMap,
-) -> Result<Breakdown, ApiError> {
-    let mut attached: Vec<(String, String, String, Option<Vec<String>>)> = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
-    let mut upstreams: Vec<UpstreamTools> = Vec::new();
+    accounts: &AccountMap,
+) -> Vec<AttachedAccount> {
+    let mut groups: Vec<AttachedAccount> = Vec::new();
     for rule in rules {
-        if seen.contains(&rule.server_id) {
+        let account = match &rule.account_id {
+            Some(account_id) => find_account(accounts, account_id).cloned(),
+            None => accounts
+                .get(&rule.server_id)
+                .and_then(|list| primary_account(list))
+                .cloned(),
+        };
+        let Some(account) = account else {
+            continue;
+        };
+        if groups.iter().any(|g| g.account_id == account.id) {
             continue;
         }
-        seen.push(rule.server_id.clone());
-        let (slug, name) = match servers.get(&rule.server_id) {
-            Some(r) => (r.slug.clone(), r.name.clone()),
-            None => (rule.server_id.clone(), rule.server_id.clone()),
+        let rec = servers.get(&account.server_id);
+        let server_slug = rec
+            .map(|r| r.slug.clone())
+            .unwrap_or_else(|| account.server_id.clone());
+        let server_name = rec
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| account.server_id.clone());
+        let multi_account = accounts
+            .get(&account.server_id)
+            .is_some_and(|list| list.len() > 1);
+        let (names, stale) = match state.upstreams.tools_for_account(&account.id) {
+            Some(snap) => {
+                let mut names: Vec<String> = snap.tools.into_iter().map(|t| t.name).collect();
+                names.sort();
+                (Some(names), snap.stale)
+            }
+            None => (None, true),
         };
-        let names = state.upstreams.tools(&rule.server_id).map(|snap| {
-            let mut names: Vec<String> = snap.tools.into_iter().map(|t| t.name).collect();
-            names.sort();
-            names
+        groups.push(AttachedAccount {
+            server_id: account.server_id.clone(),
+            account_id: account.id.clone(),
+            server_slug,
+            server_name,
+            account_name: account.name.clone(),
+            account_handle: account.handle.clone(),
+            account_is_primary: account.is_primary,
+            multi_account,
+            names,
+            stale,
         });
-        if let Some(names) = &names {
-            upstreams.push(UpstreamTools {
-                server_id: rule.server_id.clone(),
-                slug: slug.clone(),
+    }
+    groups
+}
+
+fn resolved_rules(
+    vmcp: &Vmcp,
+    rules: &[VmcpToolRule],
+    accounts: &AccountMap,
+) -> Vec<ResolvedVmcpRule> {
+    rules
+        .iter()
+        .map(|r| {
+            let account_id = r.account_id.clone().or_else(|| {
+                accounts
+                    .get(&r.server_id)
+                    .and_then(|list| primary_account(list))
+                    .map(|a| a.id.clone())
+            });
+            ResolvedVmcpRule {
+                vmcp_id: vmcp.id.clone(),
+                vmcp_slug: vmcp.slug.clone(),
+                server_id: r.server_id.clone(),
+                account_id,
+                tool_pattern: Some(r.tool_pattern.clone()),
+                mode: core_mode(r.mode),
+            }
+        })
+        .collect()
+}
+
+fn upstreams_for(groups: &[AttachedAccount]) -> Vec<UpstreamTools> {
+    groups
+        .iter()
+        .filter_map(|g| {
+            let names = g.names.as_ref()?;
+            Some(UpstreamTools {
+                server_id: g.server_id.clone(),
+                slug: g.server_slug.clone(),
+                account_id: g.account_id.clone(),
+                account_handle: g.account_handle.clone(),
+                account_is_primary: g.account_is_primary,
+                multi_account: g.multi_account,
                 tools: names
                     .iter()
                     .map(|n| CoreToolDef {
@@ -273,50 +434,69 @@ pub(crate) async fn breakdown(
                         input_schema: serde_json::Value::Null,
                     })
                     .collect(),
-            });
-        }
-        attached.push((rule.server_id.clone(), slug, name, names));
-    }
-    let resolved_rules: Vec<ResolvedVmcpRule> = rules
-        .iter()
-        .map(|r| ResolvedVmcpRule {
-            vmcp_id: vmcp.id.clone(),
-            vmcp_slug: vmcp.slug.clone(),
-            server_id: r.server_id.clone(),
-            tool_pattern: Some(r.tool_pattern.clone()),
-            mode: core_mode(r.mode),
+            })
         })
-        .collect();
-    let self_grant = vec![ResolvedGrant {
+        .collect()
+}
+
+fn self_grant(vmcp: &Vmcp) -> Vec<ResolvedGrant> {
+    vec![ResolvedGrant {
         target: CoreTarget::Vmcp(vmcp.id.clone()),
         server_id: None,
+        account_id: None,
         tool_pattern: None,
         mode: CoreMode::All,
-    }];
+    }]
+}
+
+/// Per-account rule breakdown from the same matcher the gateway uses.
+/// Disabled VMCPs report zero counts (ADR-006) while keeping the cards'
+/// status honest.
+pub(crate) async fn breakdown(
+    state: &AppState,
+    vmcp: &Vmcp,
+    rules: &[VmcpToolRule],
+    servers: &ServerMap,
+    accounts: &AccountMap,
+) -> Result<Breakdown, ApiError> {
+    let groups = attached_accounts(state, rules, servers, accounts);
+    let upstreams = upstreams_for(&groups);
+    let resolved_rules = resolved_rules(vmcp, rules, accounts);
+    let self_grant = self_grant(vmcp);
     let exposed = if vmcp.enabled {
         visible_tools(&self_grant, &resolved_rules, &upstreams)
     } else {
         Vec::new()
     };
-    let mut included_by_server: std::collections::HashMap<String, Vec<String>> =
+    let mut included_by_account: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
     for tool in &exposed {
-        if let ToolSource::Vmcp(_, server_id, raw) = &tool.source {
-            included_by_server
-                .entry(server_id.clone())
+        if let ToolSource::Vmcp(_, _, account_id, raw) = &tool.source {
+            included_by_account
+                .entry(account_id.clone())
                 .or_default()
                 .push(raw.clone());
         }
     }
-    let mut servers = Vec::with_capacity(attached.len());
-    for (server_id, slug, name, names) in attached {
-        let mut included = included_by_server.remove(&server_id).unwrap_or_default();
+    let mut server_ids: Vec<String> = Vec::new();
+    for g in &groups {
+        if !server_ids.contains(&g.server_id) {
+            server_ids.push(g.server_id.clone());
+        }
+    }
+    let server_count = server_ids.len();
+    let account_count = groups.len();
+    let mut servers_out = Vec::with_capacity(account_count);
+    for g in groups {
+        let mut included = included_by_account
+            .remove(&g.account_id)
+            .unwrap_or_default();
         included.sort();
-        let (status, tools_total, included, excluded) = match names {
+        let (status, tools_total, included, excluded) = match &g.names {
             None => ("unavailable", 0, Vec::new(), Vec::new()),
             Some(_) if !vmcp.enabled => {
                 // Disabled VMCP: every count reads zero (ADR-006, §12/§14)
-                // while the server card still reports that it answered.
+                // while the account card still reports that it answered.
                 ("ready", 0, Vec::new(), Vec::new())
             }
             Some(all) => {
@@ -328,21 +508,25 @@ pub(crate) async fn breakdown(
                 ("ready", all.len(), included, excluded)
             }
         };
-        servers.push(VmcpServerView {
-            server_id,
-            server_slug: slug,
-            server_name: name,
+        servers_out.push(VmcpServerView {
+            server_id: g.server_id,
+            server_slug: g.server_slug,
+            server_name: g.server_name,
+            account_id: g.account_id,
+            account_name: g.account_name,
+            account_handle: g.account_handle,
             status,
             tools_total,
             included,
             excluded,
         });
     }
-    let tools_total = servers.iter().map(|s| s.tools_total).sum();
+    let tools_total = servers_out.iter().map(|s| s.tools_total).sum();
     let tools_exposed = if vmcp.enabled { exposed.len() } else { 0 };
     Ok(Breakdown {
-        server_count: servers.len(),
-        servers,
+        servers: servers_out,
+        server_count,
+        account_count,
         tools_exposed,
         tools_total,
     })
@@ -353,12 +537,14 @@ async fn view_with_rules(
     vmcp: &Vmcp,
     rules: Vec<VmcpToolRule>,
     servers: &ServerMap,
+    accounts: &AccountMap,
 ) -> Result<(VmcpView, Vec<VmcpServerView>), ApiError> {
-    let b = breakdown(state, vmcp, &rules, servers).await?;
+    let b = breakdown(state, vmcp, &rules, servers, accounts).await?;
     let view = VmcpView {
         vmcp: vmcp.clone(),
         base_url: gateway_base_url(state, &vmcp.slug),
         server_count: b.server_count,
+        account_count: b.account_count,
         tools_exposed: b.tools_exposed,
         tools_total: b.tools_total,
         tools: rules,
@@ -369,7 +555,10 @@ async fn view_with_rules(
 async fn view(state: &AppState, vmcp: &Vmcp) -> Result<VmcpView, ApiError> {
     let rules = state.virtual_repo().tools_for_vmcp(&vmcp.id).await?;
     let servers = server_map(state).await?;
-    Ok(view_with_rules(state, vmcp, rules, &servers).await?.0)
+    let accounts = account_map(state).await?;
+    Ok(view_with_rules(state, vmcp, rules, &servers, &accounts)
+        .await?
+        .0)
 }
 
 pub async fn get(
@@ -399,7 +588,8 @@ pub async fn view_detail(
         .ok_or_else(|| not_found("virtual mcp"))?;
     let rules = vrepo.tools_for_vmcp(&id).await?;
     let server_rows = server_map(&state).await?;
-    let (view, servers) = view_with_rules(&state, &vmcp, rules, &server_rows).await?;
+    let accounts = account_map(&state).await?;
+    let (view, servers) = view_with_rules(&state, &vmcp, rules, &server_rows, &accounts).await?;
     Ok(Json(VmcpDetailView {
         vmcp: view,
         servers,
@@ -414,10 +604,15 @@ pub async fn list(
     let vmcp_rows = vrepo.list_vmcps().await?;
     let mut rules_by_vmcp = vrepo.list_vmcp_rules().await?;
     let servers = server_map(&state).await?;
+    let accounts = account_map(&state).await?;
     let mut out = Vec::with_capacity(vmcp_rows.len());
     for vmcp in &vmcp_rows {
         let rules = rules_by_vmcp.remove(&vmcp.id).unwrap_or_default();
-        out.push(view_with_rules(&state, vmcp, rules, &servers).await?.0);
+        out.push(
+            view_with_rules(&state, vmcp, rules, &servers, &accounts)
+                .await?
+                .0,
+        );
     }
     Ok(Json(out))
 }
@@ -543,7 +738,8 @@ pub async fn set_tools(
 }
 
 /// `GET /api/virtual-mcp/:id/preview-tools` — the VMCP-only view.
-/// Unknown VMCP → 404; servers without a cached snapshot contribute nothing.
+/// Unknown VMCP → 404; accounts without a cached snapshot contribute
+/// nothing and read stale.
 pub async fn preview_tools(
     State(state): State<AppState>,
     _admin: AuthedAdmin,
@@ -555,85 +751,46 @@ pub async fn preview_tools(
         .await?
         .ok_or_else(|| not_found("virtual mcp"))?;
     let rules = vrepo.tools_for_vmcp(&id).await?;
-    let resolved_rules: Vec<ResolvedVmcpRule> = rules
-        .iter()
-        .map(|r| ResolvedVmcpRule {
-            vmcp_id: vmcp.id.clone(),
-            vmcp_slug: vmcp.slug.clone(),
-            server_id: r.server_id.clone(),
-            tool_pattern: Some(r.tool_pattern.clone()),
-            mode: core_mode(r.mode),
-        })
-        .collect();
-    let self_grant = vec![ResolvedGrant {
-        target: CoreTarget::Vmcp(vmcp.id.clone()),
-        server_id: None,
-        tool_pattern: None,
-        mode: CoreMode::All,
-    }];
-    // Gather upstream tools for every server named by a rule.
-    let registry = state.mcp_servers_repo();
-    let mut upstreams: Vec<UpstreamTools> = Vec::new();
+    let servers = server_map(&state).await?;
+    let accounts = account_map(&state).await?;
+    let groups = attached_accounts(&state, &rules, &servers, &accounts);
+    let upstreams = upstreams_for(&groups);
+    let resolved_rules = resolved_rules(&vmcp, &rules, &accounts);
+    let self_grant = self_grant(&vmcp);
     let mut stale_by_server: std::collections::HashMap<String, bool> =
         std::collections::HashMap::new();
-    let mut seen: Vec<String> = Vec::new();
-    for rule in &rules {
-        if seen.contains(&rule.server_id) {
-            continue;
-        }
-        seen.push(rule.server_id.clone());
-        let Some(rec) = registry.get(&rule.server_id).await? else {
-            continue;
-        };
-        let tools = match state.upstreams.tools(&rule.server_id) {
-            Some(snap) => {
-                stale_by_server.insert(rec.id.clone(), snap.stale);
-                snap.tools
-                    .into_iter()
-                    .map(|t| CoreToolDef {
-                        name: t.name,
-                        title: t.title,
-                        description: t.description,
-                        input_schema: t.input_schema,
-                    })
-                    .collect()
-            }
-            None => {
-                // No snapshot at all: nothing fresh to show (the tool
-                // list is empty anyway) — mark stale for honesty.
-                stale_by_server.insert(rec.id.clone(), true);
-                Vec::new()
-            }
-        };
-        upstreams.push(UpstreamTools {
-            server_id: rec.id,
-            slug: rec.slug,
-            tools,
-        });
+    let mut stale_by_account: std::collections::HashMap<String, bool> =
+        std::collections::HashMap::new();
+    let mut slug_by_account: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut handle_by_account: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for g in &groups {
+        stale_by_server
+            .entry(g.server_id.clone())
+            .and_modify(|stale| *stale |= g.stale)
+            .or_insert(g.stale);
+        stale_by_account.insert(g.account_id.clone(), g.stale);
+        slug_by_account.insert(g.account_id.clone(), g.server_slug.clone());
+        handle_by_account.insert(g.account_id.clone(), g.account_handle.clone());
     }
     let exposed = visible_tools(&self_grant, &resolved_rules, &upstreams);
-    let slug_by_server: std::collections::HashMap<&str, &str> = upstreams
-        .iter()
-        .map(|u| (u.server_id.as_str(), u.slug.as_str()))
-        .collect();
     let preview: Vec<PreviewTool> = exposed
         .iter()
         .filter_map(|tool| match &tool.source {
-            ToolSource::Vmcp(_, server_id, raw) => Some(PreviewTool {
+            ToolSource::Vmcp(_, server_id, account_id, raw) => Some(PreviewTool {
                 exposed_name: tool.exposed_name.clone(),
-                server_slug: slug_by_server
-                    .get(server_id.as_str())
-                    .copied()
-                    .unwrap_or_default()
-                    .to_owned(),
+                server_slug: slug_by_account.get(account_id).cloned().unwrap_or_default(),
                 server_id: server_id.clone(),
+                account_id: account_id.clone(),
+                account_handle: handle_by_account
+                    .get(account_id)
+                    .cloned()
+                    .unwrap_or_default(),
                 tool: raw.clone(),
-                stale: stale_by_server
-                    .get(server_id.as_str())
-                    .copied()
-                    .unwrap_or(true),
+                stale: stale_by_account.get(account_id).copied().unwrap_or(true),
             }),
-            ToolSource::Server(_, _) => None,
+            ToolSource::Server(_, _, _) => None,
         })
         .collect();
     Ok(Json(PreviewResponse {

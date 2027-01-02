@@ -365,3 +365,86 @@ Example response (201): `{"id":"8b21…","name":"Design ops","display_id":"fmk_�
 - **Failures:** unchanged (`401` when unauthenticated); clipboard write failure shows `Copy failed` without altering the code text or layout width.
 - **Idempotency / timeout / volume:** unchanged; one `/api/me` read per session as today.
 - **Breaking-change classification:** `GET /api/events` changing from a bare array to the envelope in §23 is breaking for its only consumer, the bundled SPA, and ships in the same binary; `level` values are additive (`debug`); §24 is additive; §25 and §26 change no wire shape; removing the `override` argument from `resolveBaseUrl` is internal UI cleanup covered by the typecheck and the call-site grep.
+
+## Multi-account account operations (2027-01-01)
+
+New operations are additive on the existing admin router and inbound mount. Error shape stays `{"error":{"code","message"}}` (`ApiError`); `validation_error` messages name the offending field. Account views never carry sealed credentials: only `has_*` summaries and `env_keys`. Consumers ignore unknown fields; producers never reuse a field name with a new meaning. Existing `/mcp` and `/mcp/<slug>` paths, session cookies, hash-only keys and the single `endpoint_slugs` registry are unchanged.
+
+### 27. `GET /api/mcp-servers/{id}/accounts` and `GET /api/mcp-servers/{id}/accounts/{account_id}`
+
+- **Intent:** list or read the accounts of one MCP server for the Servers Accounts dialog and account grant/rule pickers.
+- **Input:** admin session; server `{id}`; optional `{account_id}` path.
+- **Output:** `200` array (list) or single `AccountView`: `{ id, server_id, name, handle, email, is_primary, enabled, status, oauth, created_at, updated_at }` where `status` ∈ `connected | connecting | reconnecting | needs_reauth | unavailable | disabled`, `oauth` is `null` or `{ configured: true, client_id: string | null, has_client_secret: bool, authorize_url: string | null, token_url: string | null, scopes: string[] }` (never a secret value, access token or refresh token). `email` is `null` when absent. List order is primary first then `created_at, id`.
+- **Failures:** `401 invalid_credentials`; `404 not_found` for an unknown server or an account not belonging to that server; `500 storage_error`.
+- **Idempotency:** safe GET. **Timeout/retry:** local SQLite + supervisor map, < 50 ms; SPA refetches after account mutations and on the 5 s server poll.
+- **Volume:** one call per Accounts dialog open and per account picker load.
+- **Example request:** `GET /api/mcp-servers/6f0f6f2e-…/accounts`
+- **Example response:** `[{"id":"a1b2c3d4-…","server_id":"6f0f6f2e-…","name":"Canva work","handle":"k7m2p9x4","email":"work@example.com","is_primary":true,"enabled":true,"status":"connected","oauth":{"configured":true,"client_id":"canva-client-1","has_client_secret":true,"authorize_url":null,"token_url":null,"scopes":[]},"created_at":"2027-01-01T08:00:00Z","updated_at":"2027-01-01T08:00:00Z"}]`
+
+### 28. `POST /api/mcp-servers/{id}/accounts`
+
+- **Intent:** add a credential identity to an existing auth-bearing server; the first vertical slice an admin uses.
+- **Input:** admin session; `{id}` server; JSON `{ name: string, email?: string | null, enabled?: bool, auth?: AuthConfig, env?: Record<string,string> }`. `name` is required and non-empty after trim; `handle` is never accepted (server-derived); `auth`/`env` are sealed into the account row and never echoed back. A server whose `auth_mode` is `none` rejects a second account; api_key, oauth2_code, oauth2_client_credentials and stdio env servers accept up to N accounts.
+- **Output:** `201 AccountView` with `is_primary: false`, a generated immutable handle and `status: connecting` (or `disabled` when `enabled: false`). No secret appears in the body. Server create/update keeps the primary account's sealed `auth`/`env` mirrored from the legacy fields during the expand phase.
+- **Failures:** `400 validation_error` with field in the message (`name` missing/empty; `auth` invalid for the server's auth mode; `account: no-auth servers support a single account`); `401 invalid_credentials`; `404 not_found` for an unknown server; `500 storage_error`; `500 saved_not_applied` when the row is saved but the supervisor notification fails.
+- **Idempotency:** not idempotent (each call creates a new account with a new id/handle). **Timeout/retry:** < 100 ms local; no automatic retry.
+- **Volume:** low; admin edits.
+- **Example request:** `POST /api/mcp-servers/6f0f6f2e-…/accounts` `{"name":"Canva personal","email":"me@example.com","auth":{"api_key":"sk-live-…","header_name":"Authorization","location":"header"}}`
+- **Example response (201):** `{"id":"b7c8d9e0-…","server_id":"6f0f6f2e-…","name":"Canva personal","handle":"q3w8r2t6","email":"me@example.com","is_primary":false,"enabled":true,"status":"connecting","oauth":null,"created_at":"2027-01-01T08:05:00Z","updated_at":"2027-01-01T08:05:00Z"}`
+
+### 29. `PUT /api/mcp-servers/{id}/accounts/{account_id}` and `DELETE /api/mcp-servers/{id}/accounts/{account_id}`
+
+- **Intent:** rename, toggle, re-credential or remove one account without touching its siblings; the primary account cannot be deleted.
+- **Input:** update body `{ name?, email?: string | null, enabled?, auth?, env?, clear_oauth2? }` (absent fields keep stored values; `auth`/`env` replace sealed values; `handle` is immutable and rejected if supplied). Delete takes no body.
+- **Output:** `200 AccountView` on update; `204` on delete. Deleting an account stops its supervisor, removes its grants/rules and cascades its OAuth row; other accounts keep running. Disabling (`enabled: false`) stops only that account and keeps its data and grants.
+- **Failures:** `400 validation_error` (`handle: immutable`, empty `name`, bad `auth`); `401 invalid_credentials`; `404 not_found` for unknown server/account; `409 primary_account` when deleting the primary account; `500 storage_error`; `500 saved_not_applied` on update when supervisor notify fails.
+- **Idempotency:** update is idempotent for the same body; deleting an already deleted account returns `404`. **Timeout/retry:** < 100 ms; no automatic retry.
+- **Volume:** low; admin edits.
+- **Example request:** `PUT /api/mcp-servers/6f0f6f2e-…/accounts/b7c8d9e0-…` `{"name":"Canva personal (main)","enabled":true}`
+- **Example response (200):** `{"id":"b7c8d9e0-…","server_id":"6f0f6f2e-…","name":"Canva personal (main)","handle":"q3w8r2t6","email":"me@example.com","is_primary":false,"enabled":true,"status":"connected","oauth":null,"created_at":"2027-01-01T08:05:00Z","updated_at":"2027-01-01T08:10:00Z"}`
+
+### 30. `POST /api/mcp-servers/{id}/accounts/{account_id}/oauth/authorize`, `POST /api/oauth/complete` and `GET /api/oauth/callback` (per-account amendment)
+
+- **Intent:** authorize or reauthorize one account's OAuth client without fanning out to sibling accounts; the existing server-level authorize route resolves to the primary account for compatibility.
+- **Input:** admin session; `POST .../accounts/{account_id}/oauth/authorize` no body (or `{ authorize_url?, token_url?, scopes? }` to register that account's client); `POST /api/oauth/complete` `{ url }`; `GET /api/oauth/callback?code=&state=`. The flow state carries `account_id` (encrypted pending state) and is bound to the initiating admin. `client_id`/`client_secret` are per account.
+- **Output:** authorize → `200 { "authorize_url": string, "account_id": string }`; complete → `200 { "status": "complete", "account_id": string }`; callback → `302 /workspace/servers?reauth=ok` (or `?reauth=saved_not_applied`). Reauthorizing an existing account updates that same `account_id`/`handle` in place and writes only that account's credential row.
+- **Failures:** `400 validation_error` (`auth_mode: authorization is only available for oauth2_code servers`, bad pasted URL/state); `401 invalid_credentials`; `403 forbidden` for wrong admin/unknown or stale state; `404 not_found` for unknown account; `500 saved_not_applied` when token saved but reconnect failed; `500 storage_error`.
+- **Idempotency:** authorize starts a new pending flow per call; complete/callback consumes a state once (replay fails); reauthorize never creates an account. **Timeout/retry:** provider exchange uses the existing 10 s timeout; no automatic retry.
+- **Volume:** low; one flow per account authorization.
+- **Example request:** `POST /api/mcp-servers/6f0f6f2e-…/accounts/b7c8d9e0-…/oauth/authorize`
+- **Example response:** `{"authorize_url":"https://auth.example.com/authorize?state=…&code_challenge=…","account_id":"b7c8d9e0-…"}`
+
+### 31. `GET /api/mcp-servers` and `GET /api/mcp-servers/{id}` — account summary amendment to §7
+
+- **Intent:** show account count and aggregate health on each server row without a second request per row.
+- **Input:** admin session; optional `{id}`. No query change.
+- **Output:** existing `ServerView` fields plus `account_count: number`, `accounts: AccountSummary[]` where `AccountSummary = { id, name, handle, is_primary, enabled, status }` (no email, no secrets), and `status` on the server is the aggregate: `needs_reauth` only when every enabled account needs reauth or the single-account legacy path says so; one account's `needs_reauth` never marks a healthy sibling or the whole server as `needs_reauth`; a disabled account is not counted as healthy. `auth` stays the secret-free summary of the primary account during expand.
+- **Failures:** unchanged from §7 (`401`, `404`, `500 storage_error`).
+- **Idempotency:** safe GET. **Timeout/retry:** local, < 50 ms for the 5-row list; SPA polls every 5 s.
+- **Volume:** one list poll per open Servers page per 5 s.
+- **Example response (single server excerpt):** `{"id":"6f0f6f2e-…","slug":"canva","name":"Canva","auth_mode":"oauth2_code","enabled":true,"status":{"status":"connected","tools":24,"since":"2027-01-01T08:00:10Z"},"base_url":"https://beta-fmcp.acitya.tech/mcp/canva","account_count":2,"accounts":[{"id":"a1b2c3d4-…","name":"Canva work","handle":"k7m2p9x4","is_primary":true,"enabled":true,"status":"connected"},{"id":"b7c8d9e0-…","name":"Canva personal","handle":"q3w8r2t6","is_primary":false,"enabled":true,"status":"connected"}]}`
+
+### 32. `POST/PUT /api/virtual-mcp`, `PUT /api/virtual-mcp/{id}/tools`, `GET /api/virtual-mcp/{id}/preview-tools` and `GET /api/virtual-mcp/{id}/view` — account rule amendment to §12–§14
+
+- **Intent:** attach one or more accounts of a server to a virtual MCP with independent per-account include/exclude rules and show one card per account.
+- **Input:** rule entries accept `account_id: string` (preferred; server is derived from the account) or legacy `server_id` (resolved to that server's primary account); a rule naming a multi-account server without an account is rejected; `account_id` must belong to an attached server. `GET /api/virtual-mcp` adds `account_count`; `VmcpToolRule` in responses carries `account_id` (and keeps `server_id` during expand).
+- **Output:** create/update → existing `VmcpView` with rules carrying `account_id`; preview-tools → `PreviewTool` entries with `account_id`, `account_handle`, canonical `exposed_name` per A2 naming and `stale`; view → `servers` array has one `VmcpServerView` per account with `account_id`, `account_name`, `account_handle`, `tools_total`, `included`, `excluded`, and the sum of included counts equals the list's `tools_exposed`; `tools/list` on the VMCP slug exposes canonical names only.
+- **Failures:** `400 validation_error` (`account_id` unknown or not a member server's account; multi-account server without account; empty/duplicate rule set), `401`, `404`, `409 slug_taken`, `500 storage_error`.
+- **Idempotency:** safe GETs; create/update replace the whole rule set atomically (same as §13).
+- **Timeout/retry:** local, < 100 ms; no automatic retry.
+- **Volume:** one call per dialog open/save or View open.
+- **Example request:** `PUT /api/virtual-mcp/0a1b…/tools` `{"tools":[{"account_id":"a1b2c3d4-…","tool_pattern":"*","mode":"include"},{"account_id":"b7c8d9e0-…","tool_pattern":"list_designs","mode":"exclude"}]}`
+- **Example response (view excerpt):** `{"vmcp":{…},"servers":[{"server_id":"6f0f6f2e-…","server_slug":"canva","server_name":"Canva","account_id":"a1b2c3d4-…","account_name":"Canva work","account_handle":"k7m2p9x4","status":"connected","tools_total":24,"included":["list_designs","export_design"],"excluded":[]},{"server_id":"6f0f6f2e-…","server_slug":"canva","server_name":"Canva","account_id":"b7c8d9e0-…","account_name":"Canva personal","account_handle":"q3w8r2t6","status":"connected","tools_total":24,"included":["list_designs"],"excluded":[]}]}`
+
+### 33. Virtual-key grants `account_id` amendment to §16–§21 and gateway `tools/list` A2 naming amendment to §10/§15/§25
+
+- **Intent:** grant a key specific accounts and per-account tool subsets (including inside a VMCP), and let MCP clients list and call every granted account through canonical names while legacy names keep calling the primary account.
+- **Input (admin):** grant entries in `POST /api/virtual-keys`, `PUT /api/virtual-keys/{id}` and responses of `GET /api/virtual-keys/{id}` / `GET /api/virtual-keys/{id}/view` carry `account_id: string | null` (required for a multi-account server or VMCP member server; single-account server resolves the primary implicitly and omits it in compact summaries); VMCP grants carry `target_kind:"vmcp"`, `target_id:<vmcp_id>`, `account_id`, `tool_pattern`, `mode`. `grants_summary` adds `account_ids` (distinct granted accounts in first-seen order) while keeping `server_ids`/`vmcp_ids`/`scoped_rows`. A multi-account server selected without an account returns `400 validation_error` with `account_id` in the message; an unknown/foreign account returns `400 validation_error`; rotate copies account-scoped grants atomically; view shows account names and per-account tool rules.
+- **Input (MCP client):** `tools/list` returns canonical names only: direct single-account `__<server>__<tool>`, direct multi-account `__<server>__<account>__<tool>`, VMCP `__<vmcp>__<server>__<tool>` (single-account) or `__<vmcp>__<server>__<account>__<tool>` (multi-account). Names use escaped parts, are driven by server account count (not the key's grant set), are deterministic, target ≤ 64 characters and hard-limit 128; over-budget names are truncated deterministically with a short hash suffix. `tools/call` resolves a canonical name to `(server_id, account_id, raw tool)`, and accepts hidden legacy aliases `__<server>__<tool>` and `__<vmcp>__<tool>` routed to the primary account / first attached server; aliases never appear in `tools/list`, and an ungranted account is never listed or callable. Two accounts of one server with the same raw tool, or two servers (`serverA`/`serverB`) with the same raw tool in one VMCP, list distinct names and both are callable.
+- **Output (gateway):** unchanged MCP response shapes; `tools/call` executes against the selected account's layer-2 session; telemetry rows record `account_id` and frozen `account_label` on tool-call events.
+- **Failures (admin):** `400 validation_error` (`account_id` missing for multi-account server, unknown account, foreign account, empty grants), `401`, `404`, `409 key_not_active` on rotate/edit of revoked/expired key, `500 storage_error`.
+- **Failures (gateway):** unchanged `401 invalid_api_key`, generic `403 forbidden` for ungranted/disabled targets; a call to an unknown name returns the existing tool-not-listed error and writes a warn/error gateway row; an account whose health is `needs_reauth`/`unavailable` returns the existing upstream error category without marking sibling accounts.
+- **Idempotency:** admin writes are atomic (create/edit/rotate one transaction); `tools/list` and `tools/call` remain safe/idempotent per MCP semantics. **Timeout/retry:** local matcher; gateway call path unchanged.
+- **Volume:** one list/call per MCP request; admin grants low.
+- **Example request (admin):** `POST /api/virtual-keys` `{"name":"Design ops","expiry_preset":"90d","grants":[{"target_kind":"server","target_id":"6f0f6f2e-…","account_id":"a1b2c3d4-…","tool_pattern":"list_designs","mode":"include"},{"target_kind":"vmcp","target_id":"0a1b…","account_id":"b7c8d9e0-…","tool_pattern":"*","mode":"include"}]}`
+- **Example response (gateway `tools/list` excerpt):** `[{"name":"__canva__k7m2p9x4__list_designs","description":"…"},{"name":"__design__canva__q3w8r2t6__list_designs","description":"…"}]`; a `tools/call` for `{"name":"__canva__list_designs"}` is accepted as the hidden legacy alias and routed to `a1b2c3d4-…` (primary).

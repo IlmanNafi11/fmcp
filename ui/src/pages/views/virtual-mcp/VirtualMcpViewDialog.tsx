@@ -11,7 +11,7 @@ import { cn } from "@/lib/utils";
  * dialog): 720×558 surface over a scrim that closes on click (nothing is
  * dirty). Header subtitle `Read-only view · <n> servers · <exposed> of
  * <total> tools exposed`, an endpoint strip with the status dot, one card
- * per attached server in attach order with Included chips and a 196px
+ * per attached account in attach order with Included chips and a 196px
  * Excluded list, and a footer with Close and Update. It renders only from
  * the `GET /api/virtual-mcp/{id}/view` response — it never writes and
  * never re-implements the exposed-tool matcher.
@@ -25,21 +25,49 @@ function endpointFor(vmcp: VmcpView, origin: string): string {
   return `${origin.replace(/\/+$/, "")}/mcp/${vmcp.slug}`;
 }
 
+function cardSlug(server: VmcpServerView): string {
+  const accountId = typeof server.account_id === "string" ? server.account_id : "";
+  return accountId.length > 0 ? `${server.server_id}-${accountId}` : server.server_id;
+}
+
+function accountName(server: VmcpServerView): string {
+  return typeof server.account_name === "string" ? server.account_name : "";
+}
+
+function serverLabel(server: VmcpServerView): string {
+  const name = accountName(server);
+  return name.length > 0 ? `${server.server_name} · ${name}` : server.server_name;
+}
+
 function CardHead({
   server,
   allIncluded,
+  showAccount,
 }: {
   server: VmcpServerView;
   allIncluded: boolean;
+  showAccount: boolean;
 }) {
+  const name = accountName(server);
+  const handle = typeof server.account_handle === "string" ? server.account_handle : "";
+  const title =
+    showAccount && name.length > 0
+      ? handle.length > 0
+        ? `${server.server_name} · ${name} (${handle})`
+        : `${server.server_name} · ${name}`
+      : server.server_name;
   return (
     <div className="flex items-center gap-2 border-b border-hairline px-3 py-[10px]">
       <ServerIcon name={server.server_name} slug={server.server_slug} size={18} />
       <span
-        className="truncate text-xs/[16px] font-medium text-ink"
-        title={server.server_name}
+        className="min-w-0 truncate text-xs/[16px] font-medium text-ink"
+        title={title}
+        data-testid="vmcp-view-card-name"
       >
         {server.server_name}
+        {showAccount && name.length > 0 ? (
+          <span className="font-normal text-muted"> · {name}</span>
+        ) : null}
       </span>
       {server.status === "ready" ? (
         <>
@@ -67,9 +95,10 @@ function CardHead({
 function IncludedColumn({ server }: { server: VmcpServerView }) {
   const [expanded, setExpanded] = useState(false);
   const allIncluded = server.excluded.length === 0;
+  const label = serverLabel(server);
   if (server.included.length === 0) {
     return (
-      <div className="min-w-0 flex-1" role="group" aria-label={`Included tools — ${server.server_name}`}>
+      <div className="min-w-0 flex-1" role="group" aria-label={`Included tools — ${label}`}>
         <p className="text-[9px]/[12px] font-semibold uppercase tracking-[0.06em] text-success">
           Included
         </p>
@@ -80,7 +109,7 @@ function IncludedColumn({ server }: { server: VmcpServerView }) {
   const shown = expanded ? server.included : server.included.slice(0, INCLUDED_PREVIEW);
   const hidden = server.included.length - shown.length;
   return (
-    <div className="min-w-0 flex-1" role="group" aria-label={`Included tools — ${server.server_name}`}>
+    <div className="min-w-0 flex-1" role="group" aria-label={`Included tools — ${label}`}>
       <p className="text-[9px]/[12px] font-semibold uppercase tracking-[0.06em] text-success">
         Included
       </p>
@@ -131,7 +160,7 @@ function ExcludedColumn({ server }: { server: VmcpServerView }) {
   return (
     <div
       role="group"
-      aria-label={`Excluded tools — ${server.server_name}`}
+      aria-label={`Excluded tools — ${serverLabel(server)}`}
       className="w-[196px] shrink-0 border-l border-hairline pl-3"
     >
       <p className="text-[9px]/[12px] font-semibold uppercase tracking-[0.06em] text-destructive">
@@ -168,20 +197,26 @@ function ExcludedColumn({ server }: { server: VmcpServerView }) {
 
 function ServerCard({
   server,
+  multiAccount,
   onRetry,
 }: {
   server: VmcpServerView;
+  multiAccount: boolean;
   onRetry: () => void;
 }) {
   const allIncluded = server.status === "ready" && server.excluded.length === 0;
+  const name = accountName(server);
+  const showAccount = multiAccount || (name.length > 0 && name !== server.server_name);
   return (
     <li
       role="listitem"
-      data-testid={`vmcp-view-card-${server.server_id}`}
+      aria-label={serverLabel(server)}
+      data-testid={`vmcp-view-card-${cardSlug(server)}`}
+      data-account-id={typeof server.account_id === "string" ? server.account_id : undefined}
       data-status={server.status}
       className="rounded-[10px] border border-line bg-white/[0.02]"
     >
-      <CardHead server={server} allIncluded={allIncluded} />
+      <CardHead server={server} allIncluded={allIncluded} showAccount={showAccount} />
       {server.status === "unavailable" ? (
         <p className="px-3 py-[10px] text-[11px]/[16px] text-muted" data-testid="vmcp-view-unavailable">
           Tools unavailable — the server did not answer{" "}
@@ -230,10 +265,16 @@ export function VirtualMcpViewDialog({
   onClose: () => void;
 }) {
   const name = vmcp?.name ?? title;
+  const serverCount = vmcp
+    ? (vmcp.server_count ?? new Set(servers.map((server) => server.server_id)).size)
+    : 0;
+  const multiAccount = vmcp?.account_count !== undefined && vmcp.account_count > serverCount;
   const subtitle = vmcp
-    ? `Read-only view · ${servers.length} ${servers.length === 1 ? "server" : "servers"} · ${
-        vmcp.tools_exposed
-      } of ${vmcp.tools_total} tools exposed`
+    ? `Read-only view · ${serverCount} ${serverCount === 1 ? "server" : "servers"}${
+        multiAccount && vmcp.account_count !== undefined
+          ? ` · ${vmcp.account_count} ${vmcp.account_count === 1 ? "account" : "accounts"}`
+          : ""
+      } · ${vmcp.tools_exposed} of ${vmcp.tools_total} tools exposed`
     : "Read-only view";
   return (
     <DialogShell
@@ -308,7 +349,12 @@ export function VirtualMcpViewDialog({
             ) : (
               <ul className="flex flex-col gap-3" role="list" data-testid="vmcp-view-cards">
                 {servers.map((server) => (
-                  <ServerCard key={server.server_id} server={server} onRetry={onRetry} />
+                  <ServerCard
+                    key={`${server.server_id}:${typeof server.account_id === "string" ? server.account_id : ""}`}
+                    server={server}
+                    multiAccount={multiAccount}
+                    onRetry={onRetry}
+                  />
                 ))}
               </ul>
             )}

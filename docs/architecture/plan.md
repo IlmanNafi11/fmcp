@@ -73,3 +73,42 @@ Index | done when architecture.md links every artifact that exists (including th
 Scope guard | done when the repo architecture guard passes and this pass modified only docs/architecture plus the archived/new tasks files (no implementation code) | proof `sh scripts/check-arch.sh` and `test -z "$(git diff --name-only | grep -vE '^(docs/architecture/|tasks/)')"`
 
 Assumptions (marked): the Straye artboards remain the visual authority for both pages; `day` and `Requests today` use the UTC calendar day (no viewer timezone parameter in the spec); the seven-day "expiring this week" window is `now < expires_at <= now + 7 days`; server `healthy` means supervisor status `Connected` and `degraded` is the remainder including disabled; `virtual_mcp.tools` sums exposed tools of enabled VMCPs from cached snapshots and `upstreams` counts distinct servers attached to enabled VMCPs; the Connect panel shows only the four dashboard configs and the existing SSE/per-VMCP snippets remain available to other surfaces; the no-match ghost action `Search messages instead` clears the filters and focuses the search input; the Logs day window has no date navigation in this pass; gateway telemetry is best-effort through a bounded queue so a full queue makes `Requests today` a lower bound; `GET /api/events` keeps `server_id` as an alias for `source=server:<id>`; the log row expanded message remains a spec gap and is not designed here.
+
+## Multi-account per MCP server pass (2027-01-01)
+
+Scope: architecture routing and constraints only; implementation code is out of scope. Request restated: *FMCP lets one MCP server hold multiple accounts, every account is reachable both directly and through virtual MCPs, and each virtual key is granted specific accounts and per-account tool subsets, with all admin UI following the Straye FMCP file.*
+
+Route: primary skill `arch-interview-constraints` (constraints.md pass; owner questions Q1–Q9 all resolved 2027-01-01, so this pass is complete and the next route is ready). Evidence: Straye MCP `coding` → FMCP file `m9703md53gxxkdbjh16zyry5nh8mm0e6` (`get_basic_info`: 52 artboards, none multi-account); code `crates/fmcp-core/src/grants.rs` (VMCP exposed name `__<vmcp-slug>__<tool>`, first-wins `by_name` drop), `crates/fmcp-store/migrations/{0003_mcp_servers,0006_virtual_mcp,0007_virtual_keys,0011_grant_server_scope,0004_oauth_credentials}.sql`, `crates/fmcp-store/src/virtual/{mod,rules}.rs`; reference `~/projects/openbot` read, no multi-account MCP model found there. Naming research: MCP tool-name spec 1–128 `A-Za-z0-9_- .`, Anthropic `^[a-zA-Z0-9_-]{1,128}$`, OpenAI Chat Completions max 64, Claude Code observed 64 incl client prefix, Arcade multi-profile uses `arcade_profile_id`, Azure AI Gateway prefixes `[namespace]_[toolname]`; see `constraints.md` → Q3.
+
+Constraints and evidence base | done when constraints.md records this pass's constraints with source and a forbids cell, assumptions with falsifier, no blocking open questions, resolved owner answers Q1–Q9 dated 2027-01-01 including the A2 naming contract, VMCP account rules, per-account grant model, per-account OAuth lifecycle, Straye artboard authorization and account label/addressing, and the Straye file evidence | proof `grep -c "## Multi-account per MCP server pass (2027-01-01)" docs/architecture/constraints.md` = 1 and `grep -c "None blocking after Q1–Q9" docs/architecture/constraints.md` ≥ 1 and `grep -c "Owner answer 2027-01-01" docs/architecture/constraints.md` ≥ 8 and `grep -c "A2_stable_hybrid" docs/architecture/constraints.md` ≥ 1 and `grep -c "account_rows" docs/architecture/constraints.md` ≥ 1 and `grep -c "primary_only" docs/architecture/constraints.md` ≥ 1 and `grep -c "per_account_rows" docs/architecture/constraints.md` ≥ 1 and `grep -c "m9703md53gxxkdbjh16zyry5nh8mm0e6" docs/architecture/constraints.md` ≥ 1
+Index | done when architecture.md links every artifact that exists and records the new pass scope | proof `test $(grep -c "](" docs/architecture/architecture.md) -eq $(find docs/architecture -type f ! -name architecture.md | wc -l)` and `grep -c "Multi-account per MCP server" docs/architecture/architecture.md` ≥ 1
+Scope guard | done when the repo architecture guard passes and this pass modified only docs/architecture | proof `sh scripts/check-arch.sh` and `test -z "$(git diff --name-only | grep -v '^docs/architecture/')"`
+
+Next route (constraints complete, Q1–Q9 resolved): primary skill `arch-model-domain` → `docs/architecture/domain.md` (Account entity, primary account, account handle, server/account invariants, VMCP rule and grant invariants, per-account OAuth health, canonical exposed-name invariant); then `arch-design-data` (`data.md` + migrations), `arch-design-interfaces` (`contracts.md`), `arch-record-decision` (ADR-013 superseding/amending ADR-007 naming; account model/grants), `arch-diagram-flow` (multi-account gateway flow), UI design in Straye FMCP file (owner-authorized artboards per Q7), `arch-review-architecture` and `arch-define-fitness-functions` as needed. Do not write those artifacts until their route names the artifact and its proof.
+
+
+### Multi-account Straye artboards — Servers and Virtual MCP (U5, 2027-01-01)
+
+File: Straye FMCP `m9703md53gxxkdbjh16zyry5nh8mm0e6` (64 artboards after this pass; 52 before). Added using the existing Inter font, dark surface tokens (`#0A0A0A` background, `#0F0F0F` dialog, `rgba(255,255,255,0.10)` borders, `#F4F4F2` primary text, `#A1A4A5` muted, `#7A7E80` dim, `#4ADE80` connected, `#FBBF24` warning, `#F87171` error, `#F4F4F2` primary button) and the existing mobile status bar.
+
+| Artboard | Size | Artboard id | Shows |
+|---|---|---|---|
+| Servers / Accounts | 1440×900 | `6txt5q7xxu81` | Servers page with the Accounts dialog for Canva: primary and secondary accounts, handles, Connected and Needs reauth states, Edit/Delete/Reauthorize actions, Add account |
+| Servers / Account Create | 1440×900 | `42c00gv0qdi3` | Add account dialog: required Name, optional Email, per-account OAuth client fields, Enabled toggle |
+| Servers / Account Edit | 1440×900 | `qktuj46lb23l` | Edit account dialog: immutable handle, Name/Email, per-account OAuth credential with Reauthorize/Replace client, Enabled toggle, Delete account |
+| Virtual MCP / Account Groups | 1440×900 | `lwlc6tjuo38d` | Create virtual MCP with three attached accounts (Canva work, Canva personal, Notion work) and one tool-rule group per account |
+| Servers / Mobile Accounts | 390×844 | `hll2bvsp25o6` | Mobile Accounts list with status, Edit/Reauthorize/Delete, Add account |
+| Virtual MCP / Mobile Account Groups | 390×844 | `g2c787cva1c2` | Mobile Create virtual MCP with per-account server list and tool-rule groups |
+
+### Multi-account Straye artboards — Virtual Keys, Logs and Dashboard (U6, 2027-01-01)
+
+Same file and tokens as U5.
+
+| Artboard | Size | Artboard id | Shows |
+|---|---|---|---|
+| Virtual Keys / Account Grants | 1440×900 | `dz7j6mrgjpeh` | Create virtual key with an account checklist per server (Canva work/personal, Notion work, Linear default), per-account include/exclude tool rules, and a VMCP grant |
+| Logs / Account Filter | 1440×900 | `gn37y4a9mg4x` | Logs table with account label next to the source and the Account filter menu open with per-account counts |
+| Dashboard / Accounts | 1440×900 | `erjck7jtx0ly` | Dashboard stat cards including Accounts health, Accounts table with handle/status/Reauthorize and the Connect strip |
+| Virtual Keys / Mobile Account Grants | 390×844 | `0uccn1apyvhx` | Mobile Create virtual key with account checklist and per-account tool rules |
+| Logs / Mobile Account Filter | 390×844 | `z5nsths02qzl` | Mobile Logs with account labels and the Account filter list |
+| Dashboard / Mobile Accounts | 390×844 | `zknhwh2uirie` | Mobile Dashboard with Accounts stat card and per-account status list |

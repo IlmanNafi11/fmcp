@@ -136,6 +136,7 @@ fn core_grants(grants: Vec<fmcp_store::r#virtual::Grant>) -> Vec<ResolvedGrant> 
                 GrantTarget::Vmcp(id) => CoreTarget::Vmcp(id),
             },
             server_id: g.server_id,
+            account_id: None,
             tool_pattern: g.tool_pattern,
             mode: match g.mode {
                 GrantMode::All => CoreMode::All,
@@ -157,6 +158,7 @@ fn core_rules(
             vmcp_id: vmcp_id.to_owned(),
             vmcp_slug: vmcp_slug.to_owned(),
             server_id: r.server_id,
+            account_id: None,
             tool_pattern: Some(r.tool_pattern),
             mode: match r.mode {
                 RuleMode::Include => CoreMode::Include,
@@ -268,6 +270,7 @@ async fn bench_fixture(scale: Scale) -> BenchFixture {
                     &[Grant {
                         target: GrantTarget::Server(server_ids[0].clone()),
                         server_id: None,
+                        account_id: None,
                         tool_pattern: None,
                         mode: GrantMode::All,
                     }],
@@ -295,21 +298,25 @@ async fn bench_fixture(scale: Scale) -> BenchFixture {
                     &[
                         VmcpToolRule {
                             server_id: server_ids[0].clone(),
+                            account_id: None,
                             tool_pattern: "*".into(),
                             mode: RuleMode::Include,
                         },
                         VmcpToolRule {
                             server_id: server_ids[1].clone(),
+                            account_id: None,
                             tool_pattern: "*".into(),
                             mode: RuleMode::Include,
                         },
                         VmcpToolRule {
                             server_id: server_ids[1].clone(),
+                            account_id: None,
                             tool_pattern: "admin_*".into(),
                             mode: RuleMode::Exclude,
                         },
                         VmcpToolRule {
                             server_id: server_ids[2].clone(),
+                            account_id: None,
                             tool_pattern: "*".into(),
                             mode: RuleMode::Include,
                         },
@@ -324,30 +331,35 @@ async fn bench_fixture(scale: Scale) -> BenchFixture {
                         Grant {
                             target: GrantTarget::Server(server_ids[0].clone()),
                             server_id: None,
+                            account_id: None,
                             tool_pattern: None,
                             mode: GrantMode::All,
                         },
                         Grant {
                             target: GrantTarget::Server(server_ids[1].clone()),
                             server_id: None,
+                            account_id: None,
                             tool_pattern: None,
                             mode: GrantMode::All,
                         },
                         Grant {
                             target: GrantTarget::Server(server_ids[2].clone()),
                             server_id: Some(server_ids[2].clone()),
+                            account_id: None,
                             tool_pattern: Some("get_*".into()),
                             mode: GrantMode::Include,
                         },
                         Grant {
                             target: GrantTarget::Vmcp(vmcp.id.clone()),
                             server_id: None,
+                            account_id: None,
                             tool_pattern: None,
                             mode: GrantMode::All,
                         },
                         Grant {
                             target: GrantTarget::Vmcp(vmcp.id.clone()),
                             server_id: None,
+                            account_id: None,
                             tool_pattern: Some("admin_*".into()),
                             mode: GrantMode::Exclude,
                         },

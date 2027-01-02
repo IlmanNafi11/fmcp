@@ -73,30 +73,39 @@ async fn insert_key_row(
     Ok(())
 }
 
-/// Distinct target ids in first-seen order and the scoped-row count for one
-/// key's stored grant rows: `(target_kind, target_id, server_id, tool_pattern)`.
-fn summarize(rows: &[(String, String, String, String)]) -> GrantsSummary {
+/// Stored grant summary row:
+/// `(target_kind, target_id, account_id, tool_pattern)`.
+type SummaryRow = (String, String, String, String);
+
+/// Distinct target/account ids in first-seen order and the scoped-row count
+/// for one key's stored grant rows.
+fn summarize(rows: &[SummaryRow]) -> GrantsSummary {
     let mut summary = GrantsSummary::default();
-    for (kind, target_id, server_id, pattern) in rows {
-        summary.add_row(kind, target_id, server_id, pattern);
+    for (kind, target_id, account_id, pattern) in rows {
+        summary.add_row(kind, target_id, account_id, pattern);
     }
     summary
 }
 
 async fn load_grants(conn: &mut SqliteConnection, key_id: &str) -> Result<Vec<Grant>, FmcpError> {
-    let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
-        "SELECT target_kind, target_id, server_id, tool_pattern, mode \
-         FROM virtual_key_grants WHERE key_id = ? ORDER BY rowid",
+    let rows: Vec<(String, String, String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT g.target_kind, g.target_id, g.account_id, g.tool_pattern, g.mode, \
+                CASE WHEN g.target_kind = 'server' THEN g.target_id ELSE a.server_id END \
+         FROM virtual_key_grants g \
+         LEFT JOIN mcp_server_accounts a ON a.id = g.account_id \
+         WHERE g.key_id = ? ORDER BY g.rowid",
     )
     .bind(key_id)
     .fetch_all(&mut *conn)
     .await
     .map_err(FmcpError::Database)?;
     rows.into_iter()
-        .map(|(kind, target_id, server_id, pattern, mode)| {
+        .map(|(kind, target_id, account_id, pattern, mode, server_id)| {
+            let target = GrantTarget::from_wire(&kind, &target_id)?;
             Ok(Grant {
-                target: GrantTarget::from_wire(&kind, &target_id)?,
-                server_id: Some(server_id).filter(|s| !s.is_empty()),
+                target,
+                server_id,
+                account_id: Some(account_id),
                 tool_pattern: Some(pattern).filter(|p| !p.is_empty()),
                 mode: GrantMode::from_wire(&mode)?,
             })
@@ -300,22 +309,24 @@ impl VirtualRepo {
             .map_err(FmcpError::Database)
     }
 
-    /// Keys plus their grant summaries from two queries (no per-key N+1).
+    /// Keys plus their grant summaries from three queries (no per-key N+1).
     pub async fn list_keys_with_summary(&self) -> Result<Vec<KeyWithSummary>, FmcpError> {
         let keys = self.list_keys().await?;
+        let mut conn = self.pool.acquire().await.map_err(FmcpError::Database)?;
         let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
-            "SELECT key_id, target_kind, target_id, server_id, tool_pattern \
+            "SELECT key_id, target_kind, target_id, account_id, tool_pattern \
              FROM virtual_key_grants ORDER BY key_id, rowid",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *conn)
         .await
         .map_err(FmcpError::Database)?;
-        let mut by_key: HashMap<String, Vec<(String, String, String, String)>> = HashMap::new();
-        for (key_id, kind, target_id, server_id, pattern) in rows {
+        let mut by_key: HashMap<String, Vec<SummaryRow>> = HashMap::new();
+        for (key_id, kind, target_id, account_id, pattern) in rows {
+            GrantTarget::from_wire(&kind, &target_id)?;
             by_key
                 .entry(key_id)
                 .or_default()
-                .push((kind, target_id, server_id, pattern));
+                .push((kind, target_id, account_id, pattern));
         }
         Ok(keys
             .into_iter()

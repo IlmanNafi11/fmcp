@@ -6,10 +6,10 @@ import { ServerIcon } from "../servers/ServerIcon";
 import { cn } from "@/lib/utils";
 
 /**
- * One attached server's tool group (`docs/design/specs/virtual-mcp.md` →
- * Tool rules, `components.md` → Tool row): head (18px mark, name,
- * `<n> tools`), a 26px filter with a tri-state select-all checkbox and a
- * `<n> selected` count on the right, and 28px checkbox rows capped at 3
+ * One attached account's tool group (`docs/design/specs/virtual-mcp.md` →
+ * Tool rules, `components.md` → Tool row): head (18px mark, server + account
+ * name, `<n> tools`), a 26px filter with a tri-state select-all checkbox and
+ * a `<n> selected` count on the right, and 28px checkbox rows capped at 3
  * collapsed with `Show <n> more`; expanded shows the whole filtered list
  * in a scroll area, so `Show <n> more` never promises rows it hides
  * (spec → Tool rules → Collapsed list: the group owns the scroll, not a
@@ -29,6 +29,8 @@ export function ToolGroup({
   serverId,
   serverName,
   serverSlug,
+  accountId,
+  accountName,
   tools,
   loading,
   error,
@@ -39,6 +41,8 @@ export function ToolGroup({
   serverId: string;
   serverName: string;
   serverSlug: string;
+  accountId?: string;
+  accountName?: string;
   tools: ServerToolDef[];
   loading: boolean;
   error: boolean;
@@ -49,6 +53,12 @@ export function ToolGroup({
 }) {
   const [query, setQuery] = useState("");
   const [expanded, setExpanded] = useState(false);
+  const hasAccount = accountId !== undefined && accountId.length > 0;
+  const groupId = hasAccount ? `${serverId}-${accountId}` : serverId;
+  const displayName =
+    accountName !== undefined && accountName.length > 0
+      ? `${serverName} · ${accountName}`
+      : serverName;
 
   const allNames = useMemo(() => tools.map((tool) => tool.name), [tools]);
   const selectedSet = useMemo(() => new Set(selected), [selected]);
@@ -80,13 +90,18 @@ export function ToolGroup({
   return (
     <div
       role="group"
-      aria-label={`${serverName} tools`}
-      data-testid={`vmcp-tool-group-${serverId}`}
+      aria-label={`${displayName} tools`}
+      data-testid={`vmcp-tool-group-${groupId}`}
       className="flex flex-col gap-1.5 rounded-[10px] border border-white/[0.08] bg-white/[0.02] p-2 pb-1.5"
     >
       <div className="flex items-center gap-2 px-1">
         <ServerIcon name={serverName} slug={serverSlug} size={18} />
-        <span className="text-xs/[16px] font-medium text-ink">{serverName}</span>
+        <span className="truncate text-xs/[16px] font-medium text-ink" title={displayName}>
+          {serverName}
+          {hasAccount && accountName !== undefined && accountName.length > 0 ? (
+            <span className="font-normal text-muted"> · {accountName}</span>
+          ) : null}
+        </span>
         <span className="font-mono text-[11px]/[16px] text-faint" data-testid="vmcp-group-total">
           {tools.length} tools
         </span>
@@ -100,8 +115,8 @@ export function ToolGroup({
         <>
           <div className="flex h-[26px] items-center gap-2 rounded-md border border-line bg-glass px-2">
             <Checkbox
-              aria-label={`Select all ${serverName} tools`}
-              data-testid={`vmcp-group-select-all-${serverId}`}
+              aria-label={`Select all ${displayName} tools`}
+              data-testid={`vmcp-group-select-all-${groupId}`}
               checked={allSelected ? true : someSelected ? "indeterminate" : false}
               disabled={disabled || loading || tools.length === 0}
               onCheckedChange={(checked) => toggleAll(checked === true)}
@@ -111,15 +126,15 @@ export function ToolGroup({
               type="search"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              data-testid={`vmcp-group-filter-${serverId}`}
-              aria-label={`Filter ${serverName} tools`}
-              placeholder={`Filter ${serverName} tools…`}
+              data-testid={`vmcp-group-filter-${groupId}`}
+              aria-label={`Filter ${displayName} tools`}
+              placeholder={`Filter ${displayName} tools…`}
               disabled={disabled || loading}
               className="h-full min-w-0 flex-1 bg-transparent font-mono text-[11px] text-ink outline-none placeholder:text-faint disabled:opacity-40"
             />
             <span
               className="shrink-0 font-mono text-[11px] text-faint"
-              data-testid={`vmcp-group-selected-${serverId}`}
+              data-testid={`vmcp-group-selected-${groupId}`}
             >
               {effectiveCount} selected
             </span>
@@ -130,7 +145,7 @@ export function ToolGroup({
           ) : visible.length === 0 ? (
             <p className="px-1 py-1 text-[11px]/[16px] text-faint" data-testid="vmcp-group-empty">
               {query.trim().length > 0
-                ? `No ${serverName} tools match`
+                ? `No ${displayName} tools match`
                 : "This server reports no tools in its snapshot."}
               {query.trim().length > 0 ? (
                 <button
@@ -149,7 +164,7 @@ export function ToolGroup({
                 expanded && "max-h-[176px] overflow-y-auto overscroll-contain",
               )}
               role="group"
-              aria-label={`${serverName} tool list`}
+              aria-label={`${displayName} tool list`}
             >
               {shown.map((tool) => {
                 const checked = selectedSet.has(tool.name);
@@ -183,7 +198,7 @@ export function ToolGroup({
                 <li>
                   <button
                     type="button"
-                    data-testid={`vmcp-group-show-more-${serverId}`}
+                    data-testid={`vmcp-group-show-more-${groupId}`}
                     aria-expanded={expanded}
                     className="h-7 w-full rounded-[5px] px-1.5 text-left font-mono text-[11px] text-muted hover:bg-white/[0.03] hover:text-ink"
                     onClick={() => setExpanded((prev) => !prev)}

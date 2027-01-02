@@ -5,8 +5,9 @@
 //! for the three Logs filter menus. Query: `limit` (default 100, clamped to
 //! 1..1000), `level` (`debug|info|warn|error`), `source`
 //! (`server:<id>`, `vmcp:<id>`, `union`, `gateway`), `virtual_key_id`,
-//! `day` (`YYYY-MM-DD`, default today UTC), legacy `server_id=<id>` (equals
-//! `source=server:<id>`; disagreeing with `source` is `400 invalid_filter`).
+//! `account_id`, `day` (`YYYY-MM-DD`, default today UTC), legacy
+//! `server_id=<id>` (equals `source=server:<id>`; disagreeing with `source`
+//! is `400 invalid_filter`).
 //! Unknown params are ignored.
 
 use std::str::FromStr;
@@ -34,6 +35,7 @@ pub struct EventQuery {
     pub level: Option<String>,
     pub source: Option<String>,
     pub virtual_key_id: Option<String>,
+    pub account_id: Option<String>,
     pub day: Option<String>,
     /// Legacy alias for `source=server:<id>`.
     pub server_id: Option<String>,
@@ -77,6 +79,7 @@ pub async fn list(
         level,
         source,
         virtual_key_id: query.virtual_key_id.clone().filter(|k| !k.is_empty()),
+        account_id: query.account_id.clone().filter(|a| !a.is_empty()),
     };
     let list = state.events.list(&filter).await.map_err(ApiError::from)?;
     Ok(Json(list))

@@ -853,10 +853,19 @@ fn oauth_flow_with_client_configs(
 async fn setup(public_base: Option<String>) -> (tempfile::TempDir, OAuthCredentialRepo, OAuthFlow) {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("test.db")).await.unwrap();
-    // oauth_credentials FK-references mcp_servers; seed the parent row.
+    // oauth_credentials FK-references the server's primary account.
     sqlx::query(
-        "INSERT INTO mcp_servers (id, slug, name, transport, url, command, args_json, env_enc, auth_mode, auth_config_enc, enabled, created_at, updated_at) \
-         VALUES ('srv-oauth','oauth-echo','OAuth Echo','streamable_http',NULL,NULL,'[]','','oauth2_code','',1,'2026-12-09T00:00:00Z','2026-12-09T00:00:00Z')",
+        "INSERT INTO mcp_servers (id, slug, name, transport, url, command, args_json, auth_mode, enabled, created_at, updated_at) \
+         VALUES ('srv-oauth','oauth-echo','OAuth Echo','streamable_http',NULL,NULL,'[]','oauth2_code',1,'2026-12-09T00:00:00Z','2026-12-09T00:00:00Z')",
+    )
+    .execute(store.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO mcp_server_accounts \
+         (id, server_id, name, handle, is_primary, email, enabled, auth_config_enc, env_enc, created_at, updated_at) \
+         VALUES ('acct-oauth', 'srv-oauth', 'OAuth Echo', 'acctoau', 1, NULL, 1, '', '', \
+         '2026-12-09T00:00:00Z', '2026-12-09T00:00:00Z')",
     )
     .execute(store.pool())
     .await
@@ -1400,12 +1409,13 @@ async fn credential_repo_ciphertext_hides_tokens() {
     assert_eq!(loaded.scope.as_deref(), Some("read write"));
     assert!(!loaded.is_expired("2026-12-09T00:00:00Z"));
 
-    let row: String =
-        sqlx::query_scalar("SELECT credentials_enc FROM oauth_credentials WHERE server_id = ?")
-            .bind("srv-oauth")
-            .fetch_one(repo.pool())
-            .await
-            .unwrap();
+    let row: String = sqlx::query_scalar(
+        "SELECT credentials_enc FROM oauth_credentials \
+         WHERE account_id = 'acct-oauth'",
+    )
+    .fetch_one(repo.pool())
+    .await
+    .unwrap();
     assert!(!row.contains("tok-secret-123"), "plaintext leaked: {row}");
     assert!(!row.contains("refresh-secret"));
     assert!(!row.contains("cs-secret"));

@@ -20,17 +20,18 @@ use uuid::Uuid;
 
 use fmcp_core::error::FmcpError;
 use fmcp_mcp::types::{AuthConfig, AuthMode, McpServerRecord, Transport};
-use fmcp_store::{IconChange, IconMeta, McpServerSummary, McpServersRepo};
+use fmcp_store::{Account, IconChange, IconMeta, McpServerSummary, McpServersRepo, UpdateAccount};
 
 use crate::api_error::{ApiError, validate_slug, validation};
 use crate::middleware::AuthedAdmin;
 use crate::state::AppState;
 
+pub mod accounts;
 pub mod icon;
 pub mod oauth;
 
 pub use icon::IconInput;
-pub use oauth::{oauth_authorize, oauth_callback, oauth_complete};
+pub use oauth::{oauth_authorize, oauth_authorize_account, oauth_callback, oauth_complete};
 
 /// Full upstream-URL policy (SEC-01 + SEC-02): scheme must be http(s);
 /// plain http only for loopback hosts; IP-literal hosts must be global
@@ -127,6 +128,17 @@ where
     Option::<T>::deserialize(de).map(Some)
 }
 
+/// Secret-free per-account row inside `ServerView` (contracts §31).
+#[derive(Debug, Clone, Serialize)]
+pub struct AccountSummary {
+    pub id: String,
+    pub name: String,
+    pub handle: String,
+    pub is_primary: bool,
+    pub enabled: bool,
+    pub status: &'static str,
+}
+
 /// `McpServerSummary` + runtime supervisor status (plan 02 Task 6).
 /// STDIO records also carry the non-fetching command probe
 /// (`command_status`/`command_detail`); HTTP/SSE records omit both.
@@ -146,6 +158,8 @@ pub struct ServerView {
     /// Authenticated icon URL carrying a sha256 cache-buster; `null` when
     /// the server has no icon.
     pub icon_url: Option<String>,
+    pub account_count: usize,
+    pub accounts: Vec<AccountSummary>,
 }
 
 /// Probe a record's STDIO command (non-fetching). `None` fields for
@@ -213,14 +227,17 @@ pub(crate) fn effective_status(
     })
 }
 
-fn server_view(
+async fn server_view(
     state: &AppState,
     rec: &McpServerRecord,
     status: fmcp_mcp::types::ServerStatus,
     icon: Option<&IconMeta>,
-) -> ServerView {
+) -> Result<ServerView, ApiError> {
     let dirs = fmcp_mcp::connect::runtime::RuntimeService::host_path_dirs();
-    server_view_with_dirs(state, rec, status, &dirs, icon)
+    let accounts = state.accounts_repo().list_for_server(&rec.id).await?;
+    Ok(server_view_with_dirs(
+        state, rec, status, &dirs, icon, &accounts,
+    ))
 }
 
 fn server_view_with_dirs(
@@ -229,6 +246,7 @@ fn server_view_with_dirs(
     status: fmcp_mcp::types::ServerStatus,
     path_dirs: &[std::path::PathBuf],
     icon: Option<&IconMeta>,
+    accounts: &[Account],
 ) -> ServerView {
     let summary = McpServersRepo::redacted(rec);
     let (command_status, command_detail) = command_probe(
@@ -237,6 +255,17 @@ fn server_view_with_dirs(
         summary.command.as_deref(),
         path_dirs,
     );
+    let account_summaries: Vec<AccountSummary> = accounts
+        .iter()
+        .map(|account| AccountSummary {
+            id: account.id.clone(),
+            name: account.name.clone(),
+            handle: account.handle.clone(),
+            is_primary: account.is_primary,
+            enabled: account.enabled,
+            status: accounts::account_status(state, rec, account),
+        })
+        .collect();
     ServerView {
         base_url: gateway_base_url(state, &rec.slug),
         icon_url: icon_url(&rec.id, icon),
@@ -244,6 +273,8 @@ fn server_view_with_dirs(
         status,
         command_status,
         command_detail,
+        account_count: account_summaries.len(),
+        accounts: account_summaries,
     }
 }
 
@@ -284,7 +315,11 @@ fn validate_wiring(
     Ok(())
 }
 
-fn validate_auth(state: &AppState, auth_mode: AuthMode, auth: &AuthConfig) -> Result<(), ApiError> {
+pub(crate) fn validate_auth(
+    state: &AppState,
+    auth_mode: AuthMode,
+    auth: &AuthConfig,
+) -> Result<(), ApiError> {
     match auth_mode {
         AuthMode::None => Ok(()),
         AuthMode::ApiKey => {
@@ -391,6 +426,27 @@ async fn apply_change(
     }
 }
 
+/// Notify the supervisor of one account change; a failure after the DB
+/// write surfaces as `500 saved_not_applied` (contracts §28/§29/§30).
+pub(super) async fn apply_account_change(
+    state: &AppState,
+    account_id: &str,
+    change: fmcp_mcp::manager::Change,
+) -> Result<(), ApiError> {
+    let upstreams = state.upstreams.clone();
+    match upstreams.apply_account_change(account_id, change).await {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            tracing::error!(account_id = %account_id, error = %e, "apply_account_change failed after DB write");
+            Err(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "saved_not_applied",
+                "Saved but not applied; retry or restart.",
+            ))
+        }
+    }
+}
+
 pub async fn list(
     State(state): State<AppState>,
     _admin: AuthedAdmin,
@@ -401,6 +457,14 @@ pub async fn list(
     // query that never reads the BLOBs.
     let dirs = fmcp_mcp::connect::runtime::RuntimeService::host_path_dirs();
     let icons = state.server_icons_repo().meta_all().await?;
+    let mut accounts_by_server: std::collections::HashMap<String, Vec<Account>> =
+        std::collections::HashMap::new();
+    for account in state.accounts_repo().list_all().await? {
+        accounts_by_server
+            .entry(account.server_id.clone())
+            .or_default()
+            .push(account);
+    }
     let views: Vec<ServerView> = records
         .iter()
         .map(|rec| {
@@ -410,6 +474,10 @@ pub async fn list(
                 effective_status(&state, rec),
                 &dirs,
                 icons.get(&rec.id),
+                accounts_by_server
+                    .get(&rec.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
             )
         })
         .collect();
@@ -428,7 +496,9 @@ pub async fn get(
         .ok_or_else(|| ApiError::from(FmcpError::NotFound(format!("mcp server {id}"))))?;
     let status = effective_status(&state, &rec);
     let icons = state.server_icons_repo().meta_all().await?;
-    Ok(Json(server_view(&state, &rec, status, icons.get(&id))))
+    Ok(Json(
+        server_view(&state, &rec, status, icons.get(&id)).await?,
+    ))
 }
 
 pub async fn create(
@@ -504,12 +574,15 @@ pub async fn create(
     let meta = icon_meta(&state, &id).await?;
     Ok((
         StatusCode::CREATED,
-        Json(server_view(
-            &state,
-            &stored,
-            effective_status(&state, &stored),
-            meta.as_ref(),
-        )),
+        Json(
+            server_view(
+                &state,
+                &stored,
+                effective_status(&state, &stored),
+                meta.as_ref(),
+            )
+            .await?,
+        ),
     )
         .into_response())
 }
@@ -602,12 +675,15 @@ pub async fn update(
         .await?
         .ok_or_else(|| FmcpError::Internal("record vanished after update".into()))?;
     let meta = icon_meta(&state, &id).await?;
-    Ok(Json(server_view(
-        &state,
-        &stored,
-        effective_status(&state, &stored),
-        meta.as_ref(),
-    )))
+    Ok(Json(
+        server_view(
+            &state,
+            &stored,
+            effective_status(&state, &stored),
+            meta.as_ref(),
+        )
+        .await?,
+    ))
 }
 
 /// `PUT /api/mcp-servers/by-slug/{slug}` — catalog-facing update that
@@ -707,6 +783,14 @@ pub async fn disconnect(
 
     match existing.auth_mode {
         AuthMode::OAuth2Code | AuthMode::OAuth2ClientCredentials => {
+            let accounts = state.accounts_repo().list_for_server(&id).await?;
+            for account in accounts {
+                state
+                    .oauth_flow()
+                    .clear_account_credentials(&id, &account.id)
+                    .await
+                    .map_err(FmcpError::from)?;
+            }
             state
                 .oauth_flow()
                 .clear_credentials(&id)
@@ -721,6 +805,26 @@ pub async fn disconnect(
                 .mcp_servers_repo()
                 .update_with_expected_auth(&cleared, &existing.auth_config)
                 .await?;
+            let accounts = state.accounts_repo().list_for_server(&id).await?;
+            for account in accounts {
+                let mut secrets = state
+                    .accounts_repo()
+                    .secrets_for_account(&account.id)
+                    .await?;
+                if secrets.auth_config.api_key.is_some() {
+                    secrets.auth_config.api_key = None;
+                    state
+                        .accounts_repo()
+                        .update(
+                            &account.id,
+                            &UpdateAccount {
+                                auth_config: Some(secrets.auth_config),
+                                ..UpdateAccount::default()
+                            },
+                        )
+                        .await?;
+                }
+            }
         }
         AuthMode::None => unreachable!("rejected above"),
     }
@@ -742,7 +846,9 @@ pub async fn disconnect(
         .ok_or_else(|| FmcpError::Internal("record vanished after disconnect".into()))?;
     let status = effective_status(&state, &stored);
     let meta = icon_meta(&state, &id).await?;
-    Ok(Json(server_view(&state, &stored, status, meta.as_ref())))
+    Ok(Json(
+        server_view(&state, &stored, status, meta.as_ref()).await?,
+    ))
 }
 
 /// `POST /:id/test` — force a fresh connect + list, report tool count.

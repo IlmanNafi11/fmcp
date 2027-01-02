@@ -274,9 +274,20 @@ try {
   }
   await clickTestId(page, "virtual-key-grants");
   await waitTestId(page, "key-view-dialog");
-  const viewName = await textOf(page, "key-view-name-server-" + echoId);
+  const viewIds = await page.evaluate((serverId) => {
+    const names = [...document.querySelectorAll('[data-testid^="key-view-name-server-"]')].map(
+      (el) => el.getAttribute("data-testid") ?? "",
+    );
+    const name = names.find(
+      (id) => id === `key-view-name-server-${serverId}` || id.startsWith(`key-view-name-server-${serverId}-`),
+    );
+    if (!name) return null;
+    return { name, reach: name.replace("key-view-name-", "key-view-reach-") };
+  }, echoId);
+  if (viewIds === null) throw new Error(`View grants must list Echo: ${echoId}`);
+  const viewName = await textOf(page, viewIds.name);
   if (viewName !== "Echo") throw new Error(`View grants must name Echo: ${viewName}`);
-  const viewReach = await textOf(page, "key-view-reach-server-" + echoId);
+  const viewReach = await textOf(page, viewIds.reach);
   if (viewReach !== "All tools") throw new Error(`View grants reach must read All tools: ${viewReach}`);
   await shot(page, `${outDir}05-view-grants.png`);
   await clickTestId(page, "key-view-close");

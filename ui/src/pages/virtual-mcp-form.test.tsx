@@ -85,7 +85,28 @@ async function typeInto(id: string, text: string): Promise<void> {
   }
 }
 
-function serverView(id: string, slug: string, name: string): Record<string, unknown> {
+function accountSummary(
+  id: string,
+  name: string,
+  handle: string,
+  isPrimary = false,
+): Record<string, unknown> {
+  return {
+    id,
+    name,
+    handle,
+    is_primary: isPrimary,
+    enabled: true,
+    status: "connected",
+  };
+}
+
+function serverView(
+  id: string,
+  slug: string,
+  name: string,
+  accounts?: Record<string, unknown>[],
+): Record<string, unknown> {
   return {
     id,
     slug,
@@ -111,6 +132,7 @@ function serverView(id: string, slug: string, name: string): Record<string, unkn
     status: { status: "connected", tools: 3, since: "2026-12-20T00:00:00Z" },
     base_url: `https://pub.example.com/mcp/${slug}`,
     icon_url: null,
+    ...(accounts !== undefined ? { account_count: accounts.length, accounts } : {}),
   };
 }
 
@@ -150,6 +172,7 @@ interface Calls {
 
 function stubFetch(options: {
   vmcps?: Record<string, unknown>[];
+  servers?: Record<string, unknown>[];
   createStatus?: number;
   createBody?: unknown;
 }): Calls {
@@ -184,10 +207,12 @@ function stubFetch(options: {
         status: 200,
         ok: true,
         text: async () =>
-          JSON.stringify([
-            serverView("srv-canva", "canva", "Canva"),
-            serverView("srv-notion", "notion", "Notion"),
-          ]),
+          JSON.stringify(
+            options.servers ?? [
+              serverView("srv-canva", "canva", "Canva"),
+              serverView("srv-notion", "notion", "Notion"),
+            ],
+          ),
       };
     }
     if (url === "/api/virtual-mcp" && method === "POST") {
@@ -241,8 +266,8 @@ async function mountPage(options: Parameters<typeof stubFetch>[0]): Promise<Call
   return calls;
 }
 
-/** Open the shared (Radix) picker and choose one server's item. */
-async function pickServer(serverId: string): Promise<void> {
+/** Open the shared (Radix) picker and choose one option by testid. */
+async function pickOption(itemId: string): Promise<void> {
   const select = byTestId("vmcp-form-add-server");
   expect(select).not.toBeNull();
   // The picker is the shared Select's trigger, never a native control.
@@ -251,12 +276,68 @@ async function pickServer(serverId: string): Promise<void> {
     select!.click();
   });
   await settle(80);
-  const item = byTestId(`vmcp-form-add-server-${serverId}`);
+  const item = byTestId(itemId);
   expect(item).not.toBeNull();
   await act(async () => {
     item!.click();
   });
   await settle(80);
+}
+
+/** Open the shared (Radix) picker and choose one server's item. */
+async function pickServer(serverId: string): Promise<void> {
+  await pickOption(`vmcp-form-add-server-${serverId}`);
+}
+
+async function openRowMenu(id: string, itemId: string): Promise<void> {
+  const trigger = byTestId(`vmcp-actions-${id}`)!;
+  await act(async () => {
+    trigger.click();
+    trigger.dispatchEvent(
+      new window.PointerEvent("pointerdown", {
+        bubbles: true,
+        cancelable: true,
+        pointerId: 1,
+        pointerType: "mouse",
+        button: 0,
+      }),
+    );
+  });
+  await settle(80);
+  const item = byTestId(itemId)!;
+  await act(async () => {
+    item.dispatchEvent(
+      new window.PointerEvent("pointerdown", {
+        bubbles: true,
+        cancelable: true,
+        pointerId: 1,
+        pointerType: "mouse",
+        button: 0,
+      }),
+    );
+    item.dispatchEvent(
+      new window.PointerEvent("pointerup", {
+        bubbles: true,
+        cancelable: true,
+        pointerId: 1,
+        pointerType: "mouse",
+        button: 0,
+      }),
+    );
+    item.click();
+  });
+  await settle(80);
+}
+
+async function clickToolCheckbox(groupTestId: string, toolName: string): Promise<void> {
+  const checkbox = document.querySelector(
+    `[data-testid="${groupTestId}"] button[role="checkbox"][aria-label="${toolName}"]`,
+  ) as HTMLElement | null;
+  expect(checkbox).not.toBeNull();
+  await act(async () => {
+    checkbox!.click();
+  });
+  await settle(40);
 }
 
 describe("Virtual MCP Create/Update dialog", () => {
@@ -510,6 +591,162 @@ describe("Virtual MCP Create/Update dialog", () => {
       tools: [
         { server_id: "srv-canva", tool_pattern: "alpha", mode: "include" },
         { server_id: "srv-canva", tool_pattern: "beta", mode: "include" },
+        { server_id: "srv-notion", tool_pattern: "*", mode: "include" },
+      ],
+    });
+  });
+
+  test("attaching two accounts of one server creates independent groups and sends account_id rules", async () => {
+    const calls = await mountPage({
+      vmcps: [],
+      servers: [
+        serverView("srv-canva", "canva", "Canva", [
+          accountSummary("a-work", "Canva work", "k7m2p9x4", true),
+          accountSummary("a-personal", "Canva personal", "q3w8r2t6"),
+        ]),
+        serverView("srv-notion", "notion", "Notion"),
+      ],
+    });
+    await click("vmcps-empty-add");
+    expect(await waitFor(() => byTestId("vmcp-form-name") !== null)).toBe(true);
+    await typeInto("vmcp-form-name", "Design and docs");
+    await pickOption("vmcp-form-add-account-a-work");
+    await pickOption("vmcp-form-add-account-a-personal");
+    await pickOption("vmcp-form-add-server-srv-notion");
+
+    expect(await waitFor(() => byTestId("vmcp-tool-group-srv-canva-a-work") !== null)).toBe(true);
+    expect(byTestId("vmcp-tool-group-srv-canva-a-personal")).not.toBeNull();
+    expect(byTestId("vmcp-tool-group-srv-notion")).not.toBeNull();
+    expect(byTestId("vmcp-attached-srv-canva-a-work")?.textContent).toContain(
+      "Canva · Canva work",
+    );
+    expect(byTestId("vmcp-attached-srv-canva-a-personal")?.textContent).toContain(
+      "Canva · Canva personal",
+    );
+    expect(byTestId("vmcp-form-summary")?.textContent).toBe("8 of 8 selected");
+    expect((byTestId("vmcp-form-add-server") as HTMLButtonElement).disabled).toBe(true);
+
+    // Each account group owns its own selection.
+    await clickToolCheckbox("vmcp-tool-group-srv-canva-a-work", "alpha");
+    await clickToolCheckbox("vmcp-tool-group-srv-canva-a-personal", "beta");
+    expect(byTestId("vmcp-group-selected-srv-canva-a-work")?.textContent).toContain("1 selected");
+    expect(byTestId("vmcp-group-selected-srv-canva-a-personal")?.textContent).toContain(
+      "1 selected",
+    );
+    expect(byTestId("vmcp-form-summary")?.textContent).toBe("4 of 8 selected");
+
+    await click("vmcp-form-submit");
+    expect(await waitFor(() => calls.creates.length === 1)).toBe(true);
+    expect(calls.creates[0]).toEqual({
+      slug: "design-and-docs",
+      name: "Design and docs",
+      description: "",
+      enabled: true,
+      tools: [
+        { account_id: "a-work", tool_pattern: "alpha", mode: "include" },
+        { account_id: "a-personal", tool_pattern: "beta", mode: "include" },
+        { server_id: "srv-notion", tool_pattern: "*", mode: "include" },
+      ],
+    });
+  });
+
+  test("removing one account keeps its sibling and reoffers only the removed account", async () => {
+    await mountPage({
+      vmcps: [],
+      servers: [
+        serverView("srv-canva", "canva", "Canva", [
+          accountSummary("a-work", "Canva work", "k7m2p9x4", true),
+          accountSummary("a-personal", "Canva personal", "q3w8r2t6"),
+        ]),
+      ],
+    });
+    expect(await waitFor(() => byTestId("vmcps-empty") !== null)).toBe(true);
+    await click("vmcps-empty-add");
+    expect(await waitFor(() => byTestId("vmcp-form-name") !== null)).toBe(true);
+    await pickOption("vmcp-form-add-account-a-work");
+    await pickOption("vmcp-form-add-account-a-personal");
+    expect(await waitFor(() => byTestId("vmcp-attached-srv-canva-a-personal") !== null)).toBe(
+      true,
+    );
+    expect((byTestId("vmcp-form-add-server") as HTMLButtonElement).disabled).toBe(true);
+
+    await click("vmcp-attached-remove-srv-canva-a-personal");
+    expect(await waitFor(() => byTestId("vmcp-attached-srv-canva-a-personal") === null)).toBe(
+      true,
+    );
+    expect(byTestId("vmcp-attached-srv-canva-a-work")).not.toBeNull();
+    expect(byTestId("vmcp-tool-group-srv-canva-a-work")).not.toBeNull();
+    expect(byTestId("vmcp-tool-group-srv-canva-a-personal")).toBeNull();
+    expect((byTestId("vmcp-form-add-server") as HTMLButtonElement).disabled).toBe(false);
+
+    await act(async () => {
+      byTestId("vmcp-form-add-server")!.click();
+    });
+    await settle(80);
+    expect(byTestId("vmcp-form-add-account-a-personal")).not.toBeNull();
+    expect(byTestId("vmcp-form-add-account-a-work")).toBeNull();
+  });
+
+  test("Update prefills per-account groups and saves account_id rules while single-account stays implicit", async () => {
+    const calls = await mountPage({
+      vmcps: [
+        vmcpView({
+          account_count: 3,
+          server_count: 2,
+          tools_exposed: 4,
+          tools_total: 8,
+          tools: [
+            { server_id: "srv-canva", account_id: "a-work", tool_pattern: "alpha", mode: "include" },
+            {
+              server_id: "srv-canva",
+              account_id: "a-personal",
+              tool_pattern: "beta",
+              mode: "include",
+            },
+            { server_id: "srv-notion", account_id: "a-notion", tool_pattern: "*", mode: "include" },
+          ],
+        }),
+      ],
+      servers: [
+        serverView("srv-canva", "canva", "Canva", [
+          accountSummary("a-work", "Canva work", "k7m2p9x4", true),
+          accountSummary("a-personal", "Canva personal", "q3w8r2t6"),
+        ]),
+        serverView("srv-notion", "notion", "Notion", [
+          accountSummary("a-notion", "Notion work", "n0t10n01", true),
+        ]),
+      ],
+    });
+    expect(await waitFor(() => byTestId("vmcp-actions-vm-1") !== null)).toBe(true);
+    await openRowMenu("vm-1", "vmcp-edit");
+    expect(await waitFor(() => byTestId("vmcp-form-modal-panel") !== null)).toBe(true);
+    expect(await waitFor(() => byTestId("vmcp-tool-group-srv-canva-a-work") !== null)).toBe(true);
+    expect(byTestId("vmcp-tool-group-srv-canva-a-personal")).not.toBeNull();
+    expect(byTestId("vmcp-tool-group-srv-notion")).not.toBeNull();
+    expect(byTestId("vmcp-attached-srv-canva-a-work")?.textContent).toContain(
+      "Canva · Canva work",
+    );
+    expect(byTestId("vmcp-attached-srv-canva-a-personal")?.textContent).toContain(
+      "Canva · Canva personal",
+    );
+    expect(byTestId("vmcp-attached-srv-notion")?.textContent).toContain("Notion");
+    expect(byTestId("vmcp-group-selected-srv-canva-a-work")?.textContent).toContain("1 selected");
+    expect(byTestId("vmcp-group-selected-srv-canva-a-personal")?.textContent).toContain(
+      "1 selected",
+    );
+    expect(byTestId("vmcp-group-selected-srv-notion")?.textContent).toContain("2 selected");
+    expect(byTestId("vmcp-form-summary")?.textContent).toBe("4 of 8 selected");
+
+    await click("vmcp-form-submit");
+    expect(await waitFor(() => calls.updates.length === 1)).toBe(true);
+    expect(calls.updates[0].body).toEqual({
+      slug: "design",
+      name: "Design and docs",
+      description: "Docs and design tools",
+      enabled: true,
+      tools: [
+        { account_id: "a-work", tool_pattern: "alpha", mode: "include" },
+        { account_id: "a-personal", tool_pattern: "beta", mode: "include" },
         { server_id: "srv-notion", tool_pattern: "*", mode: "include" },
       ],
     });

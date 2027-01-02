@@ -143,7 +143,8 @@ Feature map (drives and the features they prove):
 | [cli-and-bridge](features/cli-and-bridge.md) | `.verify/drive/api.sh` | `bash .verify/drive/api.sh` |
 | [admin-auth](features/admin-auth.md) | `.verify/drive/auth.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… bun .verify/drive/auth.mjs` (Google path: add `EXPECT_GOOGLE=1` and launch with the three Google keys) |
 | [console defects](features/servers.md) | `.verify/drive/console-defects.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… ECHO_BIN=… bun .verify/drive/console-defects.mjs` (runs last in `smoke.sh`, after the page drives seed their rows) |
-| [console round 2](features/servers.md) | `.verify/drive/console-round2.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… ECHO_BIN=… bun .verify/drive/console-round2.mjs` (last in `smoke.sh`: a 50-tool Tools dialog and the vmcp picker with every server attached) |
+| [console round 2](features/servers.md) | `.verify/drive/console-round2.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… ECHO_BIN=… bun .verify/drive/console-round2.mjs` (a 50-tool Tools dialog and the vmcp picker with every server attached) |
+| [multi-account](features/multi-account.md) | `.verify/drive/multi-account.mjs` | `VERIFY_CHROME=… VERIFY_PUPPETEER=… BASE=… ECHO_BIN=… bun .verify/drive/multi-account.mjs` (last in `smoke.sh`: two accounts on one server, per-account grants/rules/VMCP/logs at 1440×900 and 390×844) |
 
 `smoke.sh` exports `VERIFY_CHROME`, `VERIFY_PUPPETEER`, `BASE` and
 `ECHO_BIN` itself; `common.sh` discovers Chrome and puppeteer-core
@@ -178,7 +179,8 @@ protocol methods. No coordinates, no tab order.
 Every drive writes to `.verify/evidence/` (git-ignored, kept forever):
 
 - `servers/*.png`, `keys/*.png`, `virtual-mcp/*.png`, `logs/*.png`,
-  `dashboard/*.png`, `logs-dashboard/*.png`, `auth/*.png` —
+  `dashboard/*.png`, `logs-dashboard/*.png`, `multi-account/*.png`,
+  `auth/*.png` —
   screenshots of the action and the resulting state (form filled,
   confirm dialog, post-action page).
 - `smoke-<UTC timestamp>/` per feature-map smoke run: `serve.out`,

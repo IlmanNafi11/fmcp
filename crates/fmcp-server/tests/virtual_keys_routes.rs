@@ -18,8 +18,8 @@ use fmcp_core::crypto::Crypto;
 use fmcp_mcp::types::{AuthConfig, McpServerRecord, Transport};
 use fmcp_server::middleware::AuthedVirtualKey;
 use fmcp_server::{AppState, AppStateBuilder, router};
-use fmcp_store::Store;
 use fmcp_store::r#virtual::{Grant, GrantMode, GrantTarget, VirtualRepo};
+use fmcp_store::{NewAccount, Store};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -150,8 +150,14 @@ fn virtual_repo(state: &AppState) -> VirtualRepo {
     VirtualRepo::new(state.store.pool().clone())
 }
 
-/// Insert one upstream registry row so grant targets validate.
-async fn insert_server(state: &AppState, id: &str, slug: &str, name: &str, enabled: bool) {
+async fn insert_server_with_auth(
+    state: &AppState,
+    id: &str,
+    slug: &str,
+    name: &str,
+    enabled: bool,
+    auth_mode: fmcp_mcp::types::AuthMode,
+) {
     state
         .mcp_servers_repo()
         .insert(&McpServerRecord {
@@ -163,7 +169,7 @@ async fn insert_server(state: &AppState, id: &str, slug: &str, name: &str, enabl
             command: None,
             args: vec![],
             env: Default::default(),
-            auth_mode: fmcp_mcp::types::AuthMode::None,
+            auth_mode,
             auth_config: AuthConfig::default(),
             enabled,
             created_at: "2026-12-09T00:00:00Z".into(),
@@ -172,6 +178,63 @@ async fn insert_server(state: &AppState, id: &str, slug: &str, name: &str, enabl
         })
         .await
         .unwrap();
+}
+
+/// Insert one upstream registry row so grant targets validate.
+async fn insert_server(state: &AppState, id: &str, slug: &str, name: &str, enabled: bool) {
+    insert_server_with_auth(
+        state,
+        id,
+        slug,
+        name,
+        enabled,
+        fmcp_mcp::types::AuthMode::None,
+    )
+    .await;
+}
+
+/// Insert an api_key server and add a second account; returns
+/// `(primary_account_id, second_account_id)`.
+async fn insert_multi_account_server(
+    state: &AppState,
+    id: &str,
+    slug: &str,
+    name: &str,
+) -> (String, String) {
+    insert_server_with_auth(
+        state,
+        id,
+        slug,
+        name,
+        true,
+        fmcp_mcp::types::AuthMode::ApiKey,
+    )
+    .await;
+    let primary = primary_account_id(state, id).await;
+    let second = state
+        .accounts_repo()
+        .insert(&NewAccount {
+            server_id: id.into(),
+            name: "Personal".into(),
+            email: None,
+            enabled: true,
+            auth_config: AuthConfig::default(),
+            env: Default::default(),
+        })
+        .await
+        .unwrap()
+        .id;
+    (primary, second)
+}
+
+async fn primary_account_id(state: &AppState, server_id: &str) -> String {
+    state
+        .accounts_repo()
+        .primary_for_server(server_id)
+        .await
+        .unwrap()
+        .expect("server has a primary account")
+        .id
 }
 
 /// Create a key with `never` expiry and one `all` server grant; returns
@@ -235,9 +298,10 @@ async fn create_key_token_only_in_create_response() {
     assert_eq!(created["created_by_email"], EMAIL);
     assert_eq!(created["rotation_count"], 0);
     assert_eq!(created["rotated_from_id"], Value::Null);
+    let account_id = primary_account_id(&state, "srv-ci").await;
     assert_eq!(
         created["grants_summary"],
-        json!({ "server_ids": ["srv-ci"], "vmcp_ids": [], "scoped_rows": 0 })
+        json!({ "server_ids": ["srv-ci"], "vmcp_ids": [], "account_ids": [account_id], "scoped_rows": 0 })
     );
 
     let (status, list) = req_json(&admin, &cookie, "GET", "/api/virtual-keys", None).await;
@@ -445,18 +509,22 @@ async fn grants_persist_and_read_back() {
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(body["grants_summary"]["scoped_rows"], 1, "body: {body}");
 
+    let account_id = primary_account_id(&state, "srv-grants-1").await;
     let stored = virtual_repo(&state).grants_for_key(&key_id).await.unwrap();
     assert_eq!(stored.len(), 2, "grants read back from store: {stored:?}");
-    // D2: server-target grants are stored scoped to their own server.
+    // D2: server-target grants are stored scoped to their own server and
+    // resolved to the server's primary account.
     assert!(stored.contains(&Grant {
         target: GrantTarget::Server("srv-grants-1".into()),
         server_id: Some("srv-grants-1".into()),
+        account_id: Some(account_id.clone()),
         tool_pattern: None,
         mode: GrantMode::All,
     }));
     assert!(stored.contains(&Grant {
         target: GrantTarget::Server("srv-grants-1".into()),
         server_id: Some("srv-grants-1".into()),
+        account_id: Some(account_id),
         tool_pattern: Some("get_*".into()),
         mode: GrantMode::Include,
     }));
@@ -572,6 +640,7 @@ async fn get_key_detail_and_view_return_stored_scoped_grants() {
             &vmcp.id,
             &[fmcp_store::r#virtual::VmcpToolRule {
                 server_id: "srv-grants-1".into(),
+                account_id: None,
                 tool_pattern: "*".into(),
                 mode: fmcp_store::r#virtual::RuleMode::Include,
             }],
@@ -595,9 +664,10 @@ async fn get_key_detail_and_view_return_stored_scoped_grants() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
+    let account_id = primary_account_id(&state, "srv-grants-1").await;
     assert_eq!(
         body["grants_summary"],
-        json!({ "server_ids": [], "vmcp_ids": [vmcp.id], "scoped_rows": 2 })
+        json!({ "server_ids": [], "vmcp_ids": [vmcp.id], "account_ids": [account_id], "scoped_rows": 2 })
     );
 
     let (status, detail) = req_json(
@@ -615,16 +685,23 @@ async fn get_key_detail_and_view_return_stored_scoped_grants() {
     assert_eq!(grants.len(), 2, "grants: {grants:?}");
     let scoped = grants
         .iter()
-        .find(|g| g["server_id"] == json!("srv-grants-1"))
+        .find(|g| g["tool_pattern"] == json!("get_users"))
         .expect("scoped grant present");
     assert_eq!(scoped["target"], json!({ "Vmcp": vmcp.id }));
-    assert_eq!(scoped["tool_pattern"], json!("get_users"));
+    assert_eq!(scoped["server_id"], json!("srv-grants-1"));
+    assert_eq!(scoped["account_id"], json!(account_id));
     assert_eq!(scoped["mode"], json!("include"));
     let legacy = grants
         .iter()
-        .find(|g| g.get("server_id").is_none())
-        .expect("unscoped legacy grant carries no server_id field");
-    assert_eq!(legacy["tool_pattern"], json!("legacy_*"));
+        .find(|g| g["tool_pattern"] == json!("legacy_*"))
+        .expect("pattern grant present");
+    assert_eq!(
+        legacy["server_id"],
+        json!("srv-grants-1"),
+        "0020 derives server_id from account_id"
+    );
+    assert_eq!(legacy["account_id"], json!(account_id));
+    assert_eq!(legacy["mode"], json!("exclude"));
 
     // View grants: one entry per distinct target in first-seen order, names
     // resolved from the store, all=false because patterns narrow it.
@@ -645,6 +722,19 @@ async fn get_key_detail_and_view_return_stored_scoped_grants() {
     assert_eq!(vmcps[0]["name"], "D1 scope");
     assert_eq!(vmcps[0]["slug"], "d1scope");
     assert_eq!(vmcps[0]["enabled"], true);
+    assert_eq!(vmcps[0]["account_id"], json!(account_id));
+    assert_eq!(
+        vmcps[0]["account_name"],
+        json!(
+            state
+                .accounts_repo()
+                .get(&account_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .name
+        )
+    );
     assert_eq!(
         vmcps[0]["tools"],
         json!({ "all": false, "include": ["get_users"], "exclude": ["legacy_*"] })
@@ -686,6 +776,7 @@ async fn scoped_grants_validate_against_targets() {
             &vmcp.id,
             &[fmcp_store::r#virtual::VmcpToolRule {
                 server_id: "srv-in".into(),
+                account_id: None,
                 tool_pattern: "*".into(),
                 mode: fmcp_store::r#virtual::RuleMode::Include,
             }],
@@ -1024,7 +1115,7 @@ async fn vmcp_crud_and_preview_tools() {
     );
     let preview = preview["tools"].as_array().expect("preview tools array");
     assert_eq!(preview.len(), 1, "preview: {preview:?}");
-    assert_eq!(preview[0]["exposed_name"], "__writing__echo");
+    assert_eq!(preview[0]["exposed_name"], "__writing__echo1__echo");
     assert_eq!(preview[0]["server_slug"], "echo1");
     assert_eq!(preview[0]["tool"], "echo");
     // D2: preview carries the originating server id so the UI groups
@@ -1355,7 +1446,12 @@ async fn create_with_server_and_vmcp_grants_and_empty_rejection() {
                 description: None,
                 enabled: true,
             },
-            None,
+            Some(&[fmcp_store::r#virtual::VmcpToolRule {
+                server_id: "srv-a".into(),
+                account_id: None,
+                tool_pattern: "*".into(),
+                mode: fmcp_store::r#virtual::RuleMode::Include,
+            }]),
         )
         .await
         .unwrap();
@@ -1382,9 +1478,10 @@ async fn create_with_server_and_vmcp_grants_and_empty_rejection() {
     assert_eq!(created["expiry_preset"], "90d");
     assert_eq!(created["created_by_email"], EMAIL);
     assert_eq!(created["rotation_count"], 0);
+    let account_id = primary_account_id(&state, "srv-a").await;
     assert_eq!(
         created["grants_summary"],
-        json!({ "server_ids": ["srv-a"], "vmcp_ids": [vmcp.id], "scoped_rows": 0 })
+        json!({ "server_ids": ["srv-a"], "vmcp_ids": [vmcp.id], "account_ids": [account_id], "scoped_rows": 0 })
     );
     let expires_at = created["expires_at"].as_str().expect("expires_at set");
     let parsed =
@@ -1651,9 +1748,10 @@ async fn rotate_replaces_old_token_and_second_rotate_is_409() {
     assert_eq!(replacement["rotated_from_id"], old_id.as_str());
     assert_eq!(replacement["status"], "active");
     assert_eq!(replacement["created_by_email"], EMAIL);
+    let account_id = primary_account_id(&state, "srv-r").await;
     assert_eq!(
         replacement["grants_summary"],
-        json!({ "server_ids": ["srv-r"], "vmcp_ids": [], "scoped_rows": 1 })
+        json!({ "server_ids": ["srv-r"], "vmcp_ids": [], "account_ids": [account_id], "scoped_rows": 1 })
     );
 
     // Old token is rejected with the identical 401 body; new token works.
@@ -1720,8 +1818,45 @@ async fn view_keeps_deleted_target_with_nulls() {
     let _serial = query_log::serial().await;
     let (_dir, state, admin, _probe) = test_state().await;
     let cookie = login(&admin).await;
-    insert_server(&state, "srv-v", "srvv", "Gone Soon", true).await;
-    let (key_id, _token, _created) = create_key(&admin, &cookie, "viewy", "srv-v").await;
+    insert_server(&state, "srv-gone", "gonesvc", "Gone Svc", false).await;
+    let account = state
+        .accounts_repo()
+        .primary_for_server("srv-gone")
+        .await
+        .unwrap()
+        .unwrap();
+    let vrepo = virtual_repo(&state);
+    let vmcp = vrepo
+        .create_vmcp(
+            &fmcp_store::r#virtual::NewVmcp {
+                slug: "gonesoon".into(),
+                name: "Gone Soon".into(),
+                description: None,
+                enabled: true,
+            },
+            Some(&[fmcp_store::r#virtual::VmcpToolRule {
+                server_id: "srv-gone".into(),
+                account_id: None,
+                tool_pattern: "*".into(),
+                mode: fmcp_store::r#virtual::RuleMode::Include,
+            }]),
+        )
+        .await
+        .unwrap();
+    let (status, created) = req_json(
+        &admin,
+        &cookie,
+        "POST",
+        "/api/virtual-keys",
+        Some(json!({
+            "name": "viewy",
+            "expiry_preset": "never",
+            "grants": [{ "target_kind": "vmcp", "target_id": vmcp.id, "mode": "all" }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let key_id = created["id"].as_str().unwrap().to_owned();
 
     let (status, view) = req_json(
         &admin,
@@ -1732,13 +1867,16 @@ async fn view_keeps_deleted_target_with_nulls() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "body: {view}");
+    assert_eq!(view["servers"], json!([]));
     assert_eq!(
-        view["servers"],
-        json!([{ "id": "srv-v", "name": "Gone Soon", "slug": "srvv", "enabled": true,
+        view["vmcps"],
+        json!([{ "id": vmcp.id, "name": "Gone Soon", "slug": "gonesoon", "enabled": true,
+            "account_id": account.id, "account_name": account.name,
+            "account_handle": account.handle,
             "tools": { "all": true, "include": [], "exclude": [] } }])
     );
 
-    state.mcp_servers_repo().delete("srv-v").await.unwrap();
+    vrepo.delete_vmcp(&vmcp.id).await.unwrap();
     let (status, view) = req_json(
         &admin,
         &cookie,
@@ -1748,11 +1886,460 @@ async fn view_keeps_deleted_target_with_nulls() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "body: {view}");
-    let stale = &view["servers"][0];
-    assert_eq!(stale["id"], "srv-v");
+    let stale = &view["vmcps"][0];
+    assert_eq!(stale["id"], vmcp.id);
     assert_eq!(stale["name"], Value::Null);
     assert_eq!(stale["slug"], Value::Null);
     assert_eq!(stale["enabled"], false);
+    assert_eq!(stale["account_id"], json!(account.id));
+}
+
+/// §33: multi-account server grants require an explicit account, an
+/// unknown/foreign account is rejected, account A's grant stays isolated
+/// from account B, and view shows each account's name, handle and tools.
+#[tokio::test]
+async fn multi_account_grants_require_account_isolate_and_show_view() {
+    let _serial = query_log::serial().await;
+    let (_dir, state, admin, _probe) = test_state().await;
+    let cookie = login(&admin).await;
+    let (primary, personal) =
+        insert_multi_account_server(&state, "srv-m", "multisvc", "Multi Svc").await;
+    insert_server(&state, "srv-other", "othersvc", "Other Svc", false).await;
+    let other_primary = primary_account_id(&state, "srv-other").await;
+
+    for (account_id, expected_reason) in [
+        (None, "required for a multi-account server"),
+        (Some("nope".to_string()), "unknown account"),
+        (Some(other_primary.clone()), "does not belong"),
+    ] {
+        let mut grant = json!({
+            "target_kind": "server",
+            "target_id": "srv-m",
+            "mode": "all"
+        });
+        if let Some(account_id) = &account_id {
+            grant["account_id"] = json!(account_id);
+        }
+        let (status, body) = req_json(
+            &admin,
+            &cookie,
+            "POST",
+            "/api/virtual-keys",
+            Some(json!({
+                "name": "bad account",
+                "expiry_preset": "never",
+                "grants": [grant]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        assert_eq!(body["error"]["code"], "validation_error", "body: {body}");
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("account_id"), "body: {body}");
+        assert!(message.contains(expected_reason), "body: {body}");
+    }
+
+    let (status, created) = req_json(
+        &admin,
+        &cookie,
+        "POST",
+        "/api/virtual-keys",
+        Some(json!({
+            "name": "accounts",
+            "expiry_preset": "never",
+            "grants": [
+                { "target_kind": "server", "target_id": "srv-m", "account_id": primary, "tool_pattern": "list_*", "mode": "include" },
+                { "target_kind": "server", "target_id": "srv-m", "account_id": personal, "tool_pattern": "secret_*", "mode": "exclude" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    assert_eq!(
+        created["grants_summary"],
+        json!({
+            "server_ids": ["srv-m"],
+            "vmcp_ids": [],
+            "account_ids": [primary, personal],
+            "scoped_rows": 2
+        })
+    );
+    let key_id = created["id"].as_str().unwrap().to_owned();
+
+    let primary_account = state.accounts_repo().get(&primary).await.unwrap().unwrap();
+    let personal_account = state.accounts_repo().get(&personal).await.unwrap().unwrap();
+    let (status, view) = req_json(
+        &admin,
+        &cookie,
+        "GET",
+        &format!("/api/virtual-keys/{key_id}/view"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {view}");
+    let servers = view["servers"].as_array().expect("servers array");
+    assert_eq!(
+        servers.len(),
+        2,
+        "one card per granted account: {servers:?}"
+    );
+    assert_eq!(servers[0]["account_id"], json!(primary));
+    assert_eq!(servers[0]["account_name"], json!(primary_account.name));
+    assert_eq!(servers[0]["account_handle"], json!(primary_account.handle));
+    assert_eq!(
+        servers[0]["tools"],
+        json!({ "all": false, "include": ["list_*"], "exclude": [] })
+    );
+    assert_eq!(servers[1]["account_id"], json!(personal));
+    assert_eq!(servers[1]["account_name"], json!(personal_account.name));
+    assert_eq!(servers[1]["account_handle"], json!(personal_account.handle));
+    assert_eq!(
+        servers[1]["tools"],
+        json!({ "all": false, "include": [], "exclude": ["secret_*"] })
+    );
+
+    // Replace with only the primary account's grant: the personal account
+    // disappears from summary, view and stored rows.
+    let (status, updated) = req_json(
+        &admin,
+        &cookie,
+        "PUT",
+        &format!("/api/virtual-keys/{key_id}"),
+        Some(json!({
+            "grants": [
+                { "target_kind": "server", "target_id": "srv-m", "account_id": primary, "mode": "all" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {updated}");
+    assert_eq!(updated["grants_summary"]["account_ids"], json!([primary]));
+    assert_eq!(updated["grants_summary"]["scoped_rows"], 0);
+    let (status, detail) = req_json(
+        &admin,
+        &cookie,
+        "GET",
+        &format!("/api/virtual-keys/{key_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {detail}");
+    let grants = detail["grants"].as_array().expect("grants array");
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0]["account_id"], json!(primary));
+    let (status, view) = req_json(
+        &admin,
+        &cookie,
+        "GET",
+        &format!("/api/virtual-keys/{key_id}/view"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {view}");
+    assert_eq!(view["servers"].as_array().map(Vec::len), Some(1));
+    assert_eq!(view["servers"][0]["account_id"], json!(primary));
+    assert_eq!(view["servers"][0]["tools"]["all"], true);
+
+    // Single-account server resolves the primary implicitly.
+    let (status, created) = req_json(
+        &admin,
+        &cookie,
+        "POST",
+        "/api/virtual-keys",
+        Some(json!({
+            "name": "single",
+            "expiry_preset": "never",
+            "grants": [{ "target_kind": "server", "target_id": "srv-other", "mode": "all" }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    assert_eq!(
+        created["grants_summary"]["account_ids"],
+        json!([other_primary])
+    );
+}
+
+/// §33: a VMCP grant targets one account and narrows both the account and
+/// its tool rules; multi-account VMCP members require account_id, and
+/// unknown/foreign accounts are rejected.
+#[tokio::test]
+async fn vmcp_grants_narrow_account_and_tool() {
+    let _serial = query_log::serial().await;
+    let (_dir, state, admin, _probe) = test_state().await;
+    let cookie = login(&admin).await;
+    let (primary, personal) =
+        insert_multi_account_server(&state, "srv-vm", "vmsvc", "VM Svc").await;
+    insert_server(&state, "srv-out", "outsvc", "Out Svc", false).await;
+    let out_primary = primary_account_id(&state, "srv-out").await;
+    let vrepo = virtual_repo(&state);
+    let vmcp = vrepo
+        .create_vmcp(
+            &fmcp_store::r#virtual::NewVmcp {
+                slug: "acctvmcp".into(),
+                name: "Account VMCP".into(),
+                description: None,
+                enabled: true,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    vrepo
+        .set_vmcp_tools(
+            &vmcp.id,
+            &[
+                fmcp_store::r#virtual::VmcpToolRule {
+                    server_id: "srv-vm".into(),
+                    account_id: Some(primary.clone()),
+                    tool_pattern: "*".into(),
+                    mode: fmcp_store::r#virtual::RuleMode::Include,
+                },
+                fmcp_store::r#virtual::VmcpToolRule {
+                    server_id: "srv-vm".into(),
+                    account_id: Some(personal.clone()),
+                    tool_pattern: "*".into(),
+                    mode: fmcp_store::r#virtual::RuleMode::Include,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    let (status, created) = req_json(
+        &admin,
+        &cookie,
+        "POST",
+        "/api/virtual-keys",
+        Some(json!({
+            "name": "vmcp accounts",
+            "expiry_preset": "never",
+            "grants": [
+                { "target_kind": "vmcp", "target_id": vmcp.id, "account_id": personal, "tool_pattern": "search_*", "mode": "include" },
+                { "target_kind": "vmcp", "target_id": vmcp.id, "account_id": primary, "tool_pattern": "delete_*", "mode": "exclude" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    assert_eq!(
+        created["grants_summary"],
+        json!({
+            "server_ids": [],
+            "vmcp_ids": [vmcp.id],
+            "account_ids": [personal, primary],
+            "scoped_rows": 2
+        })
+    );
+    let key_id = created["id"].as_str().unwrap().to_owned();
+
+    let (status, detail) = req_json(
+        &admin,
+        &cookie,
+        "GET",
+        &format!("/api/virtual-keys/{key_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {detail}");
+    let grants = detail["grants"].as_array().expect("grants array");
+    assert_eq!(grants.len(), 2);
+    assert_eq!(grants[0]["account_id"], json!(personal));
+    assert_eq!(grants[0]["tool_pattern"], json!("search_*"));
+    assert_eq!(grants[1]["account_id"], json!(primary));
+    assert_eq!(grants[1]["tool_pattern"], json!("delete_*"));
+
+    let (status, view) = req_json(
+        &admin,
+        &cookie,
+        "GET",
+        &format!("/api/virtual-keys/{key_id}/view"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {view}");
+    let vmcps = view["vmcps"].as_array().expect("vmcps array");
+    assert_eq!(vmcps.len(), 2, "one card per VMCP account: {vmcps:?}");
+    let personal_account = state.accounts_repo().get(&personal).await.unwrap().unwrap();
+    let primary_account = state.accounts_repo().get(&primary).await.unwrap().unwrap();
+    assert_eq!(vmcps[0]["id"], vmcp.id.as_str());
+    assert_eq!(vmcps[0]["account_id"], json!(personal));
+    assert_eq!(vmcps[0]["account_name"], json!(personal_account.name));
+    assert_eq!(vmcps[0]["account_handle"], json!(personal_account.handle));
+    assert_eq!(
+        vmcps[0]["tools"],
+        json!({ "all": false, "include": ["search_*"], "exclude": [] })
+    );
+    assert_eq!(vmcps[1]["account_id"], json!(primary));
+    assert_eq!(vmcps[1]["account_name"], json!(primary_account.name));
+    assert_eq!(
+        vmcps[1]["tools"],
+        json!({ "all": false, "include": [], "exclude": ["delete_*"] })
+    );
+
+    for (grant, expected_reason) in [
+        (
+            json!({ "target_kind": "vmcp", "target_id": vmcp.id, "mode": "all" }),
+            "required for a multi-account server",
+        ),
+        (
+            json!({ "target_kind": "vmcp", "target_id": vmcp.id, "server_id": "srv-vm", "mode": "all" }),
+            "required for a multi-account server",
+        ),
+        (
+            json!({ "target_kind": "vmcp", "target_id": vmcp.id, "account_id": out_primary, "mode": "all" }),
+            "does not belong to a server in this virtual mcp",
+        ),
+        (
+            json!({ "target_kind": "vmcp", "target_id": vmcp.id, "account_id": "nope", "mode": "all" }),
+            "unknown account",
+        ),
+    ] {
+        let (status, body) = req_json(
+            &admin,
+            &cookie,
+            "PUT",
+            &format!("/api/virtual-keys/{key_id}"),
+            Some(json!({ "grants": [grant] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        assert_eq!(body["error"]["code"], "validation_error", "body: {body}");
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("account_id"), "body: {body}");
+        assert!(message.contains(expected_reason), "body: {body}");
+    }
+}
+
+/// §33: rotate copies account-scoped grants atomically; a legacy single
+/// account grant reads back as its server's primary account with the
+/// account name and handle in View grants.
+#[tokio::test]
+async fn rotate_copies_account_grants_and_legacy_reads_primary() {
+    let _serial = query_log::serial().await;
+    let (_dir, state, admin, probe) = test_state().await;
+    let cookie = login(&admin).await;
+    let (primary, personal) =
+        insert_multi_account_server(&state, "srv-rot", "rotsvc", "Rot Svc").await;
+    insert_server(&state, "srv-leg", "legsvc", "Leg Svc", true).await;
+    let legacy_primary = primary_account_id(&state, "srv-leg").await;
+
+    let (status, created) = req_json(
+        &admin,
+        &cookie,
+        "POST",
+        "/api/virtual-keys",
+        Some(json!({
+            "name": "rotate accounts",
+            "expiry_preset": "never",
+            "grants": [
+                { "target_kind": "server", "target_id": "srv-rot", "account_id": primary, "tool_pattern": "list_*", "mode": "include" },
+                { "target_kind": "server", "target_id": "srv-rot", "account_id": personal, "tool_pattern": "secret_*", "mode": "exclude" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let old_id = created["id"].as_str().unwrap().to_owned();
+    let old_token = created["token"].as_str().unwrap().to_owned();
+
+    let (status, replacement) = req_json(
+        &admin,
+        &cookie,
+        "POST",
+        &format!("/api/virtual-keys/{old_id}/rotate"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {replacement}");
+    assert_eq!(
+        replacement["grants_summary"],
+        json!({
+            "server_ids": ["srv-rot"],
+            "vmcp_ids": [],
+            "account_ids": [primary, personal],
+            "scoped_rows": 2
+        })
+    );
+    let new_id = replacement["id"].as_str().unwrap().to_owned();
+    let new_token = replacement["token"].as_str().unwrap().to_owned();
+    assert_ne!(old_token, new_token);
+    let (status, detail) = req_json(
+        &admin,
+        &cookie,
+        "GET",
+        &format!("/api/virtual-keys/{new_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {detail}");
+    let grants = detail["grants"].as_array().expect("grants array");
+    assert_eq!(grants.len(), 2);
+    assert_eq!(grants[0]["account_id"], json!(primary));
+    assert_eq!(grants[0]["tool_pattern"], json!("list_*"));
+    assert_eq!(grants[1]["account_id"], json!(personal));
+    assert_eq!(grants[1]["tool_pattern"], json!("secret_*"));
+    let old_got = probe_req(&probe, &[("authorization", &format!("Bearer {old_token}"))]).await;
+    assert_eq!(old_got, (StatusCode::UNAUTHORIZED, invalid_key_body()));
+    let new_got = probe_req(&probe, &[("authorization", &format!("Bearer {new_token}"))]).await;
+    assert_eq!(new_got.0, StatusCode::OK, "body: {}", new_got.1);
+    assert_eq!(new_got.1["grants"], 2, "copied account grant rows");
+
+    // Legacy single-account input resolves the primary implicitly and reads
+    // back with that account's identity.
+    let (status, legacy) = req_json(
+        &admin,
+        &cookie,
+        "POST",
+        "/api/virtual-keys",
+        Some(json!({
+            "name": "legacy single",
+            "expiry_preset": "never",
+            "grants": [{ "target_kind": "server", "target_id": "srv-leg", "mode": "all" }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {legacy}");
+    assert_eq!(
+        legacy["grants_summary"]["account_ids"],
+        json!([legacy_primary])
+    );
+    let legacy_id = legacy["id"].as_str().unwrap().to_owned();
+    let (status, detail) = req_json(
+        &admin,
+        &cookie,
+        "GET",
+        &format!("/api/virtual-keys/{legacy_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {detail}");
+    assert_eq!(detail["grants"][0]["account_id"], json!(legacy_primary));
+    let (status, view) = req_json(
+        &admin,
+        &cookie,
+        "GET",
+        &format!("/api/virtual-keys/{legacy_id}/view"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {view}");
+    let legacy_account = state
+        .accounts_repo()
+        .get(&legacy_primary)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(view["servers"][0]["account_id"], json!(legacy_primary));
+    assert_eq!(
+        view["servers"][0]["account_name"],
+        json!(legacy_account.name)
+    );
+    assert_eq!(
+        view["servers"][0]["account_handle"],
+        json!(legacy_account.handle)
+    );
+    assert_eq!(view["servers"][0]["tools"]["all"], true);
 }
 
 /// (N5) GET /api/virtual-keys/{id}/view resolves every grant target from
@@ -1784,7 +2371,12 @@ async fn key_view_costs_constant_statements_per_target_count() {
                     description: None,
                     enabled: true,
                 },
-                None,
+                Some(&[fmcp_store::r#virtual::VmcpToolRule {
+                    server_id: "srv-n5-0".into(),
+                    account_id: None,
+                    tool_pattern: "*".into(),
+                    mode: fmcp_store::r#virtual::RuleMode::Include,
+                }]),
             )
             .await
             .unwrap();

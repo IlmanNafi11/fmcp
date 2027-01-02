@@ -34,6 +34,7 @@ struct Fx {
     _dir: tempfile::TempDir,
     admin: axum::Router,
     cookie: String,
+    state: fmcp_server::AppState,
     _ct: CancellationToken,
 }
 
@@ -43,7 +44,9 @@ impl Fx {
     }
 }
 
-async fn test_state(public_base: Option<&str>) -> (tempfile::TempDir, axum::Router) {
+async fn test_state(
+    public_base: Option<&str>,
+) -> (tempfile::TempDir, axum::Router, fmcp_server::AppState) {
     let dir = tempfile::tempdir().unwrap();
     let cfg = match public_base {
         Some(base) => Config::from_parts(None, &[("FMCP_PUBLIC_BASE_URL", base)]).unwrap(),
@@ -69,7 +72,8 @@ async fn test_state(public_base: Option<&str>) -> (tempfile::TempDir, axum::Rout
         .upstreams(upstreams)
         .build()
         .unwrap();
-    (dir, router(state))
+    let router = router(state.clone());
+    (dir, router, state)
 }
 
 async fn login(router: &axum::Router) -> String {
@@ -196,13 +200,121 @@ async fn add_offline_server(fx: &Fx, slug: &str) -> String {
     created["id"].as_str().unwrap().to_owned()
 }
 
+struct MultiAccountServer {
+    id: String,
+    primary_id: String,
+    primary_handle: String,
+    secondary_id: String,
+    secondary_handle: String,
+}
+
+/// Create an api_key server with an echo-N upstream, add a second account,
+/// reconcile the manager and wait until both accounts have tool snapshots.
+async fn add_multi_account_server(fx: &Fx, slug: &str, names: &[&str]) -> MultiAccountServer {
+    let url = spawn_echo_n_http(
+        fx._ct.clone(),
+        names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>(),
+    )
+    .await;
+    let (status, created) = fx
+        .req(
+            "POST",
+            "/api/mcp-servers",
+            Some(json!({
+                "slug": slug,
+                "name": slug,
+                "transport": "streamable_http",
+                "url": url,
+                "enabled": true,
+                "auth_mode": "api_key",
+                "auth": {
+                    "api_key": { "location": "header", "name": "X-Api-Key", "value": "key-one" }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    for _ in 0..100 {
+        let (status, body) = fx
+            .req("GET", &format!("/api/mcp-servers/{id}/tools"), None)
+            .await;
+        if status == StatusCode::OK
+            && body["tools"]
+                .as_array()
+                .is_some_and(|t| t.len() == names.len())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (status, accounts) = fx
+        .req("GET", &format!("/api/mcp-servers/{id}/accounts"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {accounts}");
+    let primary = accounts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["is_primary"] == json!(true))
+        .expect("primary account")
+        .clone();
+    let (status, secondary) = fx
+        .req(
+            "POST",
+            &format!("/api/mcp-servers/{id}/accounts"),
+            Some(json!({
+                "name": "Personal",
+                "auth": {
+                    "api_key": { "location": "header", "name": "X-Api-Key", "value": "key-two" }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {secondary}");
+    fx.state
+        .upstreams
+        .apply_change(&id, fmcp_mcp::manager::Change::Updated)
+        .await
+        .expect("manager reconciles accounts");
+    for account_id in [
+        primary["id"].as_str().unwrap(),
+        secondary["id"].as_str().unwrap(),
+    ] {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if fx
+                .state
+                .upstreams
+                .tools_for_account(account_id)
+                .is_some_and(|s| !s.tools.is_empty())
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "account {account_id} tools never cached"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    MultiAccountServer {
+        id,
+        primary_id: primary["id"].as_str().unwrap().to_owned(),
+        primary_handle: primary["handle"].as_str().unwrap().to_owned(),
+        secondary_id: secondary["id"].as_str().unwrap().to_owned(),
+        secondary_handle: secondary["handle"].as_str().unwrap().to_owned(),
+    }
+}
+
 async fn fixture() -> Fx {
-    let (dir, admin) = test_state(Some(PUBLIC_BASE)).await;
+    let (dir, admin, state) = test_state(Some(PUBLIC_BASE)).await;
     let cookie = login(&admin).await;
     Fx {
         _dir: dir,
         admin,
         cookie,
+        state,
         _ct: CancellationToken::new(),
     }
 }
@@ -587,7 +699,7 @@ async fn validation_reports_field_names_and_unknown_id_is_404() {
 #[tokio::test]
 async fn base_url_is_null_without_public_base_url() {
     let _serial = query_log::serial().await;
-    let (dir, admin) = test_state(None).await;
+    let (dir, admin, _state) = test_state(None).await;
     let cookie = login(&admin).await;
     let (status, created) = req_json(
         &admin,
@@ -866,4 +978,157 @@ async fn rule_save_costs_one_insert_however_many_rules() {
     let stored = body["tools"].as_array().expect("tools array");
     assert_eq!(stored.len(), 50, "every rule persisted");
     assert_eq!(stored[49]["server_id"], rules[49]["server_id"]);
+}
+
+#[tokio::test]
+async fn rules_target_accounts_and_view_breaks_down_per_account() {
+    let _serial = query_log::serial().await;
+    let fx = fixture().await;
+    let srv = add_multi_account_server(&fx, "multi", &["echo", "other"]).await;
+
+    let (status, vmcp) = fx
+        .req(
+            "POST",
+            "/api/virtual-mcp",
+            Some(json!({
+                "slug": "design",
+                "name": "Design",
+                "tools": [
+                    { "account_id": srv.primary_id, "tool_pattern": "echo", "mode": "include" },
+                    { "account_id": srv.secondary_id, "tool_pattern": "echo", "mode": "exclude" }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {vmcp}");
+    assert_eq!(vmcp["server_count"], json!(1));
+    assert_eq!(vmcp["account_count"], json!(2));
+    assert_eq!(vmcp["tools_exposed"], json!(2));
+    assert_eq!(vmcp["tools_total"], json!(4));
+    let tools = vmcp["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    assert_eq!(tools[0]["account_id"], json!(srv.primary_id));
+    assert_eq!(tools[0]["server_id"], json!(srv.id));
+    assert_eq!(tools[1]["account_id"], json!(srv.secondary_id));
+    assert_eq!(tools[1]["server_id"], json!(srv.id));
+
+    let id = vmcp["id"].as_str().unwrap();
+    let (status, view) = fx
+        .req("GET", &format!("/api/virtual-mcp/{id}/view"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {view}");
+    assert_eq!(view["vmcp"]["account_count"], json!(2));
+    assert_eq!(view["vmcp"]["tools_exposed"], json!(2));
+    let cards = view["servers"].as_array().unwrap();
+    assert_eq!(cards.len(), 2, "one card per attached account: {view}");
+    assert_eq!(cards[0]["server_id"], json!(srv.id));
+    assert_eq!(cards[0]["account_id"], json!(srv.primary_id));
+    assert_eq!(cards[0]["account_handle"], json!(srv.primary_handle));
+    assert_eq!(cards[0]["included"], json!(["echo"]));
+    assert_eq!(cards[0]["excluded"], json!(["other"]));
+    assert_eq!(cards[1]["account_id"], json!(srv.secondary_id));
+    assert_eq!(cards[1]["account_handle"], json!(srv.secondary_handle));
+    assert_eq!(cards[1]["included"], json!(["other"]));
+    assert_eq!(cards[1]["excluded"], json!(["echo"]));
+    let included: usize = cards
+        .iter()
+        .map(|c| c["included"].as_array().unwrap().len())
+        .sum();
+    assert_eq!(included, 2);
+
+    let (status, preview) = fx
+        .req("GET", &format!("/api/virtual-mcp/{id}/preview-tools"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {preview}");
+    let preview_tools = preview["tools"].as_array().unwrap();
+    assert_eq!(preview_tools.len(), 2, "preview: {preview}");
+    let primary_name = format!("__design__multi__{}__echo", srv.primary_handle);
+    let secondary_name = format!("__design__multi__{}__other", srv.secondary_handle);
+    let primary_tool = preview_tools
+        .iter()
+        .find(|t| t["exposed_name"] == json!(primary_name))
+        .unwrap_or_else(|| panic!("primary tool missing: {preview}"));
+    assert_eq!(primary_tool["account_id"], json!(srv.primary_id));
+    assert_eq!(primary_tool["account_handle"], json!(srv.primary_handle));
+    assert_eq!(primary_tool["server_id"], json!(srv.id));
+    assert_eq!(primary_tool["tool"], json!("echo"));
+    let secondary_tool = preview_tools
+        .iter()
+        .find(|t| t["exposed_name"] == json!(secondary_name))
+        .unwrap_or_else(|| panic!("secondary tool missing: {preview}"));
+    assert_eq!(secondary_tool["account_id"], json!(srv.secondary_id));
+    assert_eq!(
+        secondary_tool["account_handle"],
+        json!(srv.secondary_handle)
+    );
+}
+
+#[tokio::test]
+async fn rule_validation_rejects_missing_or_foreign_account_and_duplicates() {
+    let _serial = query_log::serial().await;
+    let fx = fixture().await;
+    let multi = add_multi_account_server(&fx, "multi", &["echo"]).await;
+    let single = add_echo_server(&fx, &fx._ct, "single", &["echo"]).await;
+
+    for (tools, field) in [
+        (
+            json!([{ "server_id": multi.id, "tool_pattern": "*", "mode": "include" }]),
+            "account_id",
+        ),
+        (
+            json!([{ "account_id": "missing", "tool_pattern": "*", "mode": "include" }]),
+            "account_id",
+        ),
+        (
+            json!([{ "server_id": single, "account_id": multi.primary_id, "tool_pattern": "*", "mode": "include" }]),
+            "account_id",
+        ),
+        (
+            json!([
+                { "account_id": multi.primary_id, "tool_pattern": "*", "mode": "include" },
+                { "account_id": multi.primary_id, "tool_pattern": "*", "mode": "include" }
+            ]),
+            "tools",
+        ),
+    ] {
+        let (status, body) = fx
+            .req(
+                "POST",
+                "/api/virtual-mcp",
+                Some(json!({ "slug": "design", "name": "D", "tools": tools })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        assert_eq!(body["error"]["code"], json!("validation_error"), "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(field),
+            "expected {field} in {body}"
+        );
+    }
+
+    // Legacy server_id rule on a single-account server resolves to its
+    // primary account and carries account_id in the response.
+    let (status, accounts) = fx
+        .req("GET", &format!("/api/mcp-servers/{single}/accounts"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let primary_id = accounts[0]["id"].as_str().unwrap().to_owned();
+    let (status, vmcp) = fx
+        .req(
+            "POST",
+            "/api/virtual-mcp",
+            Some(json!({
+                "slug": "legacy",
+                "name": "Legacy",
+                "tools": [{ "server_id": single, "tool_pattern": "echo", "mode": "include" }]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {vmcp}");
+    assert_eq!(vmcp["tools"][0]["account_id"], json!(primary_id));
+    assert_eq!(vmcp["tools"][0]["server_id"], json!(single));
+    assert_eq!(vmcp["account_count"], json!(1));
 }

@@ -377,4 +377,84 @@ describe("Virtual MCP View dialog", () => {
     await settle(80);
     expect(byTestId("vmcp-view-modal-panel")).toBeNull();
   }, 20000);
+
+  test("renders one card per attached account with names and counts summing to tools_exposed", async () => {
+    const calls = await mountPage({
+      view: {
+        vmcp: vmcpView({ server_count: 2, account_count: 3, tools_exposed: 5, tools_total: 9 }),
+        servers: [
+          {
+            server_id: "srv-canva",
+            server_slug: "canva",
+            server_name: "Canva",
+            account_id: "a-work",
+            account_name: "Canva work",
+            account_handle: "k7m2p9x4",
+            status: "ready",
+            tools_total: 3,
+            included: ["alpha", "beta"],
+            excluded: ["gamma"],
+          },
+          {
+            server_id: "srv-canva",
+            server_slug: "canva",
+            server_name: "Canva",
+            account_id: "a-personal",
+            account_name: "Canva personal",
+            account_handle: "q3w8r2t6",
+            status: "ready",
+            tools_total: 3,
+            included: ["alpha"],
+            excluded: ["beta", "gamma"],
+          },
+          {
+            server_id: "srv-notion",
+            server_slug: "notion",
+            server_name: "Notion",
+            account_id: "a-notion",
+            account_name: "Notion work",
+            account_handle: "n0t10n01",
+            status: "ready",
+            tools_total: 3,
+            included: ["n1", "n2"],
+            excluded: ["n3"],
+          },
+        ],
+      },
+    });
+    expect(await waitFor(() => byTestId("vmcp-actions-vm-1") !== null)).toBe(true);
+    await openMenuItem("vmcp-actions-vm-1", "vmcp-view");
+    expect(await waitFor(() => byTestId("vmcp-view-cards") !== null)).toBe(true);
+
+    expect(byTestId("vmcp-view-subtitle")?.textContent).toBe(
+      "Read-only view · 2 servers · 3 accounts · 5 of 9 tools exposed",
+    );
+    const cards = Array.from(
+      document.querySelectorAll('[data-testid="vmcp-view-cards"] > [data-testid^="vmcp-view-card-"]'),
+    );
+    expect(cards.map((card) => card.getAttribute("data-testid"))).toEqual([
+      "vmcp-view-card-srv-canva-a-work",
+      "vmcp-view-card-srv-canva-a-personal",
+      "vmcp-view-card-srv-notion-a-notion",
+    ]);
+    expect(cards[0].textContent).toContain("Canva · Canva work");
+    expect(cards[0].textContent).toContain("2 included");
+    expect(cards[0].textContent).toContain("1 excluded");
+    expect(cards[1].textContent).toContain("Canva · Canva personal");
+    expect(cards[1].textContent).toContain("1 included");
+    expect(cards[1].textContent).toContain("2 excluded");
+    expect(cards[2].textContent).toContain("Notion · Notion work");
+    expect(cards[2].textContent).toContain("2 included");
+    expect(cards[2].textContent).toContain("1 excluded");
+    expect(cards[0].querySelector('[data-testid="vmcp-view-card-name"]')?.getAttribute("title")).toBe(
+      "Canva · Canva work (k7m2p9x4)",
+    );
+    const includedChips = cards.reduce(
+      (sum, card) => sum + card.querySelectorAll('[data-testid="vmcp-view-included-chip"]').length,
+      0,
+    );
+    expect(includedChips).toBe(5);
+    expect(calls.viewGets).toBe(1);
+    expect(calls.writes).toEqual([]);
+  }, 20000);
 });

@@ -28,8 +28,25 @@ function targetTitle(target: KeyViewTarget): string {
   return target.slug !== null ? target.slug : "Removed target";
 }
 
+function targetAccountId(target: KeyViewTarget): string | null {
+  return typeof target.account_id === "string" && target.account_id.length > 0
+    ? target.account_id
+    : null;
+}
+
+function targetKey(target: KeyViewTarget): string {
+  const accountId = targetAccountId(target);
+  return accountId !== null ? `${target.id}:${accountId}` : target.id;
+}
+
+function targetSlug(target: KeyViewTarget): string {
+  const accountId = targetAccountId(target);
+  return accountId !== null ? `${target.id}-${accountId}` : target.id;
+}
+
 function TargetRow({ target, kind }: { target: KeyViewTarget; kind: "server" | "vmcp" }) {
   const missing = target.name === null && target.slug === null;
+  const slug = targetSlug(target);
   const meta =
     target.slug !== null
       ? kind === "server"
@@ -39,7 +56,7 @@ function TargetRow({ target, kind }: { target: KeyViewTarget; kind: "server" | "
   const state = missing ? "removed" : target.enabled ? null : "disabled";
   return (
     <li
-      data-testid={`key-view-target-${kind}-${target.id}`}
+      data-testid={`key-view-target-${kind}-${slug}`}
       className={cn(
         "flex items-start gap-2.5 rounded-[9px] border border-white/[0.08] bg-white/[0.02] px-2.5 py-2",
         state !== null && "opacity-80",
@@ -52,13 +69,24 @@ function TargetRow({ target, kind }: { target: KeyViewTarget; kind: "server" | "
             missing ? "text-faint italic" : "text-ink",
           )}
           title={targetTitle(target)}
-          data-testid={`key-view-name-${kind}-${target.id}`}
+          data-testid={`key-view-name-${kind}-${slug}`}
         >
           {targetTitle(target)}
         </p>
+        {targetAccountId(target) !== null && target.account_name != null ? (
+          <p
+            className="truncate text-[11px]/[16px] text-label"
+            data-testid={`key-view-account-${kind}-${slug}`}
+          >
+            {target.account_name}
+            {target.account_handle != null ? (
+              <span className="font-mono text-faint"> · {target.account_handle}</span>
+            ) : null}
+          </p>
+        ) : null}
         <p
           className="truncate text-[11px]/[16px] text-faint"
-          data-testid={`key-view-meta-${kind}-${target.id}`}
+          data-testid={`key-view-meta-${kind}-${slug}`}
         >
           {meta}
           {state === "disabled" ? " · disabled" : ""}
@@ -67,7 +95,7 @@ function TargetRow({ target, kind }: { target: KeyViewTarget; kind: "server" | "
       </div>
       <span
         className="shrink-0 text-right text-[11px]/[16px] text-muted"
-        data-testid={`key-view-reach-${kind}-${target.id}`}
+        data-testid={`key-view-reach-${kind}-${slug}`}
       >
         {reachText(target)}
       </span>
@@ -102,7 +130,7 @@ function TargetBlock({
       ) : (
         <ul className="flex flex-col gap-1.5" role="list">
           {targets.map((target) => (
-            <TargetRow key={target.id} target={target} kind={kind} />
+            <TargetRow key={targetKey(target)} target={target} kind={kind} />
           ))}
         </ul>
       )}

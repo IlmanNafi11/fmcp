@@ -99,3 +99,27 @@
 - "Server filter" is the Logs axis that filters every source kind (MCP server, virtual MCP, union, gateway) even though its label reads `Server`.
 - "Empty" means no events exist at all; "no match" means events exist but the active filters match none. The first shows `No events yet`, the second `No events match these filters`.
 - "Source snapshot" is the key label captured on the event row, distinct from the live `virtual_keys` row; the log never joins back to read a live name.
+
+## Accounts (2027-01-01)
+
+| Domain concept | Owner | Invariant |
+|---|---|---|
+| Account | `fmcp-store` (`AccountsRepo`, table `mcp_server_accounts`) | An account belongs to exactly one MCP server row and holds one credential set for an auth-bearing server (`api_key`, `oauth2_code`, `oauth2_client_credentials`, or stdio env). A server row owns 1..N accounts; a no-auth server owns exactly one primary account and rejects additional accounts. Legacy duplicate server rows stay separate and are never auto-merged. |
+| Primary account | `fmcp-store` (`mcp_server_accounts.is_primary`) | Every server has exactly one primary account, created in the same transaction as the server row and never deleted while the server exists. Legacy grants, VMCP rules and OAuth rows migrate to the server's primary account. |
+| Account handle | `fmcp-store` (`AccountsRepo`, derived from the account id) | A short immutable `[a-z0-9]` token unique per server, generated from the account id at insert and never editable; the admin-facing display `name` is required, and `email`/identity metadata is optional. The handle appears in canonical exposed tool names. |
+| Account credential | `fmcp-store` (sealed columns on `mcp_server_accounts`) | Credential-bearing fields (API key config, OAuth client/token payload, stdio env) are AES-256-GCM sealed with an account-bound context (`account_auth:{account_id}`, `account_env:{account_id}`), never returned by admin APIs or logs; only `has_*` summaries and key names are exposed. |
+| Per-account OAuth health | `fmcp-server` account view + `fmcp-mcp` supervisor state | OAuth health is per account: `Connected`, `NeedsReauth` or `Unavailable`. One account's refresh failure never marks another account or the server as `NeedsReauth`; the server aggregate reports degraded when any account is not connected. |
+| Canonical exposed tool name | `fmcp-core` (`visible_tools`, A2 hybrid contract) | Direct single-account server: `__<server>__<tool>`. Direct multi-account server: `__<server>__<account>__<tool>`. Virtual MCP: `__<vmcp>__<server>__<tool>` plus the account segment when the server is multi-account. Names depend on server state (1 vs N accounts), never on the key's grant set or attach order. Target length ≤ 64 characters, hard limit 128; over-budget names are deterministically truncated with a short hash suffix. |
+| Hidden legacy alias | `fmcp-core` + `fmcp-mcp` inbound handler | Legacy `__<server>__<tool>` and `__<vmcp>__<tool>` names are accepted on `tools/call` only and routed to the primary account or first attached server; they never appear in `tools/list` and never collide with a canonical listed name. |
+| Account-scoped VMCP rule | `fmcp-store` (`virtual_mcp_tools.account_id`) + `VirtualRepo` | A VMCP rule targets one account; the server is derived from the account. A VMCP may attach several accounts of the same server, each with its own include/exclude rules; legacy server rule rows map to the server's primary account. |
+| Account-scoped key grant | `fmcp-store` (`virtual_key_grants.account_id`) + `VirtualRepo` | Every grant row carries an explicit account id and per-account tool patterns; a VMCP-target grant narrows both account and tool inside the VMCP. A multi-account server selected without an account is rejected (`validation_error`); a single-account server uses its primary account implicitly. Accounts added later require an explicit grant. |
+| Account addressing | `fmcp-server` (`mount.rs`) | Accounts have no public endpoint or nested path of their own; they are addressed only through their server slug (`/mcp/<server>`) or a virtual MCP slug (`/mcp/<vmcp>`) and selected by the canonical exposed tool name. `endpoint_slugs` stays the single slug authority. |
+| Account identity on events | `fmcp-store` (`events.account_id`, `events.account_label`) | Gateway tool-call rows snapshot the selected account id and its display label at emit time; lifecycle rows carry null. The snapshot survives account rename or delete. |
+
+### Language notes
+
+- "Account" always means a credential identity under one MCP server row, not an admin user and not a virtual key.
+- "Single-account server" is a server whose row currently owns one account; "multi-account server" owns two or more. The distinction is server state, not a stored flag, so adding a second account changes the canonical direct and VMCP names for that server while legacy unqualified names stay callable as hidden aliases.
+- "Primary account" is the migration and legacy-alias target, not a privileged credential: every account is reachable directly and through a virtual MCP when granted.
+- "Hidden alias" means accepted on `tools/call` and absent from `tools/list`; an alias never shadows a canonical name.
+- "Handle" is immutable and derived from the account id; "name" is the admin-entered label shown in UI and event snapshots.

@@ -4,6 +4,7 @@
 //! and applied on every boot (idempotent). WAL + foreign keys are enabled at
 //! connection time.
 
+pub mod accounts;
 pub mod catalog;
 pub mod events;
 
@@ -21,6 +22,7 @@ pub mod slug_registry;
 pub mod r#virtual;
 
 mod reseal;
+pub use accounts::{Account, AccountSecrets, AccountsRepo, NewAccount, UpdateAccount};
 pub use events::EventsRepo;
 pub use mcp_servers::{AuthSummary, McpServerSummary, McpServersRepo};
 pub use oauth_credentials::{OAuthCredentialRepo, StoredCredentials};
@@ -428,7 +430,12 @@ mod tests {
                 .unwrap();
         let mut expected = tables_before.clone();
         expected.retain(|t| t != "app_meta");
-        assert_eq!(tables_after, expected, "only app_meta is dropped");
+        expected.push("mcp_server_accounts".into());
+        expected.sort();
+        assert_eq!(
+            tables_after, expected,
+            "app_meta dropped; 0018 adds accounts"
+        );
         assert!(store.get_admin_by_id("a1").await.unwrap().is_some());
         assert!(store.get_session("s1").await.unwrap().is_some());
         let keys: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM virtual_keys")
@@ -441,11 +448,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(events, 1);
+        let legacy_accounts: (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT account_id, account_label FROM events WHERE message = 'boot'")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            legacy_accounts,
+            (None, None),
+            "0019 adds nullable event account columns; old rows keep null"
+        );
+        let account_index: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_events_account'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(account_index, 1);
         let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
             .fetch_one(store.pool())
             .await
             .unwrap();
-        assert_eq!(version, 17);
+        assert_eq!(version, 20);
     }
 
     #[test]

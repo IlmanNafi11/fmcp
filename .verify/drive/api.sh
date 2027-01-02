@@ -88,7 +88,7 @@ check "View grants lists the VMCP target by name" \
 PREVIEW="$(api GET "/api/virtual-mcp/$VMCP_ID/preview-tools" | jq -r '.tools[].exposed_name' | sort | tr '\n' ' ')"
 LIST2="$(node "$ROOT/.verify/lib/mcp_rpc.mjs" "$BASE" "$TOKEN" list | jq -r '.result.tools[].name' | grep '^__writing__' | sort | tr '\n' ' ')"
 check "VMCP preview equals the per-slug wire view" test "$PREVIEW" = "$LIST2"
-check "VMCP view is namespaced by its slug" grep -q '__writing__echo' <<<"$LIST2"
+check "VMCP view is namespaced by its slug" grep -q '__writing__echo__echo' <<<"$LIST2"
 
 # --- per-slug endpoint: a server slug and a VMCP slug each name one target
 SRV_SLUG_LIST="$(node "$ROOT/.verify/lib/mcp_rpc.mjs" "$BASE" "$TOKEN" list echo)"
@@ -96,7 +96,7 @@ check "server slug /mcp/echo serves only that server's tool" \
   bash -c '[[ "$(jq -c ".result.tools[].name" <<<"$1")" == "\"__echo__echo\"" ]]' _ "$SRV_SLUG_LIST"
 VMCP_SLUG_LIST="$(node "$ROOT/.verify/lib/mcp_rpc.mjs" "$BASE" "$TOKEN" list writing)"
 check "VMCP slug /mcp/writing serves only the VMCP view" \
-  bash -c '[[ "$(jq -c ".result.tools[].name" <<<"$1")" == "\"__writing__echo\"" ]]' _ "$VMCP_SLUG_LIST"
+  bash -c '[[ "$(jq -c ".result.tools[].name" <<<"$1")" == "\"__writing__echo__echo\"" ]]' _ "$VMCP_SLUG_LIST"
 slug_init_status() {
   curl -s -o /dev/null -w '%{http_code}' -X POST \
     -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \

@@ -1,6 +1,6 @@
 // Log Filter Menu (`design-project/docs/design/specs/logs.md`,
 // `components.md` → Log Filter Menu): one 224px component rendered as
-// three instances. Option ticks move with the pointer, only Apply commits;
+// four instances. Option ticks move with the pointer, only Apply commits;
 // Reset clears the axis and closes; Escape returns focus to the input;
 // focus stays trapped in the open panel; options and counts come from the
 // §23 envelope facets (never constants).
@@ -89,6 +89,11 @@ const FACETS: EventFacets = {
     { id: "key-3", display_id: "fmk_0000-0000-0000-0000-00000000c3d4", count: 2 },
     { id: "key-4", display_id: "fmk_0000-0000-0000-0000-00000000e5f6", count: 1 },
   ],
+  account: [
+    { id: "acct-canva-personal", label: "Canva personal", count: 1 },
+    { id: "acct-canva-work", label: "Canva work", count: 2 },
+    { id: "acct-notion-work", label: "Notion work", count: 2 },
+  ],
 };
 
 const SERVERS = [
@@ -107,6 +112,7 @@ function MenuHarness({ log }: { log: HarnessLog }) {
   const [values, setValues] = useState<Record<string, string>>({
     level: "",
     source: "",
+    account: "",
     key: "",
   });
   const [openAxis, setOpenAxis] = useState<string | null>(null);
@@ -143,6 +149,14 @@ function MenuHarness({ log }: { log: HarnessLog }) {
           count: facet.count,
         })),
       ],
+      account: [
+        { value: "", label: "All accounts", count: 5 },
+        ...FACETS.account.map((facet) => ({
+          value: facet.id,
+          label: facet.label,
+          count: facet.count,
+        })),
+      ],
       key: [
         { value: "", label: "All keys", count: 10 },
         ...FACETS.virtual_key.map((facet) => ({
@@ -155,7 +169,7 @@ function MenuHarness({ log }: { log: HarnessLog }) {
   }, []);
   return (
     <div>
-      {(["level", "source", "key"] as const).map((axis) => (
+      {(["level", "source", "account", "key"] as const).map((axis) => (
         <LogFilterMenuImpl
           key={axis}
           axis={axis}
@@ -248,6 +262,8 @@ function eventRow(index: number, overrides: Partial<EventView>): EventView {
     endpoint: "server",
     virtual_key_id: "key-1",
     virtual_key_display_id: FACETS.virtual_key[0].display_id,
+    account_id: null,
+    account_label: null,
     duration_ms: 40,
     outcome: "ok",
     message: "tools/call canva_design completed",
@@ -258,21 +274,22 @@ function eventRow(index: number, overrides: Partial<EventView>): EventView {
 
 // 10 events: error 2, warn 2, info 4, debug 2; canva 3, notion 2, linear 3, vm-design 2; keys 5/2/2/1.
 const EVENTS: EventView[] = [
-  eventRow(0, { level: "error", server_id: "srv-canva", outcome: "error", message: "tools/call failed: upstream returned 502" }),
-  eventRow(1, { level: "error", server_id: "srv-notion", outcome: "error", message: "tools/call failed: timed out" }),
+  eventRow(0, { level: "error", server_id: "srv-canva", outcome: "error", account_id: "acct-canva-work", account_label: "Canva work", message: "tools/call failed: upstream returned 502" }),
+  eventRow(1, { level: "error", server_id: "srv-notion", outcome: "error", account_id: "acct-notion-work", account_label: "Notion work", message: "tools/call failed: timed out" }),
   eventRow(2, { level: "warn", server_id: "srv-linear", message: "tools/call excluded by rules: x" }),
   eventRow(3, { level: "warn", server_id: null, vmcp_id: "vm-design", endpoint: "vmcp", virtual_key_id: "key-2", virtual_key_display_id: FACETS.virtual_key[1].display_id, message: "forbidden: no grant" }),
-  eventRow(4, { server_id: "srv-canva", message: "tools/call canva_design completed" }),
+  eventRow(4, { server_id: "srv-canva", account_id: "acct-canva-work", account_label: "Canva work", message: "tools/call canva_design completed" }),
   eventRow(5, { server_id: "srv-linear", virtual_key_id: "key-2", virtual_key_display_id: FACETS.virtual_key[1].display_id, message: "tools/call linear_list completed" }),
   eventRow(6, { server_id: null, vmcp_id: "vm-design", endpoint: "vmcp", virtual_key_id: "key-3", virtual_key_display_id: FACETS.virtual_key[2].display_id, message: "tools/call design_search completed" }),
   eventRow(7, { server_id: null, endpoint: "union", virtual_key_id: "key-3", virtual_key_display_id: FACETS.virtual_key[2].display_id, message: "initialize completed" }),
-  eventRow(8, { level: "debug", server_id: "srv-canva", message: "tools/list (12 tools)" }),
-  eventRow(9, { level: "debug", server_id: "srv-notion", virtual_key_id: "key-4", virtual_key_display_id: FACETS.virtual_key[3].display_id, message: "tools/list (9 tools)" }),
+  eventRow(8, { level: "debug", server_id: "srv-canva", account_id: "acct-canva-personal", account_label: "Canva personal", message: "tools/list (12 tools)" }),
+  eventRow(9, { level: "debug", server_id: "srv-notion", virtual_key_id: "key-4", virtual_key_display_id: FACETS.virtual_key[3].display_id, account_id: "acct-notion-work", account_label: "Notion work", message: "tools/list (9 tools)" }),
 ];
 
 function envelopeFor(events: EventView[], params: URLSearchParams): EventsEnvelope {
   const level = params.get("level");
   const source = params.get("source");
+  const account = params.get("account_id");
   const key = params.get("virtual_key_id");
   const bucket = (event: EventView): string => {
     if (event.server_id !== null) return `server:${event.server_id}`;
@@ -280,9 +297,10 @@ function envelopeFor(events: EventView[], params: URLSearchParams): EventsEnvelo
     if (event.endpoint === "union") return "union";
     return "gateway";
   };
-  const matches = (event: EventView, ignore?: "level" | "source" | "key"): boolean =>
+  const matches = (event: EventView, ignore?: "level" | "source" | "account" | "key"): boolean =>
     (ignore === "level" || level === null || event.level === level) &&
     (ignore === "source" || source === null || bucket(event) === source) &&
+    (ignore === "account" || account === null || event.account_id === account) &&
     (ignore === "key" || key === null || event.virtual_key_id === key);
   const items = events
     .filter((event) => matches(event))
@@ -311,6 +329,18 @@ function envelopeFor(events: EventView[], params: URLSearchParams): EventsEnvelo
       keyCounts.set(event.virtual_key_id, (keyCounts.get(event.virtual_key_id) ?? 0) + 1);
     }
   }
+  const accountLabels = new Map<string, string>();
+  for (const event of [...events].sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : a.id - b.id))) {
+    if (event.account_id !== null && event.account_label !== null) {
+      accountLabels.set(event.account_id, event.account_label);
+    }
+  }
+  const accountCounts = new Map<string, number>();
+  for (const event of events) {
+    if (event.account_id !== null && matches(event, "account")) {
+      accountCounts.set(event.account_id, (accountCounts.get(event.account_id) ?? 0) + 1);
+    }
+  }
   return {
     day: "2026-12-25",
     total: EVENTS.length,
@@ -329,6 +359,9 @@ function envelopeFor(events: EventView[], params: URLSearchParams): EventsEnvelo
         display_id,
         count: keyCounts.get(id) ?? 0,
       })),
+      account: [...accountLabels.entries()]
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([id, label]) => ({ id, label, count: accountCounts.get(id) ?? 0 })),
     },
   };
 }
@@ -347,6 +380,8 @@ const LIFECYCLE_ROW: EventView = {
   endpoint: null,
   virtual_key_id: null,
   virtual_key_display_id: null,
+  account_id: null,
+  account_label: null,
   duration_ms: null,
   outcome: null,
   message: "connected",
@@ -443,15 +478,17 @@ describe("Log Filter Menu", () => {
     expect(store.requests.length).toBe(1);
   });
 
-  test("all three panels are 224px wide and show axis header + total", async () => {
+  test("all four panels are 224px wide and show axis header + total", async () => {
     await mountLogsPage(EVENTS);
     expect(await waitFor(() => byTestId("logs-filter-level-trigger") !== null)).toBe(true);
-    for (const axis of ["level", "source", "key"] as const) {
+    for (const axis of ["level", "source", "account", "key"] as const) {
       await click(`logs-filter-${axis}-trigger`);
       const panel = byTestId(`logs-filter-${axis}-panel`);
       expect(panel).not.toBeNull();
       expect(panel!.className).toContain("w-[224px]");
-      expect(byTestId(`logs-filter-${axis}-total`)?.textContent).toBe("10 events");
+      expect(byTestId(`logs-filter-${axis}-total`)?.textContent).toBe(
+        axis === "account" ? "5 events" : "10 events",
+      );
       expect(byTestId(`logs-filter-${axis}-reset`)).not.toBeNull();
       expect(byTestId(`logs-filter-${axis}-apply`)).not.toBeNull();
     }
@@ -632,6 +669,36 @@ describe("Log Filter Menu", () => {
     await click("logs-filter-level-reset");
     expect(byTestId("logs-filter-level-clear")).toBeNull();
     expect(byTestId("logs-filter-source-trigger")?.textContent).toContain("Canva");
+  });
+
+  test("account menu lists frozen labels/counts from facets and applies account_id", async () => {
+    const store = await mountLogsPage(EVENTS);
+    expect(await waitFor(() => byTestId("logs-filter-account-trigger") !== null)).toBe(true);
+    await click("logs-filter-account-trigger");
+    const options = levelPanelOptions("account");
+    const labels = options.map((o) => o.getAttribute("aria-label"));
+    expect(labels).toContain("All accounts, 5 events, selected");
+    expect(labels).toContain("Canva work, 2 events");
+    expect(labels).toContain("Canva personal, 1 event");
+    expect(labels).toContain("Notion work, 2 events");
+    expect(byTestId("logs-filter-account-total")?.textContent).toBe("5 events");
+
+    await click("logs-filter-option-account-acct-canva-work");
+    await click("logs-filter-account-apply");
+    expect(
+      await waitFor(() =>
+        store.requests.some((url) => url.includes("account_id=acct-canva-work")),
+      ),
+    ).toBe(true);
+    expect(byTestId("logs-filter-account-trigger")?.textContent).toContain("Canva work");
+    expect(
+      await waitFor(
+        () =>
+          document.querySelectorAll(
+            '[data-testid="logs-table"] [data-testid="log-row"]',
+          ).length === 2,
+      ),
+    ).toBe(true);
   });
 
   test("options render from the envelope facets, never constants", async () => {

@@ -7,7 +7,7 @@ import { api } from "./client.ts";
  *
  * The response is the day envelope: newest-first `items` for one UTC day,
  * exact `total`/`filtered_total` counts and cross-filtered facet options for
- * the Level, Server and Virtual key menus. The list polls every 10 s, or
+ * the Level, Server, Account and Virtual key menus. The list polls every 10 s, or
  * every 5 s while the Logs tail is Live.
  */
 
@@ -27,6 +27,10 @@ export interface EventView {
   endpoint: EventEndpoint | null;
   virtual_key_id: string | null;
   virtual_key_display_id: string | null;
+  /** Selected upstream account on gateway rows; null on lifecycle rows. */
+  account_id: string | null;
+  /** Frozen account display-name snapshot captured at emit time. */
+  account_label: string | null;
   duration_ms: number | null;
   outcome: EventOutcome | null;
   message: string;
@@ -51,10 +55,17 @@ export interface VirtualKeyFacet {
   count: number;
 }
 
+export interface AccountFacet {
+  id: string;
+  label: string;
+  count: number;
+}
+
 export interface EventFacets {
   level: LevelFacets;
   source: SourceFacet[];
   virtual_key: VirtualKeyFacet[];
+  account: AccountFacet[];
 }
 
 export interface EventsEnvelope {
@@ -70,6 +81,7 @@ export interface EventFilters {
   /** Source bucket: `server:<id>`, `vmcp:<id>`, `union` or `gateway`. */
   source?: string;
   virtualKeyId?: string;
+  accountId?: string;
   limit?: number;
   day?: string;
 }
@@ -101,6 +113,7 @@ export function eventsPath(filters: EventFilters): string {
   if (filters.level) params.set("level", filters.level);
   if (filters.source) params.set("source", filters.source);
   if (filters.virtualKeyId) params.set("virtual_key_id", filters.virtualKeyId);
+  if (filters.accountId) params.set("account_id", filters.accountId);
   if (filters.day) params.set("day", filters.day);
   return `/api/events?${params.toString()}`;
 }
@@ -117,6 +130,7 @@ export function useEvents(
       filters.level ?? "",
       filters.source ?? "",
       filters.virtualKeyId ?? "",
+      filters.accountId ?? "",
       filters.limit ?? 100,
       filters.day ?? "",
     ],

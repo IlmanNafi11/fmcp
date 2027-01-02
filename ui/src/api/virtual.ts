@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "./client.ts";
+import type { AccountSummary } from "./servers.ts";
 
 /**
  * Typed client for `/api/virtual-mcp` + `/api/virtual-keys` (plan 04 Task 3).
@@ -33,6 +34,7 @@ export type VmcpRuleMode = "include" | "exclude";
 /** One VMCP tool rule as stored (`virtual_mcp_tools` row). */
 export interface VmcpToolRule {
   server_id: string;
+  account_id?: string;
   tool_pattern: string;
   mode: VmcpRuleMode;
 }
@@ -49,6 +51,7 @@ export interface VmcpView {
   /** `<public_base_url>/mcp/<slug>` when configured, else null. */
   base_url: string | null;
   server_count: number;
+  account_count: number;
   tools_exposed: number;
   tools_total: number;
   tools: VmcpToolRule[];
@@ -74,6 +77,9 @@ export interface VmcpServerView {
   server_id: string;
   server_slug: string;
   server_name: string;
+  account_id: string;
+  account_name: string;
+  account_handle: string;
   status: "ready" | "unavailable";
   tools_total: number;
   included: string[];
@@ -86,6 +92,9 @@ export interface VmcpDetailView {
   servers: VmcpServerView[];
 }
 
+/** Secret-free account row shown by grant/rule pickers (mirrors `ServerView.accounts`). */
+export type AccountOption = AccountSummary;
+
 /** Minimal server shape a VMCP rules editor needs (id + display label). */
 export interface VmcpServerOption {
   id: string;
@@ -93,13 +102,16 @@ export interface VmcpServerOption {
   name: string;
   /** Tools known from the server list status; undefined when not connected. */
   toolCount?: number;
+  /** Accounts available for per-account rules, in server order. */
+  accounts?: AccountOption[];
   /** VMCP options only: member server ids from the VMCP's rules. */
   memberServerIds?: string[];
 }
 
-/** `PUT /api/virtual-mcp/:id/tools` body element. */
+/** `PUT /api/virtual-mcp/:id/tools` body element; `account_id` preferred, legacy `server_id` resolves the primary. */
 export interface VmcpToolInput {
-  server_id: string;
+  account_id?: string;
+  server_id?: string;
   tool_pattern: string;
   mode: VmcpRuleMode;
 }
@@ -114,6 +126,7 @@ export type ExpiryPreset = "30d" | "90d" | "1y" | "never";
 export interface GrantSummary {
   server_ids: string[];
   vmcp_ids: string[];
+  account_ids: string[];
   scoped_rows: number;
 }
 
@@ -169,12 +182,15 @@ export interface KeyViewTools {
   exclude: string[];
 }
 
-/** One granted target for View grants; stale rows keep nulls + disabled. */
+/** One granted target+account for View grants; stale rows keep nulls + disabled. */
 export interface KeyViewTarget {
   id: string;
   name: string | null;
   slug: string | null;
   enabled: boolean;
+  account_id: string | null;
+  account_name: string | null;
+  account_handle: string | null;
   tools: KeyViewTools;
 }
 
@@ -221,6 +237,11 @@ export interface GrantInput {
   target_kind: GrantTargetKind;
   target_id: string;
   /**
+   * Granted account (Q5). Required for a multi-account server/VMCP member;
+   * omitted when the single-account server resolves its primary implicitly.
+   */
+  account_id?: string;
+  /**
    * Upstream-server scope (D2). Server targets always serialize their
    * own id here (the server normalizes it); VMCP targets carry it only
    * when the grant is server-scoped — omitted means the legacy
@@ -240,8 +261,56 @@ export interface GrantInput {
 export interface StoredGrant {
   target: { Server: string } | { Vmcp: string };
   server_id?: string;
+  account_id?: string;
   tool_pattern: string | null;
   mode: GrantMode;
+}
+
+/**
+ * Build one grant entry: trim ids/pattern and omit blank optional fields so
+ * a single-account server keeps its implicit primary grant untouched.
+ */
+export function toGrantInput(input: {
+  targetKind: GrantTargetKind;
+  targetId: string;
+  accountId?: string | null;
+  serverId?: string | null;
+  toolPattern?: string | null;
+  mode: GrantMode;
+}): GrantInput {
+  const grant: GrantInput = {
+    target_kind: input.targetKind,
+    target_id: input.targetId.trim(),
+    mode: input.mode,
+  };
+  const accountId = input.accountId?.trim() ?? "";
+  if (accountId.length > 0) grant.account_id = accountId;
+  const serverId = input.serverId?.trim() ?? "";
+  if (serverId.length > 0) grant.server_id = serverId;
+  const toolPattern = input.toolPattern?.trim() ?? "";
+  if (toolPattern.length > 0) grant.tool_pattern = toolPattern;
+  return grant;
+}
+
+/**
+ * Build one VMCP rule: `account_id` is included when present and omitted
+ * when a single-account server relies on its implicit primary.
+ */
+export function toVmcpToolInput(input: {
+  accountId?: string | null;
+  serverId?: string | null;
+  toolPattern: string;
+  mode: VmcpRuleMode;
+}): VmcpToolInput {
+  const rule: VmcpToolInput = {
+    tool_pattern: input.toolPattern.trim(),
+    mode: input.mode,
+  };
+  const accountId = input.accountId?.trim() ?? "";
+  if (accountId.length > 0) rule.account_id = accountId;
+  const serverId = input.serverId?.trim() ?? "";
+  if (serverId.length > 0) rule.server_id = serverId;
+  return rule;
 }
 
 /**

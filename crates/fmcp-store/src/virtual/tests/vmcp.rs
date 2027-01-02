@@ -92,11 +92,13 @@ async fn set_vmcp_tools_replaces_and_rules_cascade_on_vmcp_delete() {
         &[
             VmcpToolRule {
                 server_id: "srv-1".into(),
+                account_id: None,
                 tool_pattern: "create_*".into(),
                 mode: RuleMode::Include,
             },
             VmcpToolRule {
                 server_id: "srv-2".into(),
+                account_id: None,
                 tool_pattern: "archive_*".into(),
                 mode: RuleMode::Exclude,
             },
@@ -111,6 +113,7 @@ async fn set_vmcp_tools_replaces_and_rules_cascade_on_vmcp_delete() {
         &vmcp.id,
         &[VmcpToolRule {
             server_id: "srv-1".into(),
+            account_id: None,
             tool_pattern: "*".into(),
             mode: RuleMode::Include,
         }],
@@ -146,6 +149,7 @@ async fn rules_cascade_on_server_delete() {
         &vmcp.id,
         &[VmcpToolRule {
             server_id: "srv-1".into(),
+            account_id: None,
             tool_pattern: "*".into(),
             mode: RuleMode::Include,
         }],
@@ -237,11 +241,13 @@ async fn create_vmcp_is_atomic_with_rules_and_keeps_insertion_order() {
     let rules = [
         VmcpToolRule {
             server_id: "srv-b".into(),
+            account_id: None,
             tool_pattern: "zeta".into(),
             mode: RuleMode::Include,
         },
         VmcpToolRule {
             server_id: "srv-a".into(),
+            account_id: None,
             tool_pattern: "*".into(),
             mode: RuleMode::Include,
         },
@@ -258,9 +264,19 @@ async fn create_vmcp_is_atomic_with_rules_and_keeps_insertion_order() {
         )
         .await
         .unwrap();
-    assert_eq!(repo.tools_for_vmcp(&vmcp.id).await.unwrap(), rules);
+    let expected = vec![
+        VmcpToolRule {
+            account_id: Some(primary_account(&repo, "srv-b").await),
+            ..rules[0].clone()
+        },
+        VmcpToolRule {
+            account_id: Some(primary_account(&repo, "srv-a").await),
+            ..rules[1].clone()
+        },
+    ];
+    assert_eq!(repo.tools_for_vmcp(&vmcp.id).await.unwrap(), expected);
     let listed = repo.list_vmcp_rules().await.unwrap();
-    assert_eq!(listed.get(&vmcp.id), Some(&rules.to_vec()));
+    assert_eq!(listed.get(&vmcp.id), Some(&expected));
     assert_eq!(vmcp_tool_rows(&repo, &vmcp.id).await, 2);
 
     // A multi-rule create where the second rule's server is missing
@@ -269,6 +285,7 @@ async fn create_vmcp_is_atomic_with_rules_and_keeps_insertion_order() {
         rules[0].clone(),
         VmcpToolRule {
             server_id: "missing".into(),
+            account_id: None,
             tool_pattern: "*".into(),
             mode: RuleMode::Include,
         },
@@ -320,6 +337,7 @@ async fn set_vmcp_enabled_flips_only_the_row() {
             },
             Some(&[VmcpToolRule {
                 server_id: "srv-1".into(),
+                account_id: None,
                 tool_pattern: "*".into(),
                 mode: RuleMode::Include,
             }]),
@@ -333,11 +351,13 @@ async fn set_vmcp_enabled_flips_only_the_row() {
         })
         .await
         .unwrap();
+    let primary = primary_account(&repo, "srv-1").await;
     repo.set_grants(
         &key.id,
         &[Grant {
             target: GrantTarget::Vmcp(vmcp.id.clone()),
-            server_id: None,
+            server_id: Some("srv-1".into()),
+            account_id: Some(primary),
             tool_pattern: None,
             mode: GrantMode::All,
         }],
@@ -369,4 +389,103 @@ async fn set_vmcp_enabled_flips_only_the_row() {
     assert!(repo.get_vmcp(&vmcp.id).await.unwrap().unwrap().enabled);
     let missing = repo.set_vmcp_enabled("nope", false).await.unwrap_err();
     assert!(matches!(missing, FmcpError::NotFound(_)), "got {missing:?}");
+}
+
+#[tokio::test]
+async fn rules_target_accounts_and_legacy_rows_map_primary() {
+    let (_d, repo) = open_repo().await;
+    let servers = mcp_servers(&repo).await;
+    insert_server(&servers, "srv-1", "echo").await;
+    insert_server(&servers, "srv-2", "other").await;
+    let accounts = crate::AccountsRepo::new(repo.pool.clone(), test_crypto());
+    let primary = accounts
+        .primary_for_server("srv-1")
+        .await
+        .unwrap()
+        .expect("primary");
+    let other_primary = accounts
+        .primary_for_server("srv-2")
+        .await
+        .unwrap()
+        .expect("other primary");
+    let second = accounts
+        .insert(&crate::NewAccount {
+            server_id: "srv-1".into(),
+            name: "Personal".into(),
+            email: None,
+            enabled: true,
+            auth_config: AuthConfig::default(),
+            env: Default::default(),
+        })
+        .await
+        .unwrap();
+    let vmcp = repo
+        .create_vmcp(
+            &NewVmcp {
+                slug: "design".into(),
+                name: "Design".into(),
+                description: None,
+                enabled: true,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let rules = vec![
+        VmcpToolRule {
+            server_id: "srv-1".into(),
+            account_id: Some(primary.id.clone()),
+            tool_pattern: "echo".into(),
+            mode: RuleMode::Include,
+        },
+        VmcpToolRule {
+            server_id: "srv-1".into(),
+            account_id: Some(second.id.clone()),
+            tool_pattern: "echo".into(),
+            mode: RuleMode::Include,
+        },
+    ];
+    repo.set_vmcp_tools(&vmcp.id, &rules).await.unwrap();
+    assert_eq!(repo.tools_for_vmcp(&vmcp.id).await.unwrap(), rules);
+    assert_eq!(
+        repo.list_vmcp_rules().await.unwrap().get(&vmcp.id),
+        Some(&rules)
+    );
+
+    // 0020 requires account_id and drops the legacy server_id column.
+    let null_insert = sqlx::query(
+        "INSERT INTO virtual_mcp_tools (id, vmcp_id, account_id, tool_pattern, mode) \
+         VALUES ('legacy-row', ?, NULL, '*', 'include')",
+    )
+    .bind(&vmcp.id)
+    .execute(repo.pool())
+    .await;
+    assert!(
+        null_insert.is_err(),
+        "virtual_mcp_tools.account_id is NOT NULL after 0020"
+    );
+    let legacy_columns: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('virtual_mcp_tools') WHERE name = 'server_id'",
+    )
+    .fetch_one(repo.pool())
+    .await
+    .unwrap();
+    assert_eq!(legacy_columns, 0, "0020 drops virtual_mcp_tools.server_id");
+
+    // The server is derived from an explicit account even if server_id
+    // disagrees.
+    repo.set_vmcp_tools(
+        &vmcp.id,
+        &[VmcpToolRule {
+            server_id: "srv-1".into(),
+            account_id: Some(other_primary.id.clone()),
+            tool_pattern: "*".into(),
+            mode: RuleMode::Include,
+        }],
+    )
+    .await
+    .unwrap();
+    let read = repo.tools_for_vmcp(&vmcp.id).await.unwrap();
+    assert_eq!(read[0].server_id, "srv-2");
+    assert_eq!(read[0].account_id, Some(other_primary.id));
 }

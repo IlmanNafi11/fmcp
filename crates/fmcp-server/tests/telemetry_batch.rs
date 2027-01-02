@@ -51,7 +51,7 @@ async fn a_full_telemetry_batch_writes_one_insert() {
         .iter()
         .map(|insert| {
             insert
-                .matches("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+                .matches("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
                 .count()
         })
         .sum();

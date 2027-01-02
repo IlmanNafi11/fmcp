@@ -87,6 +87,7 @@ pub struct EventFilter {
     pub level: Option<EventLevel>,
     pub source: Option<EventSource>,
     pub virtual_key_id: Option<String>,
+    pub account_id: Option<String>,
 }
 
 /// Counts per level for the Level filter menu; all four keys always present.
@@ -124,12 +125,21 @@ pub struct VirtualKeyFacet {
     pub count: i64,
 }
 
+/// One account option with its frozen display label snapshot and count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountFacet {
+    pub id: String,
+    pub label: String,
+    pub count: i64,
+}
+
 /// Cross-filtered filter-menu counts for one day (contracts §23).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventFacets {
     pub level: LevelFacets,
     pub source: Vec<SourceFacet>,
     pub virtual_key: Vec<VirtualKeyFacet>,
+    pub account: Vec<AccountFacet>,
 }
 
 /// `GET /api/events` envelope: rows, totals and facets for one UTC day.
@@ -226,6 +236,8 @@ fn event_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Event, FmcpError> {
             .map_err(|_| FmcpError::Storage(format!("event row has unknown kind: {kind}")))?,
         server_id: row.try_get("server_id").map_err(FmcpError::Database)?,
         vmcp_id: row.try_get("vmcp_id").map_err(FmcpError::Database)?,
+        account_id: row.try_get("account_id").map_err(FmcpError::Database)?,
+        account_label: row.try_get("account_label").map_err(FmcpError::Database)?,
         endpoint: endpoint
             .map(|e| {
                 e.parse::<EndpointKind>()
@@ -249,9 +261,9 @@ fn event_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Event, FmcpError> {
 }
 
 const INSERT_EVENT_SQL: &str = "INSERT INTO events \
-    (at, level, kind, server_id, vmcp_id, endpoint, virtual_key_id, \
-     virtual_key_display_id, duration_ms, outcome, message, detail) \
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+    (at, level, kind, server_id, vmcp_id, account_id, account_label, endpoint, \
+     virtual_key_id, virtual_key_display_id, duration_ms, outcome, message, detail) \
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
 /// SQLite-backed event log. Cheap to clone (pool + shared counter), so the
 /// manager sink, the telemetry writer, the `/api/events` handler, and boot
@@ -299,6 +311,8 @@ impl EventsRepo {
             .bind(event.kind.as_str())
             .bind(&event.server_id)
             .bind(&event.vmcp_id)
+            .bind(&event.account_id)
+            .bind(&event.account_label)
             .bind(event.endpoint.map(|e| e.as_str()))
             .bind(&event.virtual_key_id)
             .bind(&event.virtual_key_display_id)
@@ -318,6 +332,8 @@ impl EventsRepo {
             kind: event.kind,
             server_id: event.server_id.clone(),
             vmcp_id: event.vmcp_id.clone(),
+            account_id: event.account_id.clone(),
+            account_label: event.account_label.clone(),
             endpoint: event.endpoint,
             virtual_key_id: event.virtual_key_id.clone(),
             virtual_key_display_id: event.virtual_key_display_id.clone(),
@@ -337,19 +353,19 @@ impl EventsRepo {
         let at = crate::now_rfc3339()?;
         // One statement for the whole tick: a row per `sqlx::query` meant one
         // autocommit write (and one WAL frame batch) per gateway event.
-        // Twelve bound columns per row keeps a full batch far under SQLite's
+        // Fourteen bound columns per row keeps a full batch far under SQLite's
         // 32 766 bind-variable limit.
         let mut sql = String::with_capacity(INSERT_EVENT_SQL.len() + events.len() * 32);
         sql.push_str(
             "INSERT INTO events \
-             (at, level, kind, server_id, vmcp_id, endpoint, virtual_key_id, \
-              virtual_key_display_id, duration_ms, outcome, message, detail) VALUES ",
+             (at, level, kind, server_id, vmcp_id, account_id, account_label, endpoint, \
+              virtual_key_id, virtual_key_display_id, duration_ms, outcome, message, detail) VALUES ",
         );
         for (i, _) in events.iter().enumerate() {
             if i > 0 {
                 sql.push(',');
             }
-            sql.push_str("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+            sql.push_str("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
         }
         crate::immediate_tx(self.pool(), async |tx| {
             let mut query = sqlx::query(&sql);
@@ -360,6 +376,8 @@ impl EventsRepo {
                     .bind(event.kind.as_str())
                     .bind(&event.server_id)
                     .bind(&event.vmcp_id)
+                    .bind(&event.account_id)
+                    .bind(&event.account_label)
                     .bind(event.endpoint.map(|e| e.as_str()))
                     .bind(&event.virtual_key_id)
                     .bind(&event.virtual_key_display_id)
@@ -394,17 +412,19 @@ impl EventsRepo {
         let level = filter.level.map(|l| l.as_str());
         let source = filter.source.as_ref().map(EventSource::bucket);
         let key = filter.virtual_key_id.as_deref();
+        let account = filter.account_id.as_deref();
         crate::read_tx(self.pool(), async |tx| {
             let items_sql = format!(
-                "SELECT id, at, level, kind, server_id, vmcp_id, endpoint, \
-                        virtual_key_id, virtual_key_display_id, duration_ms, outcome, \
+                "SELECT id, at, level, kind, server_id, vmcp_id, account_id, account_label, \
+                        endpoint, virtual_key_id, virtual_key_display_id, duration_ms, outcome, \
                         message, detail \
                  FROM events \
                  WHERE at >= ?1 AND at < ?2 \
                    AND (?3 IS NULL OR level = ?3) \
                    AND (?4 IS NULL OR ({SOURCE_BUCKET}) = ?4) \
                    AND (?5 IS NULL OR virtual_key_id = ?5) \
-                 ORDER BY at DESC, id DESC LIMIT ?6"
+                   AND (?6 IS NULL OR account_id = ?6) \
+                 ORDER BY at DESC, id DESC LIMIT ?7"
             );
             let items = sqlx::query(&items_sql)
                 .bind(&start)
@@ -412,6 +432,7 @@ impl EventsRepo {
                 .bind(level)
                 .bind(source.as_deref())
                 .bind(key)
+                .bind(account)
                 .bind(i64::from(filter.limit))
                 .fetch_all(&mut **tx)
                 .await
@@ -425,6 +446,7 @@ impl EventsRepo {
                         COALESCE(SUM(CASE WHEN (?3 IS NULL OR level = ?3) \
                                            AND (?4 IS NULL OR ({SOURCE_BUCKET}) = ?4) \
                                            AND (?5 IS NULL OR virtual_key_id = ?5) \
+                                           AND (?6 IS NULL OR account_id = ?6) \
                                           THEN 1 ELSE 0 END), 0) AS filtered \
                  FROM events WHERE at >= ?1 AND at < ?2"
             );
@@ -434,18 +456,20 @@ impl EventsRepo {
                 .bind(level)
                 .bind(source.as_deref())
                 .bind(key)
+                .bind(account)
                 .fetch_one(&mut **tx)
                 .await
                 .map_err(FmcpError::Database)?;
             let total: i64 = counts.try_get("total").map_err(FmcpError::Database)?;
             let filtered_total: i64 = counts.try_get("filtered").map_err(FmcpError::Database)?;
 
-            // Level facet: ignores the level filter, respects source + key.
+            // Level facet: ignores the level filter, respects source + key + account.
             let level_sql = format!(
                 "SELECT level, COUNT(*) AS count FROM events \
                  WHERE at >= ?1 AND at < ?2 \
                    AND (?3 IS NULL OR ({SOURCE_BUCKET}) = ?3) \
                    AND (?4 IS NULL OR virtual_key_id = ?4) \
+                   AND (?5 IS NULL OR account_id = ?5) \
                  GROUP BY level"
             );
             let mut levels = LevelFacets::default();
@@ -454,6 +478,7 @@ impl EventsRepo {
                 .bind(&end)
                 .bind(source.as_deref())
                 .bind(key)
+                .bind(account)
                 .fetch_all(&mut **tx)
                 .await
                 .map_err(FmcpError::Database)?
@@ -467,7 +492,7 @@ impl EventsRepo {
             }
 
             // Source facet: options are every source present in the day; counts
-            // ignore the source filter but respect level + key.
+            // ignore the source filter but respect level + key + account.
             let source_options_sql = format!(
                 "SELECT DISTINCT ({SOURCE_BUCKET}) AS source FROM events \
                  WHERE at >= ?1 AND at < ?2"
@@ -477,6 +502,7 @@ impl EventsRepo {
                  WHERE at >= ?1 AND at < ?2 \
                    AND (?3 IS NULL OR level = ?3) \
                    AND (?4 IS NULL OR virtual_key_id = ?4) \
+                   AND (?5 IS NULL OR account_id = ?5) \
                  GROUP BY ({SOURCE_BUCKET})"
             );
             let mut source_buckets: BTreeMap<String, i64> = BTreeMap::new();
@@ -495,6 +521,7 @@ impl EventsRepo {
                 .bind(&end)
                 .bind(level)
                 .bind(key)
+                .bind(account)
                 .fetch_all(&mut **tx)
                 .await
                 .map_err(FmcpError::Database)?
@@ -510,7 +537,7 @@ impl EventsRepo {
 
             // Virtual-key facet: options are every key id present in the day
             // with the newest row's display snapshot; counts ignore the key
-            // filter but respect level + source.
+            // filter but respect level + source + account.
             let key_options_sql = "SELECT virtual_key_id, virtual_key_display_id FROM events \
                  WHERE id IN (SELECT MAX(id) FROM events \
                               WHERE at >= ?1 AND at < ?2 AND virtual_key_id IS NOT NULL \
@@ -520,6 +547,7 @@ impl EventsRepo {
                  WHERE at >= ?1 AND at < ?2 AND virtual_key_id IS NOT NULL \
                    AND (?3 IS NULL OR level = ?3) \
                    AND (?4 IS NULL OR ({SOURCE_BUCKET}) = ?4) \
+                   AND (?5 IS NULL OR account_id = ?5) \
                  GROUP BY virtual_key_id"
             );
             // One row per key: `id IN (MAX(id) GROUP BY key)` picks the newest
@@ -546,6 +574,7 @@ impl EventsRepo {
                 .bind(&end)
                 .bind(level)
                 .bind(source.as_deref())
+                .bind(account)
                 .fetch_all(&mut **tx)
                 .await
                 .map_err(FmcpError::Database)?
@@ -566,6 +595,59 @@ impl EventsRepo {
                 })
                 .collect();
 
+            // Account facet: options are every account id present in the day
+            // with the newest row's frozen label snapshot; counts ignore the
+            // account filter but respect level + source + key.
+            let account_options_sql = "SELECT account_id, account_label FROM events \
+                 WHERE id IN (SELECT MAX(id) FROM events \
+                              WHERE at >= ?1 AND at < ?2 AND account_id IS NOT NULL \
+                              GROUP BY account_id)";
+            let account_counts_sql = format!(
+                "SELECT account_id, COUNT(*) AS count FROM events \
+                 WHERE at >= ?1 AND at < ?2 AND account_id IS NOT NULL \
+                   AND (?3 IS NULL OR level = ?3) \
+                   AND (?4 IS NULL OR ({SOURCE_BUCKET}) = ?4) \
+                   AND (?5 IS NULL OR virtual_key_id = ?5) \
+                 GROUP BY account_id"
+            );
+            let mut account_labels: BTreeMap<String, String> = BTreeMap::new();
+            for row in sqlx::query(account_options_sql)
+                .bind(&start)
+                .bind(&end)
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(FmcpError::Database)?
+            {
+                let id: String = row.try_get("account_id").map_err(FmcpError::Database)?;
+                let label: Option<String> =
+                    row.try_get("account_label").map_err(FmcpError::Database)?;
+                if let Some(label) = label {
+                    account_labels.insert(id, label);
+                }
+            }
+            let mut account_counts: BTreeMap<String, i64> = BTreeMap::new();
+            for row in sqlx::query(&account_counts_sql)
+                .bind(&start)
+                .bind(&end)
+                .bind(level)
+                .bind(source.as_deref())
+                .bind(key)
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(FmcpError::Database)?
+            {
+                let id: String = row.try_get("account_id").map_err(FmcpError::Database)?;
+                let count: i64 = row.try_get("count").map_err(FmcpError::Database)?;
+                account_counts.insert(id, count);
+            }
+            let accounts: Vec<AccountFacet> = account_labels
+                .into_iter()
+                .map(|(id, label)| {
+                    let count = account_counts.get(&id).copied().unwrap_or(0);
+                    AccountFacet { id, label, count }
+                })
+                .collect();
+
             Ok(EventList {
                 day: filter.day.clone(),
                 total,
@@ -575,6 +657,7 @@ impl EventsRepo {
                     level: levels,
                     source: source_facets,
                     virtual_key: virtual_keys,
+                    account: accounts,
                 },
             })
         })
@@ -681,6 +764,7 @@ mod tests {
         kind: &'a str,
         server: Option<&'a str>,
         vmcp: Option<&'a str>,
+        account: Option<(&'a str, &'a str)>,
         endpoint: Option<&'a str>,
         key: Option<(&'a str, &'a str)>,
         duration: Option<i64>,
@@ -701,6 +785,7 @@ mod tests {
                 kind: "lifecycle",
                 server,
                 vmcp: None,
+                account: None,
                 endpoint: None,
                 key: None,
                 duration: None,
@@ -723,6 +808,7 @@ mod tests {
                 kind: "gateway",
                 server: None,
                 vmcp: None,
+                account: None,
                 endpoint: None,
                 key: Some(key),
                 duration: Some(duration),
@@ -741,6 +827,11 @@ mod tests {
             self
         }
 
+        fn account(mut self, id: &'a str, label: &'a str) -> Self {
+            self.account = Some((id, label));
+            self
+        }
+
         fn endpoint(mut self, endpoint: &'a str) -> Self {
             self.endpoint = Some(endpoint);
             self
@@ -749,15 +840,18 @@ mod tests {
 
     async fn seed(repo: &EventsRepo, row: Seed<'_>) {
         sqlx::query(
-            "INSERT INTO events (at, level, kind, server_id, vmcp_id, endpoint, \
-             virtual_key_id, virtual_key_display_id, duration_ms, outcome, message) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO events (at, level, kind, server_id, vmcp_id, account_id, \
+             account_label, endpoint, virtual_key_id, virtual_key_display_id, duration_ms, \
+             outcome, message) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(row.at)
         .bind(row.level)
         .bind(row.kind)
         .bind(row.server)
         .bind(row.vmcp)
+        .bind(row.account.map(|a| a.0))
+        .bind(row.account.map(|a| a.1))
         .bind(row.endpoint)
         .bind(row.key.map(|k| k.0))
         .bind(row.key.map(|k| k.1))
@@ -791,6 +885,7 @@ mod tests {
                 level: None,
                 source: None,
                 virtual_key_id: None,
+                account_id: None,
             })
             .await
             .unwrap();
@@ -808,6 +903,7 @@ mod tests {
                 level: None,
                 source: None,
                 virtual_key_id: None,
+                account_id: None,
             })
             .await
             .unwrap();
@@ -826,13 +922,15 @@ mod tests {
             key_id: "key-1".into(),
             key_display_id: "fmk_…4f2a".into(),
         };
-        let event = NewEvent::gateway(
+        let mut event = NewEvent::gateway(
             &ctx,
             EventLevel::Info,
             312,
             EventOutcome::Error,
             "tools/call failed: upstream unavailable",
         );
+        event.account_id = Some("acct-canva-work".into());
+        event.account_label = Some("Canva work".into());
         repo.append_gateway_batch(std::slice::from_ref(&event))
             .await
             .unwrap();
@@ -843,6 +941,7 @@ mod tests {
                 level: None,
                 source: None,
                 virtual_key_id: None,
+                account_id: None,
             })
             .await
             .unwrap();
@@ -852,6 +951,8 @@ mod tests {
         assert_eq!(row.level, EventLevel::Info);
         assert_eq!(row.server_id.as_deref(), Some("srv-canva"));
         assert_eq!(row.vmcp_id.as_deref(), Some("vmcp-design"));
+        assert_eq!(row.account_id.as_deref(), Some("acct-canva-work"));
+        assert_eq!(row.account_label.as_deref(), Some("Canva work"));
         assert_eq!(row.endpoint, Some(EndpointKind::Vmcp));
         assert_eq!(row.virtual_key_id.as_deref(), Some("key-1"));
         assert_eq!(row.virtual_key_display_id.as_deref(), Some("fmk_…4f2a"));
@@ -868,6 +969,8 @@ mod tests {
         assert_eq!(json["kind"], "lifecycle");
         for field in [
             "vmcp_id",
+            "account_id",
+            "account_label",
             "endpoint",
             "virtual_key_id",
             "virtual_key_display_id",
@@ -996,6 +1099,7 @@ mod tests {
                 level: None,
                 source: None,
                 virtual_key_id: None,
+                account_id: None,
             })
             .await
             .unwrap();
@@ -1046,6 +1150,7 @@ mod tests {
                 level: Some(EventLevel::Error),
                 source: None,
                 virtual_key_id: None,
+                account_id: None,
             })
             .await
             .unwrap();
@@ -1100,6 +1205,7 @@ mod tests {
                 level: Some(EventLevel::Error),
                 source: Some(EventSource::Server("srv-canva".into())),
                 virtual_key_id: Some("key-1".into()),
+                account_id: None,
             })
             .await
             .unwrap();
@@ -1128,6 +1234,7 @@ mod tests {
                 level: None,
                 source: Some(EventSource::Union),
                 virtual_key_id: None,
+                account_id: None,
             })
             .await
             .unwrap();
@@ -1140,6 +1247,7 @@ mod tests {
                 level: None,
                 source: Some(EventSource::Vmcp("vmcp-design".into())),
                 virtual_key_id: None,
+                account_id: None,
             })
             .await
             .unwrap();
@@ -1151,6 +1259,7 @@ mod tests {
                 level: None,
                 source: Some(EventSource::Gateway),
                 virtual_key_id: None,
+                account_id: None,
             })
             .await
             .unwrap();
@@ -1167,6 +1276,7 @@ mod tests {
                 level: None,
                 source: Some(EventSource::Union),
                 virtual_key_id: Some("key-1".into()),
+                account_id: None,
             })
             .await
             .unwrap();
@@ -1179,6 +1289,175 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn account_identity_filter_and_facets_keep_frozen_labels() {
+        let (_d, repo) = open_repo().await;
+        let day = "2026-12-25";
+        seed(
+            &repo,
+            Seed::gateway(
+                "2026-12-25T01:00:00Z",
+                "info",
+                ("key-1", "fmk_…aaaa"),
+                10,
+                "ok",
+                "first",
+            )
+            .server("srv-canva")
+            .account("acct-a", "Canva old")
+            .endpoint("server"),
+        )
+        .await;
+        seed(
+            &repo,
+            Seed::gateway(
+                "2026-12-25T02:00:00Z",
+                "info",
+                ("key-1", "fmk_…aaaa"),
+                20,
+                "ok",
+                "second",
+            )
+            .server("srv-canva")
+            .account("acct-a", "Canva work")
+            .endpoint("server"),
+        )
+        .await;
+        seed(
+            &repo,
+            Seed::gateway(
+                "2026-12-25T03:00:00Z",
+                "error",
+                ("key-2", "fmk_…bbbb"),
+                30,
+                "error",
+                "personal",
+            )
+            .server("srv-notion")
+            .account("acct-b", "Canva personal")
+            .endpoint("vmcp"),
+        )
+        .await;
+        seed(
+            &repo,
+            Seed::lifecycle(
+                "2026-12-25T04:00:00Z",
+                "info",
+                Some("srv-linear"),
+                "lifecycle",
+            ),
+        )
+        .await;
+
+        let all = repo
+            .list(&EventFilter {
+                day: day.into(),
+                limit: 100,
+                level: None,
+                source: None,
+                virtual_key_id: None,
+                account_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(all.total, 4);
+        assert_eq!(all.filtered_total, 4);
+        let newest = &all.items[0];
+        assert_eq!(newest.kind, EventKind::Lifecycle);
+        assert!(newest.account_id.is_none());
+        assert!(newest.account_label.is_none());
+        let canva = all
+            .items
+            .iter()
+            .find(|e| e.message == "second")
+            .expect("second row");
+        assert_eq!(canva.account_id.as_deref(), Some("acct-a"));
+        assert_eq!(canva.account_label.as_deref(), Some("Canva work"));
+        let facets: Vec<(&str, &str, i64)> = all
+            .facets
+            .account
+            .iter()
+            .map(|f| (f.id.as_str(), f.label.as_str(), f.count))
+            .collect();
+        assert_eq!(
+            facets,
+            vec![("acct-a", "Canva work", 2), ("acct-b", "Canva personal", 1),],
+            "newest row's frozen label per account; lifecycle rows are not options"
+        );
+
+        let filtered = repo
+            .list(&EventFilter {
+                day: day.into(),
+                limit: 100,
+                level: None,
+                source: None,
+                virtual_key_id: None,
+                account_id: Some("acct-a".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(filtered.filtered_total, 2);
+        assert_eq!(
+            filtered
+                .items
+                .iter()
+                .map(|e| e.message.as_str())
+                .collect::<Vec<_>>(),
+            vec!["second", "first"]
+        );
+        assert_eq!(filtered.facets.level.info, 2);
+        assert_eq!(filtered.facets.level.error, 0);
+        let account_counts: Vec<(&str, i64)> = filtered
+            .facets
+            .account
+            .iter()
+            .map(|f| (f.id.as_str(), f.count))
+            .collect();
+        assert_eq!(
+            account_counts,
+            vec![("acct-a", 2), ("acct-b", 1)],
+            "account facet ignores the account filter"
+        );
+
+        let cross = repo
+            .list(&EventFilter {
+                day: day.into(),
+                limit: 100,
+                level: Some(EventLevel::Error),
+                source: None,
+                virtual_key_id: None,
+                account_id: Some("acct-a".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(cross.filtered_total, 0);
+        let cross_accounts: Vec<(&str, i64)> = cross
+            .facets
+            .account
+            .iter()
+            .map(|f| (f.id.as_str(), f.count))
+            .collect();
+        assert_eq!(
+            cross_accounts,
+            vec![("acct-a", 0), ("acct-b", 1)],
+            "account facet respects level but not the account filter"
+        );
+
+        let missing = repo
+            .list(&EventFilter {
+                day: day.into(),
+                limit: 100,
+                level: None,
+                source: None,
+                virtual_key_id: None,
+                account_id: Some("acct-missing".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(missing.filtered_total, 0);
+        assert_eq!(missing.facets.account.len(), 2);
+    }
+
+    #[tokio::test]
     async fn list_with_no_rows_is_zero_envelope() {
         let (_d, repo) = open_repo().await;
         let empty = repo
@@ -1188,6 +1467,7 @@ mod tests {
                 level: None,
                 source: None,
                 virtual_key_id: None,
+                account_id: None,
             })
             .await
             .unwrap();
@@ -1196,6 +1476,7 @@ mod tests {
         assert!(empty.items.is_empty());
         assert!(empty.facets.source.is_empty());
         assert!(empty.facets.virtual_key.is_empty());
+        assert!(empty.facets.account.is_empty());
         assert_eq!(
             empty.facets.level,
             LevelFacets {
@@ -1509,6 +1790,7 @@ mod tests {
                 level: None,
                 source: None,
                 virtual_key_id: None,
+                account_id: None,
             })
             .await
             .unwrap();

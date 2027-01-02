@@ -7,8 +7,8 @@ import type { FilterOption } from "./display";
 /**
  * Log Filter Menu (`design-project/docs/design/specs/logs.md`,
  * `components.md` → Log Filter Menu): one 224px component rendered as
- * three instances (Level, Server, Virtual key) — the filter input trigger
- * plus its dropdown panel. The panel has a header (axis + total), option
+ * four instances (Level, Server, Account, Virtual key) — the filter input
+ * trigger plus its dropdown panel. The panel has a header (axis + total), option
  * rows (30px, dot on Level, label, count, tick), a rule and a footer
  * (`Reset` clears the axis and closes, `Apply` commits the drafted option
  * and closes). Options and counts come from the §23 envelope facets.
@@ -18,17 +18,19 @@ import type { FilterOption } from "./display";
  * input. Focus is trapped inside the open panel.
  */
 
-export type FilterAxis = "level" | "source" | "key";
+export type FilterAxis = "level" | "source" | "account" | "key";
 
 export const AXIS_LABEL: Record<FilterAxis, string> = {
   level: "level",
   source: "server",
+  account: "account",
   key: "virtual key",
 };
 
 export const AXIS_HEADING: Record<FilterAxis, string> = {
   level: "Level",
   source: "Server",
+  account: "Account",
   key: "Virtual key",
 };
 
@@ -43,6 +45,7 @@ export const AXIS_HEADING: Record<FilterAxis, string> = {
 const PANEL_POS: Record<FilterAxis, string> = {
   level: "left-0",
   source: "left-0 sm:left-auto sm:right-0",
+  account: "right-0",
   key: "right-0",
 };
 

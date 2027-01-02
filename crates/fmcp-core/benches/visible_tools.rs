@@ -75,6 +75,7 @@ fn grant(
     ResolvedGrant {
         target,
         server_id: server_id.map(str::to_owned),
+        account_id: None,
         tool_pattern: pattern.map(str::to_owned),
         mode,
     }
@@ -90,6 +91,7 @@ fn rule(
         vmcp_id: vmcp_id.to_owned(),
         vmcp_slug: vmcp_id.to_owned(),
         server_id: server_id.to_owned(),
+        account_id: None,
         tool_pattern: pattern.map(str::to_owned),
         mode,
     }
@@ -107,6 +109,10 @@ fn small() -> Shape {
     let upstreams = vec![UpstreamTools {
         server_id: "svc-small".to_owned(),
         slug: "my_u_service".to_owned(),
+        account_id: "svc-small".to_owned(),
+        account_handle: "my_u_service".to_owned(),
+        account_is_primary: true,
+        multi_account: false,
         tools: tools(5),
     }];
     let grants = vec![grant(
@@ -128,7 +134,11 @@ fn medium() -> Shape {
             let id = format!("svc-{n}");
             UpstreamTools {
                 server_id: id.clone(),
-                slug: id,
+                slug: id.clone(),
+                account_id: id.clone(),
+                account_handle: id,
+                account_is_primary: true,
+                multi_account: false,
                 tools: tools(40),
             }
         })
@@ -183,7 +193,11 @@ fn large() -> Shape {
             let id = format!("big-{n}");
             UpstreamTools {
                 server_id: id.clone(),
-                slug: id,
+                slug: id.clone(),
+                account_id: id.clone(),
+                account_handle: id,
+                account_is_primary: true,
+                multi_account: false,
                 tools: large_tools(100),
             }
         })
@@ -235,9 +249,10 @@ fn large() -> Shape {
         Some("get_*"),
         GrantMode::Include,
     ));
-    // bench-vmcp views big-0 and big-1 (names dedupe to big-0's view);
-    // bench-vmcp-2 views big-2 and big-3 (get_* only); bench-vmcp-3
-    // scoped include on big-8 only.
+    // bench-vmcp views big-0 and big-1; bench-vmcp-2 views big-2 and
+    // big-3 (get_* only); bench-vmcp-3 scoped include on big-8 only.
+    // A2 names include the server segment, so views never collapse across
+    // servers.
     let rules = vec![
         rule("bench-vmcp", "big-0", Some("*"), GrantMode::Include),
         rule("bench-vmcp", "big-1", Some("*"), GrantMode::Include),
@@ -273,15 +288,15 @@ fn bench_shape(c: &mut Criterion, name: &str, shape: Shape, expected: usize) {
 fn benches(c: &mut Criterion) {
     // small: 5 tools, one direct All grant → 5.
     bench_shape(c, "visible_tools/small", small(), 5);
-    // medium: direct 40+40+10 = 90; VMCP 30 non-admin deduped → 30. Total 120.
-    bench_shape(c, "visible_tools/medium", medium(), 120);
+    // medium: direct 40+40+10 = 90; VMCP 30 non-admin per server × 3
+    // server segments = 90. Total 180.
+    bench_shape(c, "visible_tools/medium", medium(), 180);
     // large (per upstream of 100: get_* 30 incl. 10 profiles, list_* 25,
     // admin_* 20, create_* 25): direct 8×100 (All) + 4×30 (scoped get_*)
-    // = 920. VMCP views dedupe by exposed name across servers (first
-    // winning server owns each name): bench-vmcp big-0 non-admin 80,
-    // bench-vmcp-2 big-2 minus list_* 75, bench-vmcp-3 big-8 get_* 30
-    // = 185. Total 920 + 185 = 1105.
-    bench_shape(c, "visible_tools/large", large(), 1105);
+    // = 920. VMCP views keep one name per server segment: bench-vmcp
+    // big-0 80 + big-1 80, bench-vmcp-2 big-2 75 + big-3 30,
+    // bench-vmcp-3 big-8 30 = 295. Total 920 + 295 = 1215.
+    bench_shape(c, "visible_tools/large", large(), 1215);
 }
 
 criterion_group!(bench_group, benches);

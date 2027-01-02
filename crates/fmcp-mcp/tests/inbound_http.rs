@@ -25,10 +25,10 @@ use fmcp_mcp::inbound::{
 };
 use fmcp_mcp::manager::{ServerRepo, UpstreamManager};
 use fmcp_mcp::types::{AuthConfig, AuthMode, McpServerRecord, Transport};
-use fmcp_store::Store;
 use fmcp_store::r#virtual::{
     Grant, GrantMode, GrantTarget, NewKey, NewVmcp, RuleMode, VmcpToolRule,
 };
+use fmcp_store::{Account, AccountsRepo, NewAccount, Store};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -110,6 +110,7 @@ async fn fixture() -> Fixture {
             &[Grant {
                 target: GrantTarget::Server(rec1.id.clone()),
                 server_id: None,
+                account_id: None,
                 tool_pattern: None,
                 mode: GrantMode::All,
             }],
@@ -135,11 +136,13 @@ async fn fixture() -> Fixture {
             &[
                 VmcpToolRule {
                     server_id: rec1.id.clone(),
+                    account_id: None,
                     tool_pattern: "echo".into(),
                     mode: RuleMode::Include,
                 },
                 VmcpToolRule {
                     server_id: rec2.id.clone(),
+                    account_id: None,
                     tool_pattern: "*".into(),
                     mode: RuleMode::Include,
                 },
@@ -175,6 +178,143 @@ async fn wait_for_tools<R: ServerRepo>(manager: &UpstreamManager<R>, server_id: 
     }
 }
 
+async fn wait_for_account_tools<R: ServerRepo>(manager: &UpstreamManager<R>, account_id: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if manager
+            .tools_for_account(account_id)
+            .is_some_and(|s| !s.tools.is_empty())
+        {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "account tools never cached"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// One multi-account server (`multi`, primary + secondary) plus one
+/// single-account server (`other`), all backed by echo upstreams.
+async fn multi_account_fixture() -> (Fixture, Account, Account) {
+    let dir = tempfile::tempdir().unwrap();
+    let crypto = Arc::new(Crypto::from_raw_key([7u8; 32]));
+    let store = Store::open(&dir.path().join("fmcp.sqlite")).await.unwrap();
+    let pool = store.pool().clone();
+    let registry = fmcp_store::McpServersRepo::new(pool.clone(), crypto.clone());
+    let vrepo = Arc::new(fmcp_store::VirtualRepo::new(pool.clone()));
+
+    let url_multi = spawn_echo_http(CancellationToken::new(), None).await;
+    let url_other = spawn_echo_http(CancellationToken::new(), None).await;
+    let rec_multi = record("id-multi", "multi", url_multi);
+    let rec_other = record("id-other", "other", url_other);
+    registry.insert(&rec_multi).await.unwrap();
+    registry.insert(&rec_other).await.unwrap();
+
+    let accounts = AccountsRepo::new(pool.clone(), crypto.clone());
+    let primary = accounts
+        .list_for_server(&rec_multi.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("primary account auto-created");
+    accounts
+        .insert(&NewAccount {
+            server_id: rec_multi.id.clone(),
+            name: "Personal".into(),
+            email: None,
+            enabled: true,
+            auth_config: AuthConfig::default(),
+            env: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    let secondary = accounts
+        .list_for_server(&rec_multi.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id != primary.id)
+        .expect("secondary account created");
+
+    let manager = Arc::new(test_support::upstream_manager(registry, crypto, oauth()));
+    let ct = CancellationToken::new();
+    manager.start_all(ct.clone()).await;
+    wait_for_account_tools(&manager, &primary.id).await;
+    wait_for_account_tools(&manager, &secondary.id).await;
+    wait_for_tools(&manager, &rec_other.id).await;
+
+    let (key, token) = vrepo
+        .create_key(&NewKey {
+            name: "multi-account-test".into(),
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+
+    let fx = Fixture {
+        _dir: dir,
+        _store: store,
+        manager,
+        vrepo,
+        _echo1_id: rec_multi.id,
+        _echo2_id: rec_other.id,
+        token,
+        vmcp_id: String::new(),
+        ct,
+    };
+    let _ = key;
+    (fx, primary, secondary)
+}
+
+async fn open_session(client: &reqwest::Client, url: &str) -> String {
+    let (status, sid, _) = post_rpc(client, url, &init_body(1), None).await;
+    assert_eq!(status, 200, "initialize must succeed");
+    let sid = sid.expect("initialize returns mcp-session-id");
+    let (status, _, _) = post_rpc(
+        client,
+        url,
+        &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        Some(&sid),
+    )
+    .await;
+    assert_eq!(status, 202, "initialized notification accepted");
+    sid
+}
+
+async fn call_on(
+    client: &reqwest::Client,
+    url: &str,
+    sid: &str,
+    id: u64,
+    name: &str,
+) -> Vec<Value> {
+    let (status, _, datas) = post_rpc(
+        client,
+        url,
+        &json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": name, "arguments": {"text": "hi"}}}),
+        Some(sid),
+    )
+    .await;
+    assert_eq!(status, 200, "call accepted: {datas:?}");
+    datas
+}
+
+async fn list_on(client: &reqwest::Client, url: &str, sid: &str, id: u64) -> Vec<String> {
+    let (status, _, datas) = post_rpc(
+        client,
+        url,
+        &json!({"jsonrpc": "2.0", "id": id, "method": "tools/list", "params": {}}),
+        Some(sid),
+    )
+    .await;
+    assert_eq!(status, 200, "list accepted: {datas:?}");
+    tool_names(&datas)
+}
+
 fn deps(fx: &Fixture, scope: ResolvedScope) -> InboundDeps<fmcp_store::McpServersRepo> {
     InboundDeps {
         upstreams: fx.manager.clone(),
@@ -193,6 +333,7 @@ fn core_grants(grants: Vec<fmcp_store::r#virtual::Grant>) -> Vec<ResolvedGrant> 
                 GrantTarget::Vmcp(id) => CoreTarget::Vmcp(id),
             },
             server_id: g.server_id,
+            account_id: None,
             tool_pattern: g.tool_pattern,
             mode: match g.mode {
                 GrantMode::All => CoreMode::All,
@@ -214,6 +355,7 @@ fn core_rules(
             vmcp_id: vmcp_id.to_owned(),
             vmcp_slug: vmcp_slug.to_owned(),
             server_id: r.server_id,
+            account_id: None,
             tool_pattern: Some(r.tool_pattern),
             mode: match r.mode {
                 RuleMode::Include => CoreMode::Include,
@@ -385,7 +527,21 @@ async fn union_lists_only_granted_tools() {
 #[tokio::test]
 async fn per_slug_lists_vmcp_tools() {
     let fx = fixture().await;
-    // Key needs a VMCP grant to see the VMCP view per-slug.
+    let primary_1: String = sqlx::query_scalar(
+        "SELECT id FROM mcp_server_accounts WHERE server_id = ? AND is_primary = 1",
+    )
+    .bind(&fx._echo1_id)
+    .fetch_one(fx._store.pool())
+    .await
+    .unwrap();
+    let primary_2: String = sqlx::query_scalar(
+        "SELECT id FROM mcp_server_accounts WHERE server_id = ? AND is_primary = 1",
+    )
+    .bind(&fx._echo2_id)
+    .fetch_one(fx._store.pool())
+    .await
+    .unwrap();
+    // Key needs a VMCP grant on both member accounts to see the VMCP view per-slug.
     fx.vrepo
         .set_grants(
             &fx.vrepo
@@ -396,12 +552,22 @@ async fn per_slug_lists_vmcp_tools() {
                 .find(|k| k.name == "inbound-test")
                 .unwrap()
                 .id,
-            &[Grant {
-                target: GrantTarget::Vmcp(fx.vmcp_id.clone()),
-                server_id: None,
-                tool_pattern: None,
-                mode: GrantMode::All,
-            }],
+            &[
+                Grant {
+                    target: GrantTarget::Vmcp(fx.vmcp_id.clone()),
+                    server_id: Some(fx._echo1_id.clone()),
+                    account_id: Some(primary_1),
+                    tool_pattern: None,
+                    mode: GrantMode::All,
+                },
+                Grant {
+                    target: GrantTarget::Vmcp(fx.vmcp_id.clone()),
+                    server_id: Some(fx._echo2_id.clone()),
+                    account_id: Some(primary_2),
+                    tool_pattern: None,
+                    mode: GrantMode::All,
+                },
+            ],
         )
         .await
         .unwrap();
@@ -418,7 +584,10 @@ async fn per_slug_lists_vmcp_tools() {
     let names = tool_names(&datas);
     assert_eq!(
         names,
-        vec!["__writing__echo".to_string()],
+        vec![
+            "__writing__echo1__echo".to_string(),
+            "__writing__echo2__echo".to_string()
+        ],
         "per-slug list: {datas:?}"
     );
 }
@@ -832,6 +1001,7 @@ async fn tools_list_db_error_fails_closed_not_empty() {
         grants: vec![ResolvedGrant {
             target: CoreTarget::Server("id-echo1".into()),
             server_id: None,
+            account_id: None,
             tool_pattern: None,
             mode: CoreMode::All,
         }],
@@ -878,5 +1048,224 @@ async fn tools_list_db_error_fails_closed_not_empty() {
     assert!(
         datas[0].get("result").is_none(),
         "no result field on a failed tools/list: {datas:?}"
+    );
+}
+
+fn account_grant(server_id: &str, account_id: &str) -> ResolvedGrant {
+    ResolvedGrant {
+        target: CoreTarget::Server(server_id.to_owned()),
+        server_id: None,
+        account_id: Some(account_id.to_owned()),
+        tool_pattern: None,
+        mode: CoreMode::All,
+    }
+}
+
+fn call_text(datas: &[Value]) -> &str {
+    datas[0]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn account_grant_lists_and_calls_only_its_account() {
+    let (fx, primary, secondary) = multi_account_fixture().await;
+    let primary_name = format!("__multi__{}__echo", primary.handle);
+    let secondary_name = format!("__multi__{}__echo", secondary.handle);
+    let scope = ResolvedScope::Union {
+        grants: vec![account_grant(&fx._echo1_id, &primary.id)],
+        rules: Vec::new(),
+    };
+    let url = spawn_streamable(&fx, scope).await;
+    let client = reqwest::Client::new();
+    let sid = open_session(&client, &url).await;
+
+    let names = list_on(&client, &url, &sid, 2).await;
+    assert_eq!(
+        names,
+        vec![primary_name.clone()],
+        "only granted account listed"
+    );
+
+    let datas = call_on(&client, &url, &sid, 3, &primary_name).await;
+    assert_eq!(call_text(&datas), "hi");
+    assert_eq!(fx.manager.debug_session_count(&fx._echo1_id), 1);
+
+    let datas = call_on(&client, &url, &sid, 4, &secondary_name).await;
+    assert_eq!(
+        datas[0]["error"]["code"], -32601,
+        "ungranted account must not be callable: {datas:?}"
+    );
+
+    let datas = call_on(&client, &url, &sid, 5, "__multi__echo").await;
+    assert_eq!(
+        call_text(&datas),
+        "hi",
+        "legacy alias calls granted primary"
+    );
+    assert_eq!(
+        fx.manager.debug_session_count(&fx._echo1_id),
+        1,
+        "alias must reuse the primary account session"
+    );
+
+    // Granting only the secondary account hides the primary: the legacy
+    // alias (which targets the primary) is not callable.
+    let scope = ResolvedScope::Union {
+        grants: vec![account_grant(&fx._echo1_id, &secondary.id)],
+        rules: Vec::new(),
+    };
+    let url = spawn_streamable(&fx, scope).await;
+    let sid = open_session(&client, &url).await;
+    let names = list_on(&client, &url, &sid, 6).await;
+    assert_eq!(names, vec![secondary_name.clone()]);
+    let datas = call_on(&client, &url, &sid, 7, "__multi__echo").await;
+    assert_eq!(datas[0]["error"]["code"], -32601, "{datas:?}");
+    let datas = call_on(&client, &url, &sid, 8, &secondary_name).await;
+    assert_eq!(call_text(&datas), "hi");
+}
+
+#[tokio::test]
+async fn both_accounts_list_canonical_names_and_alias_routes_primary() {
+    let (fx, primary, secondary) = multi_account_fixture().await;
+    let primary_name = format!("__multi__{}__echo", primary.handle);
+    let secondary_name = format!("__multi__{}__echo", secondary.handle);
+    let scope = ResolvedScope::Union {
+        grants: vec![
+            account_grant(&fx._echo1_id, &primary.id),
+            account_grant(&fx._echo1_id, &secondary.id),
+        ],
+        rules: Vec::new(),
+    };
+    let url = spawn_streamable(&fx, scope).await;
+    let client = reqwest::Client::new();
+    let sid = open_session(&client, &url).await;
+
+    let mut names = list_on(&client, &url, &sid, 2).await;
+    names.sort();
+    let mut expected = vec![primary_name.clone(), secondary_name.clone()];
+    expected.sort();
+    assert_eq!(names, expected);
+    assert!(!names.iter().any(|n| n == "__multi__echo"));
+
+    // Alias opens the primary account's layer-2 session.
+    let datas = call_on(&client, &url, &sid, 3, "__multi__echo").await;
+    assert_eq!(call_text(&datas), "hi");
+    assert_eq!(fx.manager.debug_session_count(&fx._echo1_id), 1);
+
+    // Calling the secondary canonical name must open a second session;
+    // if the alias had routed to the secondary it would have reused one.
+    let datas = call_on(&client, &url, &sid, 4, &secondary_name).await;
+    assert_eq!(call_text(&datas), "hi");
+    assert_eq!(fx.manager.debug_session_count(&fx._echo1_id), 2);
+
+    // Calling the primary canonical name reuses the alias's session.
+    let datas = call_on(&client, &url, &sid, 5, &primary_name).await;
+    assert_eq!(call_text(&datas), "hi");
+    assert_eq!(fx.manager.debug_session_count(&fx._echo1_id), 2);
+}
+
+#[tokio::test]
+async fn vmcp_serves_same_raw_tool_from_two_servers_and_alias_hits_first() {
+    let fx = fixture().await;
+    let rules = core_rules(
+        &fx.vmcp_id,
+        "writing",
+        vec![
+            VmcpToolRule {
+                server_id: "id-echo1".into(),
+                account_id: None,
+                tool_pattern: "echo".into(),
+                mode: RuleMode::Include,
+            },
+            VmcpToolRule {
+                server_id: "id-echo2".into(),
+                account_id: None,
+                tool_pattern: "echo".into(),
+                mode: RuleMode::Include,
+            },
+        ],
+    );
+    let scope = ResolvedScope::Slug {
+        target: SlugScopeTarget::Vmcp(fx.vmcp_id.clone()),
+        grants: vec![ResolvedGrant {
+            target: CoreTarget::Vmcp(fx.vmcp_id.clone()),
+            server_id: None,
+            account_id: None,
+            tool_pattern: None,
+            mode: CoreMode::All,
+        }],
+        rules,
+    };
+    let url = spawn_streamable(&fx, scope).await;
+    let client = reqwest::Client::new();
+    let sid = open_session(&client, &url).await;
+
+    let mut names = list_on(&client, &url, &sid, 2).await;
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            "__writing__echo1__echo".to_owned(),
+            "__writing__echo2__echo".to_owned()
+        ]
+    );
+
+    let datas = call_on(&client, &url, &sid, 3, "__writing__echo").await;
+    assert_eq!(
+        call_text(&datas),
+        "hi",
+        "legacy VMCP alias calls first server"
+    );
+    assert_eq!(fx.manager.debug_session_count("id-echo1"), 1);
+    assert_eq!(fx.manager.debug_session_count("id-echo2"), 0);
+
+    let datas = call_on(&client, &url, &sid, 4, "__writing__echo2__echo").await;
+    assert_eq!(call_text(&datas), "hi");
+    assert_eq!(fx.manager.debug_session_count("id-echo1"), 1);
+    assert_eq!(fx.manager.debug_session_count("id-echo2"), 1);
+
+    let datas = call_on(&client, &url, &sid, 5, "__writing__echo1__echo").await;
+    assert_eq!(call_text(&datas), "hi");
+    assert_eq!(fx.manager.debug_session_count("id-echo1"), 1);
+}
+
+#[tokio::test]
+async fn server_slug_scope_serves_only_its_server_and_accounts() {
+    let (fx, primary, secondary) = multi_account_fixture().await;
+    let primary_name = format!("__multi__{}__echo", primary.handle);
+    let secondary_name = format!("__multi__{}__echo", secondary.handle);
+    let scope = ResolvedScope::Slug {
+        target: SlugScopeTarget::Server(fx._echo1_id.clone()),
+        grants: vec![
+            account_grant(&fx._echo1_id, &primary.id),
+            account_grant(&fx._echo1_id, &secondary.id),
+            ResolvedGrant {
+                target: CoreTarget::Server(fx._echo2_id.clone()),
+                server_id: None,
+                account_id: None,
+                tool_pattern: None,
+                mode: CoreMode::All,
+            },
+        ],
+        rules: Vec::new(),
+    };
+    let url = spawn_streamable(&fx, scope).await;
+    let client = reqwest::Client::new();
+    let sid = open_session(&client, &url).await;
+
+    let mut names = list_on(&client, &url, &sid, 2).await;
+    names.sort();
+    let mut expected = vec![primary_name.clone(), secondary_name.clone()];
+    expected.sort();
+    assert_eq!(names, expected, "only this server's accounts listed");
+    assert!(!names.iter().any(|n| n.contains("other")));
+
+    let datas = call_on(&client, &url, &sid, 3, &secondary_name).await;
+    assert_eq!(call_text(&datas), "hi");
+    let datas = call_on(&client, &url, &sid, 4, "__other__echo").await;
+    assert_eq!(
+        datas[0]["error"]["code"], -32601,
+        "other server tool must not be callable on this slug: {datas:?}"
     );
 }

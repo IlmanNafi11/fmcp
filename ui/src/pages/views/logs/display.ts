@@ -61,6 +61,12 @@ export function displayIdTail(displayId: string | null): string | null {
   return displayId.slice(-4);
 }
 
+/** Frozen account label on a gateway row, or null when the row has no account. */
+export function eventAccountLabel(event: EventView): string | null {
+  const label = event.account_label;
+  return typeof label === "string" && label.length > 0 ? label : null;
+}
+
 /**
  * SERVER cell from the event's snapshot fields: upstream server first,
  * then virtual MCP, then `Union` / `Gateway`. Slugs follow the public
@@ -153,6 +159,20 @@ export function keyOptions(facets: EventFacets): FilterOption[] {
   ];
 }
 
+/** Account menu options from the envelope account facets, frozen labels in order. */
+export function accountOptions(facets: EventFacets): FilterOption[] {
+  const accounts = facets.account ?? [];
+  const total = accounts.reduce((sum, facet) => sum + facet.count, 0);
+  return [
+    { value: "", label: "All accounts", count: total },
+    ...accounts.map((facet) => ({
+      value: facet.id,
+      label: facet.label,
+      count: facet.count,
+    })),
+  ];
+}
+
 /**
  * Top-bar count: unfiltered `<filtered_total> of <total>` (`10 of 10`,
  * `2 of 10` with Level = Error); with a client-side search `<shown> of
@@ -173,8 +193,10 @@ export function eventAriaLabel(event: EventView, sourceName: string): string {
     formatTimeLocal(event.at),
     LEVEL_LABELS[event.level],
     sourceName,
-    event.message,
   ];
+  const account = eventAccountLabel(event);
+  if (account !== null) parts.push(account);
+  parts.push(event.message);
   const tail = displayIdTail(event.virtual_key_display_id);
   if (tail !== null) parts.push(`key ending ${tail}`);
   return parts.join(", ");
@@ -183,6 +205,7 @@ export function eventAriaLabel(event: EventView, sourceName: string): string {
 export interface ActiveFilters {
   level: EventLevel | "";
   source: string;
+  accountId: string;
   virtualKeyId: string;
 }
 
@@ -196,12 +219,16 @@ export function noMatchDescription(
   servers: Map<string, SourceTarget>,
   vmcps: Map<string, SourceTarget>,
   total: number,
+  accountLabel: string | null,
   virtualKeyLabel: string | null,
 ): string {
   const parts: string[] = [];
   if (filters.level !== "") parts.push(`Level ${LEVEL_LABELS[filters.level]}`);
   if (filters.source !== "") {
     parts.push(`Server ${sourceLabel(filters.source, servers, vmcps)}`);
+  }
+  if (filters.accountId !== "") {
+    parts.push(`Account ${accountLabel ?? filters.accountId}`);
   }
   if (filters.virtualKeyId !== "") {
     parts.push(`Virtual key ${virtualKeyLabel ?? filters.virtualKeyId}`);
