@@ -1465,12 +1465,25 @@ impl<R: ServerRepo> UpstreamManager<R> {
                 "no supervisor for server".into(),
             ));
         }
-        let mut first_error = None;
+        // Fan out concurrently under one shared deadline: each send gets
+        // the full ack budget but all run at once, so a wedged supervisor
+        // delays the whole request by one budget, never N.
+        let mut sends = Vec::with_capacity(targets.len());
         for cmd_tx in targets {
-            if let Err(err) = send_reconnect_command(cmd_tx, ack_timeout).await
-                && first_error.is_none()
-            {
-                first_error = Some(err);
+            sends.push(tokio::spawn(send_reconnect_command(cmd_tx, ack_timeout)));
+        }
+        let mut first_error = None;
+        for send in sends {
+            match send.await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) if first_error.is_none() => first_error = Some(err),
+                Ok(Err(_)) => {}
+                Err(join) if first_error.is_none() => {
+                    first_error = Some(UpstreamError::Unavailable(format!(
+                        "reconnect task failed: {join}"
+                    )))
+                }
+                Err(_) => {}
             }
         }
         match first_error {
@@ -2496,6 +2509,70 @@ mod client_stamp_tests {
             started.elapsed() < Duration::from_secs(5),
             "ack bound must fire promptly, took {:?}",
             started.elapsed()
+        );
+    }
+
+    /// Multi-account fan-out: one reconnect request must reach every
+    /// account supervisor concurrently under one shared deadline — a
+    /// silent supervisor must not delay its siblings by serializing the
+    /// per-account ack waits (N × ack_timeout).
+    #[tokio::test]
+    async fn reconnect_now_reaches_all_account_supervisors_concurrently() {
+        let m = manager();
+        let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for suffix in ["a", "b", "c"] {
+            let account_id = format!("srv-multi-{suffix}");
+            let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+            let (status_tx, status_rx) = watch::channel(ServerStatus::Connecting);
+            lock_recover(&m.servers).insert(
+                account_id.clone(),
+                ServerHandle {
+                    cmd_tx,
+                    status_tx,
+                    status_rx,
+                    server_id: "srv-multi".into(),
+                    account_id: account_id.clone(),
+                    is_primary: true,
+                    ct: CancellationToken::new(),
+                    last_seen: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
+                    task: finished_task(),
+                },
+            );
+            let seen = received.clone();
+            tokio::spawn(async move {
+                // Take the command and hold it (reply sender included)
+                // without ever acking: the ack wait must run to its bound,
+                // which is what serializes the sequential implementation.
+                let command = cmd_rx.recv().await;
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _held = command;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            });
+        }
+        let started = std::time::Instant::now();
+        let err = m
+            .reconnect_now_with_timeout("srv-multi", Duration::from_millis(500))
+            .await
+            .expect_err("silent supervisors must time out");
+        assert!(
+            matches!(err, UpstreamError::Unavailable(_)),
+            "expected Unavailable, got {err:?}"
+        );
+        // Three accounts at one shared deadline: the concurrent fan-out
+        // completes in about one ack budget; a sequential per-account
+        // await would take three. Generous bound so a loaded runner can
+        // never flake the concurrent case while still failing hard on
+        // the serialized one.
+        assert!(
+            started.elapsed() < Duration::from_millis(1000),
+            "fan-out must not serialize per account, took {:?}",
+            started.elapsed()
+        );
+        // Every account supervisor received its command.
+        assert_eq!(
+            received.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "all account supervisors must receive the reconnect command"
         );
     }
 
