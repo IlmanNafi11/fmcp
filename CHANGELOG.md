@@ -9,6 +9,26 @@ Release channels and promotion (`dev` → `staging` → `main`) are described in
 tag (`vX.Y.Z`); unreleased work accumulates under **Unreleased**.
 
 ## [Unreleased]
+- **Multi-account MCP servers (ADR-013)**: one server can now hold several
+  credential identities (accounts) with a required display name, an
+  immutable handle, per-account API key/OAuth/stdio environment credentials
+  and per-account health. The Servers page gains an Accounts dialog (add,
+  edit, delete, primary badge, per-account status; no-auth servers stay
+  single-account), Virtual Keys grants an account checklist and
+  per-account include/exclude rules (a multi-account server without an
+  explicit account is rejected while single-account servers stay
+  implicit), and Virtual MCP attaches accounts as independent groups and
+  cards with account-scoped rules. The gateway lists canonical
+  `__<server>__<account>__<tool>` and
+  `__<vmcp>__<server>__<account>__<tool>` names with escaped parts and the
+  64/128 length budget, keeps hidden legacy aliases calling the primary or
+  first attached account, and never lists or calls an ungranted account.
+  Logs rows carry the account label beside the source and a fourth Account
+  filter backed by the event facets. Migrations 0018/0019 expand servers,
+  grants, VMCP rules, OAuth credentials and events; the new browser drive
+  `.verify/drive/multi-account.mjs` proves two accounts on one server,
+  per-account grants, VMCP with both accounts, legacy aliases and the new
+  artboards at 1440×900 and 390×844.
 - **A dead upstream is reported as unavailable, not "authorization
   required" (audit O4)**: an upstream that stops answering used to be
   classified `AuthRequired` whenever the transport failed before any

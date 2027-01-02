@@ -333,7 +333,7 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
 
   **Result:** `events.ts` now types `account_id`/`account_label` on rows and `account: AccountFacet[]` on facets, and `eventsPath`/`useEvents` send and key on `account_id`. `Logs.tsx` carries the account axis in filter state and clear-all. `LogsList` adds the fourth `Account` filter menu backed by API facets, a `Server · Account` column showing `/mcp/<slug> · <account label>` (slug-only for rows without an account), account identity next to the mobile source, the account name in the row accessible name and no-match description, and the empty-state copy. `LogFilterMenu` supports the `account` axis. Tests cover `account_id` path encoding, account row rendering (desktop + mobile, with and without account), facet-driven account options/apply/clear, and the four-panel menu; the logs smoke/geometry drives and feature doc were updated for four filters and the 210px account column. UI tests (84), both typechecks and component suite (187) pass.
 
-- [ ] U23: Browser drives, feature docs, CHANGELOG and full gate
+- [x] U23: Browser drives, feature docs, CHANGELOG and full gate
 
   **Does:** adds `.verify/features/multi-account.md`; adds `.verify/drive/multi-account.mjs` (or extends existing drives) to drive two accounts on one server, per-account grants, VMCP with both accounts (`serverA`/`serverB` same raw tool), legacy alias call, and 1440×900/390×844 geometry; wires the drive into `.verify/lib/smoke.sh`; updates `CHANGELOG.md`; runs the full gate.
 
@@ -344,6 +344,8 @@ Each checkpoint: `bash scripts/verify.sh` (or `SKIP_SEMGREP=1` rerun on unchange
   **Touches:** `.verify/features/multi-account.md`, `.verify/drive/multi-account.mjs`, `.verify/lib/smoke.sh`, `.verify/drive/virtual-keys-geometry.mjs`, `CHANGELOG.md`
 
   **Depends on:** U19, U20, U21, U22
+
+  **Result:** Added `.verify/drive/multi-account.mjs` and wired it last in `.verify/lib/smoke.sh`, with `.verify/features/multi-account.md`, `.verify/README.md` and a top `CHANGELOG.md` entry. The drive seeds a stdio echo fixture with two API-key accounts, renames/adds accounts through the Servers Accounts UI at 1440 and 390 widths, creates a Work-only virtual key through the UI and proves canonical `__ui-multi__<work>__echo` plus the hidden legacy alias work while Personal and ungranted `other` are hidden/rejected; proves UI VMCP account-scoped rules and VMCP keys expose both accounts through canonical names and Work-only keys hide Personal; checks account labels, the fourth Account filter, apply/clear and 65px mobile Logs rows; cleans up its VMCP/server and keys. Recorded 16 screenshots under `.verify/evidence/multi-account/` (gitignored). Added tracked `.constraintsignore` exceptions for the U22 Logs assertion rewrites with grown assertion counts. `bash scripts/verify.sh` passed (bar-guard, typecheck, lint, workspace tests, all smoke drives, smoke-oauth-redirect).
 
 **Checkpoint:** `bash scripts/verify.sh` green before U24 starts.
 
