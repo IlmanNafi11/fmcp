@@ -22,7 +22,9 @@ pub mod slug_registry;
 pub mod r#virtual;
 
 mod reseal;
-pub use accounts::{Account, AccountSecrets, AccountsRepo, NewAccount, UpdateAccount};
+pub use accounts::{
+    Account, AccountSecrets, AccountWriteHook, AccountsRepo, NewAccount, UpdateAccount,
+};
 pub use events::EventsRepo;
 pub use mcp_servers::{AuthSummary, McpServerSummary, McpServersRepo};
 pub use oauth_credentials::{OAuthCredentialRepo, StoredCredentials};

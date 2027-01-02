@@ -232,6 +232,13 @@ pub struct UpstreamManager<R: ServerRepo> {
     /// the DB on every tool call. Absent = no supervisor/record loaded
     /// through this manager (stamp miss forces the slow path).
     view_stamps: std::sync::Mutex<HashMap<String, u64>>,
+    /// Per-account metadata stamp: hash of the fields that shape the
+    /// inbound view but never flip status or tools (`enabled`,
+    /// `is_primary`, `handle`, display name), recorded whenever the
+    /// manager (re)spawns the account's supervisor. The inbound
+    /// fingerprint folds it so a rename or primary switch rebuilds the
+    /// view; absent = no supervisor loaded through this manager.
+    account_meta_stamps: std::sync::Mutex<HashMap<String, u64>>,
     /// SEC-01 connect-time SSRF allowlist (operator CIDRs exempt from the
     /// non-global rejection); threaded into every reqwest client this
     /// manager builds so DNS names resolving to private addresses are
@@ -285,6 +292,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
                 crate::connect::runtime::RuntimeService::host_only(),
             )),
             view_stamps: std::sync::Mutex::new(HashMap::new()),
+            account_meta_stamps: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -399,6 +407,52 @@ impl<R: ServerRepo> UpstreamManager<R> {
             .clone()
     }
 
+    /// Record the per-account metadata stamp hashed into the inbound view
+    /// fingerprint (`enabled`, `is_primary`, `handle`, display name).
+    fn record_account_meta(&self, account: &AccountRecord) {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        account.enabled.hash(&mut h);
+        account.is_primary.hash(&mut h);
+        account.handle.hash(&mut h);
+        account.name.hash(&mut h);
+        lock_recover(&self.account_meta_stamps).insert(account.id.clone(), h.finish());
+    }
+
+    /// Metadata stamp for one account; `None` when no supervisor was
+    /// loaded through this manager for it.
+    pub fn account_meta_stamp(&self, account_id: &str) -> Option<u64> {
+        lock_recover(&self.account_meta_stamps)
+            .get(account_id)
+            .copied()
+    }
+
+    /// Re-read one account row and refresh its metadata stamp (and the
+    /// owning server's view stamp) without respawning the supervisor.
+    /// The post-commit notification from account writes that bypass the
+    /// admin handlers (direct repo writes) routes here, so the inbound
+    /// view and its frozen telemetry labels never outlive a rename.
+    pub async fn refresh_account_meta(&self, account_id: &str) {
+        match self.repo.get_account(account_id).await {
+            Ok(Some(account)) => {
+                self.record_account_meta(&account);
+                lock_recover(&self.view_stamps).remove(&account.server_id);
+            }
+            Ok(None) => {
+                let server_id = lock_recover(&self.servers)
+                    .get(account_id)
+                    .map(|handle| handle.server_id.clone());
+                lock_recover(&self.account_meta_stamps).remove(account_id);
+                if let Some(server_id) = server_id {
+                    lock_recover(&self.view_stamps).remove(&server_id);
+                }
+            }
+            Err(e) => {
+                tracing::warn!(account_id, error = %e, "account meta refresh failed");
+            }
+        }
+    }
+
     fn synthetic_account(rec: &McpServerRecord) -> AccountRecord {
         AccountRecord {
             id: rec.id.clone(),
@@ -413,10 +467,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
     /// Primary account of a loaded account list, falling back to the
     /// first row; an empty list (backend predates accounts) resolves to
     /// the record's synthetic legacy account.
-    fn primary_account_for(
-        rec: &McpServerRecord,
-        accounts: &[AccountRecord],
-    ) -> AccountRecord {
+    fn primary_account_for(rec: &McpServerRecord, accounts: &[AccountRecord]) -> AccountRecord {
         accounts
             .iter()
             .find(|account| account.is_primary)
@@ -638,8 +689,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
                 };
                 if let Err(e) = self
                     .spawn_supervisor_with(
-                        server_id.clone(),
-                        true,
+                        &Self::synthetic_account(&rec),
                         rec.clone(),
                         secrets,
                         &rec,
@@ -682,14 +732,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
                 }
             };
             if let Err(e) = self
-                .spawn_supervisor_with(
-                    account.id.clone(),
-                    account.is_primary,
-                    effective,
-                    secrets,
-                    &server,
-                    ct.clone(),
-                )
+                .spawn_supervisor_with(&account, effective, secrets, &server, ct.clone())
                 .await
             {
                 tracing::error!(server_id = %account.server_id, account_id = %account.id, error = %e, "supervisor spawn failed");
@@ -764,16 +807,17 @@ impl<R: ServerRepo> UpstreamManager<R> {
 
     /// Spawn the supervisor for a record the caller already read (and
     /// whose secrets it already decrypted): boot and every registry
-    /// change cost one record read, not two.
+    /// change cost one record read, not two. The account record rides
+    /// along so its metadata stamp is recorded for the view fingerprint.
     async fn spawn_supervisor_with(
         &self,
-        account_id: String,
-        is_primary: bool,
+        account: &AccountRecord,
         fresh: McpServerRecord,
         secrets: AuthSecrets,
         view_rec: &McpServerRecord,
         ct: CancellationToken,
     ) -> Result<(), FmcpError> {
+        self.record_account_meta(account);
         self.refresh_view_stamp(view_rec);
         if !fresh.enabled {
             return Ok(());
@@ -781,6 +825,8 @@ impl<R: ServerRepo> UpstreamManager<R> {
         // All fallible preparation happens BEFORE the handle is inserted:
         // a failed client build must not leave an orphan `ServerHandle`
         // with no supervisor behind it.
+        let account_id = account.id.clone();
+        let is_primary = account.is_primary;
         let client = self.client_for_static(&account_id, &fresh, &secrets)?;
         let snapshots = self.snapshots.clone();
         let tool_versions = self.tool_versions.clone();
@@ -952,15 +998,8 @@ impl<R: ServerRepo> UpstreamManager<R> {
             } else {
                 self.runtime_account(&account, &rec).await?
             };
-            self.spawn_supervisor_with(
-                account.id,
-                account.is_primary,
-                effective,
-                secrets,
-                &rec,
-                self.root_ct.clone(),
-            )
-            .await?;
+            self.spawn_supervisor_with(&account, effective, secrets, &rec, self.root_ct.clone())
+                .await?;
         }
         Ok(())
     }
@@ -1011,15 +1050,8 @@ impl<R: ServerRepo> UpstreamManager<R> {
         }
         self.close_account_sessions(account_id).await;
         let (effective, secrets) = self.runtime_account(&account, &rec).await?;
-        self.spawn_supervisor_with(
-            account_id.to_string(),
-            account.is_primary,
-            effective,
-            secrets,
-            &rec,
-            self.root_ct.clone(),
-        )
-        .await
+        self.spawn_supervisor_with(&account, effective, secrets, &rec, self.root_ct.clone())
+            .await
     }
 
     /// Ask the live supervisor for `server_id` to reconnect and wait
@@ -1105,13 +1137,14 @@ impl<R: ServerRepo> UpstreamManager<R> {
         lock_recover(&self.view_stamps).remove(server_id);
     }
 
-    /// Drop every per-account cache entry: tool snapshot, its version and
-    /// the pooled client that carries the account's decrypted static
-    /// secrets.
+    /// Drop every per-account cache entry: tool snapshot, its version, the
+    /// pooled client that carries the account's decrypted static secrets
+    /// and the view-fingerprint metadata stamp.
     fn purge_account(&self, account_id: &str) {
         lock_recover(&self.snapshots).remove(account_id);
         lock_recover(&self.tool_versions).remove(account_id);
         lock_recover(&self.clients).remove(account_id);
+        lock_recover(&self.account_meta_stamps).remove(account_id);
     }
 
     /// Close every layer-2 session for one account.

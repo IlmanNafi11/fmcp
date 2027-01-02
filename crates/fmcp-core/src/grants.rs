@@ -161,6 +161,9 @@ pub struct UpstreamTools {
     pub slug: String,
     pub account_id: String,
     pub account_handle: String,
+    /// Display name of the account, carried so gateway telemetry can freeze
+    /// the label without a per-call database read.
+    pub account_name: String,
     pub account_is_primary: bool,
     pub multi_account: bool,
     pub tools: Vec<ToolDef>,
@@ -180,6 +183,9 @@ pub struct ExposedTool {
     pub source: ToolSource,
     pub account_id: String,
     pub account_handle: String,
+    /// Display name of the owning account at view-build time; the gateway
+    /// telemetry row freezes this instead of re-reading the account row.
+    pub account_label: String,
     pub multi_account: bool,
     /// Hidden legacy names that resolve to this tool (never listed by
     /// `tools/list`): direct `__<server>__<tool>` for a multi-account
@@ -531,6 +537,7 @@ pub fn visible_tools(
                             ),
                             account_id: upstream.account_id.clone(),
                             account_handle: upstream.account_handle.clone(),
+                            account_label: upstream.account_name.clone(),
                             multi_account: upstream.multi_account,
                             legacy_aliases,
                             tool_def: tool.clone(),
@@ -580,6 +587,7 @@ pub fn visible_tools(
                         ),
                         account_id: upstream.account_id.clone(),
                         account_handle: upstream.account_handle.clone(),
+                        account_label: upstream.account_name.clone(),
                         multi_account: upstream.multi_account,
                         legacy_aliases,
                         tool_def: tool.clone(),
@@ -615,6 +623,7 @@ mod tests {
             slug: slug.to_owned(),
             account_id: server_id.to_owned(),
             account_handle: slug.to_owned(),
+            account_name: slug.to_owned(),
             account_is_primary: true,
             multi_account: false,
             tools: names.iter().map(|n| tool(n)).collect(),
@@ -635,6 +644,7 @@ mod tests {
             slug: slug.to_owned(),
             account_id: account_id.to_owned(),
             account_handle: handle.to_owned(),
+            account_name: handle.to_owned(),
             account_is_primary: is_primary,
             multi_account,
             tools: names.iter().map(|n| tool(n)).collect(),

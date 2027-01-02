@@ -60,6 +60,9 @@ pub struct AppState {
     /// startup (O2): the admin middleware and the `/mcp` mount both read
     /// this instead of cloning and re-parsing the config per request.
     pub trusted_hosts: Arc<[String]>,
+    /// Post-commit account-write notification wired into every
+    /// `accounts_repo()` handle (see [`Self::accounts_repo`]).
+    account_write_hook: fmcp_store::AccountWriteHook,
 }
 
 impl AppState {
@@ -73,9 +76,12 @@ impl AppState {
         fmcp_store::ServerIconRepo::new(self.store.pool().clone())
     }
 
-    /// Accounts handle (same pool + crypto for sealed account credentials).
+    /// Accounts handle (same pool + crypto for sealed account credentials),
+    /// carrying the post-commit write hook that keeps the manager's
+    /// per-account view-fingerprint stamp coherent with direct repo writes.
     pub fn accounts_repo(&self) -> fmcp_store::AccountsRepo {
         fmcp_store::AccountsRepo::new(self.store.pool().clone(), self.crypto.clone())
+            .with_write_hook(self.account_write_hook.clone())
     }
 
     /// Cheap virtual-composition/keys handle for handler writes (same pool).
@@ -330,6 +336,17 @@ impl AppStateBuilder {
                 .map(|c| Arc::new(c) as Arc<dyn crate::handlers::auth_google::GoogleClient>)
         });
         let trusted_hosts: Arc<[String]> = cfg.trusted_host_allowlist().into();
+        // Account writes that bypass the admin handlers (direct repo use)
+        // still invalidate the manager's view: the post-commit hook below
+        // refreshes the account's metadata stamp so a rename rebuilds the
+        // inbound view and its frozen telemetry labels.
+        let account_write_hook: fmcp_store::AccountWriteHook = {
+            let upstreams = upstreams.clone();
+            Arc::new(move |account_id: String| {
+                let upstreams = upstreams.clone();
+                Box::pin(async move { upstreams.refresh_account_meta(&account_id).await })
+            })
+        };
         Ok(AppState {
             store,
             auth,
@@ -348,6 +365,7 @@ impl AppStateBuilder {
                 crate::handlers::mcp_servers::oauth::OAuthAttemptThrottle::new(),
             ),
             trusted_hosts,
+            account_write_hook,
         })
     }
 }

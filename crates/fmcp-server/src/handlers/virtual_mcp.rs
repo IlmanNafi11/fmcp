@@ -423,6 +423,7 @@ fn upstreams_for(groups: &[AttachedAccount]) -> Vec<UpstreamTools> {
                 slug: g.server_slug.clone(),
                 account_id: g.account_id.clone(),
                 account_handle: g.account_handle.clone(),
+                account_name: g.account_name.clone(),
                 account_is_primary: g.account_is_primary,
                 multi_account: g.multi_account,
                 tools: names

@@ -78,10 +78,20 @@ impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for SecretRow {
     }
 }
 
+/// Post-commit notification for account writes, wired by the server layer.
+/// A write that bypasses the admin handlers (direct repo use) must still
+/// invalidate the manager's per-account metadata stamp, so the inbound view
+/// and its frozen telemetry labels never outlive a rename. The hook awaits
+/// inline right after the write transaction commits.
+pub type AccountWriteHook = std::sync::Arc<
+    dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
 #[derive(Clone)]
 pub struct AccountsRepo {
     pool: SqlitePool,
     crypto: Arc<Crypto>,
+    write_hook: Option<AccountWriteHook>,
 }
 
 const ACCOUNT_COLUMNS: &str = "id, server_id, name, handle, is_primary, email, enabled, \
@@ -120,7 +130,24 @@ fn normalize_email(email: Option<String>) -> Option<String> {
 
 impl AccountsRepo {
     pub fn new(pool: SqlitePool, crypto: Arc<Crypto>) -> Self {
-        Self { pool, crypto }
+        Self {
+            pool,
+            crypto,
+            write_hook: None,
+        }
+    }
+
+    /// Wire the post-commit write notification (server layer only; the
+    /// bare repo stays silent for tests and internal use).
+    pub fn with_write_hook(mut self, hook: AccountWriteHook) -> Self {
+        self.write_hook = Some(hook);
+        self
+    }
+
+    async fn notify_write_hook(&self, account_id: &str) {
+        if let Some(hook) = &self.write_hook {
+            hook(account_id.to_owned()).await;
+        }
     }
 
     pub fn pool(&self) -> &SqlitePool {
@@ -235,10 +262,12 @@ impl AccountsRepo {
         is_primary: bool,
     ) -> Result<Account, FmcpError> {
         validate_name(&input.name)?;
-        crate::immediate_tx(self.pool(), async |tx| {
+        let account = crate::immediate_tx(self.pool(), async |tx| {
             self.insert_on_tx(tx, input, is_primary).await
         })
-        .await
+        .await?;
+        self.notify_write_hook(&account.id).await;
+        Ok(account)
     }
 
     /// Insert an account inside the caller's transaction (server create uses
@@ -384,7 +413,7 @@ impl AccountsRepo {
         let new_name = input.name.as_deref().map(validate_name).transpose()?;
         let new_email = input.email.clone().map(normalize_email);
         let updated_at = crate::now_rfc3339()?;
-        crate::immediate_tx(self.pool(), async |tx| {
+        let updated = crate::immediate_tx(self.pool(), async |tx| {
             let sql = format!("SELECT {ACCOUNT_COLUMNS} FROM mcp_server_accounts WHERE id = ?");
             let current: Option<Account> = sqlx::query_as(&sql)
                 .bind(account_id)
@@ -431,7 +460,9 @@ impl AccountsRepo {
                 ..current
             })
         })
-        .await
+        .await?;
+        self.notify_write_hook(account_id).await;
+        Ok(updated)
     }
 
     /// Delete one non-primary account; the primary account of a server
@@ -459,7 +490,9 @@ impl AccountsRepo {
                 .map_err(FmcpError::Database)?;
             Ok(())
         })
-        .await
+        .await?;
+        self.notify_write_hook(account_id).await;
+        Ok(())
     }
 
     /// Decrypt one account's sealed auth/env payloads from the stored
