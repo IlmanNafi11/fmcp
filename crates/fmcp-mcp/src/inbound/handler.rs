@@ -555,6 +555,14 @@ where
                         .upstreams
                         .tools_stamp_for_account(&account_id)
                         .hash(&mut h);
+                    // Account metadata (enabled/is_primary/handle/name) as
+                    // recorded by the manager when the account's supervisor
+                    // was (re)spawned: a rename or primary switch flips the
+                    // view even when status and tools do not change.
+                    self.deps
+                        .upstreams
+                        .account_meta_stamp(&account_id)
+                        .hash(&mut h);
                 }
             }
             h.finish()
@@ -605,6 +613,7 @@ where
                     slug: rec.slug.clone(),
                     account_id: rec.id.clone(),
                     account_handle: rec.slug.clone(),
+                    account_name: rec.name.clone(),
                     account_is_primary: true,
                     multi_account: false,
                     tools,
@@ -631,6 +640,7 @@ where
                     slug: rec.slug.clone(),
                     account_id: account.id,
                     account_handle: account.handle,
+                    account_name: account.name,
                     account_is_primary: account.is_primary,
                     multi_account,
                     tools,
@@ -768,19 +778,6 @@ where
         event.account_id = account_id;
         event.account_label = account_label;
         self.deps.gateway_sink.emit(event);
-    }
-
-    /// Current display label for one selected account, read at emit time so
-    /// the event freezes the account name as it was when the call ran.
-    async fn account_label_for(&self, server_id: &str, account_id: &str) -> Option<String> {
-        self.deps
-            .upstreams
-            .accounts_for_server(server_id)
-            .await
-            .ok()?
-            .into_iter()
-            .find(|account| account.id == account_id)
-            .map(|account| account.name)
     }
 
     /// Report with the request's resolved source carried through unchanged.
@@ -1015,11 +1012,11 @@ where
                 (id.clone(), account_id.clone(), raw.clone())
             }
         };
-        let account_label = if gateway.is_some() {
-            self.account_label_for(&server_id, &account_id).await
-        } else {
-            None
-        };
+        // The visible list freezes the account's display name at view-build
+        // time; the view fingerprint covers the account metadata (manager
+        // `account_meta_stamp`), so a rename rebuilds the view and the next
+        // event freezes the new label without a per-call database read.
+        let account_label = gateway.as_ref().map(|_| tool.account_label.clone());
         let request_id = context.id.to_string();
         self.relay.note_request(&request_id, &account_id).await;
         // Preserve the client's progress token verbatim (T19): register it

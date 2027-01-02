@@ -209,29 +209,22 @@ export function keyFormToPayload(
           );
           continue;
         }
-        for (const pattern of include) {
-          grants.push(
-            toGrantInput({
-              targetKind: "server",
-              targetId: id,
-              accountId: account.id,
-              serverId: id,
-              toolPattern: pattern,
-              mode: "include",
-            }),
-          );
-        }
-        for (const pattern of exclude) {
-          grants.push(
-            toGrantInput({
-              targetKind: "server",
-              targetId: id,
-              accountId: account.id,
-              serverId: id,
-              toolPattern: pattern,
-              mode: "exclude",
-            }),
-          );
+        for (const [mode, patterns] of [
+          ["include", include],
+          ["exclude", exclude],
+        ] as const) {
+          for (const pattern of patterns) {
+            grants.push(
+              toGrantInput({
+                targetKind: "server",
+                targetId: id,
+                accountId: account.id,
+                serverId: id,
+                toolPattern: pattern,
+                mode,
+              }),
+            );
+          }
         }
       }
       continue;

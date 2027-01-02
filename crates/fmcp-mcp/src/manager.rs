@@ -232,6 +232,13 @@ pub struct UpstreamManager<R: ServerRepo> {
     /// the DB on every tool call. Absent = no supervisor/record loaded
     /// through this manager (stamp miss forces the slow path).
     view_stamps: std::sync::Mutex<HashMap<String, u64>>,
+    /// Per-account metadata stamp: hash of the fields that shape the
+    /// inbound view but never flip status or tools (`enabled`,
+    /// `is_primary`, `handle`, display name), recorded whenever the
+    /// manager (re)spawns the account's supervisor. The inbound
+    /// fingerprint folds it so a rename or primary switch rebuilds the
+    /// view; absent = no supervisor loaded through this manager.
+    account_meta_stamps: std::sync::Mutex<HashMap<String, u64>>,
     /// SEC-01 connect-time SSRF allowlist (operator CIDRs exempt from the
     /// non-global rejection); threaded into every reqwest client this
     /// manager builds so DNS names resolving to private addresses are
@@ -285,6 +292,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
                 crate::connect::runtime::RuntimeService::host_only(),
             )),
             view_stamps: std::sync::Mutex::new(HashMap::new()),
+            account_meta_stamps: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -399,6 +407,52 @@ impl<R: ServerRepo> UpstreamManager<R> {
             .clone()
     }
 
+    /// Record the per-account metadata stamp hashed into the inbound view
+    /// fingerprint (`enabled`, `is_primary`, `handle`, display name).
+    fn record_account_meta(&self, account: &AccountRecord) {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        account.enabled.hash(&mut h);
+        account.is_primary.hash(&mut h);
+        account.handle.hash(&mut h);
+        account.name.hash(&mut h);
+        lock_recover(&self.account_meta_stamps).insert(account.id.clone(), h.finish());
+    }
+
+    /// Metadata stamp for one account; `None` when no supervisor was
+    /// loaded through this manager for it.
+    pub fn account_meta_stamp(&self, account_id: &str) -> Option<u64> {
+        lock_recover(&self.account_meta_stamps)
+            .get(account_id)
+            .copied()
+    }
+
+    /// Re-read one account row and refresh its metadata stamp (and the
+    /// owning server's view stamp) without respawning the supervisor.
+    /// The post-commit notification from account writes that bypass the
+    /// admin handlers (direct repo writes) routes here, so the inbound
+    /// view and its frozen telemetry labels never outlive a rename.
+    pub async fn refresh_account_meta(&self, account_id: &str) {
+        match self.repo.get_account(account_id).await {
+            Ok(Some(account)) => {
+                self.record_account_meta(&account);
+                lock_recover(&self.view_stamps).remove(&account.server_id);
+            }
+            Ok(None) => {
+                let server_id = lock_recover(&self.servers)
+                    .get(account_id)
+                    .map(|handle| handle.server_id.clone());
+                lock_recover(&self.account_meta_stamps).remove(account_id);
+                if let Some(server_id) = server_id {
+                    lock_recover(&self.view_stamps).remove(&server_id);
+                }
+            }
+            Err(e) => {
+                tracing::warn!(account_id, error = %e, "account meta refresh failed");
+            }
+        }
+    }
+
     fn synthetic_account(rec: &McpServerRecord) -> AccountRecord {
         AccountRecord {
             id: rec.id.clone(),
@@ -408,6 +462,28 @@ impl<R: ServerRepo> UpstreamManager<R> {
             is_primary: true,
             enabled: rec.enabled,
         }
+    }
+
+    /// Primary account of a loaded account list, falling back to the
+    /// first row; an empty list (backend predates accounts) resolves to
+    /// the record's synthetic legacy account.
+    fn primary_account_for(rec: &McpServerRecord, accounts: &[AccountRecord]) -> AccountRecord {
+        accounts
+            .iter()
+            .find(|account| account.is_primary)
+            .or_else(|| accounts.first())
+            .cloned()
+            .unwrap_or_else(|| Self::synthetic_account(rec))
+    }
+
+    /// Account ids for one server with the legacy server-id key appended
+    /// when no account handle carries it, so a backend that predates
+    /// accounts keeps governing its bare server-keyed supervisor.
+    fn with_legacy_id(mut ids: Vec<String>, server_id: &str) -> Vec<String> {
+        if !ids.iter().any(|id| id == server_id) {
+            ids.push(server_id.to_string());
+        }
+        ids
     }
 
     fn effective_record(server: &McpServerRecord, secrets: &AccountSecrets) -> McpServerRecord {
@@ -457,7 +533,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
             && (lock_recover(&self.sessions).contains_key(server_id)
                 || lock_recover(&self.snapshots).contains_key(server_id))
         {
-            ids.push(server_id.to_string());
+            ids = Self::with_legacy_id(ids, server_id);
         }
         ids.sort();
         ids
@@ -613,8 +689,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
                 };
                 if let Err(e) = self
                     .spawn_supervisor_with(
-                        server_id.clone(),
-                        true,
+                        &Self::synthetic_account(&rec),
                         rec.clone(),
                         secrets,
                         &rec,
@@ -657,14 +732,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
                 }
             };
             if let Err(e) = self
-                .spawn_supervisor_with(
-                    account.id.clone(),
-                    account.is_primary,
-                    effective,
-                    secrets,
-                    &server,
-                    ct.clone(),
-                )
+                .spawn_supervisor_with(&account, effective, secrets, &server, ct.clone())
                 .await
             {
                 tracing::error!(server_id = %account.server_id, account_id = %account.id, error = %e, "supervisor spawn failed");
@@ -730,10 +798,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
     /// Registered layer-2 session tokens for one server (all accounts).
     #[cfg(feature = "test-fixtures")]
     pub fn debug_session_count(&self, server_id: &str) -> usize {
-        let mut ids = self.account_ids_for_server(server_id);
-        if !ids.iter().any(|id| id == server_id) {
-            ids.push(server_id.to_string());
-        }
+        let ids = Self::with_legacy_id(self.account_ids_for_server(server_id), server_id);
         let guard = lock_recover(&self.sessions);
         ids.iter()
             .map(|id| guard.get(id).map_or(0, HashMap::len))
@@ -742,16 +807,17 @@ impl<R: ServerRepo> UpstreamManager<R> {
 
     /// Spawn the supervisor for a record the caller already read (and
     /// whose secrets it already decrypted): boot and every registry
-    /// change cost one record read, not two.
+    /// change cost one record read, not two. The account record rides
+    /// along so its metadata stamp is recorded for the view fingerprint.
     async fn spawn_supervisor_with(
         &self,
-        account_id: String,
-        is_primary: bool,
+        account: &AccountRecord,
         fresh: McpServerRecord,
         secrets: AuthSecrets,
         view_rec: &McpServerRecord,
         ct: CancellationToken,
     ) -> Result<(), FmcpError> {
+        self.record_account_meta(account);
         self.refresh_view_stamp(view_rec);
         if !fresh.enabled {
             return Ok(());
@@ -759,6 +825,8 @@ impl<R: ServerRepo> UpstreamManager<R> {
         // All fallible preparation happens BEFORE the handle is inserted:
         // a failed client build must not leave an orphan `ServerHandle`
         // with no supervisor behind it.
+        let account_id = account.id.clone();
+        let is_primary = account.is_primary;
         let client = self.client_for_static(&account_id, &fresh, &secrets)?;
         let snapshots = self.snapshots.clone();
         let tool_versions = self.tool_versions.clone();
@@ -930,15 +998,8 @@ impl<R: ServerRepo> UpstreamManager<R> {
             } else {
                 self.runtime_account(&account, &rec).await?
             };
-            self.spawn_supervisor_with(
-                account.id,
-                account.is_primary,
-                effective,
-                secrets,
-                &rec,
-                self.root_ct.clone(),
-            )
-            .await?;
+            self.spawn_supervisor_with(&account, effective, secrets, &rec, self.root_ct.clone())
+                .await?;
         }
         Ok(())
     }
@@ -989,15 +1050,8 @@ impl<R: ServerRepo> UpstreamManager<R> {
         }
         self.close_account_sessions(account_id).await;
         let (effective, secrets) = self.runtime_account(&account, &rec).await?;
-        self.spawn_supervisor_with(
-            account_id.to_string(),
-            account.is_primary,
-            effective,
-            secrets,
-            &rec,
-            self.root_ct.clone(),
-        )
-        .await
+        self.spawn_supervisor_with(&account, effective, secrets, &rec, self.root_ct.clone())
+            .await
     }
 
     /// Ask the live supervisor for `server_id` to reconnect and wait
@@ -1054,11 +1108,10 @@ impl<R: ServerRepo> UpstreamManager<R> {
 
     async fn quiesce_server_bounded(&self, server_id: &str, bound: Duration) {
         let mut ids = self.account_ids_for_server(server_id);
-        if !ids.iter().any(|id| id == server_id)
-            && (lock_recover(&self.servers).contains_key(server_id)
-                || lock_recover(&self.sessions).contains_key(server_id))
+        if lock_recover(&self.servers).contains_key(server_id)
+            || lock_recover(&self.sessions).contains_key(server_id)
         {
-            ids.push(server_id.to_string());
+            ids = Self::with_legacy_id(ids, server_id);
         }
         for id in ids {
             self.stop_handle(&id, bound).await;
@@ -1076,10 +1129,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
     async fn teardown_server(&self, server_id: &str) {
         lock_recover(&self.view_stamps).remove(server_id);
         let bound = lock_recover(&self.teardown_bound).unwrap_or(QUIESCE_BOUND);
-        let mut ids = self.account_ids_for_server(server_id);
-        if !ids.iter().any(|id| id == server_id) {
-            ids.push(server_id.to_string());
-        }
+        let ids = Self::with_legacy_id(self.account_ids_for_server(server_id), server_id);
         for id in ids {
             self.teardown_account_bounded(&id, bound).await;
             self.purge_account(&id);
@@ -1087,13 +1137,14 @@ impl<R: ServerRepo> UpstreamManager<R> {
         lock_recover(&self.view_stamps).remove(server_id);
     }
 
-    /// Drop every per-account cache entry: tool snapshot, its version and
-    /// the pooled client that carries the account's decrypted static
-    /// secrets.
+    /// Drop every per-account cache entry: tool snapshot, its version, the
+    /// pooled client that carries the account's decrypted static secrets
+    /// and the view-fingerprint metadata stamp.
     fn purge_account(&self, account_id: &str) {
         lock_recover(&self.snapshots).remove(account_id);
         lock_recover(&self.tool_versions).remove(account_id);
         lock_recover(&self.clients).remove(account_id);
+        lock_recover(&self.account_meta_stamps).remove(account_id);
     }
 
     /// Close every layer-2 session for one account.
@@ -1231,12 +1282,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
             .accounts_for_server(server_id)
             .await
             .map_err(upstream_of)?;
-        let account = accounts
-            .iter()
-            .find(|account| account.is_primary)
-            .or_else(|| accounts.first())
-            .cloned()
-            .unwrap_or_else(|| Self::synthetic_account(&rec));
+        let account = Self::primary_account_for(&rec, &accounts);
         self.session_with_account(inbound_id, &rec, &account, relay)
             .await
     }
@@ -1361,12 +1407,7 @@ impl<R: ServerRepo> UpstreamManager<R> {
                 .accounts_for_server(server_id)
                 .await
                 .map_err(upstream_of)?;
-            let account = accounts
-                .iter()
-                .find(|account| account.is_primary)
-                .or_else(|| accounts.first())
-                .cloned()
-                .unwrap_or_else(|| Self::synthetic_account(&rec));
+            let account = Self::primary_account_for(&rec, &accounts);
             if !account.enabled {
                 return Err(UpstreamError::Unavailable("account disabled".into()));
             }
@@ -1465,12 +1506,25 @@ impl<R: ServerRepo> UpstreamManager<R> {
                 "no supervisor for server".into(),
             ));
         }
-        let mut first_error = None;
+        // Fan out concurrently under one shared deadline: each send gets
+        // the full ack budget but all run at once, so a wedged supervisor
+        // delays the whole request by one budget, never N.
+        let mut sends = Vec::with_capacity(targets.len());
         for cmd_tx in targets {
-            if let Err(err) = send_reconnect_command(cmd_tx, ack_timeout).await
-                && first_error.is_none()
-            {
-                first_error = Some(err);
+            sends.push(tokio::spawn(send_reconnect_command(cmd_tx, ack_timeout)));
+        }
+        let mut first_error = None;
+        for send in sends {
+            match send.await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) if first_error.is_none() => first_error = Some(err),
+                Ok(Err(_)) => {}
+                Err(join) if first_error.is_none() => {
+                    first_error = Some(UpstreamError::Unavailable(format!(
+                        "reconnect task failed: {join}"
+                    )))
+                }
+                Err(_) => {}
             }
         }
         match first_error {
@@ -2496,6 +2550,70 @@ mod client_stamp_tests {
             started.elapsed() < Duration::from_secs(5),
             "ack bound must fire promptly, took {:?}",
             started.elapsed()
+        );
+    }
+
+    /// Multi-account fan-out: one reconnect request must reach every
+    /// account supervisor concurrently under one shared deadline — a
+    /// silent supervisor must not delay its siblings by serializing the
+    /// per-account ack waits (N × ack_timeout).
+    #[tokio::test]
+    async fn reconnect_now_reaches_all_account_supervisors_concurrently() {
+        let m = manager();
+        let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for suffix in ["a", "b", "c"] {
+            let account_id = format!("srv-multi-{suffix}");
+            let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+            let (status_tx, status_rx) = watch::channel(ServerStatus::Connecting);
+            lock_recover(&m.servers).insert(
+                account_id.clone(),
+                ServerHandle {
+                    cmd_tx,
+                    status_tx,
+                    status_rx,
+                    server_id: "srv-multi".into(),
+                    account_id: account_id.clone(),
+                    is_primary: true,
+                    ct: CancellationToken::new(),
+                    last_seen: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
+                    task: finished_task(),
+                },
+            );
+            let seen = received.clone();
+            tokio::spawn(async move {
+                // Take the command and hold it (reply sender included)
+                // without ever acking: the ack wait must run to its bound,
+                // which is what serializes the sequential implementation.
+                let command = cmd_rx.recv().await;
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _held = command;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            });
+        }
+        let started = std::time::Instant::now();
+        let err = m
+            .reconnect_now_with_timeout("srv-multi", Duration::from_millis(500))
+            .await
+            .expect_err("silent supervisors must time out");
+        assert!(
+            matches!(err, UpstreamError::Unavailable(_)),
+            "expected Unavailable, got {err:?}"
+        );
+        // Three accounts at one shared deadline: the concurrent fan-out
+        // completes in about one ack budget; a sequential per-account
+        // await would take three. Generous bound so a loaded runner can
+        // never flake the concurrent case while still failing hard on
+        // the serialized one.
+        assert!(
+            started.elapsed() < Duration::from_millis(1000),
+            "fan-out must not serialize per account, took {:?}",
+            started.elapsed()
+        );
+        // Every account supervisor received its command.
+        assert_eq!(
+            received.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "all account supervisors must receive the reconnect command"
         );
     }
 

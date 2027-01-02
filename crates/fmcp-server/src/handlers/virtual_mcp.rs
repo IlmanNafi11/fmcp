@@ -52,11 +52,22 @@ pub(crate) async fn account_map(state: &AppState) -> Result<AccountMap, ApiError
     Ok(map)
 }
 
-fn primary_account(accounts: &[Account]) -> Option<&Account> {
-    accounts
-        .iter()
-        .find(|a| a.is_primary)
-        .or_else(|| accounts.first())
+/// Primary account of a server's account rows, falling back to the first
+/// row. Shared by the virtual-keys grant validator and the VMCP views;
+/// callers with borrowed rows pass `iter().copied()`.
+pub(crate) fn primary_account<'a>(
+    accounts: impl IntoIterator<Item = &'a Account>,
+) -> Option<&'a Account> {
+    let mut first: Option<&Account> = None;
+    for account in accounts {
+        if first.is_none() {
+            first = Some(account);
+        }
+        if account.is_primary {
+            return Some(account);
+        }
+    }
+    first
 }
 
 fn find_account<'a>(accounts: &'a AccountMap, account_id: &str) -> Option<&'a Account> {
@@ -344,7 +355,7 @@ fn attached_accounts(
             Some(account_id) => find_account(accounts, account_id).cloned(),
             None => accounts
                 .get(&rule.server_id)
-                .and_then(|list| primary_account(list))
+                .and_then(primary_account)
                 .cloned(),
         };
         let Some(account) = account else {
@@ -398,7 +409,7 @@ fn resolved_rules(
             let account_id = r.account_id.clone().or_else(|| {
                 accounts
                     .get(&r.server_id)
-                    .and_then(|list| primary_account(list))
+                    .and_then(primary_account)
                     .map(|a| a.id.clone())
             });
             ResolvedVmcpRule {
@@ -423,6 +434,7 @@ fn upstreams_for(groups: &[AttachedAccount]) -> Vec<UpstreamTools> {
                 slug: g.server_slug.clone(),
                 account_id: g.account_id.clone(),
                 account_handle: g.account_handle.clone(),
+                account_name: g.account_name.clone(),
                 account_is_primary: g.account_is_primary,
                 multi_account: g.multi_account,
                 tools: names

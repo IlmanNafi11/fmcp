@@ -56,17 +56,17 @@ export function canAddAccount(server: Pick<ServerView, "auth_mode">): boolean {
   return server.auth_mode !== "none";
 }
 
-function AccountStatusBadge({
-  accountId,
+export function AccountStatusBadge({
+  testId,
   status,
 }: {
-  accountId: string;
+  testId: string;
   status: AccountStatus;
 }) {
   const tone = accountStatusTone(status);
   return (
     <span
-      data-testid={`account-status-${accountId}`}
+      data-testid={testId}
       data-tone={tone}
       className={cn(
         "flex shrink-0 items-center gap-1.5 text-[12px]/[16px]",
@@ -154,7 +154,10 @@ export function AccountsList({
                       : ""}
                   </p>
                 </div>
-                <AccountStatusBadge accountId={account.id} status={account.status} />
+                <AccountStatusBadge
+                  testId={`account-status-${account.id}`}
+                  status={account.status}
+                />
               </div>
 
               <div className="flex items-center gap-2 sm:shrink-0">

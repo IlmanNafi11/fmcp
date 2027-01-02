@@ -360,6 +360,36 @@ fn to_stored(token: &OAuthTokenResponse, client_id: &str) -> StoredCredentials {
 
 const PENDING_TTL: Duration = Duration::from_secs(10 * 60);
 
+/// Which credential row a vend/refresh/authorize flow operates on: the
+/// server-level token or one account's own token. Carrying the scope as
+/// a type instead of a bare key string compared against `rec.id` makes a
+/// server/account mixup unrepresentable — `backend_key` still yields the
+/// storage row key, but the client-config scope decision is exhaustive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CredentialKey {
+    Server,
+    Account(String),
+}
+
+impl CredentialKey {
+    /// Storage row key for this credential in the credential backend.
+    fn backend_key<'a>(&'a self, server_id: &'a str) -> &'a str {
+        match self {
+            CredentialKey::Server => server_id,
+            CredentialKey::Account(id) => id,
+        }
+    }
+
+    /// Client-config lookup scope: `Some` only when the credential (and
+    /// its client registration) belongs to one account.
+    fn account_scope(&self) -> Option<&str> {
+        match self {
+            CredentialKey::Server => None,
+            CredentialKey::Account(id) => Some(id),
+        }
+    }
+}
+
 /// Arguments for `PendingAuthRegistry::insert` (keeps the call site
 /// under clippy's too-many-arguments bound without a suppression).
 struct NewPending {
@@ -1320,7 +1350,7 @@ impl OAuthFlow {
         admin_id: &str,
         server_id: &str,
     ) -> Result<PendingAuth, UpstreamError> {
-        self.begin_code_flow_scoped(rec, admin_id, server_id, server_id)
+        self.begin_code_flow_scoped(rec, admin_id, server_id, CredentialKey::Server)
             .await
     }
 
@@ -1334,8 +1364,13 @@ impl OAuthFlow {
         server_id: &str,
         account_id: &str,
     ) -> Result<PendingAuth, UpstreamError> {
-        self.begin_code_flow_scoped(rec, admin_id, server_id, account_id)
-            .await
+        self.begin_code_flow_scoped(
+            rec,
+            admin_id,
+            server_id,
+            CredentialKey::Account(account_id.to_owned()),
+        )
+        .await
     }
 
     async fn begin_code_flow_scoped(
@@ -1343,9 +1378,9 @@ impl OAuthFlow {
         rec: &McpServerRecord,
         admin_id: &str,
         server_id: &str,
-        account_id: &str,
+        key: CredentialKey,
     ) -> Result<PendingAuth, UpstreamError> {
-        let account_scope = (account_id != server_id).then_some(account_id);
+        let account_scope = key.account_scope();
         let callback = self.callback_url()?;
         let metadata = self.discover_metadata(rec).await?;
         self.validate_metadata(rec, &metadata)?;
@@ -1385,7 +1420,7 @@ impl OAuthFlow {
         self.pending
             .insert(NewPending {
                 server_id: server_id.to_string(),
-                account_id: account_id.to_string(),
+                account_id: key.backend_key(server_id).to_string(),
                 pkce_verifier,
                 oauth: resolved,
                 token_endpoint: metadata.token_endpoint.clone(),
@@ -1723,18 +1758,17 @@ impl OAuthFlow {
     async fn refresh_inner(
         &self,
         rec: &McpServerRecord,
-        credential_key: &str,
+        key: &CredentialKey,
     ) -> Result<String, UpstreamError> {
         // Stored client only — a background refresh must never
         // register a new client (its placeholder redirect URI would
         // not match the authorize callback).
-        let account_scope = (credential_key != rec.id).then_some(credential_key);
         let oauth = self
-            .require_stored_client_scoped(rec, account_scope)
+            .require_stored_client_scoped(rec, key.account_scope())
             .await?;
         let creds = self
             .backend
-            .load(credential_key)
+            .load(key.backend_key(&rec.id))
             .await?
             .ok_or_else(|| UpstreamError::AuthRequired("no oauth credentials".into()))?;
         let refresh_token = creds
@@ -1763,7 +1797,7 @@ impl OAuthFlow {
             stored.refresh_token = creds.refresh_token.clone();
         }
         let access = stored.access_token.clone();
-        self.save_fenced(credential_key, &generation, &stored)
+        self.save_fenced(key.backend_key(&rec.id), &generation, &stored)
             .await?;
         Ok(access)
     }
@@ -1783,7 +1817,8 @@ impl OAuthFlow {
         rec: &McpServerRecord,
         ct: &tokio_util::sync::CancellationToken,
     ) -> Result<String, UpstreamError> {
-        self.get_valid_token_for_key_ct(rec, &rec.id, ct).await
+        self.get_valid_token_for_key_ct(rec, &CredentialKey::Server, ct)
+            .await
     }
 
     /// Account-scoped token vending for the per-account supervisor: reads
@@ -1795,13 +1830,14 @@ impl OAuthFlow {
         account_id: &str,
         ct: &tokio_util::sync::CancellationToken,
     ) -> Result<String, UpstreamError> {
-        self.get_valid_token_for_key_ct(rec, account_id, ct).await
+        self.get_valid_token_for_key_ct(rec, &CredentialKey::Account(account_id.to_owned()), ct)
+            .await
     }
 
     async fn get_valid_token_for_key_ct(
         &self,
         rec: &McpServerRecord,
-        credential_key: &str,
+        key: &CredentialKey,
         ct: &tokio_util::sync::CancellationToken,
     ) -> Result<String, UpstreamError> {
         // Bound the initial load by `ct` too: an unbounded DB read
@@ -1816,13 +1852,13 @@ impl OAuthFlow {
                     "oauth credential load cancelled".into(),
                 ));
             }
-            r = self.backend.load(credential_key) => r?,
+            r = self.backend.load(key.backend_key(&rec.id)) => r?,
         }
         .ok_or_else(|| UpstreamError::AuthRequired("no oauth credentials".into()))?;
         if !creds.is_expired(&fmcp_core::datetime::now_rfc3339()) {
             return Ok(creds.access_token.clone());
         }
-        self.refresh_ct_for_key(rec, credential_key, ct).await
+        self.refresh_ct_for_key(rec, key, ct).await
     }
 
     /// Bounded refresh core; see [`Self::get_valid_token_ct`].
@@ -1831,7 +1867,8 @@ impl OAuthFlow {
         rec: &McpServerRecord,
         ct: &tokio_util::sync::CancellationToken,
     ) -> Result<String, UpstreamError> {
-        self.refresh_ct_for_key(rec, &rec.id, ct).await
+        self.refresh_ct_for_key(rec, &CredentialKey::Server, ct)
+            .await
     }
 
     /// Account-scoped bounded refresh; see
@@ -1842,13 +1879,14 @@ impl OAuthFlow {
         account_id: &str,
         ct: &tokio_util::sync::CancellationToken,
     ) -> Result<String, UpstreamError> {
-        self.refresh_ct_for_key(rec, account_id, ct).await
+        self.refresh_ct_for_key(rec, &CredentialKey::Account(account_id.to_owned()), ct)
+            .await
     }
 
     async fn refresh_ct_for_key(
         &self,
         rec: &McpServerRecord,
-        credential_key: &str,
+        key: &CredentialKey,
         ct: &tokio_util::sync::CancellationToken,
     ) -> Result<String, UpstreamError> {
         tokio::select! {
@@ -1856,7 +1894,7 @@ impl OAuthFlow {
             _ = ct.cancelled() => Err(UpstreamError::Unavailable(
                 "oauth token refresh cancelled".into()
             )),
-            r = self.refresh_inner(rec, credential_key) => r,
+            r = self.refresh_inner(rec, key) => r,
         }
     }
 
@@ -1869,10 +1907,13 @@ impl OAuthFlow {
     }
 
     /// Forget stored credentials under the per-server fence: bump the
-    /// generation, then delete the row, both inside the fence lock. A
-    /// save that captured the old generation is dropped (see
+    /// generation, then delete the backend rows, both inside the fence
+    /// lock. A save that captured the old generation is dropped (see
     /// [`Self::save_fenced`]); one that completed before this call is
-    /// deleted. Idempotent.
+    /// deleted. Idempotent. The server-keyed key clears every account
+    /// credential of the server at once (the disconnect path: the whole
+    /// server loses its OAuth), while
+    /// [`Self::clear_account_credentials`] removes one account's row.
     pub async fn clear_credentials(&self, server_id: &str) -> Result<(), UpstreamError> {
         let fence = self.fence_for(server_id).await;
         let mut generation = fence.lock().await;

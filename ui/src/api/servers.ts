@@ -366,7 +366,7 @@ function splitWords(line: string): string[] {
 }
 
 /** KV rows → record, dropping rows with a blank key. */
-function rowsToRecord(rows: KvRow[]): Record<string, string> {
+export function rowsToRecord(rows: KvRow[]): Record<string, string> {
   const out: Record<string, string> = {};
   for (const row of rows) {
     const key = row.key.trim();

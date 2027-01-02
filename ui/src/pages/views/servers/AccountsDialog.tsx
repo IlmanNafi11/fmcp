@@ -1,7 +1,8 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   SERVER_ACCOUNTS_QUERY_KEY,
+  rowsToRecord,
   useAuthorizeAccount,
   useCreateAccount,
   useDeleteAccount,
@@ -15,7 +16,7 @@ import {
 import { useMe } from "../../../lib/session";
 import { resolveBaseUrl } from "../../../lib/connect";
 import { AuthorizeDialog } from "../AuthorizeDialog";
-import { AccountsList, accountStatusLabel, accountStatusTone, oauthActionLabel } from "./AccountsList";
+import { AccountStatusBadge, AccountsList, oauthActionLabel } from "./AccountsList";
 import { Alert } from "@/components/ui/alert";
 import {
   AlertDialog,
@@ -94,15 +95,6 @@ function splitScopes(line: string): string[] {
     .filter((scope) => scope.length > 0);
 }
 
-function envRowsToRecord(rows: KvRow[]): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const row of rows) {
-    const key = row.key.trim();
-    if (key.length > 0) out[key] = row.value;
-  }
-  return out;
-}
-
 /**
  * Form → POST/PUT account payload. Blank optional fields are omitted so an
  * edit keeps stored credentials; `handle` is never sent. Single-account
@@ -158,7 +150,7 @@ export function accountFormToInput(
     }
   }
   if (server.transport === "stdio") {
-    const env = envRowsToRecord(values.env);
+    const env = rowsToRecord(values.env);
     if (Object.keys(env).length > 0) input.env = env;
   }
   return input;
@@ -380,20 +372,7 @@ function AccountForm({
               <span className="text-[12px] font-semibold uppercase tracking-[0.06em] text-muted">
                 OAuth credential
               </span>
-              <span
-                data-testid="account-form-oauth-status"
-                data-tone={accountStatusTone(account.status)}
-                className={cn(
-                  "flex items-center gap-1.5 text-[12px]/[16px]",
-                  accountStatusTone(account.status) === "ok" && "text-success",
-                  accountStatusTone(account.status) === "busy" && "text-warning",
-                  accountStatusTone(account.status) === "error" && "text-destructive",
-                  accountStatusTone(account.status) === "muted" && "text-faint",
-                )}
-              >
-                <span aria-hidden="true">●</span>
-                <span>{accountStatusLabel(account.status)}</span>
-              </span>
+              <AccountStatusBadge testId="account-form-oauth-status" status={account.status} />
             </div>
             <p
               data-testid="account-form-oauth-summary-line"
@@ -636,7 +615,10 @@ function AccountForm({
 type DialogMode =
   | { kind: "list" }
   | { kind: "create" }
-  | { kind: "edit"; account: AccountView };
+  // The id, not a snapshot: the 5 s account poll re-resolves the row so an
+  // open form and the authorize → "Open settings" path never edit stale
+  // account data.
+  | { kind: "edit"; accountId: string };
 
 type AuthorizeState =
   | { account: AccountView; authorizeUrl: string; error?: undefined }
@@ -666,6 +648,23 @@ export function AccountsDialog({
   const accounts = accountsQuery.data ?? [];
   const pending = createAccount.isPending || updateAccount.isPending || deleteAccount.isPending;
 
+  // The edited account re-resolved from the polled list on every render;
+  // `null` only once a poll confirms the row is gone.
+  const editing =
+    mode.kind === "edit"
+      ? (accounts.find((account) => account.id === mode.accountId) ?? null)
+      : null;
+
+  // The row vanished while the form was open (deleted elsewhere): back to
+  // the list instead of editing a ghost.
+  useEffect(() => {
+    if (mode.kind === "edit" && accountsQuery.isSuccess && editing === null) {
+      setFormError(null);
+      setActionError(null);
+      setMode({ kind: "list" });
+    }
+  }, [mode, accountsQuery.isSuccess, editing]);
+
   function openCreate(): void {
     setFormError(null);
     setActionError(null);
@@ -675,7 +674,7 @@ export function AccountsDialog({
   function openEdit(account: AccountView): void {
     setFormError(null);
     setActionError(null);
-    setMode({ kind: "edit", account });
+    setMode({ kind: "edit", accountId: account.id });
   }
 
   function backToList(): void {
@@ -705,10 +704,10 @@ export function AccountsDialog({
         await createAccount.mutateAsync(
           accountFormToInput(server, values, { kind: "create" }),
         );
-      } else if (mode.kind === "edit") {
+      } else if (mode.kind === "edit" && editing !== null) {
         await updateAccount.mutateAsync({
-          accountId: mode.account.id,
-          input: accountFormToInput(server, values, { kind: "edit", account: mode.account }),
+          accountId: mode.accountId,
+          input: accountFormToInput(server, values, { kind: "edit", account: editing }),
         });
       } else {
         return;
@@ -725,7 +724,7 @@ export function AccountsDialog({
     try {
       await deleteAccount.mutateAsync(account.id);
       setDeleteTarget(null);
-      if (mode.kind === "edit" && mode.account.id === account.id) {
+      if (mode.kind === "edit" && mode.accountId === account.id) {
         setMode({ kind: "list" });
       }
     } catch (err) {
@@ -788,7 +787,7 @@ export function AccountsDialog({
     </p>
   ) : (
     <p className="-mt-0.5 text-[13px]/[18px] text-muted">
-      {server.name} · handle {mode.account.handle} · immutable
+      {server.name} · handle {editing?.handle ?? ""} · immutable
     </p>
   );
 
@@ -849,23 +848,31 @@ export function AccountsDialog({
               />
             </div>
           )
-        ) : (
+        ) : mode.kind === "create" ? (
           <AccountForm
-            key={mode.kind === "edit" ? mode.account.id : "new"}
+            key="new"
             server={server}
-            mode={mode}
+            mode={{ kind: "create" }}
             pending={pending}
             error={formError ?? actionError}
             onSubmit={(values) => void onSubmit(values)}
             onCancel={backToList}
-            onDelete={() => {
-              if (mode.kind === "edit") setDeleteTarget(mode.account);
-            }}
-            onReauthorize={() => {
-              if (mode.kind === "edit") void onReauthorize(mode.account);
-            }}
+            onDelete={() => {}}
+            onReauthorize={() => {}}
           />
-        )}
+        ) : editing !== null ? (
+          <AccountForm
+            key={mode.kind === "edit" ? mode.accountId : "new"}
+            server={server}
+            mode={{ kind: "edit", account: editing }}
+            pending={pending}
+            error={formError ?? actionError}
+            onSubmit={(values) => void onSubmit(values)}
+            onCancel={backToList}
+            onDelete={() => setDeleteTarget(editing)}
+            onReauthorize={() => void onReauthorize(editing)}
+          />
+        ) : null}
       </DialogShell>
 
       {deleteTarget !== null ? (

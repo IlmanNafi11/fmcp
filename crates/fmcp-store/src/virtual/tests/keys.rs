@@ -402,14 +402,16 @@ async fn migration_0009_0010_backfills_display_id_on_existing_rows() {
     assert_eq!(fresh.display_id, format!("fmk_…{}", &fresh.id[..4]));
 }
 
-/// D2 upgrade path: a 0010 database with live legacy grants,
-/// migrated by 0011 verbatim, keeps every row (all with
-/// `server_id = None`, i.e. target-wide as before — never narrowed
-/// or widened), and the extended UNIQUE then admits the same
-/// pattern scoped to two different servers while an exact
-/// duplicate still conflicts. Fresh installs agree via Store::open.
+/// D2 upgrade path: a 0010 database with live legacy grants is migrated
+/// forward through 0020 — 0011 keeps every row verbatim, the parent
+/// servers and VMCP seeded here give 0018 accounts to fan out to, and
+/// 0020's account rebuild preserves them all (target-wide VMCP grants
+/// fan out to both member primaries, never narrowed or widened). The
+/// extended UNIQUE then admits the same pattern scoped to two different
+/// accounts while an exact duplicate still conflicts. Fresh installs
+/// agree via Store::open.
 #[tokio::test]
-async fn migration_0010_0011_preserves_legacy_grants_and_extends_unique() {
+async fn migration_0011_to_0020_preserves_legacy_grants_and_fans_out_to_primaries() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("legacy.db");
     let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=rwc", db.display()))

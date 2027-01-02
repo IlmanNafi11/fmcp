@@ -96,7 +96,11 @@ pub(crate) fn account_status(
     }
     match state.upstreams.status_for_account(&account.id) {
         Some(ServerStatus::Disabled) => "disabled",
-        Some(ServerStatus::Connecting) | None => "connecting",
+        // No supervisor row means the account was saved but never applied
+        // (e.g. a failed spawn): reporting "connecting" would show a spinner
+        // forever, so it reads as unavailable instead.
+        Some(ServerStatus::Connecting) => "connecting",
+        None => "unavailable",
         Some(ServerStatus::Connected { .. }) => "connected",
         Some(ServerStatus::Reconnecting { .. }) => "reconnecting",
         Some(ServerStatus::NeedsReauth) => "needs_reauth",

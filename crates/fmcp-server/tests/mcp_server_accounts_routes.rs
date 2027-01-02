@@ -1109,3 +1109,91 @@ async fn deleting_account_and_server_cascades_grants_rules_and_oauth_credentials
         0
     );
 }
+
+/// Acceptance (saved_not_applied window): an account row saved while no
+/// supervisor ever applied it reports `unavailable`, not a perpetual
+/// `connecting`. The manager here reads a second, empty store, so no
+/// supervisor is ever spawned for the account the handlers write.
+#[tokio::test]
+async fn account_without_a_supervisor_reports_unavailable_not_connecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let cfg = Config::from_parts(None, &[]).unwrap();
+    let crypto = Arc::new(Crypto::resolve(None, dir.path()).unwrap());
+    let store = Store::open(&dir.path().join("fmcp.sqlite")).await.unwrap();
+    store
+        .insert_admin(EMAIL, &fmcp_core::crypto::hash_password(PASSWORD).unwrap())
+        .await
+        .unwrap();
+    let other_crypto = Arc::new(Crypto::resolve(None, other.path()).unwrap());
+    let other_store = Store::open(&other.path().join("fmcp.sqlite"))
+        .await
+        .unwrap();
+    let detached_repo = fmcp_store::McpServersRepo::new(other_store.pool().clone(), other_crypto);
+    let oauth = Arc::new(test_support::oauth_flow(
+        InMemoryBackend::default(),
+        PendingAuthRegistry::new(),
+        cfg.public_base_url.clone(),
+    ));
+    let upstreams = Arc::new(test_support::upstream_manager(
+        detached_repo,
+        crypto.clone(),
+        oauth.clone(),
+    ));
+    let state = AppStateBuilder::new()
+        .config(Arc::new(cfg.clone()))
+        .crypto(crypto.clone())
+        .store(store.clone())
+        .upstreams(upstreams)
+        .build()
+        .unwrap();
+    let router = router(state);
+    let cookie = login(&router).await;
+
+    // The api_key server row survives the failed apply (500 saved_not_applied).
+    let (status, created) = req_json(
+        &router,
+        &cookie,
+        "POST",
+        "/api/mcp-servers",
+        Some(json!({
+            "slug": "no-supervisor", "name": "Echo", "transport": "streamable_http",
+            "url": "http://127.0.0.1:9/mcp", "enabled": true, "auth_mode": "api_key",
+            "auth": { "api_key": { "location": "header", "name": "X-Api-Key", "value": API_KEY } }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "body: {created}");
+    let (status, list) = req_json(&router, &cookie, "GET", "/api/mcp-servers", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let server_id = list[0]["id"].as_str().expect("server id").to_owned();
+
+    // The account row is likewise saved, but no supervisor applies it.
+    let (status, account) = req_json(
+        &router,
+        &cookie,
+        "POST",
+        &format!("/api/mcp-servers/{server_id}/accounts"),
+        Some(json!({ "name": "No supervisor",
+                     "auth": { "api_key": { "location": "header", "name": "X-Api-Key", "value": API_KEY } } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "body: {account}");
+    let (status, stored) = req_json(
+        &router,
+        &cookie,
+        "GET",
+        &format!("/api/mcp-servers/{server_id}/accounts"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {stored}");
+    let rows = stored.as_array().expect("account rows");
+    assert_eq!(rows.len(), 2, "primary + saved second account: {stored:?}");
+    for row in rows {
+        assert_eq!(
+            row["status"], "unavailable",
+            "no supervisor must read unavailable, not connecting: {row}"
+        );
+    }
+}
