@@ -253,68 +253,6 @@ pub fn vmcp_exposed_name(
     }
 }
 
-/// Resolution of a hidden legacy two-part alias to its account + raw tool.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LegacyAlias {
-    pub server_id: String,
-    pub account_id: String,
-    pub tool: String,
-}
-
-/// Resolve a hidden legacy alias (`__<server>__<tool>` or
-/// `__<vmcp>__<tool>`) to the primary account of that server / the first
-/// attached server of that VMCP. Canonical multi-segment names and malformed
-/// names return `None`. Callers must still verify the resolved account/tool
-/// is visible for the key; aliases are never listed by `visible_tools`.
-pub fn resolve_legacy_alias(
-    exposed: &str,
-    upstreams: &[UpstreamTools],
-    vmcp_rules: &[ResolvedVmcpRule],
-) -> Option<LegacyAlias> {
-    let parts = split_exposed_parts(exposed)?;
-    if parts.len() != 2 {
-        return None;
-    }
-    let slug = &parts[0];
-    let tool = &parts[1];
-    let primary_upstream = |server_id: &str| {
-        upstreams
-            .iter()
-            .filter(|u| u.server_id == server_id)
-            .find(|u| u.account_is_primary)
-            .or_else(|| upstreams.iter().find(|u| u.server_id == server_id))
-    };
-    for upstream in upstreams.iter().filter(|u| u.slug == *slug) {
-        let chosen = if upstream.account_is_primary {
-            Some(upstream)
-        } else {
-            primary_upstream(&upstream.server_id)
-        };
-        if let Some(chosen) = chosen
-            && chosen.tools.iter().any(|t| t.name == *tool)
-        {
-            return Some(LegacyAlias {
-                server_id: chosen.server_id.clone(),
-                account_id: chosen.account_id.clone(),
-                tool: tool.clone(),
-            });
-        }
-    }
-    for rule in vmcp_rules.iter().filter(|r| r.vmcp_slug == *slug) {
-        let Some(chosen) = primary_upstream(&rule.server_id) else {
-            continue;
-        };
-        if chosen.tools.iter().any(|t| t.name == *tool) {
-            return Some(LegacyAlias {
-                server_id: chosen.server_id.clone(),
-                account_id: chosen.account_id.clone(),
-                tool: tool.clone(),
-            });
-        }
-    }
-    None
-}
-
 /// Compiled form of an optional tool pattern: `None` pattern matches all,
 /// `Some(None)` is an invalid glob that never matches.
 type CompiledPattern = Option<Option<Pattern>>;
@@ -1691,7 +1629,10 @@ mod tests {
     }
 
     #[test]
-    fn legacy_aliases_resolve_primary_account_and_first_attached_server() {
+    fn legacy_aliases_attach_to_the_primary_account_and_first_attached_server() {
+        // Legacy two-part direct aliases (`__<server>__<tool>`) attach only
+        // to the primary account's tools of a multi-account server, so an
+        // alias call always lands on the primary account.
         let accounts = [
             upstream_account("s1", "svc", "a1", "aaaa1111", true, true, &["get_users"]),
             upstream_account(
@@ -1704,21 +1645,39 @@ mod tests {
                 &["get_users", "other"],
             ),
         ];
-        let alias = resolve_legacy_alias("__svc__get_u_users", &accounts, &[])
-            .expect("legacy direct alias resolves");
-        assert_eq!(alias.server_id, "s1");
+        let grants = [grant(Server("s1".to_owned()), None, All)];
+        let out = visible_tools(&grants, &[], &accounts);
+        let primary_tool = out
+            .iter()
+            .find(|t| t.account_id == "a1")
+            .expect("primary account tool listed");
         assert_eq!(
-            alias.account_id, "a1",
-            "legacy alias targets the primary account"
+            primary_tool.legacy_aliases,
+            vec!["__svc__get_u_users".to_owned()],
+            "legacy direct alias targets the primary account"
         );
-        assert_eq!(alias.tool, "get_users");
-        assert_eq!(
-            resolve_legacy_alias("__svc__bbbb2222__get_u_users", &accounts, &[]),
-            None,
+        let secondary_tool = out
+            .iter()
+            .find(|t| t.account_id == "a2")
+            .expect("secondary account tool listed");
+        assert!(
+            secondary_tool.legacy_aliases.is_empty(),
+            "non-primary accounts carry no legacy alias"
+        );
+        assert!(
+            out.iter().all(|t| !t
+                .legacy_aliases
+                .contains(&"__svc__bbbb2222__get_users".to_owned())),
             "canonical multi-account names are not legacy aliases"
         );
-        assert_eq!(resolve_legacy_alias("__svc__missing", &accounts, &[]), None);
+        assert!(
+            out.iter()
+                .all(|t| !t.legacy_aliases.contains(&"__svc__missing".to_owned())),
+            "unknown tool names are never aliased"
+        );
 
+        // Legacy VMCP aliases (`__<vmcp>__<tool>`) attach only to the first
+        // attached server's primary account.
         let servers = [
             upstream_account("s1", "svc1", "a1", "aaaa1111", true, true, &["get_users"]),
             upstream_account("s2", "svc2", "b1", "cccc3333", true, false, &["get_users"]),
@@ -1727,19 +1686,27 @@ mod tests {
             rule("v1", "vm1", "s2", Some("*"), Include),
             rule("v1", "vm1", "s1", Some("*"), Include),
         ];
-        let vmcp_alias = resolve_legacy_alias("__vm1__get_u_users", &servers, &rules)
+        let vmcp_grants = [grant(Vmcp("v1".to_owned()), None, All)];
+        let out = visible_tools(&vmcp_grants, &rules, &servers);
+        let aliased = out
+            .iter()
+            .find(|t| t.legacy_aliases.contains(&"__vm1__get_u_users".to_owned()))
             .expect("legacy vmcp alias resolves");
-        assert_eq!(vmcp_alias.server_id, "s2", "first attached server wins");
-        assert_eq!(vmcp_alias.account_id, "b1");
-        assert_eq!(vmcp_alias.tool, "get_users");
         assert_eq!(
-            resolve_legacy_alias("__vm1__svc1__get_u_users", &servers, &rules),
-            None,
-            "canonical VMCP names are not aliases"
+            aliased.source,
+            ToolSource::Vmcp(
+                "v1".to_owned(),
+                "s2".to_owned(),
+                "b1".to_owned(),
+                "get_users".to_owned()
+            ),
+            "first attached server wins"
         );
-        assert_eq!(
-            resolve_legacy_alias("__vm1__missing", &servers, &rules),
-            None
+        assert!(
+            out.iter().all(|t| !t
+                .legacy_aliases
+                .contains(&"__vm1__svc1__get_u_users".to_owned())),
+            "canonical VMCP names are not legacy aliases"
         );
     }
 }
