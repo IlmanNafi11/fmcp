@@ -783,14 +783,9 @@ pub async fn disconnect(
 
     match existing.auth_mode {
         AuthMode::OAuth2Code | AuthMode::OAuth2ClientCredentials => {
-            let accounts = state.accounts_repo().list_for_server(&id).await?;
-            for account in accounts {
-                state
-                    .oauth_flow()
-                    .clear_account_credentials(&id, &account.id)
-                    .await
-                    .map_err(FmcpError::from)?;
-            }
+            // One server-keyed clear wipes every account credential of the
+            // server (documented disconnect semantics), so no per-account
+            // pass runs here.
             state
                 .oauth_flow()
                 .clear_credentials(&id)
